@@ -1,5 +1,7 @@
 //! Wallpaper in chats: keeps the new-chat wallpaper behind open
-//! conversations, treated so the transcript stays readable.
+//! conversations, plain or treated so the transcript stays readable. Like the
+//! new-chat hero, it covers the chat column only, never the sidebar, in the
+//! hero's exact frame, so switching chats never moves or rescales it.
 //!
 //! Daemon's own setting, kept in `daemon-ui.json` beside Zeron's settings so
 //! upstream's settings schema stays untouched. The image is the one the
@@ -28,6 +30,8 @@ use crate::theme::Theme;
 pub(crate) enum Mode {
     /// Stock Zeron: the wallpaper shows on new chats only.
     #[default]
+    Off,
+    /// The plain wallpaper behind chats, no treatment.
     None,
     /// The whole image under a theme-colored overlay.
     Dim,
@@ -38,10 +42,11 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    const ALL: [Self; 4] = [Self::None, Self::Dim, Self::Blur, Self::Edges];
+    const ALL: [Self; 5] = [Self::Off, Self::None, Self::Dim, Self::Blur, Self::Edges];
 
     fn label(self) -> &'static str {
         match self {
+            Self::Off => "Off",
             Self::None => "None",
             Self::Dim => "Dim",
             Self::Blur => "Blur",
@@ -51,7 +56,8 @@ impl Mode {
 
     fn description(self) -> &'static str {
         match self {
-            Self::None => "The wallpaper shows on new chats only.",
+            Self::Off => "The wallpaper shows on new chats only.",
+            Self::None => "The plain wallpaper behind chats, with no treatment.",
             Self::Dim => "The full wallpaper behind chats, darkened toward the theme.",
             Self::Blur => "A soft blur of the wallpaper behind chats.",
             Self::Edges => "The wallpaper beside the conversation, fading out behind it.",
@@ -132,7 +138,7 @@ pub(crate) fn layer(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let mode = global(cx).mode;
-    if mode == Mode::None || visible <= 0.0 {
+    if mode == Mode::Off || visible <= 0.0 {
         return None;
     }
     let image = match mode {
@@ -153,23 +159,31 @@ pub(crate) fn layer(
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _cx| {
-                        let mask = (mode == Mode::Edges)
-                            .then(|| composer.get())
-                            .flatten()
-                            .map(|column| edge_mask(bounds, column));
-                        if let Some((visible, fitted)) = cover(&image, bounds, adjustment) {
+                        // The new-chat hero's own frame: the chat column's
+                        // width, the hero's height, fading out downward. The
+                        // image sits exactly where the new-chat screen put it.
+                        let viewport = f32::from(window.viewport_size().height);
+                        let hero = Bounds::new(
+                            bounds.origin,
+                            size(
+                                bounds.size.width,
+                                px(crate::shell::new_thread_background_height(viewport)),
+                            ),
+                        );
+                        let column = (mode == Mode::Edges).then(|| composer.get()).flatten();
+                        if let Some(fitted) = cover(&image, hero, adjustment) {
                             let _ = window.paint_image_fitted_masked(
-                                visible,
+                                hero,
                                 fitted,
                                 Default::default(),
                                 image.clone(),
                                 0,
                                 false,
-                                mask,
+                                Some(mask(hero, column)),
                             );
                         }
                         if let Some(overlay) = overlay {
-                            window.paint_quad(gpui::fill(bounds, overlay));
+                            window.paint_quad(gpui::fill(hero, overlay));
                         }
                     },
                 )
@@ -179,31 +193,40 @@ pub(crate) fn layer(
     )
 }
 
-/// Clear the conversation column (the composer's width, full height) and
-/// feather the image back in beside it.
-fn edge_mask(bounds: Bounds<Pixels>, column: Bounds<Pixels>) -> ImageAlphaMask {
-    ImageAlphaMask {
-        bounds: Bounds::new(
-            point(column.left(), bounds.top() - px(EDGE_FEATHER * 2.0)),
-            size(
-                column.size.width,
-                bounds.size.height + px(EDGE_FEATHER * 4.0),
+/// The hero's downward fade; for Edges also clear the conversation column
+/// (the composer's width) and feather the image back in beside it.
+fn mask(hero: Bounds<Pixels>, column: Option<Bounds<Pixels>>) -> ImageAlphaMask {
+    let height = f32::from(hero.size.height).max(1.0);
+    let (bounds, feather) = match column {
+        Some(column) => (
+            Bounds::new(
+                point(column.left(), hero.top() - px(EDGE_FEATHER * 2.0)),
+                size(column.size.width, hero.size.height + px(EDGE_FEATHER * 4.0)),
             ),
+            EDGE_FEATHER,
         ),
+        // No exclusion: park it below the image, as the hero's reveal pass does.
+        None => (
+            Bounds::new(point(hero.left(), hero.bottom() + px(1.0)), hero.size),
+            1.0,
+        ),
+    };
+    ImageAlphaMask {
+        bounds,
         radius: px(0.0),
-        feather: px(EDGE_FEATHER),
+        feather: px(feather),
         clearance: px(0.0),
-        bottom_fade: None,
+        bottom_fade: Some((hero.bottom(), px(height))),
     }
 }
 
-/// Cover-fit the image in `bounds` with the user's framing (focal point and
-/// zoom), returning the visible and fitted rectangles.
+/// Cover-fit the image in the hero frame with the user's framing (focal
+/// point and zoom), as the new-chat screen does.
 fn cover(
     image: &gpui::RenderImage,
     bounds: Bounds<Pixels>,
     adjustment: NewThreadBackgroundAdjustment,
-) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+) -> Option<Bounds<Pixels>> {
     let source = image.size(0);
     let (source_w, source_h) = (source.width.0 as f32, source.height.0 as f32);
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
@@ -216,14 +239,13 @@ fn cover(
         (source_w * scale).max(width),
         (source_h * scale).max(height),
     );
-    let fitted = Bounds::new(
+    Some(Bounds::new(
         point(
             bounds.left() - px((fitted_w - width) * adjustment.focal_x),
             bounds.top() - px((fitted_h - height) * adjustment.focal_y),
         ),
         size(px(fitted_w), px(fitted_h)),
-    );
-    Some((bounds, fitted))
+    ))
 }
 
 /// The blurred copy for `path`, made once off the main thread. `None` while
@@ -328,7 +350,7 @@ mod tests {
     #[test]
     fn the_setting_round_trips_and_defaults_to_stock() {
         let stored: Stored = serde_json::from_str("{}").unwrap();
-        assert_eq!(stored.chat_wallpaper, Mode::None);
+        assert_eq!(stored.chat_wallpaper, Mode::Off);
         let json = serde_json::to_string(&Stored {
             chat_wallpaper: Mode::Edges,
         })
