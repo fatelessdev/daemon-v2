@@ -196,6 +196,10 @@ opt-level = 3
 [profile.dev.package.zeron-visual-gpu]
 opt-level = 3
 
+# Theme scenes simulate and rasterize a frame on every tick.
+[profile.dev.package.zeron-scene]
+opt-level = 3
+
 # Mobile core (scripts/ios/build-core.sh). Always optimized — layout and sync
 # run on the phone's hot paths, so even Debug app builds link an -O core.
 [profile.mobile]
