@@ -107,6 +107,8 @@ settings_index! {
         "mouse wheel glide ease"),
     (ThemePackLagoon, Appearance, Some("Theme packs"), "Lagoon",
         "theme pack animated scene ocean sea ascii turtles wallpaper"),
+    (ChatWallpaper, Appearance, Some("Wallpaper in chats"), "Wallpaper in chats",
+        "background image behind conversation transcript dim blur edges"),
     (ThemeLibrary, Appearance, None, "Theme library",
         "import add custom themes"),
     (InterfaceFont, Appearance, Some("Fonts and layout"), "Interface font",

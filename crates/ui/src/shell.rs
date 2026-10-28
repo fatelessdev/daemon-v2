@@ -11690,6 +11690,17 @@ impl Shell {
                 ),
             )));
         let term_h = self.terminal_geometry.get().height;
+        let chat_wallpaper_layer = crate::chat_wallpaper::layer(
+            artwork_frame.current.clone(),
+            new_thread_background_setting
+                .as_ref()
+                .map(|background| std::path::Path::new(&background.path)),
+            new_thread_background_adjustment,
+            theme,
+            self.composer.read(cx).surface_bounds(),
+            dock_frame.transcript() * new_thread_background_opacity(theme.is_frost()),
+            cx,
+        );
         let new_thread_background_layer = (!has_selection || dock_frame.active).then(|| {
             if artwork_frame.active {
                 window.request_animation_frame();
@@ -11855,6 +11866,7 @@ impl Shell {
             // The hero is deliberately outside the transcript EdgeFade below:
             // it must paint under the overlaid titlebar instead of becoming
             // fully transparent across the titlebar's inset band.
+            .children(chat_wallpaper_layer)
             .children(new_thread_background_layer)
             .child(
                 // Full-height underlay: the transcript viewport spans the

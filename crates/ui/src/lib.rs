@@ -81,6 +81,7 @@ pub(crate) mod tool_images;
 pub mod theme;
 pub mod theme_library;
 mod theme_scene;
+mod chat_wallpaper;
 pub mod toast;
 pub mod transcript;
 pub mod typography;

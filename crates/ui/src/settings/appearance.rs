@@ -4265,6 +4265,7 @@ impl Render for AppearancePage {
                                     widgets::section_card(&theme).mt_0().children(motion_rows),
                                 ))
                                 .child(crate::theme_scene::packs_section(&theme, cx))
+                                .child(crate::chat_wallpaper::settings_section(&theme, cx))
                                 .child(
                                     widgets::section_card(&theme)
                                         .mt(px(32.0))
