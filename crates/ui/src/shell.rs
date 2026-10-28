@@ -11692,12 +11692,7 @@ impl Shell {
         let term_h = self.terminal_geometry.get().height;
         let chat_wallpaper_layer = crate::chat_wallpaper::layer(
             artwork_frame.current.clone(),
-            new_thread_background_setting
-                .as_ref()
-                .map(|background| std::path::Path::new(&background.path)),
             new_thread_background_adjustment,
-            theme,
-            self.composer.read(cx).surface_bounds(),
             dock_frame.transcript() * new_thread_background_opacity(theme.is_frost()),
             cx,
         );
