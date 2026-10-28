@@ -1,0 +1,12 @@
+[package]
+name = "zeron-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Animated theme scenes, simulated off the UI thread as cell layers"
+
+# UI-free: a scene emits a small backdrop image and a list of cell tiles and
+# glyphs per frame; the desktop paints them with GPUI quads and glyph sprites.
+[dependencies]
+tiny-skia = "0.11"

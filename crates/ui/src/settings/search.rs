@@ -105,6 +105,8 @@ settings_index! {
         "focus unfocused inactive window battery"),
     (SmoothScrolling, Appearance, Some("Motion"), "Smooth scrolling",
         "mouse wheel glide ease"),
+    (ThemePackLagoon, Appearance, Some("Theme packs"), "Lagoon",
+        "theme pack animated scene ocean sea ascii turtles wallpaper"),
     (ThemeLibrary, Appearance, None, "Theme library",
         "import add custom themes"),
     (InterfaceFont, Appearance, Some("Fonts and layout"), "Interface font",

@@ -8,6 +8,8 @@ use crate::{
     ThemeRegistry, ThemeSource, ThemeVariant,
 };
 
+mod lagoon;
+
 pub fn builtin_registry() -> &'static ThemeRegistry {
     static REGISTRY: OnceLock<ThemeRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| ThemeRegistry {
@@ -59,6 +61,11 @@ pub fn builtin_registry() -> &'static ThemeRegistry {
             ),
             family("cobalt2", "Cobalt2", vec![cobalt2()]),
             family("andromeda", "Andromeda", vec![andromeda()]),
+            family(
+                "lagoon",
+                "Lagoon",
+                vec![lagoon::lagoon_day(), lagoon::lagoon_night()],
+            ),
         ],
     })
 }

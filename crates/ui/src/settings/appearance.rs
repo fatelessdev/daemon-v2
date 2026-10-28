@@ -4264,6 +4264,7 @@ impl Render for AppearancePage {
                                     "Motion",
                                     widgets::section_card(&theme).mt_0().children(motion_rows),
                                 ))
+                                .child(crate::theme_scene::packs_section(&theme, cx))
                                 .child(
                                     widgets::section_card(&theme)
                                         .mt(px(32.0))
@@ -4506,11 +4507,11 @@ mod tests {
             registry
                 .variants_for(zeron_theme::Appearance::Light)
                 .count(),
-            10
+            11
         );
         assert_eq!(
             registry.variants_for(zeron_theme::Appearance::Dark).count(),
-            20
+            21
         );
     }
 

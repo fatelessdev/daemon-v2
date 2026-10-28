@@ -11700,6 +11700,12 @@ impl Shell {
             div()
                 .absolute()
                 .inset_0()
+                .children(crate::theme_scene::layer(
+                    theme,
+                    new_thread_background_setting.is_some(),
+                    bounds.clone(),
+                    1.0 - dock_frame.dissolve(),
+                ))
                 .child(new_thread_background(
                     artwork_frame.previous,
                     artwork_frame.previous_adjustment,

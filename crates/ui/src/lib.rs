@@ -80,6 +80,7 @@ mod todo_panel;
 pub(crate) mod tool_images;
 pub mod theme;
 pub mod theme_library;
+mod theme_scene;
 pub mod toast;
 pub mod transcript;
 pub mod typography;
