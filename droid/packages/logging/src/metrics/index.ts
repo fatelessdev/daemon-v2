@@ -1,0 +1,145 @@
+import { METRICS_PREFIX } from '../constants';
+import { ExecutionEnvironment } from '../enums';
+import { logInfo } from '../log';
+import { AggregatedMetricKind } from './enums';
+import { AggregatedMetricsSink, MetricLabels } from './types';
+import { LogOptions } from '../metadata/types';
+import { getRequestStore } from '../requestLocal';
+import { TelemetryClient } from '../telemetryClient';
+import { getExecutionEnvironment, getOtelCorrelationTags } from '../utils';
+
+/**
+ * Metrics manager that records metrics and exports them to Axiom.
+ *
+ * To add a new metric, follow the steps below:
+ *
+ * 1. Define a new metric in the 'Metric' enum.
+ * 2. Use 'addToCounter', 'setGauge', or 'recordHistogram' to update the metric.
+ * 3. Visualize the metric in Axiom by querying the name from Step #1.
+ *
+ */
+export class Metrics {
+  private static aggregatedSink: AggregatedMetricsSink | null = null;
+
+  /**
+   * Register (or clear) the in-process aggregation sink. While a sink is set,
+   * every emission is fed to it in addition to the legacy per-event path, and
+   * legacy emissions are stamped with `metricsAggregated: true` so the ingest
+   * pipeline can drop its per-event OTel export leg without double counting.
+   * The Axiom leg is unaffected.
+   */
+  public static setAggregatedSink(sink: AggregatedMetricsSink | null): void {
+    Metrics.aggregatedSink = sink;
+  }
+
+  static addLog(
+    metric: string,
+    value: number,
+    labels?: MetricLabels,
+    options?: LogOptions
+  ) {
+    Metrics.emit(AggregatedMetricKind.Counter, metric, value, labels, options);
+  }
+
+  private static emit(
+    kind: AggregatedMetricKind,
+    metric: string,
+    value: number,
+    labels?: MetricLabels,
+    options?: LogOptions
+  ): void {
+    const requestStore = getRequestStore();
+    let resolvedLabels = labels ?? {};
+    if (
+      requestStore?.clientType ||
+      requestStore?.sdkLanguage ||
+      requestStore?.sdkVersion ||
+      requestStore?.factoryTier
+    ) {
+      resolvedLabels = { ...resolvedLabels };
+      if (requestStore.clientType) {
+        resolvedLabels.clientType = requestStore.clientType;
+      }
+      // Unlike client attribution, a caller's own tier label is kept.
+      if (
+        requestStore.factoryTier &&
+        resolvedLabels.factoryTier === undefined
+      ) {
+        resolvedLabels.factoryTier = requestStore.factoryTier;
+      }
+      if (requestStore.sdkLanguage) {
+        resolvedLabels.sdkLanguage = requestStore.sdkLanguage;
+      }
+      if (requestStore.sdkVersion) {
+        resolvedLabels.sdkVersion = requestStore.sdkVersion;
+      }
+    }
+    const sink = Metrics.aggregatedSink;
+    if (sink) {
+      try {
+        sink.record(kind, metric, value, resolvedLabels);
+      } catch {
+        // The sink must never break metric emission; swallow and continue.
+        // No logging here: log paths could re-enter this facade.
+      }
+    }
+
+    const legacyLabels: MetricLabels = sink
+      ? { ...resolvedLabels, metricsAggregated: true }
+      : resolvedLabels;
+
+    if (getExecutionEnvironment() === ExecutionEnvironment.CLIENT) {
+      const traceTags = getOtelCorrelationTags(options?.traceContext);
+      const correlatedLabels =
+        Object.keys(traceTags).length > 0
+          ? {
+              ...legacyLabels,
+              tags: { ...legacyLabels.tags, ...traceTags },
+            }
+          : legacyLabels;
+      TelemetryClient.addMetric_INTERNAL_USE_ONLY(
+        metric,
+        value,
+        correlatedLabels
+      );
+    } else {
+      // eslint-disable-next-line factory/structured-logging
+      logInfo(
+        `${METRICS_PREFIX}${metric}]`,
+        {
+          ...legacyLabels,
+          metric,
+          value,
+        },
+        options
+      );
+    }
+  }
+
+  public static addToCounter(
+    metric: string,
+    value: number,
+    labels?: MetricLabels,
+    options?: LogOptions
+  ): void {
+    Metrics.emit(AggregatedMetricKind.Counter, metric, value, labels, options);
+  }
+
+  public static setGauge(
+    metric: string,
+    value: number,
+    labels?: MetricLabels,
+    options?: LogOptions
+  ): void {
+    Metrics.emit(AggregatedMetricKind.Gauge, metric, value, labels, options);
+  }
+
+  public static recordHistogram(
+    name: string,
+    value: number,
+    labels?: MetricLabels,
+    options?: LogOptions
+  ): void {
+    Metrics.emit(AggregatedMetricKind.Histogram, name, value, labels, options);
+  }
+}

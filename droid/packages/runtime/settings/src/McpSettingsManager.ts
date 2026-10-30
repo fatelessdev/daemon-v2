@@ -1,0 +1,693 @@
+import { domainToUnicode } from 'node:url';
+
+import { type McpPolicy, type McpServerConfig } from '@factory/common/settings';
+import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
+import { logInfo, logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
+import {
+  canonicalizeMcpServerNameMap,
+  getMcpServerNameAliases,
+  normalizeServerName,
+} from '@factory/utils/mcp';
+import { matchesWildcard } from '@factory/utils/text';
+
+import { SettingsManager } from './SettingsManager';
+import { isPluginOrigin } from './SettingsParsing';
+
+import type { McpSettingsProvider, PluginMcpServerNamesByLayer } from './types';
+
+function isPluginMcpLayer(
+  level: SettingsLevel
+): level is keyof PluginMcpServerNamesByLayer {
+  return (
+    level === SettingsLevel.Org ||
+    level === SettingsLevel.Project ||
+    level === SettingsLevel.User
+  );
+}
+
+function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/\.$/, '');
+}
+
+function decodeHostname(hostname: string): string {
+  // Copy JSONC-backed strings: Bun can otherwise leave punycode undecoded.
+  return domainToUnicode(Buffer.from(hostname).toString('utf8'));
+}
+
+export class McpSettingsManager {
+  // eslint-disable-next-line no-use-before-define
+  private static instance: McpSettingsManager | null = null;
+
+  private settingsProvider: McpSettingsProvider;
+
+  constructor(settingsProvider: McpSettingsProvider) {
+    this.settingsProvider = settingsProvider;
+  }
+
+  static getInstance(): McpSettingsManager {
+    if (!McpSettingsManager.instance) {
+      McpSettingsManager.instance = new McpSettingsManager(
+        SettingsManager.getInstance()
+      );
+    }
+    return McpSettingsManager.instance;
+  }
+
+  static resetInstance(): void {
+    McpSettingsManager.instance = null;
+  }
+
+  private static canonicalizeServers(
+    servers: Record<string, McpServerConfig> | undefined
+  ): Record<string, McpServerConfig> {
+    return canonicalizeMcpServerNameMap(servers ?? {});
+  }
+
+  private static buildCanonicalServerUpdate(
+    servers: Record<string, McpServerConfig>,
+    name: string,
+    config?: McpServerConfig
+  ): Record<string, McpServerConfig | undefined> {
+    const normalizedName = normalizeServerName(name);
+    const updates = Object.create(null) as Record<
+      string,
+      McpServerConfig | undefined
+    >;
+
+    for (const alias of getMcpServerNameAliases(normalizedName, servers)) {
+      updates[alias] = undefined;
+    }
+
+    if (config) {
+      updates[normalizedName] = config;
+    }
+
+    return updates;
+  }
+
+  async getMcpServers(): Promise<Record<string, McpServerConfig>> {
+    const resolved = await this.settingsProvider.getResolvedSettings();
+    return McpSettingsManager.canonicalizeServers(resolved.mcp?.mcpServers);
+  }
+
+  private static filterEnabledServers(
+    servers: Record<string, McpServerConfig>,
+    mcpPolicy: McpPolicy | undefined
+  ): Record<string, McpServerConfig> {
+    return Object.fromEntries(
+      Object.entries(servers).filter(([_, config]) => {
+        if (config.disabled) return false;
+        return McpSettingsManager.isServerAllowedByPolicy(config, mcpPolicy);
+      })
+    );
+  }
+
+  async getEnabledMcpServers(): Promise<Record<string, McpServerConfig>> {
+    const servers = await this.getMcpServers();
+    const mcpPolicy = await this.getMcpPolicy();
+    return McpSettingsManager.filterEnabledServers(servers, mcpPolicy);
+  }
+
+  /**
+   * Enabled servers contributed by a plugin layer, by normalized name, grouped
+   * by the highest plugin layer declaring each. Plugin layers interleave with
+   * the user and project config files (org plugins above both, project plugins
+   * between them, user plugins below both), so a consumer replaying those
+   * files needs the layer to apply overrides in the same order. A name config
+   * disables or policy blocks is excluded, matching what McpService starts.
+   * Names come from the full resolved snapshot rather than `getMcpServers`, so
+   * a subclass that narrows its server view (such as the `droid mcp auth`
+   * manager) still reports every enabled plugin server.
+   */
+  async getEnabledPluginMcpServerNames(): Promise<PluginMcpServerNamesByLayer> {
+    const { snapshot, hierarchy } =
+      await this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy();
+    const enabledServers = McpSettingsManager.filterEnabledServers(
+      McpSettingsManager.canonicalizeServers(snapshot.settings.mcp?.mcpServers),
+      snapshot.settings.general?.mcpPolicy
+    );
+    const layerByServerName = new Map<
+      string,
+      keyof PluginMcpServerNamesByLayer
+    >();
+    // The hierarchy is ordered highest precedence first, so the first plugin
+    // layer declaring a name is the one whose definition wins.
+    for (const { origin, level, settings } of hierarchy) {
+      if (!isPluginOrigin(origin) || !isPluginMcpLayer(level)) {
+        continue;
+      }
+      for (const name of Object.keys(settings.mcp?.mcpServers ?? {})) {
+        const normalized = normalizeServerName(name);
+        if (!layerByServerName.has(normalized)) {
+          layerByServerName.set(normalized, level);
+        }
+      }
+    }
+    const names: PluginMcpServerNamesByLayer = {
+      [SettingsLevel.Org]: [],
+      [SettingsLevel.Project]: [],
+      [SettingsLevel.User]: [],
+    };
+    const enabledNames = Object.keys(enabledServers).sort((left, right) =>
+      left.localeCompare(right)
+    );
+    for (const name of enabledNames) {
+      const layer = layerByServerName.get(name);
+      if (layer) names[layer].push(name);
+    }
+    return names;
+  }
+
+  static isServerAllowedByPolicy(
+    config: McpServerConfig,
+    policy: McpPolicy | undefined
+  ): boolean {
+    if (!policy?.enabled) return true;
+
+    const allowlist = policy.allowlist ?? [];
+    if (allowlist.length === 0) return false;
+
+    if (config.type === 'http' || config.type === 'sse') {
+      let url: URL;
+      try {
+        url = new URL(config.url);
+      } catch (err) {
+        logWarn('Failed to parse MCP server URL', { cause: err });
+        return false;
+      }
+
+      const hostname = normalizeHostname(url.hostname);
+      if (!hostname) return false;
+
+      return allowlist.some((entry) => {
+        let allowedHostname = normalizeHostname(entry.trim());
+        const entryUrl = URL.parse(entry);
+        if (entryUrl) {
+          if (
+            (entryUrl.protocol !== 'http:' && entryUrl.protocol !== 'https:') ||
+            !entryUrl.hostname
+          ) {
+            return false;
+          }
+          allowedHostname = normalizeHostname(entryUrl.hostname);
+        }
+        if (!allowedHostname) return false;
+
+        // Keep every legacy hostname match before adding wildcard support.
+        if (
+          hostname === allowedHostname ||
+          hostname.endsWith(`.${allowedHostname}`)
+        ) {
+          return true;
+        }
+        if (!allowedHostname.includes('*')) return false;
+
+        if (!entryUrl && /[:/?#@\\\s]/.test(allowedHostname)) return false;
+
+        const patternUrl = entryUrl ? entry : `http://${allowedHostname}`;
+        // Any "*" left after replacing raw stars came from URL normalization,
+        // such as "%2A" or a fullwidth star, and must remain literal.
+        const literalHostname = URL.parse(
+          patternUrl.replaceAll('*', 'x')
+        )?.hostname;
+        if (!literalHostname || literalHostname.includes('*')) return false;
+
+        const wildcardHostname =
+          entryUrl?.hostname ?? URL.parse(patternUrl)?.hostname ?? '';
+        // Match decoded labels so punycode cannot move an embedded wildcard.
+        return matchesWildcard(
+          decodeHostname(hostname),
+          normalizeHostname(decodeHostname(wildcardHostname))
+        );
+      });
+    }
+
+    const strip = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return allowlist.some((entry) => {
+      const pattern = strip(entry);
+      if (pattern.length === 0) return false;
+      const cmd = strip(config.command);
+      const args = (config.args ?? []).map((a) => strip(a));
+      return cmd.includes(pattern) || args.some((a) => a.includes(pattern));
+    });
+  }
+
+  async checkServerAgainstPolicy(config: McpServerConfig): Promise<boolean> {
+    const resolved = await this.settingsProvider.getResolvedSettings();
+    const mcpPolicy = resolved.general?.mcpPolicy;
+    return McpSettingsManager.isServerAllowedByPolicy(config, mcpPolicy);
+  }
+
+  async getMcpPolicy(): Promise<McpPolicy | undefined> {
+    const resolved = await this.settingsProvider.getResolvedSettings();
+    return resolved.general?.mcpPolicy;
+  }
+
+  async getMcpServerAttribution(): Promise<
+    Record<
+      string,
+      { source: SettingsLevel; isManaged: boolean; folderPath?: string }
+    >
+  > {
+    const { hierarchy } =
+      await this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy();
+
+    const sources = Object.create(null) as Record<string, SettingsLevel>;
+    const folderPaths = Object.create(null) as Record<string, string>;
+    const hasOrg = new Set<string>();
+    const hasFolderOrProject = new Set<string>();
+
+    for (const { level, settings, folderPath } of hierarchy) {
+      const servers = settings.mcp?.mcpServers ?? {};
+
+      for (const name of Object.keys(servers)) {
+        const normalizedName = normalizeServerName(name);
+
+        if (!(normalizedName in sources)) {
+          sources[normalizedName] = level;
+          if (level === SettingsLevel.Folder && folderPath) {
+            folderPaths[normalizedName] = folderPath;
+          }
+        }
+
+        if (level === SettingsLevel.Org) {
+          hasOrg.add(normalizedName);
+        }
+
+        if (level === SettingsLevel.Folder || level === SettingsLevel.Project) {
+          hasFolderOrProject.add(normalizedName);
+        }
+      }
+    }
+
+    return Object.fromEntries(
+      Object.entries(sources).map(([name, source]) => {
+        const entry: {
+          source: SettingsLevel;
+          isManaged: boolean;
+          folderPath?: string;
+        } = {
+          source,
+          isManaged: !hasOrg.has(name) && hasFolderOrProject.has(name),
+        };
+
+        const folderPath = folderPaths[name];
+        if (source === SettingsLevel.Folder && folderPath) {
+          entry.folderPath = folderPath;
+        }
+
+        return [name, entry];
+      })
+    );
+  }
+
+  async getMcpConfigSources(): Promise<Record<string, SettingsLevel>> {
+    const attribution = await this.getMcpServerAttribution();
+    return Object.fromEntries(
+      Object.entries(attribution).map(([name, { source }]) => [name, source])
+    );
+  }
+
+  async getRemovableMcpServerNames(): Promise<string[]> {
+    const [userSettings, attribution] = await Promise.all([
+      this.settingsProvider.getLevelSettings(SettingsLevel.User),
+      this.getMcpServerAttribution(),
+    ]);
+    const writableUserServers = new Set(
+      Object.keys(userSettings.mcp?.mcpServers ?? {}).map(normalizeServerName)
+    );
+
+    return Object.entries(attribution)
+      .filter(
+        ([name, info]) =>
+          writableUserServers.has(name) &&
+          info.source === SettingsLevel.User &&
+          !info.isManaged
+      )
+      .map(([name]) => name)
+      .sort((left, right) => left.localeCompare(right));
+  }
+
+  async addMcpServer(
+    name: string,
+    config: McpServerConfig,
+    level: SettingsLevel
+  ): Promise<void> {
+    if (level !== SettingsLevel.User) {
+      throw new MetaError('Cannot add MCP servers at non-user level');
+    }
+
+    const normalizedName = normalizeServerName(name);
+    // The settings parse/persist path rebuilds plain objects, which silently
+    // drop a `__proto__` key, so the add would report success and save nothing.
+    if (normalizedName === '__proto__') {
+      throw new MetaError('MCP server name "__proto__" is reserved');
+    }
+    const currentSettings = await this.settingsProvider.getLevelSettings(level);
+    const currentServers = currentSettings.mcp?.mcpServers ?? {};
+    const nextConfig = {
+      ...config,
+      disabled: config.disabled ?? false,
+    };
+
+    await this.settingsProvider.updateLevelSettings(level, {
+      mcp: {
+        mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+          currentServers,
+          normalizedName,
+          nextConfig
+        ),
+      },
+    });
+  }
+
+  async removeMcpServer(name: string, level: SettingsLevel): Promise<boolean> {
+    if (level !== SettingsLevel.User) {
+      throw new MetaError('Cannot remove MCP servers at non-user level');
+    }
+
+    const normalizedName = normalizeServerName(name);
+    const currentSettings = await this.settingsProvider.getLevelSettings(level);
+    const currentServers = currentSettings.mcp?.mcpServers ?? {};
+    const aliases = getMcpServerNameAliases(normalizedName, currentServers);
+
+    if (aliases.length === 0) {
+      return false;
+    }
+
+    await this.settingsProvider.updateLevelSettings(level, {
+      mcp: {
+        mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+          currentServers,
+          normalizedName
+        ),
+      },
+    });
+    return true;
+  }
+
+  async enableMcpServer(name: string, level: SettingsLevel): Promise<boolean> {
+    return this.updateMcpServer(name, false, level);
+  }
+
+  async disableMcpServer(name: string, level: SettingsLevel): Promise<boolean> {
+    return this.updateMcpServer(name, true, level);
+  }
+
+  private async updateMcpServer(
+    name: string,
+    disabled: boolean,
+    level: SettingsLevel
+  ): Promise<boolean> {
+    if (level !== SettingsLevel.User) {
+      throw new MetaError(
+        'MCP server overrides can only be written at user level'
+      );
+    }
+
+    const normalizedName = normalizeServerName(name);
+    const sources = await this.getMcpConfigSources();
+
+    if (!Object.hasOwn(sources, normalizedName)) {
+      logWarn('[McpSettingsManager] MCP server update target not found', {
+        name: normalizedName,
+        state: level,
+        isEnabled: !disabled,
+        count: Object.keys(sources).length,
+        reason: 'missing_config_source',
+      });
+      return false;
+    }
+
+    if (sources[normalizedName] === SettingsLevel.Org) {
+      throw new MetaError('Cannot modify MCP servers at org level');
+    }
+
+    const resolvedServers = await this.getMcpServers();
+    const resolvedConfig = resolvedServers[normalizedName];
+    if (!resolvedConfig) {
+      logWarn('[McpSettingsManager] MCP server update target not resolved', {
+        name: normalizedName,
+        state: level,
+        isEnabled: !disabled,
+        source: sources[normalizedName],
+        count: Object.keys(resolvedServers).length,
+        reason: 'missing_resolved_config',
+      });
+      return false;
+    }
+
+    const userSettings = await this.settingsProvider.getLevelSettings(
+      SettingsLevel.User
+    );
+    const userServers = userSettings.mcp?.mcpServers ?? {};
+    const canonicalUserServers =
+      McpSettingsManager.canonicalizeServers(userServers);
+    const currentConfig =
+      canonicalUserServers[normalizedName] ?? resolvedConfig;
+    const aliases = getMcpServerNameAliases(normalizedName, userServers);
+    const hasOnlyCanonicalAlias =
+      aliases.length === 1 && aliases[0] === normalizedName;
+
+    if (!!currentConfig.disabled === disabled && hasOnlyCanonicalAlias) {
+      return true;
+    }
+
+    await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
+      mcp: {
+        mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+          userServers,
+          normalizedName,
+          { ...currentConfig, disabled }
+        ),
+      },
+    });
+    return true;
+  }
+
+  async enableMcpTools(
+    serverName: string,
+    toolNames: string[]
+  ): Promise<Record<string, boolean>> {
+    const normalizedServerName = normalizeServerName(serverName);
+    const results: Record<string, boolean> = {};
+
+    const prepared =
+      await this.ensureMcpServerInUserLevel(normalizedServerName);
+    if (!prepared) {
+      for (const toolName of toolNames) {
+        results[toolName] = false;
+      }
+      return results;
+    }
+
+    const userSettings = await this.settingsProvider.getLevelSettings(
+      SettingsLevel.User
+    );
+    const userServers = userSettings.mcp?.mcpServers ?? {};
+    const serverConfig =
+      McpSettingsManager.canonicalizeServers(userServers)[normalizedServerName];
+
+    if (!serverConfig) {
+      for (const toolName of toolNames) {
+        results[toolName] = false;
+      }
+      return results;
+    }
+
+    const currentDisabled = new Set(serverConfig.disabledTools ?? []);
+    const aliases = getMcpServerNameAliases(normalizedServerName, userServers);
+    const hasOnlyCanonicalAlias =
+      aliases.length === 1 && aliases[0] === normalizedServerName;
+    let hasChanges = false;
+
+    for (const toolName of toolNames) {
+      if (currentDisabled.has(toolName)) {
+        currentDisabled.delete(toolName);
+        hasChanges = true;
+      }
+      results[toolName] = true;
+    }
+
+    if (hasChanges || !hasOnlyCanonicalAlias) {
+      await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
+        mcp: {
+          mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+            userServers,
+            normalizedServerName,
+            {
+              ...serverConfig,
+              disabledTools:
+                currentDisabled.size > 0
+                  ? Array.from(currentDisabled)
+                  : undefined,
+            }
+          ),
+        },
+      });
+    }
+
+    return results;
+  }
+
+  async disableMcpTools(
+    serverName: string,
+    toolNames: string[]
+  ): Promise<Record<string, boolean>> {
+    const normalizedServerName = normalizeServerName(serverName);
+    const results: Record<string, boolean> = {};
+
+    const prepared =
+      await this.ensureMcpServerInUserLevel(normalizedServerName);
+    if (!prepared) {
+      for (const toolName of toolNames) {
+        results[toolName] = false;
+      }
+      return results;
+    }
+
+    const userSettings = await this.settingsProvider.getLevelSettings(
+      SettingsLevel.User
+    );
+    const userServers = userSettings.mcp?.mcpServers ?? {};
+    const serverConfig =
+      McpSettingsManager.canonicalizeServers(userServers)[normalizedServerName];
+
+    if (!serverConfig) {
+      for (const toolName of toolNames) {
+        results[toolName] = false;
+      }
+      return results;
+    }
+
+    const currentDisabled = new Set(serverConfig.disabledTools ?? []);
+    const aliases = getMcpServerNameAliases(normalizedServerName, userServers);
+    const hasOnlyCanonicalAlias =
+      aliases.length === 1 && aliases[0] === normalizedServerName;
+    let hasChanges = false;
+
+    for (const toolName of toolNames) {
+      if (!currentDisabled.has(toolName)) {
+        currentDisabled.add(toolName);
+        hasChanges = true;
+      }
+      results[toolName] = true;
+    }
+
+    if (hasChanges || !hasOnlyCanonicalAlias) {
+      await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
+        mcp: {
+          mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+            userServers,
+            normalizedServerName,
+            {
+              ...serverConfig,
+              disabledTools: Array.from(currentDisabled),
+            }
+          ),
+        },
+      });
+    }
+
+    return results;
+  }
+
+  async setDisabledMcpTools(
+    serverName: string,
+    toolNames: string[]
+  ): Promise<boolean> {
+    const normalizedServerName = normalizeServerName(serverName);
+
+    const prepared =
+      await this.ensureMcpServerInUserLevel(normalizedServerName);
+    if (!prepared) {
+      return false;
+    }
+
+    const userSettings = await this.settingsProvider.getLevelSettings(
+      SettingsLevel.User
+    );
+    const userServers = userSettings.mcp?.mcpServers ?? {};
+    const serverConfig =
+      McpSettingsManager.canonicalizeServers(userServers)[normalizedServerName];
+
+    if (!serverConfig) {
+      return false;
+    }
+
+    const currentDisabled = new Set(serverConfig.disabledTools ?? []);
+    const newDisabled = new Set(toolNames);
+    const aliases = getMcpServerNameAliases(normalizedServerName, userServers);
+    const hasOnlyCanonicalAlias =
+      aliases.length === 1 && aliases[0] === normalizedServerName;
+
+    const setsEqual =
+      currentDisabled.size === newDisabled.size &&
+      [...currentDisabled].every((t) => newDisabled.has(t));
+
+    if (setsEqual && hasOnlyCanonicalAlias) {
+      return true;
+    }
+
+    await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
+      mcp: {
+        mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
+          userServers,
+          normalizedServerName,
+          {
+            ...serverConfig,
+            disabledTools: toolNames.length > 0 ? toolNames : undefined,
+          }
+        ),
+      },
+    });
+
+    return true;
+  }
+
+  private async ensureMcpServerInUserLevel(
+    normalizedServerName: string
+  ): Promise<boolean> {
+    const userSettings = await this.settingsProvider.getLevelSettings(
+      SettingsLevel.User
+    );
+    const userServers = userSettings.mcp?.mcpServers ?? {};
+    const canonicalUserServers =
+      McpSettingsManager.canonicalizeServers(userServers);
+
+    if (normalizedServerName in canonicalUserServers) {
+      return true;
+    }
+
+    const sources = await this.getMcpConfigSources();
+    const sourceLevel = sources[normalizedServerName];
+
+    if (!sourceLevel) {
+      return false;
+    }
+
+    const allServers = await this.getMcpServers();
+    const serverConfig = allServers[normalizedServerName];
+
+    if (!serverConfig) {
+      return false;
+    }
+
+    await this.addMcpServer(
+      normalizedServerName,
+      { ...serverConfig },
+      SettingsLevel.User
+    );
+
+    logInfo(
+      '[McpSettingsManager] Copied MCP server to user level for modification',
+      {
+        name: normalizedServerName,
+        state: sourceLevel,
+      }
+    );
+
+    return true;
+  }
+}
