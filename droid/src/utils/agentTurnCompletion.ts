@@ -1,0 +1,194 @@
+import {
+  ChatFailureReason,
+  NetworkFailureCause,
+} from '@factory/droid-core/core/enums';
+import { StructuredOutputError } from '@factory/droid-core/llms/client/structured-output/errors';
+import {
+  classifyLlmFailureReason,
+  classifyNetworkFailureCause,
+  extractHttpStatus,
+  hasTransientConnectionCode,
+  isTimeoutError,
+  isTransientLlmFailureReason,
+  isUpstreamAuthCredentialFailure,
+  LLMError,
+  LLMHostDurationLimitError,
+} from '@factory/droid-core/llms/errors';
+import {
+  AgentTurnCompletionReason,
+  StructuredOutputErrorCode,
+} from '@factory/droid-sdk-core/protocol/droid';
+
+const AGENT_TURN_COMPLETION_REASONS = new Set<string>(
+  Object.values(AgentTurnCompletionReason)
+);
+
+/**
+ * Whether a terminal reason represents the agent finishing its work rather
+ * than the turn being cut short. `SpecHandoff` counts: the turn handed off to
+ * a follow-up session on purpose. Callers that map a run onto a process exit
+ * code use this so every non-success reason surfaces as a failure.
+ */
+export function isSuccessfulTurnCompletionReason(
+  reason: AgentTurnCompletionReason | undefined
+): boolean {
+  return (
+    reason === AgentTurnCompletionReason.Completed ||
+    reason === AgentTurnCompletionReason.SpecHandoff
+  );
+}
+
+/**
+ * Whether a turn ended because a tool call was denied or nobody could approve
+ * it. Hosts map insufficient permission onto `PermissionRejected`.
+ */
+export function isPermissionDenialTurnReason(
+  reason: AgentTurnCompletionReason | undefined
+): boolean {
+  return (
+    reason === AgentTurnCompletionReason.PermissionRejected ||
+    reason === AgentTurnCompletionReason.NoApproverAvailable
+  );
+}
+
+/**
+ * Whether a turn ended without doing its work, so whoever started it has to be
+ * told. A stop, a denied permission and a handoff were deliberate. A failed
+ * completion write comes after the turn already ran and may have answered, so
+ * reporting it would invite a rerun. A turn nobody could approve, or whose
+ * prompt was refused, stopped without anyone seeing why, so it counts.
+ */
+export function isFailedTurnCompletionReason(
+  reason: AgentTurnCompletionReason
+): boolean {
+  return !(
+    isSuccessfulTurnCompletionReason(reason) ||
+    reason === AgentTurnCompletionReason.Cancelled ||
+    reason === AgentTurnCompletionReason.PermissionRejected ||
+    reason === AgentTurnCompletionReason.CompletionPersistenceFailed
+  );
+}
+
+/** Classify what ended an agent turn without deciding caller retry policy. */
+export function classifyAgentTurnCompletionReason(
+  rawError: unknown
+): AgentTurnCompletionReason {
+  // AgentLoop persists only the terminal error's message string
+  // (`AgentState.error`), which is what the shared runner passes here at the
+  // idle boundary. The droid-core helpers below all no-op on bare strings
+  // (extractErrorMessage has no string branch), so without this
+  // normalization every daemon-hosted automation run collapses into the
+  // generic `Error` reason and the per-class run-failure reasons never fire.
+  // Wrapping restores the message-based parsing (leading "<status> " prefix,
+  // timeout/DNS/firewall message patterns).
+  const error = typeof rawError === 'string' ? new Error(rawError) : rawError;
+  if (error instanceof StructuredOutputError) {
+    switch (error.code) {
+      case StructuredOutputErrorCode.MissingStructuredOutput:
+        return AgentTurnCompletionReason.StructuredOutputMissing;
+      case StructuredOutputErrorCode.InvalidSchema:
+        return AgentTurnCompletionReason.StructuredOutputSchemaInvalid;
+      case StructuredOutputErrorCode.InvalidStructuredOutput:
+      case StructuredOutputErrorCode.SchemaValidationFailed:
+        return AgentTurnCompletionReason.StructuredOutputInvalid;
+      default:
+        return AgentTurnCompletionReason.Error;
+    }
+  }
+
+  const reason = classifyLlmFailureReason(error);
+  if (reason === ChatFailureReason.PaymentRequired) {
+    return AgentTurnCompletionReason.ModelUsageExhausted;
+  }
+  // Carries NetworkError for retry handling, but the provider was reachable:
+  // the response outran the proxy's stream deadline, which a retry or another
+  // provider repeats.
+  if (error instanceof LLMHostDurationLimitError) {
+    return AgentTurnCompletionReason.Error;
+  }
+
+  const status = extractHttpStatus(error);
+  const networkCause = classifyNetworkFailureCause(error);
+  const isTypedFailure = error instanceof LLMError;
+  // Corporate-firewall 403 block pages are network-path failures, not
+  // credential problems: classify them before the auth branch so they do not
+  // land in `provider_auth_failed` and email the owner about credentials
+  // they cannot fix. Gated on the status because the block-page message
+  // patterns alone also match provider auth bodies (Azure OpenAI's dead-key
+  // response is a 401 "Access denied due to invalid subscription key…"),
+  // which must reach the auth branch below.
+  if (
+    networkCause === NetworkFailureCause.Firewall &&
+    (status === 403 || status === undefined)
+  ) {
+    return AgentTurnCompletionReason.ModelProviderUnreachable;
+  }
+  // Completion reporting groups credential failures and forbidden model
+  // access. User-facing copy must still distinguish them: a managed 403 can
+  // be an organization policy denial with perfectly valid credentials. A
+  // gateway's `503 auth_unavailable` lands here only when it has no upstream
+  // credential or its last upstream error was an auth failure; one caused by
+  // a transient upstream failure stays in the 5xx outage class below. A 401
+  // or 403 status stays here even when its body also reads as moderation,
+  // quota, or context text.
+  if (
+    status === 401 ||
+    status === 403 ||
+    reason === ChatFailureReason.AuthError ||
+    reason === ChatFailureReason.Forbidden ||
+    isUpstreamAuthCredentialFailure(error)
+  ) {
+    return AgentTurnCompletionReason.ModelAuthenticationFailed;
+  }
+  // A raw response is rejected or rate limited only on its HTTP status;
+  // typed provider failures also carry it in their reason.
+  if (
+    status === 400 ||
+    (isTypedFailure &&
+      [
+        ChatFailureReason.InvalidRequest,
+        ChatFailureReason.ContentModerationError,
+        ChatFailureReason.LLMContextExceeded,
+        ChatFailureReason.TextFieldsTooLarge,
+        ChatFailureReason.RequestTooLarge,
+      ].includes(reason))
+  ) {
+    return AgentTurnCompletionReason.ModelRequestRejected;
+  }
+  if (
+    status === 429 ||
+    (isTypedFailure &&
+      (reason === ChatFailureReason.Throttling ||
+        reason === ChatFailureReason.QuotaExhausted))
+  ) {
+    return AgentTurnCompletionReason.ModelRateLimited;
+  }
+  if (
+    networkCause === NetworkFailureCause.Dns ||
+    networkCause === NetworkFailureCause.Connect
+  ) {
+    return AgentTurnCompletionReason.ModelProviderUnreachable;
+  }
+  // A typed failure is a provider outage when its reason is worth retrying; a
+  // raw error only with a server status or a transport signal.
+  if (
+    (isTypedFailure &&
+      (isTransientLlmFailureReason(reason) ||
+        reason === ChatFailureReason.EmptyResponse)) ||
+    (status !== undefined && status >= 500) ||
+    isTimeoutError(error) ||
+    hasTransientConnectionCode(error)
+  ) {
+    return AgentTurnCompletionReason.ModelProviderUnavailable;
+  }
+  return AgentTurnCompletionReason.Error;
+}
+
+/** Project a forward-compatible persisted terminal reason into this protocol. */
+export function toKnownAgentTurnCompletionReason(
+  reason: string
+): AgentTurnCompletionReason {
+  return AGENT_TURN_COMPLETION_REASONS.has(reason)
+    ? (reason as AgentTurnCompletionReason)
+    : AgentTurnCompletionReason.Error;
+}

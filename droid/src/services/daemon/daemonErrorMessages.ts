@@ -1,0 +1,219 @@
+import {
+  ConnectionClosedError,
+  isRetryableCloseCode,
+  RequestTimeoutError,
+} from '@factory/daemon-sdk';
+import {
+  ConnectionFailureError,
+  ConnectionFailureReason,
+} from '@factory/daemon-sdk/session';
+import { isAuthenticationError } from '@factory/droid-core/llms/errors';
+import { EnvironmentVariable } from '@factory/environment';
+import { assertNever } from '@factory/utils/errors';
+
+import { getI18n } from '@/i18n';
+import {
+  expiredLoginMessage,
+  invalidApiKeyMessage,
+  notAuthenticatedMessage,
+} from '@/i18n/authMessages';
+import { FailedSendState } from '@/services/daemon/enums';
+import {
+  MachineKind,
+  MachineReadinessFailureReason,
+} from '@/services/machines/enums';
+import { MachineReadinessError } from '@/services/machines/errors';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+
+function appMessage(key: string, fallback: string): string {
+  return getI18n().t(`common:appMessages.${key}`) || fallback;
+}
+
+/**
+ * Auth copy for a failure that is an authentication problem, or null when the
+ * failure has nothing to do with credentials.
+ *
+ * A connection attempt reports its own reason, but once the daemon connection
+ * is already established the auth check happens on the token lookup instead and
+ * surfaces as a bare `AuthenticationError` (CLI-1483).
+ */
+function getAuthenticationFailureMessage(error: unknown): string | null {
+  if (error instanceof ConnectionFailureError) {
+    switch (error.reason) {
+      case ConnectionFailureReason.NoToken:
+        return notAuthenticatedMessage();
+      case ConnectionFailureReason.AuthRejected:
+        return process.env[EnvironmentVariable.FACTORY_API_KEY]?.trim()
+          ? invalidApiKeyMessage()
+          : expiredLoginMessage();
+      default:
+        return null;
+    }
+  }
+
+  return isAuthenticationError(error) ? notAuthenticatedMessage() : null;
+}
+
+/**
+ * Copy for a daemon we could not reach, or null when the daemon is not the
+ * problem. Retryable, so it reads differently from the terminal fallbacks.
+ */
+function getDaemonUnavailableMessage(error: unknown): string | null {
+  if (
+    error instanceof ConnectionFailureError &&
+    (error.reason === ConnectionFailureReason.DaemonUnreachable ||
+      error.reason === ConnectionFailureReason.DaemonTimeout)
+  ) {
+    return appMessage(
+      'daemonUnavailable',
+      'Could not reach the daemon. It may still be starting; try again in a moment.'
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Why a machine that didn't come online can't be reached. `displayName` is
+ * raw; `cause` is why its dial or wake failed.
+ */
+export function getMachineOfflineMessage(
+  kind: MachineKind | undefined,
+  displayName: string,
+  cause: unknown
+): string {
+  const t = getI18n().t;
+  const machine = sanitizeTerminalDisplayText(displayName, { stripSgr: true });
+  // A lasting refusal, such as a compute limit, says what to do; a transport
+  // error, such as a timeout, says nothing the user can act on.
+  if (cause instanceof ConnectionFailureError && !cause.retryable) {
+    return t('common:droidsView.machineCannotConnect', {
+      machine,
+      reason: sanitizeTerminalDisplayText(cause.message, { stripSgr: true }),
+    });
+  }
+  return kind === MachineKind.Byom
+    ? t('common:droidsView.machineStillOffline', { machine })
+    : t('common:droidsView.machineCannotReach', { machine });
+}
+
+/** Chat and the Droids view use the same failure reasons and localized copy. */
+export function getMachineReadinessErrorMessage(
+  error: MachineReadinessError,
+  displayName = error.machine?.name ?? error.machineId
+): string {
+  const auth = getAuthenticationFailureMessage(error.cause);
+  if (auth) return auth;
+  const t = getI18n().t;
+  const machine = sanitizeTerminalDisplayText(displayName, { stripSgr: true });
+  switch (error.reason) {
+    case MachineReadinessFailureReason.Missing:
+      return t('common:droidsView.machineMissing');
+    case MachineReadinessFailureReason.Provisioning:
+    case MachineReadinessFailureReason.Unavailable:
+      return t('common:droidsView.machineCannotConnect', {
+        machine,
+        // A retryable failure, such as an unreachable daemon, says nothing
+        // the user can act on.
+        reason:
+          error.machine?.error && !error.machine.error.retryable
+            ? sanitizeTerminalDisplayText(error.machine.error.message, {
+                stripSgr: true,
+              })
+            : t(
+                error.reason === MachineReadinessFailureReason.Provisioning
+                  ? 'common:droidsView.machineStateProvisioning'
+                  : 'common:droidsView.machineStateUnavailable'
+              ),
+      });
+    case MachineReadinessFailureReason.Deleted:
+      return t('common:droidsView.machineCannotConnect', {
+        machine,
+        reason: t('common:droidsView.computerDeleted'),
+      });
+    case MachineReadinessFailureReason.Offline:
+      return getMachineOfflineMessage(
+        error.machine?.kind,
+        displayName,
+        error.cause
+      );
+    default:
+      return assertNever(error.reason);
+  }
+}
+
+export function getSessionCreationErrorMessage(error: unknown): string {
+  if (error instanceof MachineReadinessError) {
+    return getMachineReadinessErrorMessage(error);
+  }
+  return (
+    getAuthenticationFailureMessage(error) ??
+    getDaemonUnavailableMessage(error) ??
+    appMessage(
+      'sessionCreationFailedUnknown',
+      'Failed to create session. Check the logs for details.'
+    )
+  );
+}
+
+export function getMessageSendErrorMessage(
+  error: unknown,
+  state = FailedSendState.Unconfirmed
+): string {
+  if (error instanceof MachineReadinessError) {
+    return getMachineReadinessErrorMessage(error);
+  }
+  // A timeout alone does not show the link dropped: the daemon may be slow.
+  if (error instanceof RequestTimeoutError) {
+    switch (state) {
+      case FailedSendState.Delivered:
+        return appMessage(
+          'messageSendTimedOutDelivered',
+          'The daemon took too long to answer, but it received your message.'
+        );
+      case FailedSendState.Unconfirmed:
+        return appMessage(
+          'messageSendTimedOut',
+          'The daemon took too long to answer. Your message may not have been sent.'
+        );
+      case FailedSendState.BackInInput:
+        return appMessage(
+          'messageSendTimedOutRestored',
+          "The daemon took too long to answer. Your message may not have been sent. It's back in the input."
+        );
+      default:
+        return assertNever(state);
+    }
+  }
+  if (
+    error instanceof ConnectionClosedError &&
+    isRetryableCloseCode(error.closeCode)
+  ) {
+    // Unless the daemon confirmed it, it may still have received the message
+    // before the connection closed.
+    switch (state) {
+      case FailedSendState.Delivered:
+        return appMessage(
+          'messageSendConnectionReconnecting',
+          'The connection dropped. Reconnecting…'
+        );
+      case FailedSendState.Unconfirmed:
+        return appMessage(
+          'messageSendConnectionClosed',
+          'The connection dropped. Your message may not have been sent.'
+        );
+      case FailedSendState.BackInInput:
+        return appMessage(
+          'messageSendConnectionClosedRestored',
+          "The connection dropped. Your message may not have been sent. It's back in the input."
+        );
+      default:
+        return assertNever(state);
+    }
+  }
+  return (
+    getAuthenticationFailureMessage(error) ??
+    getDaemonUnavailableMessage(error) ??
+    appMessage('messageSendFailed', 'Failed to send message to daemon.')
+  );
+}

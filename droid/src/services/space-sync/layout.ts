@@ -1,0 +1,96 @@
+import * as path from 'path';
+
+import { MetaError } from '@factory/logging/errors';
+import { getFactoryHome } from '@factory/runtime/cli';
+import { getFactoryDirName } from '@factory/utils/environment';
+import { SPACE_MIRROR_DIR_NAMES } from '@factory/utils/session';
+
+import { SpacesPathKind } from '@/services/space-sync/enums';
+import type {
+  SpaceLayout,
+  SpacesPathLocation,
+} from '@/services/space-sync/types';
+
+/**
+ * On-disk layout of mirrored shared-context spaces, one copy per machine:
+ *
+ *   <factory dir>/spaces/<spaceId>/
+ *     docs/<document path>                     read-only copy of the documents
+ *     sessions/<sessionId>.jsonl, index.json   read-only transcripts
+ *     .sync/
+ *       docs.json, sessions.json               what each copy holds
+ *       attachments/<sessionId>.json           sessions attached to the space
+ *       rejected/                              edits the server did not accept
+ *
+ * Agents never write here with file tools; documents change only through
+ * `droid space doc edit` / `doc write`, which publish first and then update
+ * the copy.
+ */
+
+const ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isContextId(value: string): boolean {
+  return ID_PATTERN.test(value);
+}
+
+export function assertContextId(value: string, message: string): string {
+  if (!isContextId(value)) {
+    throw new MetaError(message, { reason: 'invalid_context_id' });
+  }
+  return value;
+}
+
+export function getSpacesRoot(): string {
+  return path.join(
+    getFactoryHome(),
+    getFactoryDirName(),
+    SPACE_MIRROR_DIR_NAMES.spaces
+  );
+}
+
+export function getSpaceLayout(
+  spaceId: string,
+  root = getSpacesRoot()
+): SpaceLayout {
+  const spaceDir = path.join(
+    root,
+    assertContextId(spaceId, 'Space ID must be a UUID')
+  );
+  const syncDir = path.join(spaceDir, '.sync');
+  return {
+    spaceDir,
+    docsDir: path.join(spaceDir, SPACE_MIRROR_DIR_NAMES.docs),
+    sessionsDir: path.join(spaceDir, SPACE_MIRROR_DIR_NAMES.sessions),
+    syncDir,
+    attachmentsDir: path.join(syncDir, 'attachments'),
+    rejectedDir: path.join(syncDir, 'rejected'),
+    revokedPath: path.join(syncDir, 'revoked.json'),
+  };
+}
+
+/**
+ * Classifies an absolute, already-resolved path relative to the spaces root.
+ * Everything under the root is written only by sync and `droid space`.
+ */
+export function locateSpacesPath(
+  absolutePath: string,
+  root = getSpacesRoot()
+): SpacesPathLocation {
+  const relative = path.relative(root, absolutePath);
+  if (
+    relative === '' ||
+    relative.startsWith('..') ||
+    path.isAbsolute(relative)
+  ) {
+    return { kind: SpacesPathKind.Outside };
+  }
+  const [spaceId = '', area, ...rest] = relative.split(path.sep);
+  if (area === SPACE_MIRROR_DIR_NAMES.sessions) {
+    return { kind: SpacesPathKind.SessionTranscript, spaceId };
+  }
+  if (area === SPACE_MIRROR_DIR_NAMES.docs && rest.length > 0) {
+    return { kind: SpacesPathKind.Doc, spaceId, docPath: rest.join('/') };
+  }
+  return { kind: SpacesPathKind.SyncInternal, spaceId };
+}

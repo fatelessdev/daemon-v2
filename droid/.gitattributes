@@ -1,0 +1,3 @@
+# Factory's recovered files are stored byte for byte, so each release imports
+# and diffs exactly. Nothing here is normalized for line endings.
+* -text
