@@ -125,6 +125,7 @@ zeron-update.workspace = true
 zeron-notify.workspace = true
 zeron-syntax.workspace = true
 zeron-theme.workspace = true
+zeron-scene.workspace = true
 zeron-visual.workspace = true
 zeron-visual-gpu.workspace = true
 gpui.workspace = true

@@ -30,6 +30,7 @@ members = [
     "crates/visual",
     "crates/visual-gpu",
     "crates/zatex",
+    "crates/scene",
     "apps/zeron",
 ]
 
@@ -62,6 +63,7 @@ zeron-markdown = { path = "crates/markdown" }
 zeron-mobile = { path = "crates/mobile" }
 zeron-client = { path = "crates/client" }
 zeron-theme = { path = "crates/theme" }
+zeron-scene = { path = "crates/scene" }
 zeron-mcp = { path = "crates/mcp" }
 zeron-text = { path = "crates/text" }
 zatex = { path = "crates/zatex" }
@@ -192,6 +194,10 @@ opt-level = 2
 opt-level = 3
 
 [profile.dev.package.zeron-visual-gpu]
+opt-level = 3
+
+# Theme scenes simulate and rasterize a frame on every tick.
+[profile.dev.package.zeron-scene]
 opt-level = 3
 
 # Mobile core (scripts/ios/build-core.sh). Always optimized — layout and sync

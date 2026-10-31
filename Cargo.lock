@@ -13865,6 +13865,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeron-scene"
+version = "0.2.128"
+dependencies = [
+ "tiny-skia",
+]
+
+[[package]]
 name = "zeron-sync"
 version = "0.2.130"
 dependencies = [
@@ -14049,6 +14056,7 @@ dependencies = [
  "zeron-orb",
  "zeron-proto",
  "zeron-rpc",
+ "zeron-scene",
  "zeron-syntax",
  "zeron-term",
  "zeron-theme",

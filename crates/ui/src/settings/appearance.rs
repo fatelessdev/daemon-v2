@@ -3955,6 +3955,7 @@ impl Render for AppearancePage {
                     .into_any_element(),
             );
         }
+        settings_rows.push(crate::chat_wallpaper::settings_row(&theme, cx));
         let current_reduce_motion = crate::motion::preference(cx);
         let reduce_motion_control = widgets::select(
             "reduce-motion",
@@ -4264,6 +4265,7 @@ impl Render for AppearancePage {
                                     "Motion",
                                     widgets::section_card(&theme).mt_0().children(motion_rows),
                                 ))
+                                .child(crate::theme_scene::packs_section(&theme, cx))
                                 .child(
                                     widgets::section_card(&theme)
                                         .mt(px(32.0))
@@ -4506,11 +4508,11 @@ mod tests {
             registry
                 .variants_for(zeron_theme::Appearance::Light)
                 .count(),
-            10
+            11
         );
         assert_eq!(
             registry.variants_for(zeron_theme::Appearance::Dark).count(),
-            20
+            21
         );
     }
 
