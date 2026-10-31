@@ -5,6 +5,6 @@
   "type": "module",
   "dependencies": {
     "libsodium-wrappers-sumo": "0.8.4",
-    "zod": "4.0.0"
+    "zod": "3.25.76"
   }
 }

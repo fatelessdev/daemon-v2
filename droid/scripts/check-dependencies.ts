@@ -2,7 +2,7 @@
  * Checks installed npm packages against the copies bundled into a Droid
  * release, file by file.
  *
- *   bun scripts/check-dependencies.ts <droid-re/extracted/<version>> [--write-patches=a,b]
+ *   bun scripts/check-dependencies.ts <droid-re/extracted/<version>> [--write-patches=a,b@1.2.3]
  *
  * The release's sourcemaps carry every bundled node_modules file. For each
  * bundled package this finds the installed copy (any version in the isolated
@@ -19,6 +19,37 @@ const droidRoot = join(import.meta.dir, '..');
 const store = join(droidRoot, 'node_modules', '.bun');
 
 type Files = Map<string, Buffer>;
+
+/**
+ * Bundled copies this build knowingly does not match, by path prefix in the
+ * release's node_modules, with why. Anything else that differs fails the check.
+ */
+const KNOWN_DIFFERENCES: [prefix: string, reason: string][] = [
+  [
+    'node_modules/@smithy/',
+    "AWS SDK internals, used only by the Bedrock provider. Bun's isolated install resolves the SDK's mix of @smithy v2-v4 copies differently from Factory's hoisted tree; matching it would take a per-parent pin for each copy.",
+  ],
+  ['node_modules/@aws-crypto/', 'AWS SDK internals, used only by the Bedrock provider (see @smithy).'],
+  ['node_modules/tslib', 'Only the AWS SDK uses tslib (see @smithy).'],
+  [
+    'node_modules/string-width',
+    'Factory patched only the string-width copy ink imports; Bun applies patchedDependencies to every copy of a version, so this unpatched copy is patched here too. The patch changes speed, not results.',
+  ],
+  ['node_modules/cli-truncate/node_modules/string-width', 'Patched here as well (see node_modules/string-width).'],
+  [
+    'node_modules/cli-truncate/node_modules/ansi-regex',
+    "Factory's hoisted tree gave cli-truncate's string-width its own strip-ansi 7.2.0 and ansi-regex 6.4.0. Bun's isolated store has one string-width@8.1.1, which uses the root strip-ansi 7.1.2 and ansi-regex 6.1.0 everywhere.",
+  ],
+  [
+    'node_modules/supports-color',
+    "Only debug loads it, inside a try/catch, to color its output. Factory's hoisted tree made it reachable; the isolated install does not, since debug does not declare it.",
+  ],
+  ['node_modules/has-flag', "supports-color's dependency (see supports-color)."],
+];
+
+function knownDifference(label: string): string | undefined {
+  return KNOWN_DIFFERENCES.find(([prefix]) => label === prefix || (prefix.endsWith('/') && label.startsWith(prefix)))?.[1];
+}
 
 function listFiles(dir: string, skipNodeModules = true): string[] {
   const out: string[] = [];
@@ -99,14 +130,21 @@ function writePatch(name: string, version: string, installedDir: string, bundled
 function main() {
   const [extracted, flag] = process.argv.slice(2);
   if (!extracted) {
-    console.error('usage: bun scripts/check-dependencies.ts <extracted/<version>> [--write-patches=a,b]');
+    console.error('usage: bun scripts/check-dependencies.ts <extracted/<version>> [--write-patches=a,b@1.2.3]');
     process.exit(2);
   }
   const src = join(extracted, 'src');
-  const toPatch = new Set(flag?.startsWith('--write-patches=') ? flag.slice('--write-patches='.length).split(',') : []);
+  // `name` patches the closest installed copy; `name@version` patches that version.
+  const toPatch = new Map<string, string | undefined>(
+    (flag?.startsWith('--write-patches=') ? flag.slice('--write-patches='.length).split(',') : []).map((entry) => {
+      const at = entry.lastIndexOf('@');
+      return at > 0 ? [entry.slice(0, at), entry.slice(at + 1)] : [entry, undefined];
+    }),
+  );
 
   const roots = [join(src, 'node_modules'), ...readdirSync(join(src, 'packages')).map((p) => join(src, 'packages', p, 'node_modules'))];
   let mismatches = 0;
+  let known = 0;
   const seen = new Set<string>();
   for (const root of roots.filter(existsSync)) {
     for (const { name, dir } of bundledPackages(root)) {
@@ -114,28 +152,31 @@ function main() {
       const files: Files = new Map(listFiles(dir).map((f) => [f, readFileSync(join(dir, f))]));
       if (files.size === 0) continue;
       const copies = installedCopies(name);
+      const patchVersion = toPatch.get(name);
       let best: { version: string; dir: string; differing: string[] } | undefined;
       for (const [version, installedDir] of copies) {
+        if (patchVersion && version !== patchVersion) continue;
         const differing = compare(files, installedDir);
         if (!best || differing.length < best.differing.length) best = { version, dir: installedDir, differing };
       }
       const label = relative(src, dir).split(sep).join('/');
-      if (!best) {
-        console.log(`not installed  ${label}`);
-        mismatches++;
-        continue;
-      }
-      if (best.differing.length === 0) continue;
-      if (toPatch.has(name) && !seen.has(name)) {
+      if (best?.differing.length === 0) continue;
+      if (best && toPatch.has(name) && !seen.has(name)) {
         seen.add(name);
         console.log(`patched        ${name}@${best.version} (${best.differing.length} files) -> ${writePatch(name, best.version, best.dir, dir, best.differing)}`);
         continue;
       }
-      console.log(`differs        ${label} vs ${best.version}: ${best.differing.length}/${files.size} files, e.g. ${best.differing[0]}`);
+      const reason = knownDifference(label);
+      if (reason) {
+        known++;
+        continue;
+      }
+      console.log(best ? `differs        ${label} vs ${best.version}: ${best.differing.length}/${files.size} files, e.g. ${best.differing[0]}` : `not installed  ${label}`);
       mismatches++;
     }
   }
-  console.log(mismatches === 0 ? 'all bundled packages match' : `${mismatches} packages differ`);
+  console.log(`${known} known differences (KNOWN_DIFFERENCES in this script)`);
+  console.log(mismatches === 0 ? 'all other bundled packages match' : `${mismatches} packages differ`);
   process.exit(mismatches === 0 ? 0 : 1);
 }
 

@@ -171,7 +171,10 @@ function collectTargets(files: string[]): Map<string, Target> {
     let path = specifierPath(specifier, importer);
     // `./errors/index` and `./errors` name the same folder barrel.
     if (path && basename(path) === 'index' && existsSync(dirname(path)) && statSync(dirname(path)).isDirectory()) path = dirname(path);
-    if (!path || resolveModule(path)) return;
+    // Paths that climb out of droid/ (`../../../../node_modules/ink/...` in
+    // Factory's monorepo layout) are packages; scripts/lib/resolve-plugin.ts
+    // resolves them, and nothing is ever written outside this tree.
+    if (!path || !path.startsWith(droidRoot + sep) || resolveModule(path)) return;
     const target = targets.get(path) ?? { path, specifiers: new Set(), uses: [], everything: false };
     target.specifiers.add(specifier);
     target.uses.push({ importer, bindings });

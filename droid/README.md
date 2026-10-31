@@ -1,0 +1,177 @@
+# droid
+
+Factory's Droid CLI 1.0.0, rebuilt from the source recovered from its release
+binary, with daemon's changes on top. It builds a `droid.exe` that sends the
+same model requests as Factory's own 1.0.0 release (see [Parity](#parity)).
+
+The recovered source comes from `Documents/Reverse Engineer/droid-re`: the
+release binary in `runtime/bin/<version>/` and what droid-re extracted from it
+in `extracted/<version>/`. Several scripts here read from those two folders.
+
+## Branches
+
+| Branch | Holds |
+| --- | --- |
+| `droid/upstream` | Factory's files only, one commit per imported release. Never edited by hand. |
+| `daemon/droid` | zeron `main`, with `droid/upstream` merged in, the build setup, and daemon's changes. |
+
+A new Droid release is imported on `droid/upstream` and merged into
+`daemon/droid`, the same way zeron upstream is merged. Git then shows Factory's
+changes and ours apart.
+
+`.gitattributes` stores every file in `droid/` byte for byte (`* -text`), so
+imports diff exactly. Write new files here with LF line endings.
+
+## Layout
+
+```
+droid/
+  packages/            Factory's workspaces (@factory/common, droid-core, runtime, ...)
+  src/                 the CLI app: agent, exec, tools, services, TUI
+  builtin-skills/      skills compiled into the binary
+  scripts/             build tooling (below), all ours
+  patches/             Factory's changes to npm packages, as patchedDependencies
+  package.json         workspaces, exact pins, overrides; rebuilt, not Factory's
+  bun.lock, bunfig.toml, tsconfig.json
+  reconstructed.json   every file scripts/reconstruct.ts generated
+  dist/                build output (gitignored)
+```
+
+## Build
+
+Droid 1.0.0 was compiled with Bun 1.4.4, and the build refuses any other
+version (`bun upgrade --version 1.4.4`).
+
+```bash
+bun install
+bun scripts/natives.ts "<droid-re>/extracted/1.0.0"
+bun scripts/build.ts
+```
+
+`natives.ts` copies the native binaries Droid embeds (ripgrep, keytar, the
+Script runtime, agent-browser, bun-pty) out of the extracted release. Run it
+again after a fresh `bun install`, since part of it lands in `node_modules`.
+`build.ts` writes `dist/droid.exe`.
+
+`bun src/index.ts` runs Droid from source without building.
+
+### How this build differs from Factory's
+
+`scripts/build.ts` uses the build-time values compiled into Factory's 1.0.0
+(`FACTORY_RELEASE_DEFINES`), except for three in `HARNESS_DEFINES`:
+
+- **Auto-update off.** Otherwise Factory's updater would replace this build
+  with Factory's binary.
+- **Airgap on.** Runs against your own model endpoints, with no Factory
+  account or backend.
+- **Feature-flag overrides allowed.** `FACTORY_FEATURE_FLAGS_OVERRIDES` works,
+  as it does in Factory's development builds.
+
+## Scripts
+
+| Script | Does |
+| --- | --- |
+| `build.ts` | Compiles `dist/droid.exe`. |
+| `natives.ts` | Stages the embedded native binaries from an extracted release. |
+| `import-upstream.ts` | Replaces Factory's files with one release's (on `droid/upstream` only). |
+| `reconstruct.ts` | Regenerates the modules the sourcemaps don't carry (below). |
+| `check-dependencies.ts` | Compares installed npm packages with the release's bundled copies, file by file; writes patches. |
+| `parity.ts` | Diffs this build's first model request against Factory's release. |
+| `lib/bun-module-graph.ts` | Reads the module graph in a Bun `--compile` Windows executable. |
+| `lib/bun-sourcemap.ts` | Reads Bun 1.4's embedded sourcemap format. |
+| `lib/resolve-plugin.ts` | Two import styles Factory's toolchain allowed that Bun does not by default. |
+
+## What was rebuilt, and how
+
+A compiled binary keeps the source of every module that still has code after
+bundling. Everything else had to be rebuilt from the release.
+
+- **Embedded assets** (skills, SQL migrations, prompt files). `import-upstream.ts`
+  reads them from the release binary's module graph. Bun stores text assets
+  as Latin-1 or UTF-16 and records which, and they are written back as UTF-8.
+- **Package manifests.** `package.json`, the workspace manifests and the
+  overrides are written from scratch. Every npm version is matched file by
+  file against the copy bundled in the release. Copies that differ under one
+  parent package (the three nested zod copies, for example) are pinned with
+  nested overrides. Factory's own changes to seven packages (ink,
+  ansi-escapes 7.2.0 and 7.3.0, string-width, wrap-ansi, tree-kill,
+  sandbox-runtime, fff-bun) are kept as patch files.
+- **Generated modules** (`reconstruct.ts`, listed in `reconstructed.json`):
+  - re-export modules: folder `index.ts` barrels and forwarding files.
+  - 308 enums Bun inlined at every use. Each value is read at its use sites
+    through the sourcemap. For 59 members, a few uses could not be read
+    cleanly, so the value most uses agree on was taken; the script prints
+    these as `majority`.
+  - 16 i18n locale JSON files, parsed back out of the bundle.
+  - 4 exports that were renamed on re-export, traced through the bundle.
+  - 37 placeholders that throw if called. They stand in for code Factory's
+    build removed as unreachable, so nothing in this build calls them.
+  - One enum member, `UpdateArch.Arm64`, could not be recovered: the x64
+    release compiled its only use away.
+
+Run `reconstruct.ts` again after every import. It deletes the files it
+generated last time and writes them fresh.
+
+## Importing a new Droid release
+
+1. In droid-re, extract the new release into `extracted/<version>/`.
+2. In a checkout of `droid/upstream`:
+   ```bash
+   bun scripts/import-upstream.ts "<droid-re>/extracted/<version>" "<droid-re>/runtime/bin/<version>/droid.exe" <checkout>/droid
+   ```
+   Run the script from a `daemon/droid` checkout; `droid/upstream` has no
+   scripts. Commit the result as that release.
+3. Merge `droid/upstream` into `daemon/droid`, then:
+   - set `version` in `package.json` to the new version.
+   - if the release was built with a different Bun, change `packageManager` and `engines`.
+   - rerun `check-dependencies.ts` and fix pins until only the
+     [known differences](#known-dependency-differences) remain.
+   - run `natives.ts`, `reconstruct.ts` and `build.ts`.
+   - run `parity.ts`.
+
+## Parity
+
+```bash
+bun scripts/parity.ts --factory "<droid-re>/runtime/bin/1.0.0/droid.exe" --flags "<droid-re>/runtime/home-airgap/feature-flags-snapshot.json"
+```
+
+The script runs `droid exec` in Airgap Mode with Factory's binary and with
+ours. Both use identical fresh home and work folders and point at a local
+endpoint that records each request and answers with an error. Each run sends
+its first request and stops, so no model tokens are spent. It checks four
+model rows: Anthropic Messages, OpenAI Responses, OpenAI Responses with
+Script mode, and a generic Chat Completions endpoint. It reports any field
+where ours differs from Factory's. Fields that also differ between two runs
+of Factory's own binary, such as session ids, are ignored.
+
+At `daemon/droid`'s current head, all four requests are identical:
+
+- the system prompt
+- tools
+- skills
+- parameters
+- headers
+
+## Known dependency differences
+
+`check-dependencies.ts` compares every npm package bundled in the release, file
+by file, with the installed copy. All of them match except the ones listed in
+its `KNOWN_DIFFERENCES`, each with its reason. In short:
+
+- **AWS SDK internals** (`@smithy/*`, `@aws-crypto/*`, `tslib`). Only the
+  Bedrock provider uses them. Bun resolves the SDK's mix of `@smithy` v2–v4
+  copies differently from Factory's hoisted tree.
+- **string-width.** Factory patched only the copy ink imports. Bun patches
+  every copy of a version, so the other copies are patched here too. The
+  patch changes speed, not results.
+- **ansi-regex under cli-truncate.** Bun keeps one `string-width@8.1.1` that
+  uses the root `strip-ansi` and `ansi-regex` everywhere. Factory gave
+  cli-truncate's copy newer ones.
+- **supports-color, has-flag.** Not installed here. Only `debug` loads
+  supports-color, inside a try/catch, to color its output.
+
+The check exits non-zero on any other difference.
+
+When writing a patch with `--write-patches=<name>@<version>`, the base is the
+installed copy. If that copy may already be modified, delete its folder in
+`node_modules/.bun/` and run `bun install` first.

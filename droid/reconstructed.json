@@ -1,5 +1,4 @@
 [
-  "../../node_modules/ink/build/instances.ts",
   "packages/common/src/agentReadiness/enums.ts",
   "packages/common/src/agentReadiness/index.ts",
   "packages/common/src/api/act-as-grants/index.ts",

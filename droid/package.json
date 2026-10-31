@@ -17,7 +17,8 @@
     "natives": "bun scripts/natives.ts",
     "check:deps": "bun scripts/check-dependencies.ts",
     "import-upstream": "bun scripts/import-upstream.ts",
-    "reconstruct": "bun scripts/reconstruct.ts"
+    "reconstruct": "bun scripts/reconstruct.ts",
+    "parity": "bun scripts/parity.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.5.0",
@@ -96,7 +97,7 @@
     "tree-kill": "1.2.2",
     "unpdf": "1.4.0",
     "uuid": "11.1.1",
-    "zod": "4.0.0",
+    "zod": "3.25.76",
     "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
@@ -110,11 +111,26 @@
     "@aws-sdk/credential-provider-login": "3.972.38",
     "@aws-sdk/util-utf8-browser": "3.259.0",
     "@aws/lambda-invoke-store": "0.2.4",
-    "@fastify/otel": "0.17.1",
+    "@fastify/otel": {
+      ".": "0.17.1",
+      "minimatch": "10.2.4"
+    },
     "@hono/node-server": "1.19.17",
-    "@json-render/core": "0.16.0",
+    "@json-render/core": {
+      ".": "0.16.0",
+      "zod": "4.3.6"
+    },
+    "@json-render/ink": {
+      "marked": "17.0.5"
+    },
     "@kwsites/file-exists": "1.1.1",
     "@kwsites/promise-deferred": "1.1.1",
+    "@modelcontextprotocol/client": {
+      "zod": "4.6.5"
+    },
+    "@modelcontextprotocol/core": {
+      "zod": "4.6.5"
+    },
     "@opentelemetry/instrumentation-amqplib": "0.61.0",
     "@opentelemetry/redis-common": "0.38.2",
     "@opentelemetry/sdk-trace": "2.12.0",
@@ -155,7 +171,10 @@
     "bundle-name": "4.1.0",
     "ccount": "2.0.1",
     "character-entities": "2.0.2",
-    "cli-truncate": "6.1.1",
+    "cli-truncate": {
+      ".": "6.1.1",
+      "string-width": "8.1.1"
+    },
     "code-excerpt": "4.0.0",
     "comma-separated-tokens": "2.0.3",
     "content-type": "1.0.5",
@@ -262,13 +281,17 @@
     "when-exit": "2.1.4",
     "which": "2.0.2",
     "wrap-ansi": "10.0.2",
-    "wsl-utils": "0.1.0",
+    "wsl-utils": {
+      ".": "0.1.0",
+      "is-wsl": "3.1.0"
+    },
     "yoga-layout": "3.2.1"
   },
   "patchedDependencies": {
     "@anthropic-ai/sandbox-runtime@0.0.54": "patches/@anthropic-ai%2Fsandbox-runtime@0.0.54.patch",
     "@ff-labs/fff-bun@0.10.3": "patches/@ff-labs%2Ffff-bun@0.10.3.patch",
     "ansi-escapes@7.2.0": "patches/ansi-escapes@7.2.0.patch",
+    "ansi-escapes@7.3.0": "patches/ansi-escapes@7.3.0.patch",
     "ink@8.0.0": "patches/ink@8.0.0.patch",
     "string-width@8.1.1": "patches/string-width@8.1.1.patch",
     "tree-kill@1.2.2": "patches/tree-kill@1.2.2.patch",
