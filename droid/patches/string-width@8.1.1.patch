@@ -1,0 +1,155 @@
+diff --git a/index.js b/index.js
+index 1140bf61..56234315 100644
+--- a/index.js
++++ b/index.js
+@@ -21,6 +21,96 @@ const leadingNonPrintingRegex = /^[\p{Default_Ignorable_Code_Point}\p{Control}\p
+ // RGI emoji sequences
+ const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
+ 
++// Every code point in U+0020..U+007E is its own grapheme cluster, is neither
++// zero-width nor emoji, and has East Asian Width 1, so the loop below can only
++// ever return one column per character. Tab and DEL fall outside the range and
++// keep the slow path, because the loop assigns them zero.
++function isPrintableAscii(string) {
++	for (let index = 0; index < string.length; index++) {
++		const code = string.charCodeAt(index);
++		if (code < 0x20 || code > 0x7E) {
++			return false;
++		}
++	}
++
++	return true;
++}
++
++// Width is a pure function of the string, so entries never go stale and the
++// cache needs no invalidation, only a bound. A terminal frame repeats almost
++// every line verbatim between renders: only the row being edited changes, so
++// the hit rate is roughly (rows - 1) / rows.
++const MAX_CACHE_ENTRIES = 10000;
++const MAX_CACHE_KEY_LENGTH = 1024;
++const cache = new Map();
++let cacheHits = 0;
++let cacheMisses = 0;
++let cacheEvictions = 0;
++let cacheRetainedCharacters = 0;
++
++function getCached(string) {
++	const cached = cache.get(string);
++	if (cached !== undefined) {
++		cacheHits++;
++		// Refresh insertion order so the hot frame lines outlive one-off text.
++		cache.delete(string);
++		cache.set(string, cached);
++	} else {
++		cacheMisses++;
++	}
++
++	return cached;
++}
++
++function setCached(string, width) {
++	if (string.length > MAX_CACHE_KEY_LENGTH) {
++		return;
++	}
++
++	if (cache.size >= MAX_CACHE_ENTRIES) {
++		const oldestKey = cache.keys().next().value;
++		if (oldestKey !== undefined) {
++			cache.delete(oldestKey);
++			cacheEvictions++;
++			cacheRetainedCharacters -= oldestKey.length;
++		}
++	}
++
++	cache.set(string, width);
++	cacheRetainedCharacters += string.length;
++}
++
++/**
++ * Snapshot of the width cache counters. Factory addition: same shape as the
++ * patched Ink build's FactoryInkCacheStats, so Ink's getFactoryInkCacheStats()
++ * can report this cache beside its measure-text and wrap-text caches; read it
++ * through that aggregate unless you are testing this module directly.
++ */
++export function getStringWidthCacheStats() {
++	return {
++		entries: cache.size,
++		retainedCharacters: cacheRetainedCharacters,
++		hits: cacheHits,
++		misses: cacheMisses,
++		evictions: cacheEvictions,
++	};
++}
++
++/**
++ * Empties the width cache and zeroes every counter. Factory addition: wired
++ * into the patched Ink build's clearFactoryInkCacheStats(), the cache
++ * lifecycle hook the CLI calls between profiling runs. Call it directly only
++ * in tests that need deterministic counters; the cache is bounded, so it
++ * never needs clearing for memory.
++ */
++export function clearStringWidthCache() {
++	cache.clear();
++	cacheHits = 0;
++	cacheMisses = 0;
++	cacheEvictions = 0;
++	cacheRetainedCharacters = 0;
++}
++
+ function baseVisible(segment) {
+ 	return segment.replace(leadingNonPrintingRegex, '');
+ }
+@@ -52,6 +142,24 @@ export default function stringWidth(input, options = {}) {
+ 		countAnsiEscapeCodes = false,
+ 	} = options;
+ 
++	// Cheapest test first: a string of printable ASCII contains no escape
++	// sequence, so stripping cannot change it and its width is its length.
++	// This costs one tight scan and no allocation, so it beats a cache lookup
++	// and keeps single-use text out of the cache entirely.
++	if (isPrintableAscii(input)) {
++		return input.length;
++	}
++
++	// Both options change the answer for the same input, so only the default
++	// pairing is cacheable. Every caller in Ink uses it.
++	const cacheable = ambiguousIsNarrow && !countAnsiEscapeCodes;
++	if (cacheable) {
++		const cached = getCached(input);
++		if (cached !== undefined) {
++			return cached;
++		}
++	}
++
+ 	let string = input;
+ 
+ 	if (!countAnsiEscapeCodes) {
+@@ -62,6 +170,18 @@ export default function stringWidth(input, options = {}) {
+ 		return 0;
+ 	}
+ 
++	// Same test again, now that colour has been removed. Terminal UI is
++	// overwhelmingly printable ASCII underneath its escape sequences, and
++	// segmenting it into graphemes to apply two Unicode property regexes each
++	// dominated CLI render cost.
++	if (isPrintableAscii(string)) {
++		if (cacheable) {
++			setCached(input, string.length);
++		}
++
++		return string.length;
++	}
++
+ 	let width = 0;
+ 	const eastAsianWidthOptions = {ambiguousAsWide: !ambiguousIsNarrow};
+ 
+@@ -85,5 +205,9 @@ export default function stringWidth(input, options = {}) {
+ 		width += trailingHalfwidthWidth(segment, eastAsianWidthOptions);
+ 	}
+ 
++	if (cacheable) {
++		setCached(input, width);
++	}
++
+ 	return width;
+ }

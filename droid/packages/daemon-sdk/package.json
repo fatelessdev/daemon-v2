@@ -1,0 +1,16 @@
+{
+  "name": "@factory/daemon-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/crypto": "workspace:*",
+    "@factory/droid-sdk-core": "workspace:*",
+    "eventemitter3": "5.0.4",
+    "fast-deep-equal": "3.1.3",
+    "isows": "1.0.7",
+    "react": "19.3.0",
+    "uuid": "11.1.1",
+    "zod": "4.0.0"
+  }
+}

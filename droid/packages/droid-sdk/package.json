@@ -1,0 +1,14 @@
+{
+  "name": "@factory/droid-sdk",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/droid-sdk-ext": "workspace:*",
+    "@factory/environment": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/runtime": "workspace:*",
+    "@factory/utils": "workspace:*"
+  }
+}

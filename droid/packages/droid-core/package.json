@@ -1,0 +1,28 @@
+{
+  "name": "@factory/droid-core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/bedrock-sdk": "0.34.3",
+    "@anthropic-ai/sdk": "0.128.0",
+    "@aws-sdk/client-bedrock-runtime": "3.957.0",
+    "@aws-sdk/credential-providers": "3.957.0",
+    "@factory/common": "workspace:*",
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/runtime": "workspace:*",
+    "@factory/utils": "workspace:*",
+    "@smithy/hash-node": "4.5.2",
+    "@smithy/shared-ini-file-loader": "4.4.9",
+    "@smithy/signature-v4": "5.7.4",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "chardet": "2.2.0",
+    "iconv-lite": "0.6.3",
+    "js-yaml": "4.3.2",
+    "openai": "7.23.0",
+    "zod": "4.0.0",
+    "zod-to-json-schema": "3.25.2"
+  }
+}

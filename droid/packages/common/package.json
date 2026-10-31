@@ -1,0 +1,11 @@
+{
+  "name": "@factory/common",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "zod": "4.0.0"
+  }
+}

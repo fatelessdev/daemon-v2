@@ -1,0 +1,27 @@
+{
+  "name": "@factory/daemon-core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/common": "workspace:*",
+    "@factory/crypto": "workspace:*",
+    "@factory/droid-core": "workspace:*",
+    "@factory/droid-sdk": "workspace:*",
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/environment": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/runtime": "workspace:*",
+    "@factory/software-factory-db": "workspace:*",
+    "@factory/utils": "workspace:*",
+    "@ff-labs/fff-bun": "0.10.3",
+    "@opentelemetry/api": "1.9.1",
+    "@xterm/addon-serialize": "0.13.0",
+    "@xterm/headless": "5.5.0",
+    "bun-pty": "0.4.8",
+    "jose": "5.9.6",
+    "js-yaml": "4.3.2",
+    "sshpk": "1.18.0",
+    "zod": "4.0.0"
+  }
+}

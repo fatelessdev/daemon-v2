@@ -1,0 +1,152 @@
+diff --git a/index.js b/index.js
+index 8df6a0fb..ad47d433 100644
+--- a/index.js
++++ b/index.js
+@@ -3,6 +3,7 @@
+ var childProcess = require('child_process');
+ var spawn = childProcess.spawn;
+ var exec = childProcess.exec;
++var fs = require('fs');
+ 
+ module.exports = function (pid, signal, callback) {
+     if (typeof signal === 'function' && callback === undefined) {
+@@ -21,6 +22,7 @@ module.exports = function (pid, signal, callback) {
+ 
+     var tree = {};
+     var pidsToProcess = {};
++    var walk = { error: undefined };
+     tree[pid] = [];
+     pidsToProcess[pid] = 1;
+ 
+@@ -29,10 +31,10 @@ module.exports = function (pid, signal, callback) {
+         exec('taskkill /pid ' + pid + ' /T /F', callback);
+         break;
+     case 'darwin':
+-        buildProcessTree(pid, tree, pidsToProcess, function (parentPid) {
++        buildProcessTree(pid, tree, pidsToProcess, walk, function (parentPid) {
+           return spawn('pgrep', ['-P', parentPid]);
+         }, function () {
+-            killAll(tree, signal, callback);
++            killAll(tree, signal, callback, walk.error);
+         });
+         break;
+     // case 'sunos':
+@@ -41,16 +43,16 @@ module.exports = function (pid, signal, callback) {
+     //     });
+     //     break;
+     default: // Linux
+-        buildProcessTree(pid, tree, pidsToProcess, function (parentPid) {
++        buildProcessTree(pid, tree, pidsToProcess, walk, function (parentPid) {
+           return spawn('ps', ['-o', 'pid', '--no-headers', '--ppid', parentPid]);
+         }, function () {
+-            killAll(tree, signal, callback);
++            killAll(tree, signal, callback, walk.error);
+         });
+         break;
+     }
+ };
+ 
+-function killAll (tree, signal, callback) {
++function killAll (tree, signal, callback, walkError) {
+     var killed = {};
+     try {
+         Object.keys(tree).forEach(function (pid) {
+@@ -73,7 +75,7 @@ function killAll (tree, signal, callback) {
+         }
+     }
+     if (callback) {
+-        return callback();
++        return callback(walkError);
+     }
+ }
+ 
+@@ -86,15 +88,18 @@ function killPid(pid, signal) {
+     }
+ }
+ 
+-function buildProcessTree (parentPid, tree, pidsToProcess, spawnChildProcessesList, cb) {
++function buildProcessTree (parentPid, tree, pidsToProcess, walk, spawnChildProcessesList, cb) {
+     var ps = spawnChildProcessesList(parentPid);
+     var allData = '';
++    var settled = false;
+     ps.stdout.on('data', function (data) {
+         var data = data.toString('ascii');
+         allData += data;
+     });
+ 
+     var onClose = function (code) {
++        if (settled) return;
++        settled = true;
+         delete pidsToProcess[parentPid];
+ 
+         if (code != 0) {
+@@ -110,9 +115,68 @@ function buildProcessTree (parentPid, tree, pidsToProcess, spawnChildProcessesLi
+           tree[parentPid].push(pid);
+           tree[pid] = [];
+           pidsToProcess[pid] = 1;
+-          buildProcessTree(pid, tree, pidsToProcess, spawnChildProcessesList, cb);
++          buildProcessTree(pid, tree, pidsToProcess, walk, spawnChildProcessesList, cb);
+         });
+     };
+ 
++    // Slim container images ship without ps/pgrep. Unhandled, the spawn
++    // failure is an uncaught exception that takes down the host process and
++    // never reaches the callback. Walk /proc instead; where that is not
++    // available, kill what was found and report the spawn error.
++    var onError = function (err) {
++        if (settled) return;
++        settled = true;
++        delete pidsToProcess[parentPid];
++        var childrenByParent = readProcChildren();
++        if (childrenByParent) {
++            addProcDescendants(parentPid, tree, childrenByParent);
++        } else if (!walk.error) {
++            walk.error = err;
++        }
++        if (Object.keys(pidsToProcess).length == 0) {
++            cb();
++        }
++    };
++
+     ps.on('close', onClose);
++    ps.on('error', onError);
++}
++
++function readProcChildren () {
++    var entries;
++    try {
++        entries = fs.readdirSync('/proc');
++    } catch (err) {
++        return null;
++    }
++    var childrenByParent = {};
++    entries.forEach(function (name) {
++        if (!/^\d+$/.test(name)) return;
++        var stat;
++        try {
++            stat = fs.readFileSync('/proc/' + name + '/stat', 'utf8');
++        } catch (err) {
++            return; // exited while scanning
++        }
++        // comm (field 2) is parenthesized and may itself contain spaces or
++        // parentheses, so parse from the last ')': "<state> <ppid> ...".
++        var fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
++        var ppid = parseInt(fields[1], 10);
++        if (!childrenByParent[ppid]) childrenByParent[ppid] = [];
++        childrenByParent[ppid].push(parseInt(name, 10));
++    });
++    return childrenByParent;
++}
++
++function addProcDescendants (rootPid, tree, childrenByParent) {
++    var queue = [rootPid];
++    while (queue.length > 0) {
++        var parentPid = queue.shift();
++        (childrenByParent[parentPid] || []).forEach(function (pid) {
++            if (tree[pid]) return;
++            tree[parentPid].push(pid);
++            tree[pid] = [];
++            queue.push(pid);
++        });
++    }
+ }

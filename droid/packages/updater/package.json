@@ -1,0 +1,14 @@
+{
+  "name": "@factory/updater",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/common": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/runtime": "workspace:*",
+    "@factory/utils": "workspace:*",
+    "semver": "7.7.3",
+    "zod": "4.0.0"
+  }
+}

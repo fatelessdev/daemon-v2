@@ -1,0 +1,10 @@
+{
+  "name": "@factory/droid-sdk-core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "zod": "4.0.0"
+  }
+}

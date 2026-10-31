@@ -1,0 +1,8 @@
+# Resolution rules shared with scripts/build.ts (see scripts/lib/resolve-plugin.ts).
+preload = ["./scripts/preload.ts"]
+
+[install]
+# Every version in package.json is exact; keep it that way when adding one.
+exact = true
+# Each workspace sees only the dependencies its own package.json declares.
+linker = "isolated"

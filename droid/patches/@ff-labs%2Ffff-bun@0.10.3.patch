@@ -1,0 +1,26 @@
+diff --git a/src/embedded.ts b/src/embedded.ts
+index 569688fc..75f3f936 100644
+--- a/src/embedded.ts
++++ b/src/embedded.ts
+@@ -1,3 +1,8 @@
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
+ /**
+  * Tools for standalone-executable native library embedding.
+  *
+diff --git a/src/ffi.ts b/src/ffi.ts
+index 0a9f3b07..b4f1d1e8 100644
+--- a/src/ffi.ts
++++ b/src/ffi.ts
+@@ -1,3 +1,8 @@
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
++// @ts-nocheck -- Factory patch: this package ships Bun-targeted TypeScript source that the monorepo ES2017 tsc target cannot check (BigInt literals, build-time FFF_LIBC constant). The API is exercised through daemon-core integration tests; drop this patch when upgrading to a release that ships compiled dist + d.ts (>=0.10.5).
+ /**
+  * Bun FFI bindings for the fff-c native library
+  *

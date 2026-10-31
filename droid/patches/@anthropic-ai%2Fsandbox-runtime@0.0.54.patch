@@ -1,0 +1,107 @@
+diff --git a/dist/sandbox/linux-sandbox-utils.js b/dist/sandbox/linux-sandbox-utils.js
+index 500d0c03..1b6c399c 100644
+--- a/dist/sandbox/linux-sandbox-utils.js
++++ b/dist/sandbox/linux-sandbox-utils.js
+@@ -369,7 +369,7 @@ export async function initializeLinuxNetworkBridge(httpProxyPort, socksProxyPort
+     // Start HTTP bridge
+     const httpSocatArgs = [
+         `UNIX-LISTEN:${httpSocketPath},fork,reuseaddr`,
+-        `TCP:localhost:${httpProxyPort},keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
++        `TCP:127.0.0.1:${httpProxyPort},keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
+     ];
+     logForDebugging(`Starting HTTP bridge: ${socat} ${httpSocatArgs.join(' ')}`);
+     const httpBridgeProcess = spawn(socat, httpSocatArgs, {
+@@ -393,7 +393,7 @@ export async function initializeLinuxNetworkBridge(httpProxyPort, socksProxyPort
+     // Start SOCKS bridge
+     const socksSocatArgs = [
+         `UNIX-LISTEN:${socksSocketPath},fork,reuseaddr`,
+-        `TCP:localhost:${socksProxyPort},keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
++        `TCP:127.0.0.1:${socksProxyPort},keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
+     ];
+     logForDebugging(`Starting SOCKS bridge: ${socat} ${socksSocatArgs.join(' ')}`);
+     const socksBridgeProcess = spawn(socat, socksSocatArgs, {
+diff --git a/dist/sandbox/sandbox-utils.js b/dist/sandbox/sandbox-utils.js
+index 364f51c1..da1f8637 100644
+--- a/dist/sandbox/sandbox-utils.js
++++ b/dist/sandbox/sandbox-utils.js
+@@ -301,17 +301,21 @@ export function generateProxyEnvVars(httpProxyPort, socksProxyPort, caCertPath)
+     ].join(',');
+     envVars.push(`NO_PROXY=${noProxyAddresses}`);
+     envVars.push(`no_proxy=${noProxyAddresses}`);
++    // Factory patch: the proxies (and the Linux in-namespace bridges) listen on
++    // IPv4 loopback only. "localhost" resolves to ::1 first on macOS, and clients
++    // without happy-eyeballs fallback (Node with autoSelectFamily off, Deno's
++    // SOCKS client, ...) then fail with ECONNREFUSED ::1:<port>.
+     if (httpProxyPort) {
+-        envVars.push(`HTTP_PROXY=http://localhost:${httpProxyPort}`);
+-        envVars.push(`HTTPS_PROXY=http://localhost:${httpProxyPort}`);
++        envVars.push(`HTTP_PROXY=http://127.0.0.1:${httpProxyPort}`);
++        envVars.push(`HTTPS_PROXY=http://127.0.0.1:${httpProxyPort}`);
+         // Lowercase versions for compatibility with some tools
+-        envVars.push(`http_proxy=http://localhost:${httpProxyPort}`);
+-        envVars.push(`https_proxy=http://localhost:${httpProxyPort}`);
++        envVars.push(`http_proxy=http://127.0.0.1:${httpProxyPort}`);
++        envVars.push(`https_proxy=http://127.0.0.1:${httpProxyPort}`);
+     }
+     if (socksProxyPort) {
+         // Use socks5h:// for proper DNS resolution through proxy
+-        envVars.push(`ALL_PROXY=socks5h://localhost:${socksProxyPort}`);
+-        envVars.push(`all_proxy=socks5h://localhost:${socksProxyPort}`);
++        envVars.push(`ALL_PROXY=socks5h://127.0.0.1:${socksProxyPort}`);
++        envVars.push(`all_proxy=socks5h://127.0.0.1:${socksProxyPort}`);
+         // Configure Git to use SSH through the proxy so DNS resolution happens outside the sandbox.
+         // ControlMaster/ControlPath are disabled because SSH connection multiplexing breaks inside
+         // the sandbox: the mux socket path from the user's ssh config (typically under ~/.ssh) is
+@@ -325,25 +329,25 @@ export function generateProxyEnvVars(httpProxyPort, socksProxyPort, caCertPath)
+         const platform = getPlatform();
+         if (platform === 'macos') {
+             // macOS: use BSD nc SOCKS5 proxy support (-X 5 -x)
+-            envVars.push(`GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='nc -X 5 -x localhost:${socksProxyPort} %h %p'`);
++            envVars.push(`GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='nc -X 5 -x 127.0.0.1:${socksProxyPort} %h %p'`);
+         }
+         else if (platform === 'linux' && httpProxyPort) {
+             // Linux: use socat HTTP CONNECT via the HTTP proxy bridge.
+             // socat is already a required Linux sandbox dependency, and PROXY: is
+             // portable across all socat versions (unlike SOCKS5-CONNECT which needs >= 1.8.0).
+-            envVars.push(`GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyport=${httpProxyPort}'`);
++            envVars.push(`GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='socat - PROXY:127.0.0.1:%h:%p,proxyport=${httpProxyPort}'`);
+         }
+         // FTP proxy support (use socks5h for DNS resolution through proxy)
+-        envVars.push(`FTP_PROXY=socks5h://localhost:${socksProxyPort}`);
+-        envVars.push(`ftp_proxy=socks5h://localhost:${socksProxyPort}`);
++        envVars.push(`FTP_PROXY=socks5h://127.0.0.1:${socksProxyPort}`);
++        envVars.push(`ftp_proxy=socks5h://127.0.0.1:${socksProxyPort}`);
+         // rsync proxy support
+-        envVars.push(`RSYNC_PROXY=localhost:${socksProxyPort}`);
++        envVars.push(`RSYNC_PROXY=127.0.0.1:${socksProxyPort}`);
+         // Database tools NOTE: Most database clients don't have built-in proxy support
+         // You typically need to use SSH tunneling or a SOCKS wrapper like tsocks/proxychains
+         // Docker CLI uses HTTP for the API
+         // This makes Docker use the HTTP proxy for registry operations
+-        envVars.push(`DOCKER_HTTP_PROXY=http://localhost:${httpProxyPort || socksProxyPort}`);
+-        envVars.push(`DOCKER_HTTPS_PROXY=http://localhost:${httpProxyPort || socksProxyPort}`);
++        envVars.push(`DOCKER_HTTP_PROXY=http://127.0.0.1:${httpProxyPort || socksProxyPort}`);
++        envVars.push(`DOCKER_HTTPS_PROXY=http://127.0.0.1:${httpProxyPort || socksProxyPort}`);
+         // Kubernetes kubectl - uses standard HTTPS_PROXY
+         // kubectl respects HTTPS_PROXY which we already set above
+         // AWS CLI - uses standard HTTPS_PROXY (v2 supports it well)
+@@ -355,7 +359,7 @@ export function generateProxyEnvVars(httpProxyPort, socksProxyPort, caCertPath)
+         // socks4, socks5; "https" is rejected at startup).
+         if (httpProxyPort) {
+             envVars.push(`CLOUDSDK_PROXY_TYPE=http`);
+-            envVars.push(`CLOUDSDK_PROXY_ADDRESS=localhost`);
++            envVars.push(`CLOUDSDK_PROXY_ADDRESS=127.0.0.1`);
+             envVars.push(`CLOUDSDK_PROXY_PORT=${httpProxyPort}`);
+         }
+         // Azure CLI - uses HTTPS_PROXY
+@@ -363,8 +367,8 @@ export function generateProxyEnvVars(httpProxyPort, socksProxyPort, caCertPath)
+         // Terraform - uses standard HTTP/HTTPS proxy vars
+         // Terraform respects HTTP_PROXY/HTTPS_PROXY which we already set above
+         // gRPC-based tools - use standard proxy vars
+-        envVars.push(`GRPC_PROXY=socks5h://localhost:${socksProxyPort}`);
+-        envVars.push(`grpc_proxy=socks5h://localhost:${socksProxyPort}`);
++        envVars.push(`GRPC_PROXY=socks5h://127.0.0.1:${socksProxyPort}`);
++        envVars.push(`grpc_proxy=socks5h://127.0.0.1:${socksProxyPort}`);
+     }
+     // WARNING: Do not set HTTP_PROXY/HTTPS_PROXY to SOCKS URLs when only SOCKS proxy is available
+     // Most HTTP clients do not support SOCKS URLs in these variables and will fail, and we want

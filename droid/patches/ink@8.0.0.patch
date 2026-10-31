@@ -1,0 +1,1467 @@
+diff --git a/build/colorize.js b/build/colorize.js
+index 21951f05..e7a1ff64 100644
+--- a/build/colorize.js
++++ b/build/colorize.js
+@@ -1,4 +1,7 @@
+ import chalk, { foregroundColorNames, } from 'chalk';
++export const setColorLevel = (level) => {
++    chalk.level = level;
++};
+ const rgbRegex = /^rgb\(\s*(?<red>\d+)\s*,\s*(?<green>\d+)\s*,\s*(?<blue>\d+)\s*\)$/;
+ const ansiRegex = /^ansi256\(\s?(?<value>\d+)\s?\)$/;
+ const isNamedColor = (color) => foregroundColorNames.includes(color);
+diff --git a/build/components/App.js b/build/components/App.js
+index fbb25985..a3eb2b74 100644
+--- a/build/components/App.js
++++ b/build/components/App.js
+@@ -27,7 +27,7 @@ const uniqueFocusables = (focusables) => {
+ // Root component for all Ink apps
+ // It renders stdin and stdout contexts, so that children can access them if needed
+ // It also handles Ctrl+C exiting and cursor visibility
+-function App({ children, stdin, stdout, stderr, writeToStdout, writeToStderr, exitOnCtrlC, onExit, onWaitUntilRenderFlush, onSuspendTerminal, onKittyQueryResponse, onRegisterInputControl, setCursorPosition, interactive, renderThrottleMs, }) {
++function App({ children, stdin, stdout, stderr, writeToStdout, writeToStderr, invalidateOutput, exitOnCtrlC, onExit, onWaitUntilRenderFlush, onSuspendTerminal, onKittyQueryResponse, onRegisterInputControl, setCursorPosition, interactive, renderThrottleMs, }) {
+     const isFocusEnabledRef = useRef(true);
+     const [activeFocusId, setActiveFocusId] = useState(undefined);
+     // The registry is not rendered. Keep it current without nesting state updates, so focus changes are queued in call order.
+@@ -496,7 +496,8 @@ function App({ children, stdin, stdout, stderr, writeToStdout, writeToStderr, ex
+     const stdoutContextValue = useMemo(() => ({
+         stdout,
+         write: writeToStdout,
+-    }), [stdout, writeToStdout]);
++        invalidateOutput,
++    }), [stdout, writeToStdout, invalidateOutput]);
+     const stderrContextValue = useMemo(() => ({
+         stderr,
+         write: writeToStderr,
+diff --git a/build/components/StdoutContext.js b/build/components/StdoutContext.js
+index daf29bdd..555e96bc 100644
+--- a/build/components/StdoutContext.js
++++ b/build/components/StdoutContext.js
+@@ -7,6 +7,7 @@ import { createContext } from 'react';
+ const StdoutContext = createContext({
+     stdout: process.stdout,
+     write() { },
++    invalidateOutput() { },
+ });
+ StdoutContext.displayName = 'InternalStdoutContext';
+ export default StdoutContext;
+diff --git a/build/index.js b/build/index.js
+index cc849f0d..49c0ff86 100644
+--- a/build/index.js
++++ b/build/index.js
+@@ -1,3 +1,15 @@
++import { clearMeasureTextCache, getMeasureTextCacheStats } from './measure-text.js';
++import { clearWrapTextCache, getWrapTextCacheStats } from './wrap-text.js';
++// Imported by relative path, not the bare 'string-width' specifier: bundler
++// and test-runner resolvers can map the bare name to the hoisted root
++// string-width, which would silently no-op the optional calls below against
++// a copy nobody writes to; this path is the exact file ink's width paths
++// use. Namespace import plus optional calls: a tree whose nested
++// string-width is not yet patched must stay loadable (named imports of
++// missing bindings throw at link time), it just reports no width-cache
++// stats. A missing nested directory fails setup in apply-patches.mjs before
++// this import could throw.
++import * as factoryStringWidth from '../node_modules/string-width/index.js';
+ export { default as render } from './render.js';
+ export { default as renderToString } from './render-to-string.js';
+ export { default as Box } from './components/Box.js';
+@@ -20,5 +32,16 @@ export { default as useAnimation } from './hooks/use-animation.js';
+ export { default as useWindowSize } from './hooks/use-window-size.js';
+ export { default as useBoxMetrics } from './hooks/use-box-metrics.js';
+ export { default as measureElement } from './measure-element.js';
++export { setColorLevel } from './colorize.js';
+ export { kittyFlags, kittyModifiers } from './kitty-keyboard.js';
++export const getFactoryInkCacheStats = () => ({
++    measureText: getMeasureTextCacheStats(),
++    wrapText: getWrapTextCacheStats(),
++    stringWidth: factoryStringWidth.getStringWidthCacheStats?.(),
++});
++export const clearFactoryInkCacheStats = () => {
++    clearMeasureTextCache();
++    clearWrapTextCache();
++    factoryStringWidth.clearStringWidthCache?.();
++};
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/build/ink.js b/build/ink.js
+index 550cdf00..bd90ee99 100644
+--- a/build/ink.js
++++ b/build/ink.js
+@@ -9,7 +9,7 @@ import patchConsole from 'patch-console';
+ import { LegacyRoot, ConcurrentRoot } from 'react-reconciler/constants.js';
+ import Yoga from 'yoga-layout';
+ import wrapAnsi from 'wrap-ansi';
+-import { getWindowSize } from './utils.js';
++import { getWindowSize, isDev } from './utils.js';
+ import reconciler from './reconciler.js';
+ import render from './renderer.js';
+ import * as dom from './dom.js';
+@@ -26,45 +26,78 @@ const noop = () => { };
+ const yieldImmediate = async () => new Promise(resolve => {
+     setImmediate(resolve);
+ });
+-// Windows consoles scroll the buffer when the bottom-right cell is written,
+-// unlike xterm-like terminals which defer the wrap. That extra scroll
+-// desynchronizes the incremental erase used for frames that exactly fill the
+-// viewport, leaving stale copies of previous frames behind (#969). Keep the
+-// pre-7.0 behavior of fully clearing between fullscreen frames there.
+-const isWindowsConsole = process.platform === 'win32';
+-// Full-clear path (see `shouldClearTerminalForFrame`). It must clear only
+-// what is visible: `ansiEscapes.clearTerminal` emits CSI 3J, which erases the
+-// terminal's scrollback, and both it and `ansiEscapes.clearViewport` emit
+-// CSI 2J, which VS Code and Windows Terminal handle by pushing the viewport
+-// into scrollback first (#935). Exported so tests assert against the real
+-// sequence rather than a copy.
+-export const homeAndEraseDown = ansiEscapes.cursorTo(0, 0) + ansiEscapes.eraseDown;
+-const shouldClearTerminalForFrame = ({ isStdoutTty, viewportRows, previousViewportRows, previousOutputHeight, nextOutputHeight, isUnmounting, }) => {
+-    if (!isStdoutTty) {
+-        return false;
++// Collect the last `rows` physical rows of `output` wrapped at `columns`,
++// walking logical lines backward so cost stays proportional to the viewport
++// no matter how much output precedes it.
++const clipToLastRows = (output, columns, rows) => {
++    // An empty frame occupies zero physical rows (getOutputMetrics counts it
++    // as 0), not the one blank row wrapAnsi('') would report; on a one-row
++    // viewport that phantom row would count as fullscreen and starve the
++    // Static rows of their repaint budget. Blank rows inside a non-empty
++    // frame still count, one row each.
++    if (output === '') {
++        return [];
+     }
+-    const wasFullscreen = previousOutputHeight >= viewportRows;
+-    const isFullscreen = nextOutputHeight >= viewportRows;
+-    if (isWindowsConsole && (wasFullscreen || isFullscreen)) {
+-        return true;
++    let lineEnd = output.length;
++    let visibleRows = 0;
++    const visibleTailLines = [];
++    while (lineEnd >= 0 && visibleRows < rows) {
++        const lineBreak = lineEnd === 0
++            ? -1
++            : output.lastIndexOf('\n', lineEnd - 1);
++        const line = output.slice(lineBreak + 1, lineEnd);
++        // wordWrap stays off so a physical row is exactly `columns` cells,
++        // the same canon as getOutputMetrics' ceil(width/columns) accounting
++        // and log-update's splitToPhysicalRows.
++        const wrappedLine = wrapAnsi(line, columns, {
++            trim: false,
++            hard: true,
++            wordWrap: false,
++        }).split('\n');
++        const remainingRows = rows - visibleRows;
++        const visibleWrappedLines = wrappedLine.length > remainingRows
++            ? wrappedLine.slice(wrappedLine.length - remainingRows)
++            : wrappedLine;
++        visibleTailLines.unshift(...visibleWrappedLines);
++        visibleRows += visibleWrappedLines.length;
++        if (lineBreak === -1) {
++            break;
++        }
++        lineEnd = lineBreak;
+     }
+-    const hadPreviousFrame = previousOutputHeight > 0;
+-    const wasOverflowing = previousOutputHeight > viewportRows;
+-    const isOverflowing = nextOutputHeight > viewportRows;
+-    const isLeavingFullscreen = wasFullscreen && nextOutputHeight < viewportRows;
+-    const isViewportShrinking = viewportRows < previousViewportRows;
+-    const shouldClearOnUnmount = isUnmounting && wasFullscreen;
+-    return (
+-    // Overflowing frames still need full clear fallback.
+-    wasOverflowing ||
+-        (isOverflowing && hadPreviousFrame) ||
+-        // Clear when shrinking from fullscreen to non-fullscreen output.
+-        isLeavingFullscreen ||
+-        // A terminal that loses rows scrolls only as far as it must to keep the cursor on screen, so the frame is cut only when it fills the new viewport. Then the cursor-relative diff no longer lines up with what is on screen.
+-        (isViewportShrinking && wasFullscreen) ||
+-        // Preserve legacy unmount behavior for fullscreen frames: final teardown
+-        // render should clear once to avoid leaving a scrolled viewport state.
+-        shouldClearOnUnmount);
++    return visibleTailLines;
++};
++const clipOutputToViewport = (output, columns, rows) => {
++    const visibleTailLines = clipToLastRows(output, columns, rows);
++    return visibleTailLines.length >= rows
++        ? visibleTailLines.join('\n')
++        : undefined;
++};
++// Compose the deterministic frame painted after a terminal resize: the last
++// viewport rows of committed Static output above the live frame, wrapped at
++// the current width. Reflow may leave the cursor anywhere, so the caller
++// anchors this frame at the viewport origin instead of trusting any
++// cursor-relative position derived from pre-resize metrics.
++const buildViewportRepaint = (staticOutput, outputToRender, columns, rows, precomputedLiveRows) => {
++    const endsWithNewline = outputToRender.endsWith('\n');
++    // A frame ending in '\n' parks the cursor on the row after its last
++    // line; leave that row free so painting from the origin never scrolls.
++    // A one-row viewport has no row to spare, so the row is painted without
++    // the trailing newline instead of scrolling the frame away.
++    const budget = Math.max(1, endsWithNewline ? rows - 1 : rows);
++    const liveText = endsWithNewline
++        ? outputToRender.slice(0, -1)
++        : outputToRender;
++    const liveRows = precomputedLiveRows ?? clipToLastRows(liveText, columns, budget);
++    const staticBudget = budget - liveRows.length;
++    const staticText = staticOutput.endsWith('\n')
++        ? staticOutput.slice(0, -1)
++        : staticOutput;
++    const staticRows = staticBudget > 0 && staticText !== ''
++        ? clipToLastRows(staticText, columns, staticBudget)
++        : [];
++    return ([...staticRows, ...liveRows].join('\n') +
++        (endsWithNewline && rows > 1 ? '\n' : ''));
+ };
+ const isErrorInput = (value) => value instanceof Error ||
+     Object.prototype.toString.call(value) === '[object Error]';
+@@ -103,11 +136,9 @@ export default class Ink {
+     lastOutput;
+     lastOutputToRender;
+     lastOutputHeight;
+-    lastTerminalWidth;
+-    lastTerminalHeight;
+     container;
+     rootNode;
+-    // Accumulated <Static> output. Only kept in debug mode, where every frame rewrites it, and on the alternate screen, where it has to be replayed on full clears because there is no scrollback to keep it in.
++    // Accumulated <Static> output. Debug mode rewrites it every frame, the alternate screen replays it on resume, and interactive frames draw post-resize viewport repaints from it.
+     fullStaticOutput;
+     // Whether any <Static> output has been written. The final unmount render is skipped once it has, since rendering again would duplicate <Static> children on exit (#397).
+     hasRenderedStaticOutput;
+@@ -118,6 +149,14 @@ export default class Ink {
+     unsubscribeResize;
+     throttledOnRender;
+     hasPendingThrottledRender = false;
++    // Armed by resized(); the next onRender consumes it with a deterministic
++    // viewport repaint instead of a cursor-relative diff.
++    viewportRepaintPending = false;
++    // Armed by a Static reset; the next frame, which replays Static, disarms it.
++    // Until then out-of-band writes leave their synchronized block open, so
++    // the replacement's clear and its replay present as one update instead of
++    // an empty screen for the frames between them.
++    staticReplayPending = false;
+     kittyProtocolEnabled = false;
+     kittyFlags;
+     finishKittyDetection;
+@@ -133,21 +172,15 @@ export default class Ink {
+     */
+     isConcurrent;
+     resized = () => {
+-        const { columns: currentWidth, rows: currentHeight } = getWindowSize(this.options.stdout);
+-        // We clear the screen when decreasing terminal width to prevent duplicate overlapping re-renders. Decreasing the height with a cursor shown also drops the frame rows below the cursor, so erase what is left and render the frame again.
+-        if (currentWidth < this.lastTerminalWidth ||
+-            (currentHeight < this.lastTerminalHeight &&
+-                this.log.getCursorPosition() !== undefined)) {
+-            this.log.clear();
+-            this.lastOutput = '';
+-            this.lastOutputToRender = '';
+-            this.lastOutputHeight = 0;
+-        }
++        // By the time this event arrives the emulator has already reflowed
++        // the grid, so any cursor-relative cleanup computed from pre-resize
++        // metrics is a guess about reflow semantics that differ across
++        // terminals. Repaint the viewport from an absolute anchor instead:
++        // the next onRender consumes this flag.
++        this.viewportRepaintPending = true;
+         this.calculateLayout();
+         dom.emitLayoutListeners(this.rootNode);
+         this.onRender();
+-        this.lastTerminalWidth = currentWidth;
+-        this.lastTerminalHeight = currentHeight;
+     };
+     resolveExitPromise = () => { };
+     rejectExitPromise = () => { };
+@@ -192,6 +225,17 @@ export default class Ink {
+             ? this.lastOutput + '\n'
+             : this.lastOutputToRender);
+     };
++    invalidateOutput = (resetStaticOutput = false) => {
++        this.log.reset();
++        this.lastOutput = '';
++        this.lastOutputToRender = '';
++        this.lastOutputHeight = 0;
++        if (resetStaticOutput) {
++            this.fullStaticOutput = '';
++            this.hasRenderedStaticOutput = false;
++            this.staticReplayPending = true;
++        }
++    };
+     calculateLayout = () => {
+         const { yogaNode } = this.rootNode;
+         // Calling exit() from an effect unmounts synchronously, so React's teardown commit can land after the root Yoga node is freed. There is nothing left to lay out.
+@@ -234,9 +278,17 @@ export default class Ink {
+         }
+         const startTime = performance.now();
+         const { output, outputHeight, staticOutput } = render(this.rootNode, this.isScreenReaderEnabled);
+-        const renderTime = performance.now() - startTime;
++        const buildEndTime = performance.now();
++        const renderMetrics = { renderTime: buildEndTime - startTime };
++        // Before the write: callers learn which commit the coming bytes render.
++        this.options.onRender?.(renderMetrics);
+         this.renderFrame(output, outputHeight, staticOutput);
+-        this.options.onRender?.({ renderTime });
++        const endTime = performance.now();
++        this.options.onFrame?.({
++            ...renderMetrics,
++            writeTime: endTime - buildEndTime,
++            totalTime: endTime - startTime,
++        });
+     };
+     constructor(options) {
+         autoBind(this);
+@@ -304,9 +356,6 @@ export default class Ink {
+         this.lastOutput = '';
+         this.lastOutputToRender = '';
+         this.lastOutputHeight = 0;
+-        const { columns, rows } = getWindowSize(this.options.stdout);
+-        this.lastTerminalWidth = columns;
+-        this.lastTerminalHeight = rows;
+         this.fullStaticOutput = '';
+         this.hasRenderedStaticOutput = false;
+         // Use ConcurrentRoot for concurrent mode, LegacyRoot for legacy mode
+@@ -316,7 +365,7 @@ export default class Ink {
+         // Unmount when process exits
+         this.unsubscribeExit = signalExit(this.unmount, { alwaysLast: false });
+         this.setAlternateScreen(Boolean(options.alternateScreen));
+-        if (process.env['DEV'] === 'true') {
++        if (isDev()) {
+             reconciler.injectIntoDevTools();
+         }
+         if (options.patchConsole) {
+@@ -338,6 +387,10 @@ export default class Ink {
+         void this.exitPromise.catch(noop);
+     }
+     renderFrame(output, outputHeight, staticOutput) {
++        // Every frame path below ends the synchronized block a pending Static
++        // replay left open.
++        const closesStaticReplay = this.staticReplayPending;
++        this.staticReplayPending = false;
+         // If <Static> output isn't empty, it means new children have been added to it
+         const hasStaticOutput = staticOutput !== '';
+         if (this.options.debug) {
+@@ -402,11 +455,9 @@ export default class Ink {
+         }
+         if (hasStaticOutput) {
+             this.hasRenderedStaticOutput = true;
+-            if (this.alternateScreen) {
+-                this.fullStaticOutput += staticOutput;
+-            }
++            this.fullStaticOutput += staticOutput;
+         }
+-        this.renderInteractiveFrame(output, outputHeight, hasStaticOutput ? staticOutput : '');
++        this.renderInteractiveFrame(output, outputHeight, staticOutput, closesStaticReplay);
+     }
+     setAlternateScreen(isEnabled) {
+         this.alternateScreen = this.resolveAlternateScreenOption(isEnabled, this.interactive);
+@@ -452,96 +503,145 @@ export default class Ink {
+         this.nextRenderCommit ??= Promise.withResolvers();
+         return this.nextRenderCommit.promise;
+     }
+-    renderInteractiveFrame(output, outputHeight, staticOutput) {
++    renderInteractiveFrame(output, outputHeight, staticOutput, closesStaticReplay) {
+         const hasStaticOutput = staticOutput !== '';
+-        const isStdoutTty = Boolean(this.options.stdout.isTTY);
+-        // Detect fullscreen: output fills or exceeds terminal height.
+-        // Only apply when writing to a real TTY — piped output always gets trailing newlines.
+-        const viewportRows = isStdoutTty
+-            ? getWindowSize(this.options.stdout).rows
+-            : 24;
+-        const isFullscreen = isStdoutTty && outputHeight >= viewportRows;
+-        const outputToRender = isFullscreen ? output : output + '\n';
+-        const previousViewportRows = this.lastTerminalHeight;
+-        const shouldClearTerminal = shouldClearTerminalForFrame({
+-            isStdoutTty,
+-            viewportRows,
+-            previousViewportRows,
+-            previousOutputHeight: this.lastOutputHeight,
+-            nextOutputHeight: outputHeight,
+-            isUnmounting: this.isUnmounting,
+-        });
+-        this.lastTerminalHeight = viewportRows;
+-        if (!shouldClearTerminal &&
+-            !hasStaticOutput &&
+-            outputToRender === this.lastOutputToRender &&
+-            !this.log.isCursorDirty()) {
+-            return;
+-        }
+-        // Keep the committed cursor position when its component skips rendering.
+-        this.log.setCursorPosition(this.cursorPosition);
+-        if (shouldClearTerminal) {
++        const { stdout } = this.options;
++        const viewportRepaintPending = this.viewportRepaintPending;
++        this.viewportRepaintPending = false;
++        if (viewportRepaintPending && stdout.isTTY && stdout.rows > 0) {
++            // Deliberately ahead of the incremental gate: reflow moves the
++            // cursor out from under both renderers' bookkeeping, so gate-off
++            // frames receive the same repaint. A frame that fills the
++            // viewport is clipped to its last physical rows on both gate
++            // sides, the same clip ordinary frames get below.
++            const terminalWidth = getWindowSize(stdout).columns;
++            const { rows } = stdout;
++            // Wrap the live tail once: the same clipped rows both become the
++            // renderer's committed frame and feed the repaint below.
++            const liveTailLines = clipToLastRows(output, terminalWidth, rows);
++            const clippedOutput = liveTailLines.length >= rows
++                ? liveTailLines.join('\n')
++                : undefined;
++            const outputToRender = clippedOutput ?? output + '\n';
+             const shouldSync = this.shouldSync();
+             if (shouldSync) {
+-                this.options.stdout.write(bsu);
+-            }
+-            // On the primary screen, erase only the previous frame. Everything above it, whether <Static> output, console writes or the shell's own history, is left where the terminal put it, so nothing needs to be replayed there. Replaying `fullStaticOutput` used to restore what `clearTerminal` wiped; with scrollback preserved it only stamps another copy of every <Static> line into history on each full clear. New <Static> output from this frame is still written once, ahead of the frame.
+-            if (this.alternateScreen) {
+-                // The alternate screen has no scrollback, so whatever the full clear erases or an overflowing frame pushed off the top is gone for good. Replay the accumulated static output, which already includes this frame's new items, ahead of the frame.
+-                this.options.stdout.write(homeAndEraseDown + this.fullStaticOutput + outputToRender);
++                stdout.write(bsu);
+             }
+-            else if (this.lastOutputHeight >= viewportRows) {
+-                // The previous frame filled the viewport, so erasing the viewport erases exactly that frame. The absolute sequence also sidesteps the cursor-relative erase that Windows consoles desynchronize (#969).
+-                //
+-                // When the terminal just lost rows while a useCursor() position was active, the real cursor sat above the bottom of the output, so the terminal dropped the rows below it instead of scrolling and the absolute origin can land on rows above the frame that Ink does not own. Walk up from the committed cursor position to the frame's top row instead.
+-                let erasePrefix = homeAndEraseDown;
+-                const previousCursor = this.log.getCursorPosition();
+-                if (!isWindowsConsole &&
+-                    previousCursor &&
+-                    viewportRows < previousViewportRows) {
+-                    erasePrefix =
+-                        (previousCursor.y > 0
+-                            ? ansiEscapes.cursorUp(previousCursor.y)
+-                            : '') +
+-                            ansiEscapes.cursorTo(0) +
+-                            ansiEscapes.eraseDown;
++            if (this.log.resizeClear()) {
++                // Height-only resize: rows moved without reflow, so the
++                // committed frame was erased in place; this is the ordinary
++                // Static-commit sequence (clear, Static rows, then the frame)
++                // with the resize-aware erase ahead of it. Rows the emulator
++                // moved into or out of the viewport are left where the
++                // emulator put them.
++                if (hasStaticOutput) {
++                    // Nothing is committed after the resize erase, so this
++                    // writes nothing; it records that Static rows now stand
++                    // between the frame and the frame rows earlier shrinks
++                    // pushed above the viewport, which a later grow must
++                    // then leave alone.
++                    this.log.clear();
++                    stdout.write(staticOutput);
+                 }
+-                this.options.stdout.write(erasePrefix + staticOutput + outputToRender);
+-            }
+-            else {
+-                // The previous frame only covers the bottom of the viewport. Erase those rows relative to the cursor and let the new frame scroll whatever sits above them into scrollback naturally.
+-                this.log.clear();
+-                this.options.stdout.write(staticOutput + outputToRender);
++                this.log.setCursorPosition(this.cursorPosition);
++                this.log(outputToRender);
++                if (shouldSync) {
++                    stdout.write(esu);
++                }
++                this.lastOutput = output;
++                this.lastOutputToRender = outputToRender;
++                this.lastOutputHeight = clippedOutput === undefined ? outputHeight : rows;
++                return;
+             }
+-            this.lastOutput = output;
+-            this.lastOutputToRender = outputToRender;
+-            this.lastOutputHeight = outputHeight;
++            const repaint = buildViewportRepaint(this.fullStaticOutput, outputToRender, terminalWidth, rows, clippedOutput === undefined ? undefined : liveTailLines);
++            // Autowrap is disabled for the repaint for the same reason the
++            // incremental diff disables it: repaint rows are pre-wrapped to
++            // the measured width, and an emulator that measures a grapheme
++            // wider than string-width does must truncate at the margin, not
++            // wrap and shift every row below.
++            // Rowwise erase anchored at the bottom row: tmux treats erase-down
++            // from the home cell like a full-screen clear and scrolls the
++            // viewport into history, so every row is erased in place instead.
++            stdout.write(ansiEscapes.cursorHide +
++                '\u001B[?7l' +
++                ansiEscapes.cursorTo(0, rows - 1) +
++                ansiEscapes.eraseLines(rows) +
++                repaint +
++                '\u001B[?7h');
++            // Re-anchor the diff renderer's bookkeeping to the freshly painted
++            // frame and replay the latest caret intent, mirroring
++            // restoreLastOutput after out-of-band writes.
++            this.log.setCursorPosition(this.cursorPosition);
+             this.log.sync(outputToRender);
+             if (shouldSync) {
+-                this.options.stdout.write(esu);
++                stdout.write(esu);
+             }
++            this.lastOutput = output;
++            this.lastOutputToRender = outputToRender;
++            this.lastOutputHeight = clippedOutput === undefined ? outputHeight : rows;
++            return;
++        }
++        // Unchanged frames skip the clip below. After clear() the frame is
++        // off screen: onRender forgets it so it is drawn again, except while
++        // unmounting, where it must stay erased.
++        const isFrameOnScreen = (this.lastOutputHeight === 0 && this.isUnmounting) ||
++            (this.lastOutputToRender !== '' &&
++                !this.log.willRender(this.lastOutputToRender));
++        if (!closesStaticReplay &&
++            !hasStaticOutput &&
++            output === this.lastOutput &&
++            isFrameOnScreen) {
+             return;
+         }
++        // Keep tall dynamic output inside the viewport on both sides of the
++        // incremental gate: a frame whose physical rows fill the viewport is
++        // clipped to its last rows and handed to the selected log-update
++        // renderer like any other frame. Stock Ink instead erases the screen
++        // and redraws whenever a frame is at least viewport-tall (CLI-1478);
++        // no passive render may do that. The renderer's own erase-and-rewrite
++        // already pushes the rows that were visible into scrollback when the
++        // first tall frame writes past the bottom, and a Static commit below
++        // appends by clearing the frame, writing the new Static rows, and
++        // re-rendering the frame beneath them, so the history above is never
++        // touched. A stream reporting zero rows has no viewport to clip to;
++        // clipping would reduce every frame to an empty string and suppress
++        // painting.
++        const terminalWidth = getWindowSize(stdout).columns;
++        const clippedOutput = stdout.isTTY && stdout.rows > 0
++            ? clipOutputToViewport(output, terminalWidth, stdout.rows)
++            : undefined;
++        const isFullscreen = clippedOutput !== undefined;
++        const outputToRender = clippedOutput ?? output + '\n';
++        // Keep the committed cursor position when its component skips rendering.
++        this.log.setCursorPosition(this.cursorPosition);
+         // To ensure static output is cleanly rendered before main output, clear main output first
+         if (hasStaticOutput) {
+             const shouldSync = this.shouldSync();
+             if (shouldSync) {
+-                this.options.stdout.write(bsu);
++                stdout.write(bsu);
+             }
+             this.log.clear();
+-            this.options.stdout.write(staticOutput);
++            stdout.write(staticOutput);
+             this.log(outputToRender);
+             if (shouldSync) {
+-                this.options.stdout.write(esu);
++                stdout.write(esu);
+             }
+         }
+-        else {
++        else if (closesStaticReplay) {
++            // Write now rather than on the throttle's schedule, and close the
++            // block even when the frame is unchanged and writes nothing.
++            this.log(outputToRender);
++            if (this.shouldSync()) {
++                stdout.write(esu);
++            }
++        }
++        else if (this.log.willRender(outputToRender)) {
+             // ThrottledLog manages its own bsu/esu at actual write time
+             this.throttledLog(outputToRender);
+         }
+         this.lastOutput = output;
+         this.lastOutputToRender = outputToRender;
+-        this.lastOutputHeight = outputHeight;
++        this.lastOutputHeight = isFullscreen ? stdout.rows : outputHeight;
+     }
+     initKittyKeyboard() {
+         // Protocol is opt-in: if kittyKeyboard is not specified, do nothing
+@@ -683,7 +783,7 @@ export default class Ink {
+     }
+     render(node) {
+         const tree = (React.createElement(AccessibilityContext, { value: { isScreenReaderEnabled: this.isScreenReaderEnabled } },
+-            React.createElement(App, { stdin: this.options.stdin, stdout: this.options.stdout, stderr: this.options.stderr, exitOnCtrlC: this.options.exitOnCtrlC, interactive: this.interactive, renderThrottleMs: this.renderThrottleMs, writeToStdout: this.writeToStdout, writeToStderr: this.writeToStderr, setCursorPosition: this.setCursorPosition, onExit: this.handleAppExit, onWaitUntilRenderFlush: this.waitUntilRenderFlush, onSuspendTerminal: this.suspendTerminal, onRegisterInputControl: this.registerInputControl, onKittyQueryResponse: this.handleKittyQueryResponse },
++            React.createElement(App, { stdin: this.options.stdin, stdout: this.options.stdout, stderr: this.options.stderr, exitOnCtrlC: this.options.exitOnCtrlC, interactive: this.interactive, renderThrottleMs: this.renderThrottleMs, writeToStdout: this.writeToStdout, writeToStderr: this.writeToStderr, invalidateOutput: this.invalidateOutput, setCursorPosition: this.setCursorPosition, onExit: this.handleAppExit, onWaitUntilRenderFlush: this.waitUntilRenderFlush, onSuspendTerminal: this.suspendTerminal, onRegisterInputControl: this.registerInputControl, onKittyQueryResponse: this.handleKittyQueryResponse },
+                 React.createElement(RootNodeContext, { value: this.rootNode }, node))));
+         if (this.options.concurrent) {
+             // Concurrent mode: use updateContainer (async scheduling)
+@@ -717,8 +817,10 @@ export default class Ink {
+         }
+         this.log.clear();
+         this.options.stdout.write(data);
+-        this.restoreLastOutput();
+-        if (shouldSync) {
++        if (this.lastOutput || this.lastOutputToRender) {
++            this.restoreLastOutput();
++        }
++        if (shouldSync && !this.staticReplayPending) {
+             this.options.stdout.write(esu);
+         }
+     }
+@@ -743,7 +845,9 @@ export default class Ink {
+         }
+         this.log.clear();
+         this.options.stderr.write(data);
+-        this.restoreLastOutput();
++        if (this.lastOutput || this.lastOutputToRender) {
++            this.restoreLastOutput();
++        }
+         if (shouldSync) {
+             this.options.stdout.write(esu);
+         }
+diff --git a/build/log-update.js b/build/log-update.js
+index 981b8370..efbc376b 100644
+--- a/build/log-update.js
++++ b/build/log-update.js
+@@ -1,10 +1,178 @@
+ import ansiEscapes from 'ansi-escapes';
+ import cliCursor from 'cli-cursor';
+-import lineUpdate from './line-update.js';
+-import { cursorPositionChanged, buildCursorSuffix, buildCursorOnlySequence, buildReturnToBottomPrefix, buildReturnToBottom, buildEraseFrame, hideCursorEscape, } from './cursor-helpers.js';
++import wrapAnsi from 'wrap-ansi';
++// Resolve the exact nested copy Ink uses so bundlers and tests cannot
++// silently substitute the incompatible hoisted root dependency.
++import stringWidth from '../node_modules/string-width/index.js';
++import { cursorPositionChanged, buildCursorSuffix, buildCursorOnlySequence, buildReturnToBottomPrefix, buildReturnToBottom, hideCursorEscape, } from './cursor-helpers.js';
++const sgrReset = '\u001B[0m';
++// Frame writes run with autowrap (DECAWM) disabled so the emulator can never
++// wrap a row this renderer measured as fitting. Emulators disagree with
++// string-width on grapheme clusters (emoji-presentation glyphs, East Asian
++// ambiguous width); with autowrap on, one disagreeing row silently wraps,
++// every relative cursor move after it lands one row off, and rows below the
++// frame get overwritten (CLI-1873's right-edge erasure is the mild
++// presentation of the same class). With autowrap off the worst case is a
++// truncated glyph at that row's right margin. Rows this renderer *intends*
++// to span multiple physical rows are pre-split before writing, so disabling
++// wrap never loses content.
++const disableAutowrap = '\u001B[?7l';
++const enableAutowrap = '\u001B[?7h';
++// Split a logical line into the physical rows it should occupy, matching the
++// ceil(width/columns) row accounting in getOutputMetrics. wordWrap must stay
++// off: with it on, wrapAnsi breaks at word boundaries first and a
++// word-wrappable over-wide line splits into more physical rows than the ceil
++// accounting counts, so every subsequent physical-row cursor move lands off
++// by the surplus.
++const splitToPhysicalRows = (line, columns) => wrapAnsi(line, columns, { trim: false, hard: true, wordWrap: false }).split('\n');
+ // Count visible lines in a string, ignoring the trailing empty element
+ // that `split('\n')` produces when the string ends with '\n'.
+ const visibleLineCount = (lines, text) => text.endsWith('\n') ? lines.length - 1 : lines.length;
++const getTerminalColumns = (stream) => stream.columns && stream.columns > 0 ? stream.columns : 80;
++const getVisibleLines = (lines, text) => {
++    if (text.length === 0) {
++        return [];
++    }
++    return text.endsWith('\n') ? lines.slice(0, -1) : lines;
++};
++// Map a logical cursor position (line index into the frame) to the physical
++// row where that line starts, accounting for earlier lines that wrap across
++// several physical rows. Movement math is physical; stored positions stay
++// logical so change detection keeps comparing caller intent.
++const toPhysicalCursor = (position, metrics) => {
++    if (!position) {
++        return position;
++    }
++    const lineCount = Math.min(position.y, metrics.rowCounts.length);
++    let row = 0;
++    for (let i = 0; i < lineCount; i++) {
++        row += metrics.rowCounts[i] ?? 1;
++    }
++    return position.y === row ? position : { x: position.x, y: row };
++};
++// `reuse` lets callers pass the previous frame's lines and per-line physical
++// row counts so unchanged lines skip string-width measurement, which
++// dominates per-frame CPU cost. Row counts are only reusable when computed
++// for the same column count.
++// `autowrap` describes how the frame is written. With autowrap on (standard
++// renderer), an exactly-columns-wide final row leaves the terminal in a
++// pending-wrap state that acts like a trailing newline. The incremental
++// renderer writes with DECAWM disabled, where the cursor stays ON that row,
++// so the pending-wrap term must not inflate its cursor accounting.
++export const getOutputMetrics = (lines, text, columns, reuse, autowrap = true) => {
++    const visibleLines = getVisibleLines(lines, text);
++    if (visibleLines.length === 0) {
++        const cursorLine = text.endsWith('\n') ? 1 : 0;
++        return {
++            cursorLine,
++            cursorLineCount: cursorLine + 1,
++            endsOnNextLine: text.endsWith('\n'),
++            visibleRows: 0,
++            rowCounts: [],
++            lineWidths: [],
++        };
++    }
++    const reuseLines = reuse?.lines;
++    const reuseRowCounts = reuse?.rowCounts;
++    const rowCounts = new Array(visibleLines.length);
++    const lineWidths = new Array(visibleLines.length);
++    let visibleRows = 0;
++    for (let i = 0; i < visibleLines.length; i++) {
++        const line = visibleLines[i] ?? '';
++        const reusedRowCount = reuseLines !== undefined &&
++            reuseRowCounts !== undefined &&
++            reuseLines[i] === line
++            ? reuseRowCounts[i]
++            : undefined;
++        const lineWidth = reusedRowCount === undefined ? stringWidth(line) : undefined;
++        const rowCount = reusedRowCount ?? Math.max(1, Math.ceil(lineWidth / columns));
++        rowCounts[i] = rowCount;
++        lineWidths[i] = lineWidth;
++        visibleRows += rowCount;
++    }
++    const lastLineWidth = lineWidths[visibleLines.length - 1] ??
++        stringWidth(visibleLines[visibleLines.length - 1] ?? '');
++    const endsOnNextLine = text.endsWith('\n') ||
++        (autowrap && lastLineWidth > 0 && lastLineWidth % columns === 0);
++    const cursorLine = Math.max(0, visibleRows - 1 + (endsOnNextLine ? 1 : 0));
++    return {
++        cursorLine,
++        cursorLineCount: cursorLine + 1,
++        endsOnNextLine,
++        visibleRows,
++        rowCounts,
++        lineWidths,
++    };
++};
++const moveByPhysicalRows = (rowCount) => rowCount === 1
++    ? ansiEscapes.cursorNextLine
++    : ansiEscapes.cursorDown(rowCount) + ansiEscapes.cursorTo(0);
++// Geometry the committed frame was written into, to tell a height-only
++// resize (rows moved without reflow) from a width change, and the frame
++// rows those resizes have moved out of the renderer's reach.
++const createCommittedGeometry = (stream) => {
++    let rows;
++    let columns;
++    // Frame rows that height shrinks pushed above the viewport and no repaint
++    // has erased yet. A lower bound on the stale rows this renderer owns:
++    // ordinary frame writes never add to it, every write that puts other
++    // rows between those rows and the frame drops it, and a grow spends it
++    // only on rows it erases as returned contiguous above the frame. An
++    // emulator that appends blank rows on grow instead leaves them in
++    // scrollback, where the upward erase, clamped at the first row, cannot
++    // reach; the count is spent all the same, so the erase never exceeds
++    // rows this renderer wrote.
++    let pushedRows = 0;
++    return {
++        commit() {
++            rows = stream.rows;
++            columns = getTerminalColumns(stream);
++        },
++        // Other rows now stand between the pushed rows and the frame, or the
++        // frame is gone: no erase from the frame may reach them any more.
++        release() {
++            pushedRows = 0;
++        },
++        // False when nothing is committed, the width changed, or the event
++        // reports the committed dimensions (a coalesced width round trip
++        // reports no delta but has reflowed the grid twice).
++        heightOnly() {
++            return rows !== undefined && stream.rows !== rows && columns === getTerminalColumns(stream);
++        },
++        // Rows to erase upward from the cursor after a height-only resize.
++        // `cursorRows` counts the frame rows at and above the cursor. A
++        // shrink removes rows below the cursor before pushing rows off the
++        // top, so it pushed exactly the excess of those rows over the new
++        // height, whatever stood above the frame. A grow with the cursor on
++        // the last row returns the most recently pushed rows directly above
++        // the frame.
++        heightResizeEraseRows(cursorRows) {
++            const nextRows = stream.rows;
++            if (nextRows < rows) {
++                pushedRows += Math.max(0, cursorRows - nextRows);
++                return Math.min(cursorRows, nextRows);
++            }
++            const returnedRows = Math.min(pushedRows, Math.max(0, nextRows - cursorRows));
++            pushedRows -= returnedRows;
++            return Math.min(cursorRows, nextRows) + returnedRows;
++        },
++    };
++};
++// Erase the committed frame in place after a height-only resize. A shrink
++// removes rows below the cursor first (bottom up), then pushes rows off the
++// top; a grow returns or appends rows. Without a caret the cursor rests on
++// the frame's last row, so the frame is exactly the rows at and above it.
++// With a caret shown inside the frame, how many frame rows below the caret
++// survived is unknowable without a cursor report, but everything below the
++// caret is frame rows or blank rows this renderer left, so erase-down covers
++// them without a count. Rows above the cursor stay intact until pushed off
++// the top, where the upward erase clamps at the first row.
++const buildHeightResizeErase = (frameRows, caret, geometry) => {
++    const erasedRows = geometry.heightResizeEraseRows(caret ? caret.y + 1 : frameRows);
++    return caret
++        ? hideCursorEscape + ansiEscapes.eraseDown + ansiEscapes.eraseLines(erasedRows)
++        : ansiEscapes.eraseLines(erasedRows);
++};
+ const createStandard = (stream, { showCursor = false } = {}) => {
+     let previousLineCount = 0;
+     let previousOutput = '';
+@@ -12,7 +180,11 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+     let cursorPosition;
+     let isCursorDirty = false;
+     let previousCursorPosition;
++    // The committed cursor position mapped to physical rows; cursor movement
++    // relative to the previous frame must use physical geometry.
++    let previousPhysicalCursor;
+     let wasCursorShown = false;
++    const geometry = createCommittedGeometry(stream);
+     const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
+     const hasChanges = (text, activeCursor) => {
+         const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
+@@ -31,44 +203,72 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+         if (!hasChanges(text, activeCursor)) {
+             return false;
+         }
++        const columns = getTerminalColumns(stream);
+         const lines = text.split('\n');
+-        const cursorSuffix = buildCursorSuffix(lines.length - 1, activeCursor);
++        const metrics = getOutputMetrics(lines, text, columns);
++        const physicalCursor = toPhysicalCursor(activeCursor, metrics);
++        const cursorSuffix = buildCursorSuffix(metrics.cursorLine, physicalCursor);
+         if (text === previousOutput && hasCursorChanged) {
+             stream.write(buildCursorOnlySequence({
+                 cursorWasShown: wasCursorShown,
+                 previousLineCount,
+-                previousCursorPosition,
+-                cursorPosition: activeCursor,
++                previousCursorPosition: previousPhysicalCursor,
++                cursorPosition: physicalCursor,
+             }));
+         }
+         else {
+             previousOutput = text;
+-            const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLineCount, previousCursorPosition);
++            const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLineCount, previousPhysicalCursor);
+             stream.write(returnPrefix +
+                 ansiEscapes.eraseLines(previousLineCount) +
+                 text +
+                 cursorSuffix);
+-            previousLineCount = lines.length;
++            previousLineCount = metrics.cursorLineCount;
++            geometry.commit();
+         }
+         previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        previousPhysicalCursor = physicalCursor
++            ? { ...physicalCursor }
++            : undefined;
+         wasCursorShown = activeCursor !== undefined;
+         return true;
+     };
+     render.clear = () => {
+-        stream.write(buildEraseFrame(previousLineCount, previousCursorPosition));
++        const prefix = buildReturnToBottomPrefix(wasCursorShown, previousLineCount, previousPhysicalCursor);
++        stream.write(prefix + ansiEscapes.eraseLines(previousLineCount));
++        geometry.commit();
++        geometry.release();
++        previousOutput = '';
++        previousLineCount = 0;
++        previousCursorPosition = undefined;
++        previousPhysicalCursor = undefined;
++        wasCursorShown = false;
++    };
++    // Erase the committed frame in place after a height-only resize; false
++    // when the resize is not height-only and the caller must repaint absolutely.
++    render.resizeClear = () => {
++        if (!geometry.heightOnly()) {
++            return false;
++        }
++        stream.write(buildHeightResizeErase(previousLineCount, wasCursorShown ? previousPhysicalCursor : undefined, geometry));
++        geometry.commit();
+         previousOutput = '';
+         previousLineCount = 0;
+         previousCursorPosition = undefined;
++        previousPhysicalCursor = undefined;
+         wasCursorShown = false;
++        return true;
+     };
+     render.done = () => {
+-        if (previousCursorPosition) {
++        if (previousPhysicalCursor) {
+             // Leave the terminal at the output bottom before discarding the cursor position.
+-            stream.write(buildReturnToBottom(previousLineCount, previousCursorPosition));
++            stream.write(buildReturnToBottom(previousLineCount, previousPhysicalCursor));
+         }
++        geometry.release();
+         previousOutput = '';
+         previousLineCount = 0;
+         previousCursorPosition = undefined;
++        previousPhysicalCursor = undefined;
+         wasCursorShown = false;
+         if (showCursor) {
+             return;
+@@ -77,24 +277,39 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+         hasHiddenCursor = false;
+     };
+     render.reset = () => {
++        geometry.release();
+         previousOutput = '';
+         previousLineCount = 0;
+         previousCursorPosition = undefined;
++        previousPhysicalCursor = undefined;
+         wasCursorShown = false;
++        isCursorDirty = false;
+     };
+     render.sync = (text) => {
+         const activeCursor = isCursorDirty ? cursorPosition : undefined;
+         isCursorDirty = false;
++        const columns = getTerminalColumns(stream);
+         const lines = text.split('\n');
++        const metrics = getOutputMetrics(lines, text, columns);
++        const physicalCursor = toPhysicalCursor(activeCursor, metrics);
+         previousOutput = text;
+-        previousLineCount = lines.length;
++        previousLineCount = metrics.cursorLineCount;
++        geometry.commit();
++        geometry.release();
++        let cursorSequence = '';
+         if (!activeCursor && wasCursorShown) {
+-            stream.write(hideCursorEscape);
++            cursorSequence += hideCursorEscape;
+         }
+         if (activeCursor) {
+-            stream.write(buildCursorSuffix(lines.length - 1, activeCursor));
++            cursorSequence += buildCursorSuffix(metrics.cursorLine, physicalCursor);
++        }
++        if (cursorSequence !== '') {
++            stream.write(cursorSequence);
+         }
+         previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        previousPhysicalCursor = physicalCursor
++            ? { ...physicalCursor }
++            : undefined;
+         wasCursorShown = activeCursor !== undefined;
+     };
+     render.setCursorPosition = (position) => {
+@@ -109,12 +324,19 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+ const createIncremental = (stream, { showCursor = false } = {}) => {
+     let previousLines = [];
+     let previousOutput = '';
+-    let previousColumns = stream.columns;
++    // Metrics for the committed previous frame, valid for cachedMetricsColumns.
++    // Avoids re-measuring the entire previous frame on every render.
++    let cachedMetrics;
++    let cachedMetricsColumns;
+     let hasHiddenCursor = false;
+     let cursorPosition;
+     let isCursorDirty = false;
+     let previousCursorPosition;
++    // The committed cursor position mapped to physical rows; cursor movement
++    // relative to the previous frame must use physical geometry.
++    let previousPhysicalCursor;
+     let wasCursorShown = false;
++    const geometry = createCommittedGeometry(stream);
+     const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
+     const hasChanges = (text, activeCursor) => {
+         const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
+@@ -133,94 +355,196 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+         if (!hasChanges(text, activeCursor)) {
+             return false;
+         }
+-        const areColumnsUnchanged = previousColumns === stream.columns;
+-        previousColumns = stream.columns;
++        const columns = getTerminalColumns(stream);
+         const nextLines = text.split('\n');
++        const reusableMetrics = cachedMetricsColumns === columns ? cachedMetrics : undefined;
++        const nextMetrics = getOutputMetrics(nextLines, text, columns, reusableMetrics
++            ? { lines: previousLines, rowCounts: reusableMetrics.rowCounts }
++            : undefined, false);
++        const previousMetrics = reusableMetrics ??
++            getOutputMetrics(previousLines, previousOutput, columns, undefined, false);
+         const visibleCount = visibleLineCount(nextLines, text);
+-        const previousVisible = visibleLineCount(previousLines, previousOutput);
++        const physicalCursor = toPhysicalCursor(activeCursor, nextMetrics);
+         if (text === previousOutput && hasCursorChanged) {
+             stream.write(buildCursorOnlySequence({
+                 cursorWasShown: wasCursorShown,
+-                previousLineCount: previousLines.length,
+-                previousCursorPosition,
+-                cursorPosition: activeCursor,
++                previousLineCount: previousMetrics.cursorLineCount,
++                previousCursorPosition: previousPhysicalCursor,
++                cursorPosition: physicalCursor,
+             }));
+             previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++            previousPhysicalCursor = physicalCursor
++                ? { ...physicalCursor }
++                : undefined;
+             wasCursorShown = activeCursor !== undefined;
++            cachedMetrics = nextMetrics;
++            cachedMetricsColumns = columns;
+             return true;
+         }
+-        const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLines.length, previousCursorPosition);
++        const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousMetrics.cursorLineCount, previousPhysicalCursor);
+         if (text === '\n' || previousOutput.length === 0) {
+-            const cursorSuffix = buildCursorSuffix(nextLines.length - 1, activeCursor);
++            const cursorSuffix = buildCursorSuffix(nextMetrics.cursorLine, physicalCursor);
++            const rowsToErase = previousOutput.length === 0 ? 0 : previousMetrics.cursorLineCount;
++            // Pre-split rows meant to span multiple physical rows: wrap is
++            // disabled during the write, so the emulator will not split them.
++            const needsSplit = nextMetrics.rowCounts.some((count) => count > 1);
++            const textToWrite = needsSplit
++                ? getVisibleLines(nextLines, text)
++                    .map((line) => splitToPhysicalRows(line, columns).join('\n'))
++                    .join('\n') + (text.endsWith('\n') ? '\n' : '')
++                : text;
+             stream.write(returnPrefix +
+-                ansiEscapes.eraseLines(previousLines.length) +
+-                text +
++                disableAutowrap +
++                (rowsToErase > 0 ? ansiEscapes.eraseLines(rowsToErase) : '') +
++                textToWrite +
++                enableAutowrap +
+                 cursorSuffix);
+             wasCursorShown = activeCursor !== undefined;
+             previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++            previousPhysicalCursor = physicalCursor
++                ? { ...physicalCursor }
++                : undefined;
+             previousOutput = text;
+             previousLines = nextLines;
++            cachedMetrics = nextMetrics;
++            cachedMetricsColumns = columns;
++            geometry.commit();
+             return true;
+         }
+         const hasTrailingNewline = text.endsWith('\n');
+         // We aggregate all chunks for incremental rendering into a buffer, and then write them to stdout at the end.
+         const buffer = [];
+         buffer.push(returnPrefix);
++        buffer.push(disableAutowrap);
+         // Clear extra lines if the current content's line count is lower than the previous.
+-        if (visibleCount < previousVisible) {
+-            const didPreviousHaveTrailingNewline = previousOutput.endsWith('\n');
+-            const extraSlot = didPreviousHaveTrailingNewline ? 1 : 0;
+-            buffer.push(ansiEscapes.eraseLines(previousVisible - visibleCount + extraSlot), ansiEscapes.cursorUp(visibleCount));
++        if (nextMetrics.visibleRows < previousMetrics.visibleRows) {
++            const extraSlot = previousMetrics.endsOnNextLine ? 1 : 0;
++            buffer.push(ansiEscapes.eraseLines(previousMetrics.visibleRows - nextMetrics.visibleRows + extraSlot), ansiEscapes.cursorUp(nextMetrics.visibleRows));
+         }
+-        else if (previousLines.length > 1) {
+-            buffer.push(ansiEscapes.cursorUp(previousLines.length - 1));
++        else {
++            const upCount = previousMetrics.cursorLine;
++            if (upCount > 0) {
++                buffer.push(ansiEscapes.cursorUp(upCount));
++            }
+         }
++        let rowsAligned = true;
++        let pendingRows = 0;
+         for (let i = 0; i < visibleCount; i++) {
+             const isLastLine = i === visibleCount - 1;
++            if (rowsAligned &&
++                nextMetrics.rowCounts[i] !== previousMetrics.rowCounts[i]) {
++                rowsAligned = false;
++            }
+             // We do not write lines if the contents are the same. This prevents flickering during renders.
+-            // New blank rows need a line feed to scroll at the terminal bottom; the trailing split entry is not a visible row.
+-            if (i < previousVisible && nextLines[i] === previousLines[i]) {
++            if (rowsAligned && nextLines[i] === previousLines[i]) {
+                 // Don't move past the last line when there's no trailing newline,
+                 // otherwise the cursor overshoots the rendered block.
+-                if (!isLastLine || hasTrailingNewline) {
+-                    buffer.push(ansiEscapes.cursorNextLine);
++                if (!isLastLine || nextMetrics.endsOnNextLine) {
++                    pendingRows += nextMetrics.rowCounts[i] ?? 1;
+                 }
+                 continue;
+             }
+-            const nextLine = nextLines[i];
+-            const changedLine = areColumnsUnchanged && nextLines.length === previousLines.length
+-                ? lineUpdate(previousLines[i], nextLine, stream.columns)
+-                : ansiEscapes.cursorTo(0) + ansiEscapes.eraseEndLine + nextLine;
+-            buffer.push(changedLine +
+-                // Don't append newline after the last line when the input
+-                // has no trailing newline (fullscreen mode).
+-                (isLastLine && !hasTrailingNewline ? '' : '\n'));
++            if (pendingRows > 0) {
++                buffer.push(moveByPhysicalRows(pendingRows));
++                pendingRows = 0;
++            }
++            const nextLine = nextLines[i] ?? '';
++            const rowCount = nextMetrics.rowCounts[i] ?? 1;
++            // Wrap is disabled during the write, so a line measured as
++            // spanning several physical rows is split here instead of
++            // relying on the emulator to wrap it.
++            const segments = rowCount > 1
++                ? splitToPhysicalRows(nextLine, columns)
++                : [nextLine];
++            for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
++                const segmentLine = segments[segmentIndex] ?? '';
++                const segmentWidth = segments.length === 1
++                    ? (nextMetrics.lineWidths[i] ?? stringWidth(segmentLine))
++                    : stringWidth(segmentLine);
++                const eraseBeforeWrite = segmentLine.includes('\t')
++                    ? sgrReset + ansiEscapes.eraseEndLine
++                    : '';
++                const eraseAfterWrite = segmentWidth > 0 && segmentWidth % columns === 0
++                    ? ''
++                    : ansiEscapes.eraseEndLine;
++                const isLastSegment = isLastLine && segmentIndex === segments.length - 1;
++                buffer.push(ansiEscapes.cursorTo(0) +
++                    eraseBeforeWrite +
++                    segmentLine +
++                    sgrReset +
++                    eraseAfterWrite +
++                    // Don't append newline after the last line when the input
++                    // has no trailing newline (fullscreen mode).
++                    (isLastSegment && !hasTrailingNewline ? '' : '\n'));
++            }
++        }
++        if (pendingRows > 0) {
++            buffer.push(moveByPhysicalRows(pendingRows));
+         }
+-        const cursorSuffix = buildCursorSuffix(nextLines.length - 1, activeCursor);
++        buffer.push(enableAutowrap);
++        const cursorSuffix = buildCursorSuffix(nextMetrics.cursorLine, physicalCursor);
+         buffer.push(cursorSuffix);
+         stream.write(buffer.join(''));
+         wasCursorShown = activeCursor !== undefined;
+         previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        previousPhysicalCursor = physicalCursor
++            ? { ...physicalCursor }
++            : undefined;
+         previousOutput = text;
+         previousLines = nextLines;
++        cachedMetrics = nextMetrics;
++        cachedMetricsColumns = columns;
++        geometry.commit();
+         return true;
+     };
+-    render.clear = () => {
+-        stream.write(buildEraseFrame(previousLines.length, previousCursorPosition));
++    const committedFrameRows = () => {
++        if (previousOutput.length === 0) {
++            return 0;
++        }
++        const columns = getTerminalColumns(stream);
++        const previousMetrics = cachedMetricsColumns === columns
++            ? cachedMetrics
++            : getOutputMetrics(previousLines, previousOutput, columns, undefined, false);
++        return previousMetrics.cursorLineCount;
++    };
++    const resetCommitted = () => {
+         previousOutput = '';
+         previousLines = [];
++        cachedMetrics = undefined;
++        cachedMetricsColumns = undefined;
+         previousCursorPosition = undefined;
++        previousPhysicalCursor = undefined;
+         wasCursorShown = false;
+     };
++    render.clear = () => {
++        const rowsToErase = committedFrameRows();
++        const prefix = buildReturnToBottomPrefix(wasCursorShown, rowsToErase, previousPhysicalCursor);
++        stream.write(prefix + (rowsToErase > 0 ? ansiEscapes.eraseLines(rowsToErase) : ''));
++        geometry.commit();
++        geometry.release();
++        resetCommitted();
++    };
++    // Erase the committed frame in place after a height-only resize; false
++    // when the resize is not height-only and the caller must repaint absolutely.
++    render.resizeClear = () => {
++        if (!geometry.heightOnly()) {
++            return false;
++        }
++        stream.write(buildHeightResizeErase(committedFrameRows(), wasCursorShown ? previousPhysicalCursor : undefined, geometry));
++        geometry.commit();
++        resetCommitted();
++        return true;
++    };
+     render.done = () => {
+-        if (previousCursorPosition) {
++        if (previousPhysicalCursor) {
+             // Leave the terminal at the output bottom before discarding the cursor position.
+-            stream.write(buildReturnToBottom(previousLines.length, previousCursorPosition));
++            stream.write(buildReturnToBottom(committedFrameRows(), previousPhysicalCursor));
+         }
+-        previousOutput = '';
+-        previousLines = [];
+-        previousCursorPosition = undefined;
+-        wasCursorShown = false;
++        geometry.release();
++        resetCommitted();
++        // Every render batch restores autowrap itself; this covers a process
++        // interrupted mid-batch so the shell is not left with wrap disabled.
++        stream.write(enableAutowrap);
+         if (showCursor) {
+             return;
+         }
+@@ -228,25 +552,37 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+         hasHiddenCursor = false;
+     };
+     render.reset = () => {
+-        previousOutput = '';
+-        previousLines = [];
+-        previousCursorPosition = undefined;
+-        wasCursorShown = false;
++        geometry.release();
++        resetCommitted();
++        isCursorDirty = false;
+     };
+     render.sync = (text) => {
+         const activeCursor = isCursorDirty ? cursorPosition : undefined;
+         isCursorDirty = false;
+-        previousColumns = stream.columns;
++        const columns = getTerminalColumns(stream);
+         const lines = text.split('\n');
++        const metrics = getOutputMetrics(lines, text, columns, undefined, false);
++        const physicalCursor = toPhysicalCursor(activeCursor, metrics);
+         previousOutput = text;
+         previousLines = lines;
++        cachedMetrics = metrics;
++        cachedMetricsColumns = columns;
++        geometry.commit();
++        geometry.release();
++        let cursorSequence = '';
+         if (!activeCursor && wasCursorShown) {
+-            stream.write(hideCursorEscape);
++            cursorSequence += hideCursorEscape;
+         }
+         if (activeCursor) {
+-            stream.write(buildCursorSuffix(lines.length - 1, activeCursor));
++            cursorSequence += buildCursorSuffix(metrics.cursorLine, physicalCursor);
++        }
++        if (cursorSequence !== '') {
++            stream.write(cursorSequence);
+         }
+         previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
++        previousPhysicalCursor = physicalCursor
++            ? { ...physicalCursor }
++            : undefined;
+         wasCursorShown = activeCursor !== undefined;
+     };
+     render.setCursorPosition = (position) => {
+diff --git a/build/measure-text.js b/build/measure-text.js
+index e1fbdf72..403134ad 100644
+--- a/build/measure-text.js
++++ b/build/measure-text.js
+@@ -1,6 +1,33 @@
+ import widestLine from 'widest-line';
+-import QuickLRU from 'quick-lru';
+-const cache = new QuickLRU({ maxSize: 4096 });
++const MAX_CACHE_ENTRIES = 10000;
++const cache = new Map();
++let cacheHits = 0;
++let cacheMisses = 0;
++let cacheEvictions = 0;
++let retainedCharacters = 0;
++export const getMeasureTextCacheStats = () => ({
++    entries: cache.size,
++    retainedCharacters,
++    hits: cacheHits,
++    misses: cacheMisses,
++    evictions: cacheEvictions,
++});
++export const clearMeasureTextCache = () => {
++    cache.clear();
++    cacheHits = 0;
++    cacheMisses = 0;
++    cacheEvictions = 0;
++    retainedCharacters = 0;
++};
++const evictOldestEntry = () => {
++    const oldestKey = cache.keys().next().value;
++    if (oldestKey === undefined) {
++        return;
++    }
++    cache.delete(oldestKey);
++    retainedCharacters -= oldestKey.length;
++    cacheEvictions++;
++};
+ const measureText = (text) => {
+     if (text.length === 0) {
+         return {
+@@ -10,12 +37,18 @@ const measureText = (text) => {
+     }
+     const cachedDimensions = cache.get(text);
+     if (cachedDimensions) {
++        cacheHits++;
+         return cachedDimensions;
+     }
++    cacheMisses++;
+     const width = widestLine(text);
+     const height = text.split('\n').length;
+     const dimensions = { width, height };
++    if (cache.size >= MAX_CACHE_ENTRIES) {
++        evictOldestEntry();
++    }
+     cache.set(text, dimensions);
++    retainedCharacters += text.length;
+     return dimensions;
+ };
+ export default measureText;
+diff --git a/build/output.js b/build/output.js
+index 10a94568..681a224e 100644
+--- a/build/output.js
++++ b/build/output.js
+@@ -27,6 +27,13 @@ const intersectClips = (outer, inner) => {
+         y2: intersectBound(outer.y2, inner.y2, Math.min),
+     };
+ };
++// Factory patch: for text without these, the styled-character round trip in
++// splitStyledLines only re-joins the text's own characters, so it equals
++// text.split('\n'). ESC/CSI start styles; CR is excluded because CRLF is one
++// grapheme rather than a '\n' break; getStyledChars drops default-ignorable
++// code points. Skipping the round trip keeps each write from re-tokenizing
++// and re-serializing its whole text on every frame.
++const STYLED_LINE_SPLIT_INPUT = /[\r\u001B\u009B\p{Default_Ignorable_Code_Point}]/u;
+ class OutputCaches {
+     widths = new Map();
+     blockWidths = new Map();
+@@ -74,17 +81,9 @@ export default class Output {
+     applyWriteOperation(output, operation, clip) {
+         const { text, transformers } = operation;
+         let { x, y } = operation;
+-        // Preserve styles across explicit newlines before clipping individual rows.
+-        const characterLines = [[]];
+-        for (const character of this.caches.getStyledChars(text)) {
+-            if (character.value === '\n') {
+-                characterLines.push([]);
+-            }
+-            else {
+-                characterLines.at(-1).push(character);
+-            }
+-        }
+-        let lines = characterLines.map(line => styledCharsToString(line));
++        let lines = STYLED_LINE_SPLIT_INPUT.test(text)
++            ? this.splitStyledLines(text)
++            : text.split('\n');
+         if (clip) {
+             // Two nested clips can intersect to nothing. Nothing is visible, so bail out before slicing.
+             if (isClipEmpty(clip)) {
+@@ -176,6 +175,19 @@ export default class Output {
+             }
+         }
+     }
++    // Preserve styles across explicit newlines before clipping individual rows.
++    splitStyledLines(text) {
++        const characterLines = [[]];
++        for (const character of this.caches.getStyledChars(text)) {
++            if (character.value === '\n') {
++                characterLines.push([]);
++            }
++            else {
++                characterLines.at(-1).push(character);
++            }
++        }
++        return characterLines.map(line => styledCharsToString(line));
++    }
+     write(x, y, text, options) {
+         const { transformers } = options;
+         if (text === '') {
+diff --git a/build/reconciler.js b/build/reconciler.js
+index af478731..78f00e51 100644
+--- a/build/reconciler.js
++++ b/build/reconciler.js
+@@ -1,14 +1,14 @@
+-import process from 'node:process';
+ import createReconciler from 'react-reconciler';
+ import { DefaultEventPriority, NoEventPriority, } from 'react-reconciler/constants.js';
+ import { createContext, version as reactVersion } from 'react';
+ import { createTextNode, appendChildNode, insertBeforeNode, removeChildNode, freeYogaSubtree, emitLayoutListeners, setTransform, setStyle, setTextNodeValue, setNodeHidden, createNode, setAttribute, } from './dom.js';
+ import applyStyles from './styles.js';
++import { isDev } from './utils.js';
+ // We need to conditionally perform devtools connection to avoid
+ // accidentally breaking other third-party code.
+ // See https://github.com/vadimdemedes/ink/issues/384
+ // See https://github.com/vadimdemedes/ink/issues/648
+-if (process.env['DEV'] === 'true') {
++if (isDev()) {
+     // Intentionally no warning when the package is missing.
+     // DEV may be set for other reasons; devtools is opt-in via installing the package.
+     let isDevtoolsInstalled = false;
+@@ -112,7 +112,7 @@ let packageInfo = {
+     name: 'ink',
+     version: reactVersion,
+ };
+-if (process.env['DEV'] === 'true') {
++if (isDev()) {
+     try {
+         const loaded = await loadPackageJson();
+         packageInfo = {
+diff --git a/build/render-node-to-output.js b/build/render-node-to-output.js
+index 6f48cd03..fb1b2eba 100644
+--- a/build/render-node-to-output.js
++++ b/build/render-node-to-output.js
+@@ -1,6 +1,6 @@
+-import widestLine from 'widest-line';
+ import indentString from 'indent-string';
+ import Yoga from 'yoga-layout';
++import measureText from './measure-text.js';
+ import wrapText from './wrap-text.js';
+ import getMaxWidth from './get-max-width.js';
+ import squashTextNodes from './squash-text-nodes.js';
+@@ -88,7 +88,7 @@ const renderNodeToOutput = (node, output, options) => {
+     if (node.nodeName === 'ink-text') {
+         let text = squashTextNodes(node);
+         if (text.length > 0) {
+-            const currentWidth = widestLine(text);
++            const currentWidth = measureText(text).width;
+             const maxWidth = getMaxWidth(yogaNode);
+             if (currentWidth > maxWidth) {
+                 const textWrap = node.style.textWrap ?? 'wrap';
+diff --git a/build/utils.js b/build/utils.js
+index d27e9212..3678cdb3 100644
+--- a/build/utils.js
++++ b/build/utils.js
+@@ -1,4 +1,6 @@
+ import terminalSize from 'terminal-size';
++// Global `process`, not the `node:process` binding: bundlers can only constant-fold `process.env.DEV` through a define when it reads the global.
++export const isDev = () => process.env.DEV === 'true';
+ const resolveDimension = (value, fallback, defaultValue) => {
+     if (value !== undefined && value > 0) {
+         return value;
+diff --git a/build/wrap-text.js b/build/wrap-text.js
+index fa892d75..c375f7dc 100644
+--- a/build/wrap-text.js
++++ b/build/wrap-text.js
+@@ -1,8 +1,37 @@
+ import wrapAnsi from 'wrap-ansi';
+ import cliTruncate from 'cli-truncate';
+ import { styledCharsFromTokens, styledCharsToString, tokenize, } from '@alcalzone/ansi-tokenize';
+-import QuickLRU from 'quick-lru';
+-export const wrapTextCache = new QuickLRU({ maxSize: 4096 });
++const MAX_CACHE_ENTRIES = 10000;
++const cache = new Map();
++let cacheHits = 0;
++let cacheMisses = 0;
++let cacheEvictions = 0;
++let retainedCharacters = 0;
++export const getWrapTextCacheStats = () => ({
++    entries: cache.size,
++    retainedCharacters,
++    hits: cacheHits,
++    misses: cacheMisses,
++    evictions: cacheEvictions,
++});
++export const clearWrapTextCache = () => {
++    cache.clear();
++    cacheHits = 0;
++    cacheMisses = 0;
++    cacheEvictions = 0;
++    retainedCharacters = 0;
++};
++const retainedCharactersFor = (key, value) => key.length + value.length;
++const evictOldestEntry = () => {
++    const oldestKey = cache.keys().next().value;
++    if (oldestKey === undefined) {
++        return;
++    }
++    const oldestValue = cache.get(oldestKey) ?? '';
++    cache.delete(oldestKey);
++    retainedCharacters -= retainedCharactersFor(oldestKey, oldestValue);
++    cacheEvictions++;
++};
+ const wrapText = (text, maxWidth, wrapType) => {
+     // `wrapAnsi` only breaks a row once something is on it, so wrapping into zero columns puts every character on its own row and the layout height grows to the character count. Text with no room keeps its natural width instead, like any other content that does not fit. Truncation is left alone: it cuts to nothing at zero columns.
+     if (maxWidth <= 0 && (wrapType === 'wrap' || wrapType === 'hard')) {
+@@ -16,10 +45,12 @@ const wrapText = (text, maxWidth, wrapType) => {
+     // arbitrary characters. With it first, ('ab', 12, 'wrap') and
+     // ('ab1', 2, 'wrap') both produce the key `ab12wrap` and share a result.
+     const cacheKey = `${maxWidth}\u{0}${String(wrapType)}\u{0}${text}`;
+-    const cachedText = wrapTextCache.get(cacheKey);
++    const cachedText = cache.get(cacheKey);
+     if (cachedText !== undefined) {
++        cacheHits++;
+         return cachedText;
+     }
++    cacheMisses++;
+     let wrappedText = text;
+     if (wrapType === 'wrap') {
+         wrappedText = wrapAnsi(text, maxWidth, {
+@@ -60,7 +91,11 @@ const wrapText = (text, maxWidth, wrapType) => {
+             .map(line => cliTruncate(line, maxWidth, { position }))
+             .join('\n');
+     }
+-    wrapTextCache.set(cacheKey, wrappedText);
++    if (cache.size >= MAX_CACHE_ENTRIES) {
++        evictOldestEntry();
++    }
++    cache.set(cacheKey, wrappedText);
++    retainedCharacters += retainedCharactersFor(cacheKey, wrappedText);
+     return wrappedText;
+ };
+ export default wrapText;

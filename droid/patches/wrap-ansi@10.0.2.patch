@@ -1,0 +1,14 @@
+diff --git a/index.js b/index.js
+index 81ae8570..0a6bd618 100644
+--- a/index.js
++++ b/index.js
+@@ -1,4 +1,8 @@
+-import stringWidth from 'string-width';
++// Resolve Ink's adjacent patched string-width by path. wrap-ansi's own range
++// asks for a newer string-width with different emoji widths; if npm ever
++// nests that copy here, a row Ink measured as fitting would still wrap at
++// the cell count it was measured with.
++import stringWidth from '../string-width/index.js';
+ import ansiStyles from 'ansi-styles';
+ 
+ const ANSI_ESCAPE = '\u001B';

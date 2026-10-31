@@ -1,0 +1,21 @@
+{
+  "name": "@factory/runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/common": "workspace:*",
+    "@factory/crypto": "workspace:*",
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/environment": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/utils": "workspace:*",
+    "atomically": "2.0.3",
+    "chokidar": "4.0.3",
+    "jose": "5.9.6",
+    "js-yaml": "4.3.2",
+    "jsonc-parser": "3.3.1",
+    "simple-git": "3.30.0",
+    "zod": "4.0.0"
+  }
+}

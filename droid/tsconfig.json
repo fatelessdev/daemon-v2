@@ -1,0 +1,247 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "lib": [
+      "ESNext"
+    ],
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": [
+      "bun"
+    ],
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ],
+      "@factory/common": [
+        "./packages/common/src"
+      ],
+      "@factory/common/*": [
+        "./packages/common/src/*"
+      ],
+      "@factory/crypto": [
+        "./packages/crypto/src"
+      ],
+      "@factory/crypto/*": [
+        "./packages/crypto/src/*"
+      ],
+      "@factory/daemon-core": [
+        "./packages/daemon-core/src"
+      ],
+      "@factory/daemon-core/*": [
+        "./packages/daemon-core/src/*"
+      ],
+      "@factory/daemon-sdk": [
+        "./packages/daemon-sdk/src"
+      ],
+      "@factory/daemon-sdk/*": [
+        "./packages/daemon-sdk/src/*"
+      ],
+      "@factory/droid-core": [
+        "./packages/droid-core/src"
+      ],
+      "@factory/droid-core/*": [
+        "./packages/droid-core/src/*"
+      ],
+      "@factory/droid-sdk": [
+        "./packages/droid-sdk/src"
+      ],
+      "@factory/droid-sdk-api": [
+        "./packages/droid-sdk-api/src"
+      ],
+      "@factory/droid-sdk-api/*": [
+        "./packages/droid-sdk-api/src/*"
+      ],
+      "@factory/droid-sdk-core": [
+        "./packages/droid-sdk-core/src"
+      ],
+      "@factory/droid-sdk-core/*": [
+        "./packages/droid-sdk-core/src/*"
+      ],
+      "@factory/droid-sdk-ext": [
+        "./packages/droid-sdk-ext/src"
+      ],
+      "@factory/droid-sdk-ext/*": [
+        "./packages/droid-sdk-ext/src/*"
+      ],
+      "@factory/droid-sdk/*": [
+        "./packages/droid-sdk/src/*"
+      ],
+      "@factory/environment": [
+        "./packages/environment/src"
+      ],
+      "@factory/environment/*": [
+        "./packages/environment/src/*"
+      ],
+      "@factory/i18n": [
+        "./packages/i18n/src"
+      ],
+      "@factory/i18n/*": [
+        "./packages/i18n/src/*"
+      ],
+      "@factory/logging": [
+        "./packages/logging/src"
+      ],
+      "@factory/logging/*": [
+        "./packages/logging/src/*"
+      ],
+      "@factory/runtime/auth": [
+        "./packages/runtime/auth/src"
+      ],
+      "@factory/runtime/auth/*": [
+        "./packages/runtime/auth/src/*"
+      ],
+      "@factory/runtime/cli": [
+        "./packages/runtime/cli/src"
+      ],
+      "@factory/runtime/cli/*": [
+        "./packages/runtime/cli/src/*"
+      ],
+      "@factory/runtime/computer": [
+        "./packages/runtime/computer/src"
+      ],
+      "@factory/runtime/computer/*": [
+        "./packages/runtime/computer/src/*"
+      ],
+      "@factory/runtime/diagnostics": [
+        "./packages/runtime/diagnostics/src"
+      ],
+      "@factory/runtime/diagnostics/*": [
+        "./packages/runtime/diagnostics/src/*"
+      ],
+      "@factory/runtime/environment": [
+        "./packages/runtime/environment/src"
+      ],
+      "@factory/runtime/feature-flags": [
+        "./packages/runtime/feature-flags/src"
+      ],
+      "@factory/runtime/feature-flags/*": [
+        "./packages/runtime/feature-flags/src/*"
+      ],
+      "@factory/runtime/frontmatter": [
+        "./packages/runtime/frontmatter/src"
+      ],
+      "@factory/runtime/frontmatter/*": [
+        "./packages/runtime/frontmatter/src/*"
+      ],
+      "@factory/runtime/git": [
+        "./packages/runtime/git/src"
+      ],
+      "@factory/runtime/git/*": [
+        "./packages/runtime/git/src/*"
+      ],
+      "@factory/runtime/host": [
+        "./packages/runtime/host/src"
+      ],
+      "@factory/runtime/host/*": [
+        "./packages/runtime/host/src/*"
+      ],
+      "@factory/runtime/json-store": [
+        "./packages/runtime/json-store/src"
+      ],
+      "@factory/runtime/json-store/*": [
+        "./packages/runtime/json-store/src/*"
+      ],
+      "@factory/runtime/managed-settings": [
+        "./packages/runtime/managed-settings/src"
+      ],
+      "@factory/runtime/managed-settings/*": [
+        "./packages/runtime/managed-settings/src/*"
+      ],
+      "@factory/runtime/mission": [
+        "./packages/runtime/mission/src"
+      ],
+      "@factory/runtime/mission/*": [
+        "./packages/runtime/mission/src/*"
+      ],
+      "@factory/runtime/plugins": [
+        "./packages/runtime/plugins/src"
+      ],
+      "@factory/runtime/plugins/*": [
+        "./packages/runtime/plugins/src/*"
+      ],
+      "@factory/runtime/session-index": [
+        "./packages/runtime/session-index/src"
+      ],
+      "@factory/runtime/session-index/*": [
+        "./packages/runtime/session-index/src/*"
+      ],
+      "@factory/runtime/session-paths": [
+        "./packages/runtime/session-paths/src"
+      ],
+      "@factory/runtime/session-paths/*": [
+        "./packages/runtime/session-paths/src/*"
+      ],
+      "@factory/runtime/session-search": [
+        "./packages/runtime/session-search/src"
+      ],
+      "@factory/runtime/session-search/*": [
+        "./packages/runtime/session-search/src/*"
+      ],
+      "@factory/runtime/session-settings": [
+        "./packages/runtime/session-settings/src"
+      ],
+      "@factory/runtime/session-settings/*": [
+        "./packages/runtime/session-settings/src/*"
+      ],
+      "@factory/runtime/settings": [
+        "./packages/runtime/settings/src"
+      ],
+      "@factory/runtime/settings/*": [
+        "./packages/runtime/settings/src/*"
+      ],
+      "@factory/runtime/shell": [
+        "./packages/runtime/shell/src"
+      ],
+      "@factory/runtime/shell/*": [
+        "./packages/runtime/shell/src/*"
+      ],
+      "@factory/runtime/spec-paths": [
+        "./packages/runtime/spec-paths/src"
+      ],
+      "@factory/runtime/spec-paths/*": [
+        "./packages/runtime/spec-paths/src/*"
+      ],
+      "@factory/runtime/user-stats": [
+        "./packages/runtime/user-stats/src"
+      ],
+      "@factory/runtime/user-stats/*": [
+        "./packages/runtime/user-stats/src/*"
+      ],
+      "@factory/software-factory-db": [
+        "./packages/software-factory-db/src"
+      ],
+      "@factory/software-factory-db/*": [
+        "./packages/software-factory-db/src/*"
+      ],
+      "@factory/updater": [
+        "./packages/updater/src"
+      ],
+      "@factory/updater/*": [
+        "./packages/updater/src/*"
+      ],
+      "@factory/utils": [
+        "./packages/utils/src"
+      ],
+      "@factory/utils/*": [
+        "./packages/utils/src/*"
+      ],
+      "highlight.js/esm": [
+        "./node_modules/highlight.js/es/index.js"
+      ]
+    }
+  },
+  "include": [
+    "src",
+    "packages",
+    "scripts"
+  ]
+}

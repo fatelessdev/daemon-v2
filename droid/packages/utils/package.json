@@ -1,0 +1,31 @@
+{
+  "name": "@factory/utils",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@factory/common": "workspace:*",
+    "@factory/daemon-core": "workspace:*",
+    "@factory/daemon-sdk": "workspace:*",
+    "@factory/droid-sdk-core": "workspace:*",
+    "@factory/environment": "workspace:*",
+    "@factory/logging": "workspace:*",
+    "@factory/runtime": "workspace:*",
+    "@noble/hashes": "1.8.0",
+    "culori": "4.0.2",
+    "dayjs": "1.11.21",
+    "diff": "8.0.3",
+    "fflate": "0.8.2",
+    "fuse.js": "7.1.0",
+    "jose": "5.9.6",
+    "js-yaml": "4.3.2",
+    "mdast-util-from-markdown": "2.0.3",
+    "mdast-util-gfm": "3.1.0",
+    "micromark-extension-gfm": "3.0.0",
+    "node-diff3": "3.2.1",
+    "semver": "7.7.3",
+    "smol-toml": "1.9.0",
+    "unist-util-visit": "5.1.0",
+    "zod": "4.0.0"
+  }
+}

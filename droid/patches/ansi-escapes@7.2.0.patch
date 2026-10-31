@@ -1,0 +1,27 @@
+diff --git a/base.js b/base.js
+index 61074000..a1415b9c 100644
+--- a/base.js
++++ b/base.js
+@@ -74,15 +74,17 @@ export const cursorPrevLine = ESC + 'F';
+ export const cursorHide = ESC + '?25l';
+ export const cursorShow = ESC + '?25h';
+ 
++// Each row is erased with EL 0 from column 1 instead of EL 2: xterm and
++// Ghostty keep a row's soft-wrap state through EL 2 and reset it only through
++// EL 0, so rows the emulator reflowed on a resize would otherwise hand that
++// state to whatever is written over them, and the emulator would join those
++// rows with their neighbours on the next width change. Same erased cells and
++// same final cursor cell (column 1 of the topmost erased row) as before.
+ export const eraseLines = count => {
+ 	let clear = '';
+ 
+ 	for (let i = 0; i < count; i++) {
+-		clear += eraseLine + (i < count - 1 ? cursorUp() : '');
+-	}
+-
+-	if (count) {
+-		clear += cursorLeft;
++		clear += (i === 0 ? cursorLeft : cursorUp()) + eraseEndLine;
+ 	}
+ 
+ 	return clear;
