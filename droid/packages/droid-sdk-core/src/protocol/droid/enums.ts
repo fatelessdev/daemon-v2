@@ -73,6 +73,8 @@ export enum DroidServerMethod {
   CLOSE_SESSION = 'droid.close_session',
   INTERRUPT_SESSION = 'droid.interrupt_session',
   KILL_WORKER_SESSION = 'droid.kill_worker_session',
+  INTERRUPT_WORKER_SESSION = 'droid.interrupt_worker_session',
+  SEND_WORKER_MESSAGE = 'droid.send_worker_message',
   UPDATE_SESSION_SETTINGS = 'droid.update_session_settings',
   CHANGE_WORKING_DIRECTORY = 'droid.change_working_directory',
   // MCP server management
@@ -181,6 +183,7 @@ export enum SessionNotificationType {
   MISSION_HEARTBEAT = 'mission_heartbeat',
   MISSION_WORKER_STARTED = 'mission_worker_started',
   MISSION_WORKER_COMPLETED = 'mission_worker_completed',
+  MISSION_WORKER_NOTIFICATION = 'mission_worker_notification',
   MCP_AUTH_REQUIRED = 'mcp_auth_required',
   MCP_AUTH_COMPLETED = 'mcp_auth_completed',
   HOOK_EXECUTION_STARTED = 'hook_execution_started',

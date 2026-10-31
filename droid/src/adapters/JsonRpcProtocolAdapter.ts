@@ -73,6 +73,7 @@ import { countOwedBackgroundWork } from '@/exec/owedWork';
 import type { JsonRpcWire } from '@/exec/wire/types';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import { BACKGROUND_PROCESSES_NOTIFICATION_DEBOUNCE_MS } from '@/services/constants';
+import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { missionAgentAttentionKind } from '@/services/mission-v2/session';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -146,6 +147,12 @@ export class JsonRpcProtocolAdapter {
   >();
 
   private unsubscribeBackgroundProcesses: () => void = () => {};
+
+  /** The client asked for its mission workers' own session notifications. */
+  private forwardMissionWorkerNotifications = false;
+
+  /** Live relays of mission workers' notifications, by worker session id. */
+  private missionWorkerRelays = new Map<string, () => void>();
 
   private backgroundProcessesTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -554,6 +561,15 @@ export class JsonRpcProtocolAdapter {
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           notification: params.notification,
         });
+        const { notification } = params;
+        if (notification.type === SessionNotificationType.MISSION_WORKER_STARTED) {
+          this.relayMissionWorker(notification.workerSessionId);
+        } else if (
+          notification.type === SessionNotificationType.MISSION_WORKER_COMPLETED
+        ) {
+          this.missionWorkerRelays.get(notification.workerSessionId)?.();
+          this.missionWorkerRelays.delete(notification.workerSessionId);
+        }
       },
 
       [AgentEvent.QueuedMessagesDiscarded]: (params) => {
@@ -1741,7 +1757,48 @@ export class JsonRpcProtocolAdapter {
   /**
    * Clean up subscriptions
    */
+  /**
+   * Relay mission workers' own session notifications to this client (see
+   * `forwardMissionWorkerNotifications` on initialize and load).
+   */
+  setForwardMissionWorkerNotifications(forward: boolean): void {
+    this.forwardMissionWorkerNotifications = forward;
+    if (!forward) {
+      this.stopMissionWorkerRelays();
+    }
+  }
+
+  private relayMissionWorker(workerSessionId: string): void {
+    if (
+      !this.forwardMissionWorkerNotifications ||
+      this.missionWorkerRelays.has(workerSessionId)
+    ) {
+      return;
+    }
+    const unsubscribe = getTuiDaemonAdapter().subscribeToSessionNotifications(
+      workerSessionId,
+      (notification) => {
+        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+          notification: {
+            type: SessionNotificationType.MISSION_WORKER_NOTIFICATION,
+            workerSessionId,
+            notification: notification as unknown as Record<string, unknown>,
+          },
+        });
+      }
+    );
+    this.missionWorkerRelays.set(workerSessionId, unsubscribe);
+  }
+
+  private stopMissionWorkerRelays(): void {
+    for (const unsubscribe of this.missionWorkerRelays.values()) {
+      unsubscribe();
+    }
+    this.missionWorkerRelays.clear();
+  }
+
   dispose(): void {
+    this.stopMissionWorkerRelays();
     this.unsubscribeBackgroundProcesses();
     this.unsubscribeBackgroundProcesses = () => {};
     clearTimeout(this.backgroundProcessesTimer);

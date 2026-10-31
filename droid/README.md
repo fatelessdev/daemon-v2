@@ -82,6 +82,17 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   setup changed instead of the model. `droid.list_models` reports each model's
   `defaultToolExecutionMode`. Daemon's Droid driver offers this as the "Script
   mode" option in the model picker.
+- **Mission workers over exec.** Mission workers run inside the orchestrator's
+  process, and Factory's exec protocol could only kill one. Two methods do
+  what the TUI's Mission Control session viewer does with a worker:
+  `droid.interrupt_worker_session {workerSessionId}` stops its turn and
+  `droid.send_worker_message {workerSessionId, text}` sends it a message.
+  With `forwardMissionWorkerNotifications: true` on `initialize_session` or
+  `load_session`, each worker's own session notifications reach the client
+  as `mission_worker_notification {workerSessionId, notification}` from its
+  `mission_worker_started` to its `mission_worker_completed`
+  (`src/adapters/JsonRpcProtocolAdapter.ts`). Daemon's Mission Control uses
+  them for its live worker view.
 
 ## Scripts
 

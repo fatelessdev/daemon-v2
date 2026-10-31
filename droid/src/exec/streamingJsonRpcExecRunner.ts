@@ -3276,6 +3276,14 @@ export class JsonRpcStreamingExecRunner {
                 await this.handleKillWorkerSession(request);
                 break;
 
+              case DroidServerMethod.INTERRUPT_WORKER_SESSION:
+                await this.handleInterruptWorkerSession(request);
+                break;
+
+              case DroidServerMethod.SEND_WORKER_MESSAGE:
+                await this.handleSendWorkerMessage(request);
+                break;
+
               case DroidServerMethod.UPDATE_SESSION_SETTINGS:
                 await this.handleUpdateSessionSettings(request);
                 break;
@@ -3710,7 +3718,12 @@ export class JsonRpcStreamingExecRunner {
         disableBuiltinSkills,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
+        forwardMissionWorkerNotifications,
       } = request.params;
+
+      this.protocolAdapter.setForwardMissionWorkerNotifications(
+        forwardMissionWorkerNotifications === true
+      );
 
       this.blockOnMcpLoad = blockOnMcpLoad;
       this.lastMcpStatusNoticeKey = undefined;
@@ -4005,7 +4018,12 @@ export class JsonRpcStreamingExecRunner {
       enabledToolIds,
       disabledToolIds,
       structuredOutputFormat,
+      forwardMissionWorkerNotifications,
     } = request.params;
+
+    this.protocolAdapter.setForwardMissionWorkerNotifications(
+      forwardMissionWorkerNotifications === true
+    );
 
     // load_session carries no blockOnMcpLoad override, and MCP notice dedup
     // state is per-session; clear both so a previously initialized session's
@@ -5972,6 +5990,61 @@ export class JsonRpcStreamingExecRunner {
       });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC error killing worker session');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INTERNAL_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Mission Control's interrupt: stops a worker's running turn, as the TUI's
+   * session viewer does. The worker session stays, so a message can follow.
+   */
+  private async handleInterruptWorkerSession(
+    request: Extract<
+      ClientRequest,
+      { method: DroidServerMethod.INTERRUPT_WORKER_SESSION }
+    >
+  ): Promise<void> {
+    const { workerSessionId } = request.params;
+    logInfo('[Daemon] JSON-RPC handling interrupt_worker_session', {
+      workerSessionId,
+    });
+    try {
+      await getTuiDaemonAdapter().interruptSession(workerSessionId);
+      this.protocolAdapter.emitResponse(request.id, {});
+    } catch (error) {
+      logException(error, '[Daemon] JSON-RPC error interrupting worker session');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INTERNAL_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Mission Control's chat: sends a worker a message from the person, as the
+   * TUI's session viewer does.
+   */
+  private async handleSendWorkerMessage(
+    request: Extract<
+      ClientRequest,
+      { method: DroidServerMethod.SEND_WORKER_MESSAGE }
+    >
+  ): Promise<void> {
+    const { workerSessionId, text } = request.params;
+    logInfo('[Daemon] JSON-RPC handling send_worker_message', {
+      workerSessionId,
+    });
+    try {
+      await getTuiDaemonAdapter().addUserMessage({
+        sessionId: workerSessionId,
+        text,
+      });
+      this.protocolAdapter.emitResponse(request.id, {});
+    } catch (error) {
+      logException(error, '[Daemon] JSON-RPC error messaging worker session');
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message: error instanceof Error ? error.message : String(error),
