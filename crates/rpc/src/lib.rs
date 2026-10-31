@@ -370,6 +370,28 @@ pub mod methods {
     /// of `repo` (`owner/name`) can start from, through the user's GitHub
     /// connection (the vault calls GitHub), the default first.
     pub const LIST_CLOUD_BRANCHES: &str = "ListCloudBranches";
+    /// `{chatId, command: MissionCommand}` → `{sent}`: Mission Control's
+    /// command for the chat's live Droid mission orchestrator (kill,
+    /// interrupt or message a worker; change mission models). Routed to
+    /// the chat's host device.
+    pub const MISSION_COMMAND: &str = "MissionCommand";
+    /// `{chatId}` → stream of the chat doc's Droid mission
+    /// (`MissionSnapshot`, or null before it has one): the current one
+    /// first, then each change. Served by the device holding the doc, like
+    /// `WatchDocMessages`.
+    pub const WATCH_MISSION: &str = "WatchMission";
+    /// `{targetDeviceId?}` → `MissionListing[]`: the Droid missions on that
+    /// device's disk, newest first (Droid's `/missions`).
+    pub const LIST_MISSIONS: &str = "ListMissions";
+    /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat resumes the
+    /// mission whose orchestrator session is `sessionId` (one `/missions`
+    /// found on disk). Routed to the chat's host device.
+    pub const RESUME_MISSION: &str = "ResumeMission";
+    /// `{cwd, acknowledge?, targetDeviceId?}` → `MissionEntry`: what Droid
+    /// shows before a chat becomes a mission there (first-time onboarding,
+    /// the folder's readiness warning). `acknowledge: true` records that the
+    /// person went ahead.
+    pub const MISSION_ENTRY: &str = "MissionEntry";
 }
 
 /// Stable capability error codes transported without provider stderr.

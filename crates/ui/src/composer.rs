@@ -6032,6 +6032,8 @@ pub enum WorkspaceCommand {
     Terminal,
     Rename,
     Stop,
+    /// Droid's `/missions`: list, start, resume and exit missions.
+    Missions,
 }
 
 impl WorkspaceCommand {
@@ -6061,6 +6063,12 @@ impl WorkspaceCommand {
                 true,
             ),
             (Self::Stop, "stop", "Zeron: stop the active run", true),
+            (
+                Self::Missions,
+                "missions",
+                "Droid: orchestrate missions (list, start, resume, exit)",
+                false,
+            ),
         ]
     }
 }
@@ -6068,10 +6076,15 @@ impl WorkspaceCommand {
 fn with_workspace_commands(
     mut rows: Vec<InvocationCandidate>,
     in_chat: bool,
+    harness: Option<HarnessId>,
 ) -> Vec<InvocationCandidate> {
     rows.retain(|row| row.workspace_command.is_none());
     for &(command, name, description, needs_chat) in WorkspaceCommand::catalog() {
         if needs_chat && !in_chat {
+            continue;
+        }
+        // Missions are Droid's.
+        if command == WorkspaceCommand::Missions && harness != Some(HarnessId::Droid) {
             continue;
         }
         // Keep provider commands intact. Explicit Zeron names remain available
@@ -8474,7 +8487,11 @@ impl Composer {
         if harness.is_none() && !skill && commands_allowed {
             self.slash_cache.insert(
                 context.clone(),
-                with_workspace_commands(vec![], self.state.read(cx).selected_chat.is_some()),
+                with_workspace_commands(
+                    vec![],
+                    self.state.read(cx).selected_chat.is_some(),
+                    harness,
+                ),
             );
         }
         if harness.is_none()
@@ -8488,7 +8505,11 @@ impl Composer {
             if !skill && commands_allowed {
                 self.slash_cache.insert(
                     context,
-                    with_workspace_commands(vec![], self.state.read(cx).selected_chat.is_some()),
+                    with_workspace_commands(
+                        vec![],
+                        self.state.read(cx).selected_chat.is_some(),
+                        harness,
+                    ),
                 );
                 self.slash.error = Some("Agent command discovery requires a connection".into());
                 self.refilter_slash(cx);
@@ -8550,6 +8571,7 @@ impl Composer {
                             with_workspace_commands(
                                 candidates,
                                 composer.state.read(cx).selected_chat.is_some(),
+                                composer.slash.harness,
                             )
                         } else {
                             candidates
@@ -8565,6 +8587,7 @@ impl Composer {
                                 with_workspace_commands(
                                     vec![],
                                     composer.state.read(cx).selected_chat.is_some(),
+                                    composer.slash.harness,
                                 ),
                             );
                         }
@@ -10128,6 +10151,12 @@ impl Composer {
             })
             .ok();
         }));
+    }
+
+    /// Send `text` to the selected chat as if typed (Mission Control's
+    /// "Resume the mission").
+    pub(crate) fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send(text, false, cx);
     }
 
     pub(crate) fn interrupt_selected(&mut self, cx: &mut Context<Self>) {
@@ -12958,7 +12987,7 @@ mod tests {
             ],
             vec![],
         );
-        let rows = with_workspace_commands(native, true);
+        let rows = with_workspace_commands(native, true, Some(HarnessId::ClaudeCode));
         assert_eq!(rows.len(), 11);
         assert!(rows[0].workspace_command.is_none());
         assert_eq!(rows[0].input_hint.as_deref(), Some("model id"));
@@ -12968,9 +12997,16 @@ mod tests {
             workspace_command_for_text("/zeron:zeron:model", &rows),
             Some(WorkspaceCommand::Model)
         );
-        assert_eq!(with_workspace_commands(rows, true).len(), 11);
-        let draft_rows = with_workspace_commands(vec![], false);
+        assert_eq!(with_workspace_commands(rows, true, Some(HarnessId::ClaudeCode)).len(), 11);
+        let draft_rows = with_workspace_commands(vec![], false, None);
         assert_eq!(draft_rows.len(), 4);
+        // Droid's chats, and only theirs, offer /missions.
+        let droid_rows = with_workspace_commands(vec![], false, Some(HarnessId::Droid));
+        assert_eq!(
+            workspace_command_for_text("/missions", &droid_rows),
+            Some(WorkspaceCommand::Missions)
+        );
+        assert_eq!(workspace_command_for_text("/missions", &draft_rows), None);
         assert_eq!(workspace_command_for_text("/diff", &draft_rows), None);
         assert_eq!(
             workspace_command_for_text("/model  ", &draft_rows),

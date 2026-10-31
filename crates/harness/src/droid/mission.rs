@@ -1,0 +1,355 @@
+//! Droid missions: a chat in Mission mode is a mission orchestrator session.
+//!
+//! - ENTRY. Mission mode ([`zeron_proto::mission::mission_mode`]) opens a new
+//!   session as an orchestrator, or turns the live one into one the way
+//!   Droid's TUI does (the `mission-session` tag naming the session as its
+//!   own mission, plus `interactionMode: "mission"`). Leaving it removes the
+//!   tag and returns to `auto`. The chat keeps its model (the user's choice;
+//!   Droid would switch to `missionOrchestratorModel`).
+//! - STATE. `mission_*` notifications and `load_session`'s mission become
+//!   [`AgentEvent::Mission`] updates, folded like Droid's mission store.
+//! - WORKERS. Droid relays each worker's own session notifications
+//!   (`forwardMissionWorkerNotifications`, a Daemon addition to our Droid);
+//!   they normalize into [`AgentEvent::MissionWorker`] for the worker's doc,
+//!   plus its model, activity and usage for Mission Control.
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+use zeron_proto::{
+    AgentEvent, DoneStatus,
+    mission::{MissionUpdate, WorkerActivity, WorkerModel},
+};
+
+use super::normalize::{Normalizer, string};
+
+/// Droid's session tag for mission roles (`MISSION_SESSION_TAG`).
+pub(super) const TAG: &str = "mission-session";
+
+/// The session's tags with `session` made its own mission's orchestrator
+/// (`upsertMissionSessionTag`).
+pub(super) fn orchestrator_tags(tags: &Value, session: &str) -> Value {
+    let mut tags = without_tag(tags);
+    if let Value::Array(list) = &mut tags {
+        list.push(json!({
+            "name": TAG,
+            "metadata": {"role": "orchestrator", "missionId": session},
+        }));
+    }
+    tags
+}
+
+/// The session's tags without its mission role (`removeMissionSessionTag`).
+pub(super) fn without_tag(tags: &Value) -> Value {
+    Value::Array(
+        tags.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tag| string(tag, "name") != TAG)
+            .cloned()
+            .collect(),
+    )
+}
+
+/// Whether loaded session `settings` name the session a mission orchestrator.
+pub(super) fn is_orchestrator(settings: &Value) -> bool {
+    settings["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|tag| string(tag, "name") == TAG && tag["metadata"]["role"] == "orchestrator")
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn update(update: MissionUpdate) -> AgentEvent {
+    AgentEvent::Mission { update }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
+    match serde_json::from_value(value.clone()) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            tracing::warn!(target: "zeron_harness::droid", error = %err, "unreadable mission payload");
+            None
+        }
+    }
+}
+
+/// A mission's notifications for one orchestrator session.
+#[derive(Default)]
+pub(super) struct Mission {
+    /// The session has (or had) a mission: its token usage counts.
+    known: bool,
+    workers: HashMap<String, Normalizer>,
+}
+
+impl Mission {
+    /// `load_session`'s mission snapshot, when the session has one.
+    pub fn loaded(&mut self, loaded: &Value) -> Option<AgentEvent> {
+        let snapshot = parse(loaded.get("mission").filter(|m| m.is_object())?)?;
+        self.known = true;
+        Some(update(MissionUpdate::Snapshot {
+            snapshot: Box::new(snapshot),
+        }))
+    }
+
+    /// The session is a mission orchestrator from now on.
+    pub fn enter(&mut self) {
+        self.known = true;
+    }
+
+    /// The events one notification of the orchestrator session means for
+    /// its mission; `None` when it is not a mission's.
+    pub fn notification(&mut self, session: &str, n: &Value) -> Option<Vec<AgentEvent>> {
+        let events = match string(n, "type") {
+            "mission_state_changed" => {
+                self.known = true;
+                vec![update(MissionUpdate::State {
+                    state: parse(&n["state"])?,
+                    updated_at: n["updatedAt"].as_str().map(str::to_owned),
+                })]
+            }
+            "mission_features_changed" => {
+                self.known = true;
+                vec![update(MissionUpdate::Features {
+                    features: parse(&n["features"])?,
+                })]
+            }
+            "mission_progress_entry" => {
+                self.known = true;
+                vec![update(MissionUpdate::ProgressLog {
+                    progress_log: parse(&n["progressLog"])?,
+                })]
+            }
+            "mission_heartbeat" => vec![],
+            "mission_worker_started" => {
+                self.known = true;
+                let worker = string(n, "workerSessionId").to_owned();
+                self.workers.entry(worker.clone()).or_default();
+                vec![update(MissionUpdate::WorkerStarted {
+                    worker_session_id: worker,
+                    at: now(),
+                })]
+            }
+            "mission_worker_completed" => {
+                let worker = string(n, "workerSessionId").to_owned();
+                self.workers.remove(&worker);
+                let exit_code = n["exitCode"].as_i64().unwrap_or_default();
+                vec![
+                    update(MissionUpdate::WorkerCompleted {
+                        worker_session_id: worker.clone(),
+                        exit_code,
+                        at: now(),
+                    }),
+                    AgentEvent::MissionWorker {
+                        worker_session_id: worker,
+                        event: Box::new(AgentEvent::Done {
+                            status: if exit_code == 0 {
+                                DoneStatus::Completed
+                            } else {
+                                DoneStatus::Errored
+                            },
+                            result: None,
+                            error: None,
+                            session_id: None,
+                        }),
+                    },
+                ]
+            }
+            "mission_worker_notification" => {
+                let worker = string(n, "workerSessionId");
+                if worker.is_empty() {
+                    return Some(vec![]);
+                }
+                self.worker(worker, &n["notification"])
+            }
+            // The store counts the orchestrator's own usage once it has a mission.
+            "session_token_usage_changed" if self.known => usage(session, n).into_iter().collect(),
+            _ => return None,
+        };
+        Some(events)
+    }
+
+    /// One of a worker's own notifications.
+    fn worker(&mut self, worker: &str, n: &Value) -> Vec<AgentEvent> {
+        let wrap = |events: Vec<AgentEvent>| {
+            events
+                .into_iter()
+                .map(|event| AgentEvent::MissionWorker {
+                    worker_session_id: worker.to_owned(),
+                    event: Box::new(event),
+                })
+                .collect::<Vec<_>>()
+        };
+        let norm = self.workers.entry(worker.to_owned()).or_default();
+        match string(n, "type") {
+            "create_message" => {
+                let message = &n["message"];
+                match string(message, "role") {
+                    "assistant" => wrap(norm.message(message)),
+                    "user" if message["visibility"] != "llm_only" => {
+                        let text = user_text(&message["content"]);
+                        if text.trim().is_empty() {
+                            vec![]
+                        } else {
+                            wrap(vec![AgentEvent::UserMessage { text }])
+                        }
+                    }
+                    _ => vec![],
+                }
+            }
+            kind @ ("assistant_text_delta" | "thinking_text_delta") => {
+                wrap(norm.delta(n, kind == "thinking_text_delta"))
+            }
+            "tool_call" => {
+                norm.tool_streaming(n);
+                vec![]
+            }
+            "tool_result" => wrap(norm.tool_result(n)),
+            "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {
+                worker_session_id: worker.to_owned(),
+                activity: WorkerActivity {
+                    state: string(n, "newState").to_owned(),
+                    changed_at_ms: chrono::Utc::now().timestamp_millis(),
+                },
+            })],
+            "settings_updated" => {
+                let settings = &n["settings"];
+                match settings["modelId"].as_str() {
+                    Some(model) => vec![update(MissionUpdate::WorkerModel {
+                        worker_session_id: worker.to_owned(),
+                        model: WorkerModel {
+                            model_id: model.to_owned(),
+                            reasoning_effort: settings["reasoningEffort"]
+                                .as_str()
+                                .map(str::to_owned),
+                        },
+                    })],
+                    None => vec![],
+                }
+            }
+            "session_token_usage_changed" => usage(worker, n).into_iter().collect(),
+            _ => vec![],
+        }
+    }
+}
+
+/// The orchestrator's reported `missionSettings`, when it has any.
+pub(super) fn settings(value: &Value) -> Option<AgentEvent> {
+    if !value.is_object() {
+        return None;
+    }
+    Some(update(MissionUpdate::Settings {
+        settings: parse(value)?,
+    }))
+}
+
+/// A session's usage report as the mission store keeps it (inclusive of its
+/// children when Droid says so).
+fn usage(session: &str, n: &Value) -> Option<AgentEvent> {
+    let usage = n
+        .get("inclusiveTokenUsage")
+        .filter(|u| u.is_object())
+        .or_else(|| n.get("tokenUsage").filter(|u| u.is_object()))?;
+    let session = n["sessionId"].as_str().unwrap_or(session).to_owned();
+    Some(update(MissionUpdate::TokenUsage {
+        session_id: session,
+        usage: parse(usage)?,
+    }))
+}
+
+/// A user message's visible text: its text blocks.
+fn user_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| string(b, "type") == "text")
+            .map(|b| string(b, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_gain_and_lose_the_orchestrator_role() {
+        let tags = json!([{"name": "exec"}, {"name": TAG, "metadata": {"role": "worker", "missionId": "m"}}]);
+        let entered = orchestrator_tags(&tags, "s1");
+        assert_eq!(
+            entered,
+            json!([{"name": "exec"}, {"name": TAG, "metadata": {"role": "orchestrator", "missionId": "s1"}}])
+        );
+        assert!(is_orchestrator(&json!({"tags": entered})));
+        assert_eq!(without_tag(&entered), json!([{"name": "exec"}]));
+        assert_eq!(
+            orchestrator_tags(&Value::Null, "s"),
+            json!([{"name": TAG, "metadata": {"role": "orchestrator", "missionId": "s"}}])
+        );
+    }
+
+    #[test]
+    fn worker_notifications_route_to_the_worker() {
+        let mut mission = Mission::default();
+        mission.notification(
+            "o",
+            &json!({"type": "mission_worker_started", "workerSessionId": "w"}),
+        );
+        let relayed = |inner: Value| json!({"type": "mission_worker_notification", "workerSessionId": "w", "notification": inner});
+        let events = mission
+            .notification("o", &relayed(json!({"type": "assistant_text_delta", "messageId": "m", "blockIndex": 0, "textDelta": "hi"})))
+            .unwrap();
+        assert!(
+            matches!(&events[..], [AgentEvent::MissionWorker { worker_session_id, event }]
+            if worker_session_id == "w" && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "hi"))
+        );
+        let events = mission
+            .notification(
+                "o",
+                &relayed(
+                    json!({"type": "droid_working_state_changed", "newState": "executing_tool"}),
+                ),
+            )
+            .unwrap();
+        assert!(
+            matches!(&events[..], [AgentEvent::Mission { update: MissionUpdate::WorkerActivity { activity, .. } }]
+            if activity.state == "executing_tool")
+        );
+        // The worker's echo of project notifications is not the mission's.
+        let events = mission
+            .notification(
+                "o",
+                &relayed(json!({"type": "mission_state_changed", "state": "running"})),
+            )
+            .unwrap();
+        assert!(events.is_empty());
+        let events = mission
+            .notification(
+                "o",
+                &json!({"type": "mission_worker_completed", "workerSessionId": "w", "exitCode": 0}),
+            )
+            .unwrap();
+        assert!(matches!(&events[1], AgentEvent::MissionWorker { event, .. }
+            if matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })));
+    }
+
+    #[test]
+    fn usage_counts_only_once_there_is_a_mission() {
+        let mut mission = Mission::default();
+        let n = json!({"type": "session_token_usage_changed", "sessionId": "o",
+            "tokenUsage": {"inputTokens": 1, "outputTokens": 2, "cacheCreationTokens": 0, "cacheReadTokens": 0, "thinkingTokens": 0}});
+        assert!(mission.notification("o", &n).is_none());
+        mission.enter();
+        let events = mission.notification("o", &n).unwrap();
+        assert!(
+            matches!(&events[..], [AgentEvent::Mission { update: MissionUpdate::TokenUsage { session_id, usage } }]
+            if session_id == "o" && usage.output_tokens == 2.0)
+        );
+    }
+}

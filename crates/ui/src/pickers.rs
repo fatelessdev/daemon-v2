@@ -107,6 +107,9 @@ pub struct DraftConfig {
     /// The picked access mode; `None` = the remembered one.
     pub access: Option<AccessMode>,
     pub plan: bool,
+    /// Droid's Mission mode for the new chat (a chat-level model option,
+    /// [`zeron_proto::mission::MISSION_MODE_OPTION`]).
+    pub mission: bool,
 }
 
 /// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
@@ -267,7 +270,9 @@ pub fn offered_options(
     mut selections: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
     selections.retain(|id, choice| {
-        model.options.iter().any(|option| {
+        // The chat's own (Droid's Mission mode) outlive a model switch.
+        zeron_proto::mission::is_chat_level_option(id)
+            || model.options.iter().any(|option| {
             option.id == *id
                 && choice
                     .as_str()
@@ -852,6 +857,13 @@ pub enum PickerKind {
 pub(crate) struct ReturnComposerFocus;
 
 impl gpui::EventEmitter<ReturnComposerFocus> for Pickers {}
+
+/// The person switched Mission mode on: the shell shows Droid's onboarding
+/// and readiness warning first, when they apply, then turns it on
+/// ([`Pickers::set_mission`]).
+pub(crate) struct MissionRequested;
+
+impl gpui::EventEmitter<MissionRequested> for Pickers {}
 
 /// A model picked while bound to thread naming (see [`Pickers::new_for_titles`]);
 /// the owner persists it with `SetTitleSettings`.
@@ -1618,7 +1630,7 @@ impl Pickers {
         let Some(harness) = self.effective_harness(cx) else {
             return Default::default();
         };
-        match self.selected_model(cx) {
+        let mut options = match self.selected_model(cx) {
             Some(model) => offered_options(
                 model,
                 self.defaults
@@ -1633,7 +1645,14 @@ impl Pickers {
                 .and_then(|id| self.defaults.model_options_for(harness, id))
                 .cloned()
                 .unwrap_or_default(),
+        };
+        if self.config.mission && self.mission_offered(cx) {
+            options.insert(
+                zeron_proto::mission::MISSION_MODE_OPTION.into(),
+                serde_json::Value::String("on".into()),
+            );
         }
+        options
     }
 
     /// The catalog is loaded and offers nothing runnable — the no-agents
@@ -1712,6 +1731,58 @@ impl Pickers {
         self.effective_descriptor(cx).is_some_and(|d| d.supports_plan)
     }
 
+    /// Droid's Mission mode: offered for Droid chats only.
+    fn mission_offered(&self, cx: &App) -> bool {
+        self.title.is_none() && self.effective_harness(cx) == Some(HarnessId::Droid)
+    }
+
+    /// The chat's Mission mode, else the draft's.
+    fn effective_mission(&self, cx: &App) -> bool {
+        let wanted = match self.state.read(cx).selected_chat_row() {
+            Some(chat) => chat
+                .config
+                .as_ref()
+                .is_some_and(|c| zeron_proto::mission::mission_mode(&c.model_options)),
+            None => self.config.mission,
+        };
+        wanted && self.mission_offered(cx)
+    }
+
+    /// Mission mode on or off: Plan and Mission are exclusive interaction
+    /// modes, as in Droid.
+    pub(crate) fn set_mission(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.state.read(cx).selected_chat.is_some() {
+            self.update_chat_config(cx, move |config| {
+                if on {
+                    config.model_options.insert(
+                        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+                        serde_json::Value::String("on".into()),
+                    );
+                    config.plan = false;
+                } else {
+                    config
+                        .model_options
+                        .remove(zeron_proto::mission::MISSION_MODE_OPTION);
+                }
+            });
+        } else {
+            self.config.mission = on;
+            if on {
+                self.config.plan = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_mission(&mut self, cx: &mut Context<Self>) {
+        if self.effective_mission(cx) {
+            self.set_mission(false, cx);
+        } else {
+            self.animate_close(cx);
+            cx.emit(MissionRequested);
+        }
+    }
+
     /// The chat's mode, else the draft's pick, else the remembered one —
     /// narrowed to what the harness honors. Before the catalog loads the
     /// pick is sent as-is: the host narrows it the same way.
@@ -1753,9 +1824,19 @@ impl Pickers {
     fn toggle_plan(&mut self, cx: &mut Context<Self>) {
         let plan = !self.effective_plan(cx);
         if self.state.read(cx).selected_chat.is_some() {
-            self.update_chat_config(cx, move |config| config.plan = plan);
+            self.update_chat_config(cx, move |config| {
+                config.plan = plan;
+                if plan {
+                    config
+                        .model_options
+                        .remove(zeron_proto::mission::MISSION_MODE_OPTION);
+                }
+            });
         } else {
             self.config.plan = plan;
+            if plan {
+                self.config.mission = false;
+            }
         }
         cx.notify();
     }
@@ -3796,7 +3877,9 @@ impl Pickers {
                     Some(PickerKind::Branch) => self.filtered_ref_rows(cx).len().min(MAX_REF_ROWS),
                     Some(PickerKind::Checkout) => self.checkout_options(cx).len(),
                     Some(PickerKind::Access) => {
-                        self.offered_access(cx).len() + usize::from(self.plan_offered(cx))
+                        self.offered_access(cx).len()
+                            + usize::from(self.plan_offered(cx))
+                            + usize::from(self.mission_offered(cx))
                     }
                     // Continue from model rows into the pinned settings triggers.
                     Some(PickerKind::HarnessModel) => {
@@ -3836,9 +3919,12 @@ impl Pickers {
                         .map_or(CheckoutKind::Local, |(kind, _, _)| *kind);
                     self.pick_checkout(kind, cx);
                 } else if self.open_kind() == Some(PickerKind::Access) {
+                    let modes = self.offered_access(cx).len();
+                    let plan = usize::from(self.plan_offered(cx));
                     match self.offered_access(cx).get(self.active).copied() {
                         Some(mode) => self.pick_access(mode, cx),
-                        None => self.toggle_plan(cx),
+                        None if self.active < modes + plan => self.toggle_plan(cx),
+                        None => self.toggle_mission(cx),
                     }
                 } else {
                     self.on_search_submit(cx);
@@ -4949,6 +5035,23 @@ impl Pickers {
                     )))
             });
         let active = self.active;
+        let mission = self.mission_offered(cx).then(|| self.effective_mission(cx));
+        let mission_ix = modes.len() + usize::from(plan.is_some());
+        let mission_row = mission.map(|on| {
+            popover::menu_row_nav(&theme, false, mission_ix == active, "access-row-mission")
+                .id("access-row-mission")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mission(cx)))
+                .child(access_row_text(
+                    "Mission mode",
+                    "Orchestrate missions (/missions).",
+                    &theme,
+                ))
+                .child(crate::settings::widgets::toggle_switch(
+                    &theme,
+                    on,
+                    "access-mission-switch",
+                ))
+        });
         let plan_row = plan.map(|on| {
             let ix = modes.len();
             popover::menu_row_nav(&theme, false, ix == active, "access-row-plan")
@@ -4985,9 +5088,11 @@ impl Pickers {
                     })
             }))
             .when_some(only, |menu, note| menu.child(note))
-            .when_some(plan_row, |menu, row| {
-                menu.child(popover::menu_separator()).child(row)
+            .when(plan_row.is_some() || mission_row.is_some(), |menu| {
+                menu.child(popover::menu_separator())
             })
+            .when_some(plan_row, |menu, row| menu.child(row))
+            .when_some(mission_row, |menu, row| menu.child(row))
             .into_any_element()
     }
 
@@ -5004,9 +5109,12 @@ impl Pickers {
             return None;
         }
         let mode = self.effective_access(cx);
-        let plan = self
-            .effective_plan(cx)
-            .then(|| (SharedString::from("Plan"), Some(theme.accent)));
+        let plan = if self.effective_mission(cx) {
+            Some((SharedString::from("Mission"), Some(theme.accent)))
+        } else {
+            self.effective_plan(cx)
+                .then(|| (SharedString::from("Plan"), Some(theme.accent)))
+        };
         Some(self.trigger_chip(
             PickerKind::Access,
             mode.label().into(),

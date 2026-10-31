@@ -10,6 +10,7 @@
 
 pub mod commands;
 pub mod constants;
+pub mod mission;
 pub mod parts;
 pub mod queue;
 pub mod rebuild;

@@ -947,6 +947,17 @@ pub enum AgentEvent {
         parent_tool_use_id: String,
         event: Box<AgentEvent>,
     },
+    /// A change to the chat's Droid mission ([`crate::mission`]). The engine
+    /// folds it into the chat doc's mission state, never the transcript.
+    Mission { update: crate::mission::MissionUpdate },
+    /// An event of a mission worker's own transcript. The engine routes it
+    /// to that worker's doc (Mission Control's session viewer); the chat's
+    /// transcript never sees it.
+    #[serde(rename_all = "camelCase")]
+    MissionWorker {
+        worker_session_id: String,
+        event: Box<AgentEvent>,
+    },
 }
 
 #[cfg(test)]

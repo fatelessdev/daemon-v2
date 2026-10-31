@@ -23,6 +23,9 @@
 //!   to on demand ([`proxy`]).
 mod catalog;
 mod host;
+mod listing;
+mod mission;
+pub mod readiness;
 mod normalize;
 mod permission;
 mod proxy;
@@ -31,6 +34,21 @@ mod session;
 mod subagent;
 
 pub use proxy::prewarm as prewarm_model_proxy;
+
+/// What entering Mission mode in `cwd` shows first on this device.
+pub fn mission_entry(cwd: &Path) -> readiness::MissionEntry {
+    readiness::mission_entry_at(&factory_home(&Default::default()), cwd)
+}
+
+/// The person went ahead with Mission mode in `cwd`.
+pub fn acknowledge_mission_entry(cwd: &Path) -> std::io::Result<()> {
+    readiness::acknowledge_mission_entry_at(&factory_home(&Default::default()), cwd)
+}
+
+/// The missions on this device's disk, newest first (Droid's `/missions`).
+pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
+    listing::list_missions(&factory_home(&Default::default()).join("missions"))
+}
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

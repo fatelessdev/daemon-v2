@@ -520,6 +520,7 @@ pub fn apply_keymap(
         ),
     ]);
     crate::browser::bind_keys(cx, keymap);
+    crate::mission_control::bind_keys(cx);
     // ⌘1..⌘9 open the sidebar's first nine rows. A slot left unbound (an empty
     // combo in a hand-edited file) binds nothing rather than falling back —
     // the user cleared it on purpose.
@@ -2214,6 +2215,22 @@ pub struct Shell {
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
     pull_requests_page: Option<Entity<PullRequestsPage>>,
+    /// Droid's Mission Control, open over its mission chat's column.
+    mission_control: Option<(
+        Entity<crate::mission_control::MissionControl>,
+        gpui::Subscription,
+    )>,
+    /// Droid's mission onboarding / readiness warning before Mission mode.
+    mission_onboarding: Option<(
+        Entity<crate::mission_control::onboarding::MissionOnboarding>,
+        gpui::Subscription,
+    )>,
+    _mission_requests: Option<gpui::Subscription>,
+    /// Droid's `/missions` picker, open over the chat column.
+    missions_picker: Option<(
+        Entity<crate::mission_control::missions::MissionsPicker>,
+        gpui::Subscription,
+    )>,
     /// Opened pull requests, as tabs in a pane beside the board.
     pull_request_pane: pull_request_pane::PullRequestPane,
     /// A detail view a history step landed on, opened by the next render
@@ -2793,6 +2810,10 @@ impl Shell {
             settings_search: None,
             nav,
             pull_requests_page: None,
+            mission_control: None,
+            missions_picker: None,
+            mission_onboarding: None,
+            _mission_requests: None,
             pull_request_pane: Default::default(),
             pending_pull_request: None,
             pull_request_cache: Default::default(),
@@ -8949,6 +8970,7 @@ impl Shell {
         // the time stamp's spot (compact) or leads the status (regular), and
         // keeps showing after the parent's own turn has settled.
         let running_subagents = self.state.read(cx).running_subagents_for(&id, Utc::now());
+        let mission = crate::mission_control::is_mission_chat(&self.state.read(cx), &id);
         let subagent_pill = |suffix: &str| {
             (running_subagents > 0).then(|| {
                 crate::running_pill::running_pill(
@@ -9459,6 +9481,16 @@ impl Shell {
                             )
                         },
                     )
+                    // A Droid mission orchestrator chat: Mission Control's mark.
+                    .when(mission, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .text_color(theme.accent.opacity(if archived_muted { 0.4 } else { 0.9 }))
+                                .child("⛬"),
+                        )
+                    })
                     .children(project_icon)
                     .child(match rename_input {
                         Some(input) => chat_title_editor(
@@ -12009,7 +12041,369 @@ impl Shell {
             })
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
+            .children(self.mission_control_overlay(theme, cx))
+            .children(self.missions_picker_overlay())
+            .children(self.mission_onboarding_overlay())
             .into_any_element()
+    }
+
+    /// Mission Control, when open over the selected chat: the whole column
+    /// below the titlebar, over the transcript and composer, as Droid's
+    /// covers its terminal; the chat's wallpaper shows through.
+    fn mission_control_overlay(&self, theme: &Theme, cx: &App) -> Option<AnyElement> {
+        let (mc, _) = self.mission_control.as_ref()?;
+        let selected = self.state.read(cx).selected_chat.clone()?;
+        if mc.read(cx).chat_id() != selected {
+            return None;
+        }
+        Some(
+            div()
+                .id("mission-control-overlay")
+                .absolute()
+                .inset_0()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .bg(theme.bg.opacity(0.88))
+                .occlude()
+                .child(mc.clone())
+                .into_any_element(),
+        )
+    }
+
+    /// The `/missions` picker, centered over the column.
+    fn missions_picker_overlay(&self) -> Option<AnyElement> {
+        let (picker, _) = self.missions_picker.as_ref()?;
+        Some(
+            div()
+                .id("missions-picker-overlay")
+                .absolute()
+                .inset_0()
+                .pt(px(Theme::TITLEBAR_HEIGHT + 48.0))
+                .px(px(16.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .occlude()
+                .child(picker.clone())
+                .into_any_element(),
+        )
+    }
+
+    fn mission_onboarding_overlay(&self) -> Option<AnyElement> {
+        let (modal, _) = self.mission_onboarding.as_ref()?;
+        Some(
+            div()
+                .id("mission-onboarding-overlay")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.0))
+                .occlude()
+                .child(modal.clone())
+                .into_any_element(),
+        )
+    }
+
+    /// Listen for Mission mode being switched on in the pickers (once).
+    fn ensure_mission_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self._mission_requests.is_some() {
+            return;
+        }
+        let pickers = self.composer.read(cx).pickers().clone();
+        self._mission_requests = Some(cx.subscribe_in(
+            &pickers,
+            window,
+            |this, _, _: &crate::pickers::MissionRequested, window, cx| {
+                this.request_mission(window, cx)
+            },
+        ));
+    }
+
+    /// Mission mode, Droid's way (`handleNewMission`): onboarding the first
+    /// time and the folder's readiness warning when it has one, then on.
+    pub(crate) fn request_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let (cwd, target) = {
+            let state = self.state.read(cx);
+            let (cwd, device) = match state.selected_chat_row() {
+                Some(chat) => (chat.cwd.clone(), Some(chat.device_id.clone())),
+                None => state
+                    .selected_space_row()
+                    .map_or((None, None), |space| (Some(space.path.clone()), Some(space.device_id.clone()))),
+            };
+            let target = device.filter(|d| state.local_device_id.as_deref() != Some(d.as_str()));
+            (cwd, target)
+        };
+        let Some(cwd) = cwd else {
+            self.set_mission_mode(true, cx);
+            return;
+        };
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let mut params = serde_json::json!({ "cwd": cwd });
+            if let Some(target) = &target {
+                params["targetDeviceId"] = serde_json::Value::String(target.clone());
+            }
+            let entry: Option<zeron_harness::droid::readiness::MissionEntry> = engine
+                .client()
+                .call(methods::MISSION_ENTRY, params.clone())
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let _ = window_handle.update(cx, |_, window, cx| {
+                this.update(cx, |shell, cx| match entry {
+                    Some(entry) if entry.first_time || entry.gate.is_some() => {
+                        shell.open_mission_onboarding(entry, engine, params, window, cx)
+                    }
+                    // Nothing to show (or no answer): Droid goes straight in.
+                    _ => shell.set_mission_mode(true, cx),
+                })
+                .ok();
+            });
+        })
+        .detach();
+    }
+
+    fn open_mission_onboarding(
+        &mut self,
+        entry: zeron_harness::droid::readiness::MissionEntry,
+        engine: crate::state::EngineHandle,
+        mut params: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = cx.new(|cx| crate::mission_control::onboarding::MissionOnboarding::new(entry, cx));
+        let subscription = cx.subscribe_in(&modal, window, move |this, _, event, window, cx| {
+            use crate::mission_control::onboarding::OnboardingEvent as E;
+            if matches!(event, E::Continue) {
+                params["acknowledge"] = serde_json::Value::Bool(true);
+                let engine = engine.clone();
+                let params = params.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = engine.client().call(methods::MISSION_ENTRY, params).await;
+                    })
+                    .detach();
+                this.set_mission_mode(true, cx);
+            }
+            this.mission_onboarding = None;
+            window.focus(&this.composer.focus_handle(cx), cx);
+            cx.notify();
+        });
+        window.focus(&modal.focus_handle(cx), cx);
+        self.mission_onboarding = Some((modal, subscription));
+        cx.notify();
+    }
+
+    fn set_mission_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.pickers().update(cx, |pickers, cx| pickers.set_mission(on, cx))
+        });
+    }
+
+    /// `/missions`: the selected chat's device's missions, and Zeron's.
+    pub(crate) fn open_missions_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let device = {
+            let state = self.state.read(cx);
+            state
+                .selected_chat_row()
+                .map(|chat| chat.device_id.clone())
+                .or_else(|| state.selected_space_row().map(|space| space.device_id.clone()))
+                .filter(|device| state.local_device_id.as_deref() != Some(device.as_str()))
+        };
+        let state = self.state.clone();
+        let picker = cx.new(|cx| {
+            crate::mission_control::missions::MissionsPicker::new(state, device, cx)
+        });
+        let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+            use crate::mission_control::missions::MissionsEvent as E;
+            match event {
+                E::Close => {}
+                E::Begin => this.request_mission(window, cx),
+                E::Exit => {
+                    // Droid's Exit Mission pauses a running mission first.
+                    let working = {
+                        let state = this.state.read(cx);
+                        state.selected_chat_row().map(|chat| {
+                            (
+                                chat.id.clone(),
+                                state.display_status_for(chat, chrono::Utc::now())
+                                    == zeron_proto::ChatIndicator::Working,
+                            )
+                        })
+                    };
+                    if let Some((chat_id, true)) = working {
+                        this.composer
+                            .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx));
+                    }
+                    this.composer.update(cx, |composer, cx| {
+                        composer.pickers().update(cx, |pickers, cx| pickers.set_mission(false, cx))
+                    });
+                }
+                E::Open(chat_id) => this.open_chat(chat_id.clone(), cx),
+                E::Resume(listing) => this.resume_mission(listing.clone(), cx),
+            }
+            this.missions_picker = None;
+            window.focus(&this.composer.focus_handle(cx), cx);
+            cx.notify();
+        });
+        window.focus(&picker.focus_handle(cx), cx);
+        self.missions_picker = Some((picker, subscription));
+        cx.notify();
+    }
+
+    /// A mission found on disk with no chat: a new Droid chat in Mission mode
+    /// on its orchestrator session, in the project holding its directory.
+    fn resume_mission(&mut self, listing: zeron_proto::mission::MissionListing, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let (space_id, device_id) = {
+            let state = self.state.read(cx);
+            let device = state
+                .selected_chat_row()
+                .map(|chat| chat.device_id.clone())
+                .or_else(|| state.selected_space_row().map(|space| space.device_id.clone()))
+                .or_else(|| state.local_device_id.clone());
+            let wanted = listing
+                .working_directory
+                .as_deref()
+                .map(|dir| dir.trim_end_matches(['/', '\\']).to_lowercase());
+            let space = state
+                .spaces
+                .iter()
+                .find(|space| {
+                    Some(space.device_id.as_str()) == device.as_deref()
+                        && wanted.as_deref()
+                            == Some(space.path.trim_end_matches(['/', '\\']).to_lowercase().as_str())
+                })
+                .or_else(|| state.selected_space_row())
+                .map(|space| space.id.clone());
+            (space, device)
+        };
+        let resolved = self.composer.read(cx).pickers().read(cx).resolved(cx);
+        let mut model_options = serde_json::Map::new();
+        model_options.insert(
+            zeron_proto::mission::MISSION_MODE_OPTION.into(),
+            serde_json::Value::String("on".into()),
+        );
+        let config = zeron_proto::ChatConfig {
+            harness: zeron_proto::HarnessId::Droid,
+            model: (resolved.harness == Some(zeron_proto::HarnessId::Droid))
+                .then_some(resolved.model)
+                .flatten(),
+            reasoning: None,
+            model_options,
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: resolved.access,
+            plan: false,
+        };
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let cwd = listing.working_directory.clone().unwrap_or_default();
+        let title = listing.title.clone();
+        let local = self.state.read(cx).local_device_id.clone();
+        let target = device_id.clone().filter(|d| Some(d) != local.as_ref());
+        cx.spawn(async move |this, cx| {
+            let mut mutate = serde_json::json!({
+                "op": "createChat",
+                "chatId": chat_id,
+                "cwd": cwd,
+                "config": config,
+            });
+            match &space_id {
+                Some(space) => mutate["spaceId"] = serde_json::Value::String(space.clone()),
+                None => {
+                    mutate["deviceId"] =
+                        serde_json::Value::String(device_id.clone().unwrap_or_default())
+                }
+            }
+            if let Err(err) = engine.client().call(methods::MUTATE, mutate).await {
+                cx.update(|cx| crate::toast::error(cx, format!("Couldn't resume the mission: {err}")));
+                return;
+            }
+            let mut bind = serde_json::json!({
+                "chatId": chat_id,
+                "sessionId": listing.session_id,
+                "cwd": cwd,
+            });
+            if let Some(target) = target {
+                bind["targetDeviceId"] = serde_json::Value::String(target);
+            }
+            if let Err(err) = engine.client().call(methods::RESUME_MISSION, bind).await {
+                cx.update(|cx| crate::toast::error(cx, format!("Couldn't resume the mission: {err}")));
+                return;
+            }
+            if let Some(title) = title {
+                let _ = engine
+                    .client()
+                    .call(
+                        methods::MUTATE,
+                        serde_json::json!({"op": "renameChat", "chatId": chat_id, "title": title}),
+                    )
+                    .await;
+            }
+            this.update(cx, |shell, cx| shell.open_chat(chat_id, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Ctrl+T: Mission Control over a mission orchestrator chat, or back to
+    /// the chat. Another chat gets Droid's notice instead.
+    pub(crate) fn toggle_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.state.read(cx).selected_chat.clone();
+        if let Some((mc, _)) = &self.mission_control
+            && Some(mc.read(cx).chat_id()) == selected.as_deref()
+        {
+            self.close_mission_control(window, cx);
+            return;
+        }
+        let Some(chat_id) = selected else {
+            return;
+        };
+        if !crate::mission_control::is_mission_chat(&self.state.read(cx), &chat_id) {
+            crate::toast::info(
+                cx,
+                "Mission Control is only available in orchestrator sessions. Run /missions and \
+                 select + New Mission first.",
+            );
+            return;
+        }
+        self.open_mission_control(chat_id, window, cx);
+    }
+
+    pub(crate) fn open_mission_control(
+        &mut self,
+        chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let mc = cx.new(|cx| crate::mission_control::MissionControl::new(state, chat_id, cx));
+        let subscription = cx.subscribe_in(&mc, window, |this, mc, event, window, cx| {
+            use crate::mission_control::MissionControlEvent as E;
+            let chat_id = mc.read(cx).chat_id().to_owned();
+            match event {
+                E::Close => this.close_mission_control(window, cx),
+                E::Pause => this
+                    .composer
+                    .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx)),
+                E::Resume => this.composer.update(cx, |composer, cx| {
+                    composer.send_prompt(crate::mission_control::RESUME_PROMPT.into(), cx)
+                }),
+            }
+        });
+        window.focus(&mc.focus_handle(cx), cx);
+        self.mission_control = Some((mc, subscription));
+        cx.notify();
+    }
+
+    fn close_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mission_control = None;
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// The "↓ Scroll to bottom" pill (round-9 §3): a LABELED rounded-full
@@ -13680,6 +14074,7 @@ impl Render for Shell {
         }
         self.navigation_focus
             .remember(&self.shortcut_focus, window, cx);
+        self.ensure_mission_requests(window, cx);
         if let Some(command) = self.pending_workspace_command.take() {
             use crate::composer::WorkspaceCommand;
             match command {
@@ -13704,6 +14099,7 @@ impl Render for Shell {
                 WorkspaceCommand::Stop => {
                     self.composer.update(cx, |c, cx| c.interrupt_selected(cx))
                 }
+                WorkspaceCommand::Missions => self.open_missions_picker(window, cx),
                 _ => {}
             }
         }
@@ -13987,6 +14383,11 @@ impl Render for Shell {
                     }
                 }
             }))
+            .on_action(cx.listener(
+                |this, _: &crate::mission_control::ToggleMissionControl, window, cx| {
+                    this.toggle_mission_control(window, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 if !matches!(this.route, Route::Settings(_)) {
                     this.toggle_sidebar(cx)

@@ -320,6 +320,13 @@ struct BackgroundTaskParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct MissionCommandParams {
+    chat_id: String,
+    command: zeron_proto::mission::MissionCommand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunProjectActionParams {
     space_id: String,
     chat_id: String,
@@ -2140,11 +2147,14 @@ fn forwardable(method: &str) -> bool {
             | methods::SET_NATIVE_SUBAGENTS
             | methods::SET_HARNESS_ENABLED
             | methods::LIST_MODELS
+            | methods::LIST_MISSIONS
+            | methods::MISSION_ENTRY
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
             | methods::TAKE_PROJECT_ACTION_SETUP
             | methods::WATCH_DOC_MESSAGES
+            | methods::WATCH_MISSION
             // The queue lives on the chat doc, and only its host may send from
             // it — same addressing as the command ledger next door.
             | methods::WATCH_QUEUE
@@ -2198,6 +2208,9 @@ fn forwardable(method: &str) -> bool {
             // Background processes run in the chat host's runtime.
             | methods::STOP_BACKGROUND_TASK
             | methods::READ_BACKGROUND_TASK_OUTPUT
+            // A Droid mission runs in the chat host's runtime.
+            | methods::MISSION_COMMAND
+            | methods::RESUME_MISSION
             // Checkout diffs are produced on the device holding the checkout.
             | methods::WATCH_CHECKOUT_DIFFS
             | methods::WATCH_WORKSPACE_GIT_STATUS
@@ -2252,6 +2265,7 @@ fn is_stream_method(method: &str) -> bool {
     matches!(
         method,
         methods::WATCH_DOC_MESSAGES
+            | methods::WATCH_MISSION
             | methods::WATCH_QUEUE
             | methods::SUBSCRIBE_TERMINAL
             | methods::WATCH_CHECKOUT_DIFFS
@@ -2352,6 +2366,33 @@ fn doc_messages_stream(
                 })
                 .ok()?;
                 return Some((value, (rx, prev, doc, previous_usage, opening_baseline)));
+            }
+        },
+    )
+    .boxed()
+}
+
+/// The chat doc's mission (`WatchMission`): the current one, then each
+/// change. Every doc commit wakes the transcript watch; only a changed
+/// mission is sent.
+fn mission_stream(
+    rx: watch::Receiver<crate::doc_host::TranscriptSnapshot>,
+    doc: std::sync::Arc<zeron_doc::SessionDoc>,
+) -> BoxStream<'static, serde_json::Value> {
+    futures::stream::unfold(
+        (rx, doc, None::<Option<zeron_proto::mission::MissionSnapshot>>),
+        |(mut rx, doc, mut sent)| async move {
+            loop {
+                if sent.is_some() {
+                    rx.changed().await.ok()?;
+                }
+                let mission = doc.mission();
+                if sent.as_ref() == Some(&mission) {
+                    continue;
+                }
+                let value = serde_json::to_value(&mission).ok()?;
+                sent = Some(mission);
+                return Some((value, (rx, doc, sent)));
             }
         },
     )
@@ -2946,6 +2987,17 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({}))
             }
+            methods::WATCH_MISSION => {
+                let p: ChatParams = parse_params(params)?;
+                let handle = self
+                    .doc_host
+                    .open(&p.chat_id)
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                Ok(RpcReply::Stream(mission_stream(
+                    handle.watch_messages(),
+                    handle.doc_arc(),
+                )))
+            }
             methods::WATCH_DOC_MESSAGES => {
                 // Opt-in: older viewports retain the full-reset contract.
                 let opening_tail = params
@@ -3096,6 +3148,55 @@ impl RpcService for EngineRpc {
                 let p: BackgroundTaskParams = parse_params(params)?;
                 let stopping = self.sessions.stop_background_task(&p.chat_id, &p.task_id);
                 RpcReply::value(&serde_json::json!({ "stopping": stopping }))
+            }
+            methods::MISSION_ENTRY => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    cwd: String,
+                    #[serde(default)]
+                    acknowledge: bool,
+                }
+                let p: Params = parse_params(params)?;
+                let entry = tokio::task::spawn_blocking(move || {
+                    let cwd = std::path::PathBuf::from(&p.cwd);
+                    if p.acknowledge {
+                        zeron_harness::droid::acknowledge_mission_entry(&cwd)?;
+                    }
+                    Ok::<_, std::io::Error>(zeron_harness::droid::mission_entry(&cwd))
+                })
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))?
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&entry)
+            }
+            methods::LIST_MISSIONS => {
+                let missions = tokio::task::spawn_blocking(zeron_harness::droid::list_missions)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&missions)
+            }
+            methods::RESUME_MISSION => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                    session_id: String,
+                    cwd: String,
+                }
+                let p: Params = parse_params(params)?;
+                self.workspace.set_chat_harness_session(
+                    &p.chat_id,
+                    &p.session_id,
+                    &p.cwd,
+                    Some(HarnessId::Droid),
+                );
+                RpcReply::value(&serde_json::json!({}))
+            }
+            methods::MISSION_COMMAND => {
+                let p: MissionCommandParams = parse_params(params)?;
+                let sent = self.sessions.send_mission_command(&p.chat_id, p.command);
+                RpcReply::value(&serde_json::json!({ "sent": sent }))
             }
             methods::READ_BACKGROUND_TASK_OUTPUT => {
                 let p: BackgroundTaskParams = parse_params(params)?;

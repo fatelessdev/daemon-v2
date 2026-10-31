@@ -494,6 +494,18 @@ impl SessionsEngine {
             .is_some_and(|h| h.turn.stop_background_process(task_id))
     }
 
+    /// Hand Mission Control's command to the chat's live runtime (a Droid
+    /// mission orchestrator). False when the chat has no live runtime.
+    pub fn send_mission_command(
+        &self,
+        chat_id: &str,
+        command: zeron_proto::mission::MissionCommand,
+    ) -> bool {
+        lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.turn.send_mission_command(command))
+    }
+
     /// The tail of one background process's output; `None` when no live
     /// runtime lists it.
     pub async fn background_task_output(
@@ -3123,6 +3135,35 @@ fn is_active(session: &Session) -> bool {
 
 // ── subagent docs ───────────────────────────────────────────────────────────
 
+/// A Droid mission worker's doc (Mission Control opens it by this id).
+pub(crate) fn mission_worker_doc_id(chat_id: &str, worker_session_id: &str) -> String {
+    zeron_proto::mission::worker_doc_id(chat_id, worker_session_id)
+}
+
+/// Finish a mission worker's doc and upload its frozen transcript, as a
+/// settled subagent's is.
+fn freeze_worker_doc(
+    inner: &Inner,
+    chat_id: &str,
+    device_id: &str,
+    sink: SubagentSink,
+    status: MessageStatus,
+) {
+    let doc_id = sink.doc_id.clone();
+    if let Some(json) = sink.finish(device_id, status)
+        && let Some(host) = inner.doc_host()
+    {
+        host.upload_tool_sidecar(
+            chat_id,
+            zeron_doc::SidecarPayload {
+                part_id: doc_id,
+                output: Some(json),
+                diff: None,
+            },
+        );
+    }
+}
+
 /// The per-subagent doc id: `{chatId}--sub--{suffix}`. Constrained by the
 /// edge's `ID_RE` (`^[A-Za-z0-9_-]{1,128}$` — the same id names the ChatRoom
 /// `chat2/{id}/ws` and the frozen blob `blob/{chatId}/{id}`): a clean, short
@@ -3562,6 +3603,9 @@ async fn drive_run(
     // ID or receipt. Bridge that unacknowledged tail from our transcript;
     // a fresh session needs all prior user text, not just the latest tail.
     let doc_ref: &SessionDoc = &doc;
+    // The chat's mission as this run last wrote it (read from the doc on the
+    // first mission event).
+    let mut mission: Option<zeron_proto::mission::MissionSnapshot> = None;
     let mut folded: Vec<MessagePart> = Vec::new();
     // Every tool id this run has folded, across segment resets. Adapters
     // re-emit shape-bearing `tool_call_update`s (title/rawInput refreshes,
@@ -4013,6 +4057,10 @@ async fn drive_run(
     // up again until a call with that id folds.
     let mut foreign_subagents: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Live subagent sinks, parent tool-use id → transcript doc state.
+    // A Droid mission's workers, each streaming into its own doc (keyed by
+    // worker session id), like subagents but with no spawn chip.
+    let mut mission_workers: std::collections::HashMap<String, SubagentSink> =
+        std::collections::HashMap::new();
     let mut subagents: std::collections::HashMap<String, SubagentSink> =
         std::collections::HashMap::new();
     // Last tagged subagent event. A background subagent outlives the turn that
@@ -4170,7 +4218,9 @@ async fn drive_run(
                         session_id: None,
                     },
                 },
-                _ = tokio::time::sleep_until(flush_at), if dirty || subagents.values().any(|s| s.dirty) => {
+                _ = tokio::time::sleep_until(flush_at), if dirty
+                    || subagents.values().any(|s| s.dirty)
+                    || mission_workers.values().any(|s| s.dirty) => {
                     #[cfg(test)]
                     FLUSH_TICKS.with(|t| t.set(t.get() + 1));
                     // Coalesced STREAM_COMMIT_MS tick: one doc commit per window
@@ -4184,6 +4234,9 @@ async fn drive_run(
                         dirty = false;
                     }
                     for sink in subagents.values_mut() {
+                        sink.flush(&device_id);
+                    }
+                    for sink in mission_workers.values_mut() {
                         sink.flush(&device_id);
                     }
                     continue;
@@ -4498,6 +4551,80 @@ async fn drive_run(
                     .registry
                     .record_plan_usage(harness_id, &credential, windows.clone(), plan_label.clone())
                     .await;
+            }
+            continue;
+        }
+        // A mission worker's own transcript streams into its doc; the chat
+        // never sees it. Handled before the parked gate: workers run while
+        // the orchestrator's turn waits on them.
+        if let AgentEvent::MissionWorker {
+            worker_session_id,
+            event: worker_event,
+        } = &event
+        {
+            inner.publish(&chat_id, &event);
+            inner.touch_session(&chat_id);
+            if !mission_workers.contains_key(worker_session_id)
+                && !matches!(worker_event.as_ref(), AgentEvent::Done { .. })
+            {
+                let doc_id = mission_worker_doc_id(&chat_id, worker_session_id);
+                match inner.doc_host().map(|host| host.open(&doc_id)) {
+                    Some(Ok(handle)) => {
+                        mission_workers.insert(
+                            worker_session_id.clone(),
+                            SubagentSink {
+                                doc_id,
+                                doc: handle.writer(),
+                                entry_id: new_id(),
+                                started_at: now_ms(),
+                                entry_index: None,
+                                written: Vec::new(),
+                                folded: Vec::new(),
+                                dirty: false,
+                            },
+                        );
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(doc = %doc_id, error = %err, "mission worker doc open failed");
+                    }
+                    None => {}
+                }
+            }
+            let Some(sink) = mission_workers.get_mut(worker_session_id) else {
+                continue;
+            };
+            match worker_event.as_ref() {
+                AgentEvent::UserMessage { text } => sink.push_user(&device_id, text),
+                AgentEvent::Done { status, .. } => {
+                    let status = if *status == DoneStatus::Interrupted {
+                        MessageStatus::Aborted
+                    } else {
+                        MessageStatus::Complete
+                    };
+                    let sink = mission_workers.remove(worker_session_id).expect("checked");
+                    freeze_worker_doc(&inner, &chat_id, &device_id, sink, status);
+                }
+                other => {
+                    let was_clean = !sink.dirty;
+                    zeron_doc::fold_event_into_parts(&mut sink.folded, other);
+                    sink.dirty = true;
+                    if was_clean && !dirty && flush_at <= tokio::time::Instant::now() {
+                        flush_at = tokio::time::Instant::now()
+                            + std::time::Duration::from_millis(STREAM_COMMIT_MS);
+                    }
+                }
+            }
+            continue;
+        }
+        // A Droid mission's state folds into the doc's mission container,
+        // never the transcript; like context usage it can settle after Done
+        // and must not reopen a turn.
+        if let AgentEvent::Mission { update } = event {
+            inner.publish(&chat_id, &AgentEvent::Mission { update: update.clone() });
+            let current = mission.get_or_insert_with(|| doc_ref.mission().unwrap_or_default());
+            current.apply(update);
+            if let Err(err) = doc_ref.write_mission(current) {
+                tracing::warn!(%chat_id, error = %err, "mission write failed");
             }
             continue;
         }
@@ -5011,6 +5138,10 @@ async fn drive_run(
         }
     }
     inner.set_running_subagents(&chat_id, 0);
+    // Workers die with the orchestrator's process: freeze what they wrote.
+    for (_, sink) in mission_workers.drain() {
+        freeze_worker_doc(&inner, &chat_id, &device_id, sink, MessageStatus::Aborted);
+    }
     // The runtime is gone, and its background processes with it.
     inner.set_background_tasks(&chat_id, Vec::new());
 
@@ -5925,6 +6056,100 @@ mod tests {
                 .map(|s| s.running_subagents),
             Some(1),
             "the badge counts what the lanes card lists"
+        );
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        core.sessions.shutdown().await;
+    }
+
+    /// A Droid mission: its updates fold into the chat doc's mission (never
+    /// the transcript), and a worker's events stream into the worker's own
+    /// doc, which a user message splits like a steered chat.
+    #[tokio::test]
+    async fn mission_state_and_workers_reach_their_docs() {
+        use super::*;
+        use zeron_proto::mission::{MissionState, MissionUpdate, ProgressLogEntry};
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        let chat = "chat-mission";
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        let mission = |update: MissionUpdate| AgentEvent::Mission { update };
+        let worker = |event: AgentEvent| AgentEvent::MissionWorker {
+            worker_session_id: "w1".into(),
+            event: Box::new(event),
+        };
+        for event in [
+            started(),
+            mission(MissionUpdate::State {
+                state: MissionState::Running,
+                updated_at: None,
+            }),
+            mission(MissionUpdate::ProgressLog {
+                progress_log: vec![ProgressLogEntry::MissionAccepted {
+                    timestamp: "2026-10-31T05:00:00Z".into(),
+                    title: "Tally".into(),
+                }],
+            }),
+            mission(MissionUpdate::WorkerStarted {
+                worker_session_id: "w1".into(),
+                at: "2026-10-31T05:01:00Z".into(),
+            }),
+            worker(text("working on it")),
+            worker(AgentEvent::UserMessage {
+                text: "also add docs".into(),
+            }),
+            worker(text("docs added")),
+            worker(done(DoneStatus::Completed)),
+            text("the mission ran"),
+        ] {
+            feed.send(event).unwrap();
+        }
+        let entries_of = |doc_id: &str| {
+            core.doc_host
+                .open(doc_id)
+                .ok()
+                .and_then(|h| h.doc().read_entries().ok())
+                .unwrap_or_default()
+        };
+        let worker_doc = zeron_proto::mission::worker_doc_id(chat, "w1");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entries_of(chat).iter().flat_map(|e| &e.parts).any(
+            |p| matches!(p, MessagePart::Text { text, .. } if text == "the mission ran"),
+        ) || entries_of(&worker_doc).len() < 3
+        {
+            assert!(tokio::time::Instant::now() < deadline, "mission events routed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let snapshot = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(snapshot.state, MissionState::Running);
+        assert_eq!(snapshot.title.as_deref(), Some("Tally"));
+        assert_eq!(snapshot.worker_session_ids, ["w1"]);
+        // The chat's transcript never carries the worker's words.
+        let chat_text: Vec<String> = entries_of(chat)
+            .iter()
+            .filter(|e| e.role == MessageRole::Assistant)
+            .flat_map(|e| e.parts.clone())
+            .filter_map(|p| match p {
+                MessagePart::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chat_text, ["the mission ran"]);
+        // The worker's doc: its reply, the person's message, its next reply.
+        let worker_entries = entries_of(&worker_doc);
+        let roles: Vec<_> = worker_entries.iter().map(|e| e.role).collect();
+        assert_eq!(
+            roles,
+            [MessageRole::Assistant, MessageRole::User, MessageRole::Assistant]
         );
         feed.send(done(DoneStatus::Completed)).unwrap();
         core.sessions.shutdown().await;

@@ -82,6 +82,26 @@ pub struct TurnControl {
     stop: std::sync::Arc<tokio::sync::Notify>,
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
+    missions: MissionCommands,
+}
+
+/// Mission Control's commands for the runtime's driver, in order.
+#[derive(Clone)]
+struct MissionCommands {
+    tx: tokio::sync::mpsc::UnboundedSender<zeron_proto::mission::MissionCommand>,
+    rx: std::sync::Arc<
+        tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<zeron_proto::mission::MissionCommand>>,
+    >,
+}
+
+impl Default for MissionCommands {
+    fn default() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: std::sync::Arc::new(tokio::sync::Mutex::new(rx)),
+        }
+    }
 }
 
 impl TurnControl {
@@ -145,6 +165,20 @@ impl TurnControl {
     /// not list it (it ended meanwhile).
     pub fn stop_background_process(&self, id: &str) -> bool {
         self.processes.request_stop(id)
+    }
+
+    /// Host: hand Mission Control's `command` to the runtime's driver.
+    pub fn send_mission_command(&self, command: zeron_proto::mission::MissionCommand) -> bool {
+        self.missions.tx.send(command).is_ok()
+    }
+
+    /// Driver: resolves with each mission command, in the order sent.
+    pub async fn mission_command_requested(&self) -> zeron_proto::mission::MissionCommand {
+        match self.missions.rx.lock().await.recv().await {
+            Some(command) => command,
+            // The sender lives in this same struct: never closed while we wait.
+            None => std::future::pending().await,
+        }
     }
 
     /// Host: the tail of a listed process's output; `None` when it is not

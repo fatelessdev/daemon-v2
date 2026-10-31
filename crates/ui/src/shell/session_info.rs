@@ -559,6 +559,21 @@ impl Shell {
                 }))
         });
 
+        // ── A Droid mission chat's Mission Control (Ctrl+T).
+        let mission_row = crate::mission_control::is_mission_chat(&self.state.read(cx), &chat.id)
+            .then(|| {
+                let chat_id = chat.id.clone();
+                info_row(&theme, row_glyph(icons::DROID_MARK, &theme), "Mission Control".into())
+                    .id("session-info-mission-control")
+                    .rounded(px(popover::MENU_ITEM_RADIUS))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(theme.element_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_mission_control(chat_id.clone(), window, cx)
+                    }))
+                    .child(popover::kbd_hint(&theme, "Ctrl+T"))
+            });
+
         // ── The project's run actions.
         let actions = self.render_session_info_actions(&theme, cx);
 
@@ -580,6 +595,7 @@ impl Shell {
             .child(device_row)
             .child(project_row)
             .children(branch_row)
+            .children(mission_row)
             .children(actions);
 
         // ── The ports its agents and terminals serve, at most a third of the

@@ -23,6 +23,7 @@
 use super::{
     catalog,
     host::{Host, failed},
+    mission::{self, Mission},
     normalize::{Normalizer, string, terminal},
     permission::{self, Decision},
     rpc::{Client, Failure, Inbound},
@@ -42,6 +43,7 @@ use tokio::{
 };
 use zeron_proto::{
     AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, UserInputAnswer, UserInputQuestion,
+    mission::MissionCommand,
 };
 
 pub(super) type Input =
@@ -60,6 +62,8 @@ const NO_TOOLS: &str = "zeron-title-no-tools";
 enum Pending {
     /// A prompt's `add_user_message`.
     Prompt,
+    /// A Mission Control command; the next one waits for its answer.
+    Mission(&'static str),
     /// `get_context_stats` after a turn.
     Context,
     /// Anything else: only a refusal matters.
@@ -99,6 +103,18 @@ pub(super) struct Runner {
     lost_context: Option<String>,
     /// A browser sign-in the model needs before the first prompt.
     pub sign_in: Option<super::proxy::SignIn>,
+    mission: Mission,
+    /// The session is a mission orchestrator (Droid tagged it so).
+    orchestrator: bool,
+    /// The session's tags as Droid last reported them.
+    tags: Value,
+    /// The loaded session's mission, sent once the session has started.
+    loaded_mission: Option<AgentEvent>,
+    /// Mission Control's commands waiting for the one in flight: a worker's
+    /// interrupt settles (Droid answers once its turn has ended) before the
+    /// message that follows it goes out, or Droid's interrupt drops it.
+    mission_commands: std::collections::VecDeque<(&'static str, Value)>,
+    mission_inflight: bool,
 }
 
 impl Runner {
@@ -135,6 +151,12 @@ impl Runner {
             subagents,
             lost_context: None,
             sign_in: None,
+            mission: Mission::default(),
+            orchestrator: false,
+            tags: Value::Array(vec![]),
+            loaded_mission: None,
+            mission_commands: Default::default(),
+            mission_inflight: false,
         }
     }
 
@@ -208,7 +230,14 @@ impl Runner {
                 AccessMode::AutoAcceptEdits => "low",
                 AccessMode::FullAccess => "high",
             };
-            (if self.request.plan { "spec" } else { "auto" }, autonomy)
+            let mode = if self.mission_mode() {
+                "mission"
+            } else if self.request.plan {
+                "spec"
+            } else {
+                "auto"
+            };
+            (mode, autonomy)
         };
         let mut settings = json!({"interactionMode": mode, "autonomyLevel": autonomy});
         if let Some(model) = self.model_id() {
@@ -226,6 +255,11 @@ impl Runner {
         settings
     }
 
+    /// The chat is in Mission mode (a title never is).
+    fn mission_mode(&self) -> bool {
+        !self.title && zeron_proto::mission::mission_mode(&self.request.model_options)
+    }
+
     /// The chat's Script mode choice; a title keeps the model's default.
     fn tool_execution_mode(&self) -> Option<&'static str> {
         (!self.title)
@@ -236,10 +270,22 @@ impl Runner {
     /// [`Self::settings`] for a live session: no Script mode choice is a
     /// return to the model's default (null), which a new session needs no
     /// word for.
-    fn update_params(&self) -> Value {
+    fn update_params(&mut self) -> Value {
         let mut settings = self.settings();
         if !self.title && self.tool_execution_mode().is_none() {
             settings["toolExecutionMode"] = Value::Null;
+        }
+        // Entering or leaving Mission mode changes what the session is, as
+        // the TUI's enterMissionMode / Exit Mission do.
+        if !self.session.is_empty() && self.mission_mode() != self.orchestrator {
+            self.tags = if self.mission_mode() {
+                self.mission.enter();
+                mission::orchestrator_tags(&self.tags, &self.session)
+            } else {
+                mission::without_tag(&self.tags)
+            };
+            self.orchestrator = self.mission_mode();
+            settings["tags"] = self.tags.clone();
         }
         settings
     }
@@ -260,14 +306,24 @@ impl Runner {
     /// the same dead id forever). Returns the session's settings.
     async fn open(&mut self, backlog: &mut Vec<Inbound>) -> Result<Value, HarnessError> {
         if let Some(id) = self.request.resume.clone() {
-            let mut params = json!({"sessionId": id});
+            let mut params = json!({"sessionId": id, "forwardMissionWorkerNotifications": true});
             if let Some(servers) = self.mcp_servers() {
                 params["mcpServers"] = servers;
             }
             match self.host.call("droid.load_session", params, backlog).await? {
                 Ok(loaded) => {
                     self.session = id;
-                    self.call("droid.update_session_settings", self.update_params(), backlog)
+                    self.tags = loaded["settings"]["tags"].clone();
+                    if !self.tags.is_array() {
+                        self.tags = Value::Array(vec![]);
+                    }
+                    self.orchestrator = mission::is_orchestrator(&loaded["settings"]);
+                    if self.orchestrator {
+                        self.mission.enter();
+                    }
+                    self.loaded_mission = self.mission.loaded(&loaded);
+                    let params = self.update_params();
+                    self.call("droid.update_session_settings", params, backlog)
                         .await?;
                     // A resumed session keeps the directory it was created
                     // in; pin it to this run's checkout so edits land where
@@ -292,6 +348,14 @@ impl Runner {
             }
         }
         let mut params = self.settings();
+        if !self.title {
+            params["forwardMissionWorkerNotifications"] = json!(true);
+        }
+        if self.mission_mode() {
+            params["decompSessionType"] = json!("orchestrator");
+            self.orchestrator = true;
+            self.mission.enter();
+        }
         params["machineId"] = json!("local");
         params["cwd"] = json!(self.request.cwd);
         if let Some(servers) = self.mcp_servers() {
@@ -304,6 +368,9 @@ impl Runner {
         }
         let opened = self.call("droid.initialize_session", params, backlog).await?;
         self.session = string(&opened, "sessionId").to_owned();
+        if opened["settings"]["tags"].is_array() {
+            self.tags = opened["settings"]["tags"].clone();
+        }
         if self.session.is_empty() {
             return Err(HarnessError::Protocol(
                 "Droid opened a session without an id".into(),
@@ -340,6 +407,9 @@ impl Runner {
             .unwrap_or("default")
             .to_owned();
         self.started().await?;
+        if let Some(mission) = self.loaded_mission.take() {
+            self.emit(mission).await?;
+        }
         if let Some(message) = self.lost_context.take() {
             self.emit(AgentEvent::Error { message }).await?;
         }
@@ -381,6 +451,7 @@ impl Runner {
                     None => open = false,
                 },
                 _ = self.turn.stop_requested() => self.stop(),
+                command = self.turn.mission_command_requested() => self.mission_command(command)?,
             }
         }
     }
@@ -426,9 +497,10 @@ impl Runner {
     }
 
     fn update_settings(&mut self) -> Result<(), HarnessError> {
+        let params = self.update_params();
         let id = self
             .client
-            .request("droid.update_session_settings", self.update_params())?;
+            .request("droid.update_session_settings", params)?;
         self.pending
             .insert(id, Pending::Other("update_session_settings"));
         Ok(())
@@ -442,6 +514,8 @@ impl Runner {
                 || next.reasoning != self.request.reasoning
                 || catalog::tool_execution_mode(&next.model_options)
                     != catalog::tool_execution_mode(&self.request.model_options)
+                || zeron_proto::mission::mission_mode(&next.model_options)
+                    != zeron_proto::mission::mission_mode(&self.request.model_options)
                 || next.access != self.request.access
                 || next.auto_approve != self.request.auto_approve
                 || next.plan != self.request.plan;
@@ -477,6 +551,50 @@ impl Runner {
         self.error = None;
         self.opener = None;
         self.norm.reset();
+    }
+
+    /// Mission Control's command, sent to the live session.
+    fn mission_command(&mut self, command: MissionCommand) -> Result<(), HarnessError> {
+        if self.session.is_empty() {
+            return Ok(());
+        }
+        let (method, params) = match command {
+            MissionCommand::KillWorker { worker_session_id } => (
+                "droid.kill_worker_session",
+                json!({"workerSessionId": worker_session_id}),
+            ),
+            MissionCommand::InterruptWorker { worker_session_id } => (
+                "droid.interrupt_worker_session",
+                json!({"workerSessionId": worker_session_id}),
+            ),
+            MissionCommand::MessageWorker {
+                worker_session_id,
+                text,
+            } => (
+                "droid.send_worker_message",
+                json!({"workerSessionId": worker_session_id, "text": text}),
+            ),
+            MissionCommand::Settings { settings } => (
+                "droid.update_session_settings",
+                json!({"missionSettings": settings}),
+            ),
+        };
+        self.mission_commands.push_back((method, params));
+        self.next_mission_command()
+    }
+
+    fn next_mission_command(&mut self) -> Result<(), HarnessError> {
+        if self.mission_inflight {
+            return Ok(());
+        }
+        let Some((method, params)) = self.mission_commands.pop_front() else {
+            return Ok(());
+        };
+        let id = self.client.request(method, params)?;
+        self.pending
+            .insert(id, Pending::Mission(method.trim_start_matches("droid.")));
+        self.mission_inflight = true;
+        Ok(())
     }
 
     /// End the turn in place; `agent_turn_completed` (cancelled) ends it.
@@ -560,6 +678,17 @@ impl Runner {
                 .await?;
             }
             (Pending::Context, Err(_)) => {}
+            (Pending::Mission(method), result) => {
+                if let Err(failure) = result {
+                    tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
+                    self.emit(AgentEvent::Error {
+                        message: format!("Mission Control: {method} failed: {}", failure.message),
+                    })
+                    .await?;
+                }
+                self.mission_inflight = false;
+                self.next_mission_command()?;
+            }
             (Pending::Other(method), Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
                 if method == "update_session_settings" {
@@ -574,6 +703,15 @@ impl Runner {
     }
 
     async fn notification(&mut self, n: &Value) -> Result<(), HarnessError> {
+        if let Some(events) = self.mission.notification(&self.session, n) {
+            for event in events {
+                self.emit(event).await?;
+            }
+            // Usage also measures the context, below.
+            if string(n, "type") != "session_token_usage_changed" {
+                return Ok(());
+            }
+        }
         match string(n, "type") {
             "create_message" => {
                 let message = &n["message"];
@@ -654,6 +792,15 @@ impl Runner {
                 if let Some(model) = settings["modelId"].as_str() {
                     self.model = model.to_owned();
                 }
+                if settings["tags"].is_array() {
+                    self.tags = settings["tags"].clone();
+                    self.orchestrator = mission::is_orchestrator(settings);
+                }
+                if self.orchestrator
+                    && let Some(event) = mission::settings(&settings["missionSettings"])
+                {
+                    self.emit(event).await?;
+                }
                 if self.request.plan && settings["interactionMode"].as_str().is_some_and(|m| m != "spec")
                 {
                     self.left_plan = true;
@@ -708,6 +855,54 @@ impl Runner {
     fn request(&mut self, id: String, method: &str, params: &Value) -> Result<(), HarnessError> {
         let input = self.input.clone().filter(|_| !self.title);
         match method {
+            "droid.request_permission" if !self.title && permission::mission_proposal(params).is_some() => {
+                let question = permission::mission_proposal(params).expect("checked");
+                // Droid pins the proposal into its transcript above the menu;
+                // here it reads as the reply's own markdown.
+                if let Some(proposal) = permission::mission_proposal_body(params) {
+                    let _ = self.tx.try_send(Ok(AgentEvent::TextDelta {
+                        text: format!("
+
+{proposal}
+
+"),
+                    }));
+                }
+                let Some(input) = input else {
+                    return self.client.reply(&id, json!({"selectedOption": "cancel"}));
+                };
+                let client = self.client.clone();
+                let reply_to = id.clone();
+                let task = self.dialogs.spawn(async move {
+                    let answers = (input)(vec![question.clone()]).await.unwrap_or_default();
+                    // The TUI's mapping: both proceeds approve once, the
+                    // comment rides along; "No and explain why" cancels and
+                    // the person explains in the chat.
+                    let answer = match permission::mission_choice(&question, &answers) {
+                        Some(permission::PROCEED) => json!({"selectedOption": "proceed_once"}),
+                        Some(permission::PROCEED_WITH_COMMENT) => {
+                            let comment = permission::mission_comment();
+                            let typed = (input)(vec![comment.clone()]).await.unwrap_or_default();
+                            match typed
+                                .iter()
+                                .find(|a| a.question_id == comment.id)
+                                .map(|a| a.labels.join("
+"))
+                            {
+                                Some(text) if !text.trim().is_empty() => {
+                                    json!({"selectedOption": "proceed_once", "comment": text.trim()})
+                                }
+                                Some(_) => json!({"selectedOption": "proceed_once"}),
+                                None => json!({"selectedOption": "cancel"}),
+                            }
+                        }
+                        _ => json!({"selectedOption": "cancel"}),
+                    };
+                    let _ = client.reply(&reply_to, answer);
+                });
+                self.asking.insert(id, task);
+                Ok(())
+            }
             "droid.request_permission" => {
                 match permission::decide(params, self.access(), self.title) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),

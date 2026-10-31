@@ -178,6 +178,77 @@ fn question(uses: &[&Value]) -> UserInputQuestion {
     )
 }
 
+/// Mission Control's proposal menu (`MissionProposalConfirmation`).
+pub(super) const PROCEED: &str = "Proceed with the proposal";
+pub(super) const PROCEED_WITH_COMMENT: &str = "Proceed with comment";
+pub(super) const NO_AND_EXPLAIN: &str = "No and explain why";
+
+/// A `propose_mission` request: the person always decides, at any access
+/// mode, as in Droid's TUI. The proposal itself is in the transcript (the
+/// ProposeMission call); the question carries its title.
+pub(super) fn mission_proposal(params: &Value) -> Option<UserInputQuestion> {
+    let uses = params["toolUses"].as_array()?;
+    let [single] = uses.as_slice() else {
+        return None;
+    };
+    if string(single, "confirmationType") != "propose_mission" {
+        return None;
+    }
+    let title = single["details"]["title"]
+        .as_str()
+        .or(single["toolUse"]["input"]["title"].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    Some(UserInputQuestion {
+        id: uuid::Uuid::new_v4().to_string(),
+        header: "Mission proposal".into(),
+        question: title.unwrap_or("Mission proposal").into(),
+        options: vec![PROCEED.into(), PROCEED_WITH_COMMENT.into(), NO_AND_EXPLAIN.into()],
+        multi_select: false,
+        prefill: None,
+        multiline: false,
+    })
+}
+
+/// The proposal's markdown (`details.proposal`, else the tool's input).
+pub(super) fn mission_proposal_body(params: &Value) -> Option<String> {
+    let single = params["toolUses"].as_array()?.first()?;
+    single["details"]["proposal"]
+        .as_str()
+        .or(single["toolUse"]["input"]["proposal"].as_str())
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+}
+
+/// The comment step after "Proceed with comment".
+pub(super) fn mission_comment() -> UserInputQuestion {
+    UserInputQuestion {
+        id: uuid::Uuid::new_v4().to_string(),
+        header: "Mission proposal".into(),
+        question: "Comment: add guidance for the mission".into(),
+        options: vec![],
+        multi_select: false,
+        prefill: None,
+        multiline: true,
+    }
+}
+
+/// What the person picked on the proposal menu: anything but a menu pick
+/// (free text, no answer) is a no, like every approval.
+pub(super) fn mission_choice<'a>(
+    question: &UserInputQuestion,
+    answers: &'a [UserInputAnswer],
+) -> Option<&'a str> {
+    answers
+        .iter()
+        .find(|a| a.question_id == question.id)?
+        .labels
+        .iter()
+        .map(String::as_str)
+        .find(|l| [PROCEED, PROCEED_WITH_COMMENT, NO_AND_EXPLAIN].contains(l))
+}
+
 /// `droid.ask_user`'s questions; each keeps its 1-based index as its id.
 pub(super) fn ask_user_questions(params: &Value) -> Vec<UserInputQuestion> {
     params["questions"]

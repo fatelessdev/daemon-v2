@@ -26,9 +26,14 @@ use zeron_harness::{
 use zeron_proto::{
     AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel, ToolCall,
     UserInputAnswer, UserInputQuestion,
+    mission::{MissionCommand, MissionModelSettings, MissionSnapshot},
 };
 
 const TURN: Duration = Duration::from_secs(180);
+/// A mission's turn waits on its workers: allow a quiet stretch.
+const MISSION_TURN: Duration = Duration::from_secs(600);
+/// Mission Control's "Proceed with the proposal".
+const PROCEED: &str = "Proceed with the proposal";
 /// The model the fixtures were recorded with.
 const RECORDED_MODEL: &str = "custom:GPT-6-Luna-0";
 
@@ -573,6 +578,139 @@ async fn titles_come_from_a_session_without_tools(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A chat in Mission mode: Droid proposes, the person approves, the
+/// runner spawns a worker whose own transcript streams to its doc, and
+/// Mission Control's commands reach the session (settings at the start, an
+/// interrupt and a message to the first worker mid-feature).
+async fn missions_run_with_live_workers(backend: Backend) {
+    let s = setup(backend, "mission");
+    if s.live() {
+        // Workers commit their work: the repository needs an identity.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "mission@example.com"],
+            &["config", "user.name", "Mission"],
+            &["add", "."],
+            &["commit", "-qm", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&s.work)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+    let (run, mut controls) = answering(PROCEED);
+    let mut request = s.request(
+        "Mission: in this repo add `src/sub.ts` exporting `sub(a: number, b: number)` that          returns a - b. Keep the plan to exactly one feature in one milestone, with no          validation. Do not ask me questions; propose the mission right away.",
+        AccessMode::FullAccess,
+    );
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        "on".into(),
+    );
+    let model = request.model.clone().unwrap();
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let mut events = Vec::new();
+    let mut poked = false;
+    loop {
+        let event = tokio::time::timeout(MISSION_TURN, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        match &event {
+            AgentEvent::SessionStarted { .. } => {
+                assert!(controls.turn.send_mission_command(MissionCommand::Settings {
+                    settings: MissionModelSettings {
+                        worker_model: Some(model.clone()),
+                        validation_worker_model: Some(model.clone()),
+                        skip_scrutiny: Some(true),
+                        skip_user_testing: Some(true),
+                        ..Default::default()
+                    },
+                }));
+            }
+            // Mid-feature: what Mission Control's `s` does.
+            AgentEvent::MissionWorker {
+                worker_session_id,
+                event: inner,
+            } if !poked && matches!(inner.as_ref(), AgentEvent::ToolCall { .. }) => {
+                poked = true;
+                for command in [
+                    MissionCommand::InterruptWorker {
+                        worker_session_id: worker_session_id.clone(),
+                    },
+                    MissionCommand::MessageWorker {
+                        worker_session_id: worker_session_id.clone(),
+                        text: "Also add a one-line doc comment above sub.".into(),
+                    },
+                ] {
+                    assert!(controls.turn.send_mission_command(command));
+                }
+            }
+            _ => {}
+        }
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let (status, error, _) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+
+    // The proposal was the person's to approve, with Droid's menu.
+    let asked: Vec<_> = std::iter::from_fn(|| controls.asked.try_recv().ok())
+        .flatten()
+        .collect();
+    let proposal = asked
+        .iter()
+        .find(|q| q.header == "Mission proposal")
+        .expect("proposal asked");
+    assert_eq!(proposal.options, [PROCEED, "Proceed with comment", "No and explain why"]);
+
+    // The mission's state folds like Droid's store.
+    let mut mission = MissionSnapshot::default();
+    for event in &events {
+        if let AgentEvent::Mission { update } = event {
+            mission.apply(update.clone());
+        }
+    }
+    assert!(mission.title.is_some(), "{mission:?}");
+    assert!(!mission.features.is_empty());
+    let workers = zeron_proto::mission::worker_sessions(&mission, zeron_proto::mission::now_ms());
+    let first = workers.first().expect("a worker ran");
+    assert!(!first.status.is_active(), "{:?}", first.status);
+    let worker_model = mission.worker_model(&first.session_id).expect("worker model");
+    if s.live() {
+        assert_eq!(worker_model.model_id, model);
+    }
+    assert!(mission.handoff(&first.session_id).is_some());
+    let settings = mission.mission_settings.as_ref().expect("mission settings reported");
+    assert_eq!(settings.skip_scrutiny, Some(true));
+
+    // The worker's own transcript: its work, the person's message, its end.
+    let worker: Vec<&AgentEvent> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::MissionWorker {
+                worker_session_id,
+                event,
+            } if *worker_session_id == first.session_id => Some(event.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert!(worker.iter().any(|e| matches!(e, AgentEvent::ToolCall { .. })));
+    assert!(worker.iter().any(|e| matches!(e, AgentEvent::UserMessage { text } if text.contains("doc comment"))));
+    assert!(matches!(worker.last(), Some(AgentEvent::Done { .. })));
+    // None of it reaches the chat's own transcript.
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::UserMessage { .. })));
+    s.assert_file("src/sub.ts", |c| c.is_some_and(|c| c.contains("sub")));
+    ends(stream, controls).await;
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -597,5 +735,6 @@ mod run {
         subagents_stream_into_their_chip => live_subagents_stream_into_their_chip,
         plan_mode_asks_before_implementing => live_plan_mode_asks_before_implementing,
         titles_come_from_a_session_without_tools => live_titles_come_from_a_session_without_tools,
+        missions_run_with_live_workers => live_missions_run_with_live_workers,
     }
 }
