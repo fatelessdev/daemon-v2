@@ -1,0 +1,601 @@
+//! The Droid driver, each scenario run two ways:
+//!
+//! - REPLAY (default): against fixtures/droid/fake-droid.py replaying the
+//!   scenario `fixtures/droid/<scenario>.ndjson`, recorded from this driver
+//!   talking to a real Droid. No Droid, no tokens, any platform.
+//! - LIVE (`--ignored`, the `live_` tests): against a real `droid`, spending
+//!   model tokens.
+//!
+//!   DROID_EXECUTABLE=<droid> DROID_LIVE_HOME=<a home whose .factory/settings.json
+//!   has customModels> DROID_LIVE_MODEL=<model id>
+//!   cargo test -p zeron-harness --test droid -- --ignored --test-threads 1
+//!
+//!   With DROID_RECORD_DIR set, a live run also records each scenario
+//!   (fixtures/droid/record.py) into `<DROID_RECORD_DIR>/<scenario>`; turn
+//!   that into its fixture with
+//!   `python fixtures/droid/fake-droid.py convert <that dir> fixtures/droid/<scenario>.ndjson`.
+//!
+//! Each run gets its own Droid home and work directory.
+use futures::StreamExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use zeron_harness::{
+    CancellationToken, DroidHarness, Harness, RunControls, SteerMessage, TurnControl,
+};
+use zeron_proto::{
+    AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel, ToolCall,
+    UserInputAnswer, UserInputQuestion,
+};
+
+const TURN: Duration = Duration::from_secs(180);
+/// The model the fixtures were recorded with.
+const RECORDED_MODEL: &str = "custom:GPT-6-Luna-0";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Replay,
+    Live,
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/droid")
+}
+
+struct Setup {
+    backend: Backend,
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    work: PathBuf,
+    harness: DroidHarness,
+    /// Variables every Droid this scenario launches gets.
+    env: Vec<(String, String)>,
+    record: Option<PathBuf>,
+}
+
+/// A launcher running `script` with Python as `droid` (`.cmd` on Windows).
+fn launcher(dir: &Path, script: &str) -> PathBuf {
+    let script = fixtures().join(script);
+    if cfg!(windows) {
+        let path = dir.join("droid.cmd");
+        std::fs::write(&path, format!("@python \"{}\" %*\r\n", script.display())).unwrap();
+        path
+    } else {
+        let path = dir.join("droid");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", script.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+}
+
+fn setup(backend: Backend, scenario: &str) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let work = dir.path().join("work");
+    let bin = dir.path().join("bin");
+    for d in [home.join(".factory"), work.join("src"), bin.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(work.join("README.md"), "# live\nA tiny project.\n").unwrap();
+    std::fs::write(
+        work.join("src").join("main.ts"),
+        "export const add = (a: number, b: number) => a + b;\nconsole.log(add(2, 3));\n",
+    )
+    .unwrap();
+    let mut env = vec![(
+        "FACTORY_HOME_OVERRIDE".to_owned(),
+        home.display().to_string(),
+    )];
+    let mut record = None;
+    let harness = match backend {
+        Backend::Replay => {
+            let scenario = fixtures().join(format!("{scenario}.ndjson"));
+            env.push(("DROID_FAKE_SCENARIO".into(), scenario.display().to_string()));
+            env.push((
+                "DROID_FAKE_STATE".into(),
+                dir.path().join("state").display().to_string(),
+            ));
+            DroidHarness::new().with_executable(launcher(&bin, "fake-droid.py"))
+        }
+        Backend::Live => {
+            let source = PathBuf::from(std::env::var("DROID_LIVE_HOME").expect("DROID_LIVE_HOME"));
+            std::fs::copy(
+                source.join(".factory").join("settings.json"),
+                home.join(".factory").join("settings.json"),
+            )
+            .unwrap();
+            match std::env::var_os("DROID_RECORD_DIR") {
+                Some(root) => {
+                    let into = PathBuf::from(root).join(scenario);
+                    let _ = std::fs::remove_dir_all(&into);
+                    let real = DroidHarness::new().resolve_executable().unwrap();
+                    env.push(("DROID_RECORD_REAL".into(), real.display().to_string()));
+                    env.push(("DROID_RECORD_INTO".into(), into.display().to_string()));
+                    record = Some(into);
+                    DroidHarness::new().with_executable(launcher(&bin, "record.py"))
+                }
+                None => DroidHarness::new(),
+            }
+        }
+    };
+    Setup {
+        backend,
+        _dir: dir,
+        home,
+        work,
+        harness: harness.with_graces(Duration::from_secs(5), Duration::from_secs(3)),
+        env,
+        record,
+    }
+}
+
+impl Drop for Setup {
+    /// A recording keeps the sessions Droid wrote: subagent transcripts
+    /// replay from them.
+    fn drop(&mut self) {
+        if let Some(record) = &self.record {
+            copy_tree(&self.home.join(".factory").join("sessions"), &record.join("sessions"));
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return;
+    };
+    std::fs::create_dir_all(to).unwrap();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            copy_tree(&path, &to.join(entry.file_name()));
+        } else if path.extension().is_some_and(|e| e == "jsonl") {
+            std::fs::copy(&path, to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+impl Setup {
+    fn live(&self) -> bool {
+        self.backend == Backend::Live
+    }
+
+    fn request(&self, prompt: &str, access: AccessMode) -> RunRequest {
+        RunRequest {
+            prompt: prompt.into(),
+            harness: Some(HarnessId::Droid),
+            model: Some(
+                std::env::var("DROID_LIVE_MODEL").unwrap_or_else(|_| RECORDED_MODEL.into()),
+            ),
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: self.work.display().to_string(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            access,
+            plan: false,
+            resume: None,
+            attachments: vec![],
+            worktree: None,
+            mcp: None,
+            env: self.env.iter().cloned().collect(),
+        }
+    }
+
+    /// A file the agent should have written: checked against a real Droid
+    /// only (a replay changes nothing on disk).
+    fn assert_file(&self, name: &str, check: impl FnOnce(Option<String>) -> bool) {
+        if self.live() {
+            let content = std::fs::read_to_string(self.work.join(name)).ok();
+            assert!(check(content.clone()), "{name}: {content:?}");
+        }
+    }
+}
+
+struct Controls {
+    steer: mpsc::Sender<SteerMessage>,
+    _interrupt: CancellationToken,
+    turn: TurnControl,
+    asked: mpsc::UnboundedReceiver<Vec<UserInputQuestion>>,
+}
+
+/// Every question is answered with `label` (to every question in it).
+fn answering(label: &'static str) -> (RunControls, Controls) {
+    let (steer, steering) = mpsc::channel(8);
+    let (asked_tx, asked) = mpsc::unbounded_channel();
+    let interrupt = CancellationToken::new();
+    let turn = TurnControl::default();
+    (
+        RunControls {
+            realtime: None,
+            execution_lease: None,
+            steering,
+            interrupt: interrupt.clone(),
+            request_input: Box::new(move |questions: Vec<UserInputQuestion>| {
+                let answers = questions
+                    .iter()
+                    .map(|q| UserInputAnswer {
+                        question_id: q.id.clone(),
+                        labels: vec![
+                            q.options
+                                .iter()
+                                .find(|o| o.eq_ignore_ascii_case(label))
+                                .cloned()
+                                .unwrap_or_else(|| label.into()),
+                        ],
+                    })
+                    .collect();
+                let _ = asked_tx.send(questions);
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(answers);
+                rx
+            }),
+            turn: turn.clone(),
+        },
+        Controls {
+            steer,
+            _interrupt: interrupt,
+            turn,
+            asked,
+        },
+    )
+}
+
+type Events = futures::stream::BoxStream<'static, Result<AgentEvent, zeron_harness::HarnessError>>;
+
+async fn next(stream: &mut Events) -> AgentEvent {
+    tokio::time::timeout(TURN, stream.next())
+        .await
+        .expect("timed out")
+        .expect("stream ended early")
+        .unwrap()
+}
+
+/// Events up to and including the next untagged `Done`.
+async fn turn(stream: &mut Events) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    loop {
+        let event = next(stream).await;
+        let done = matches!(event, AgentEvent::Done { .. });
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
+}
+
+fn done(events: &[AgentEvent]) -> (DoneStatus, Option<String>, Option<String>) {
+    match events.last() {
+        Some(AgentEvent::Done {
+            status,
+            error,
+            session_id,
+            ..
+        }) => (*status, error.clone(), session_id.clone()),
+        other => panic!("turn did not end with Done: {other:?}"),
+    }
+}
+
+fn text(events: &[AgentEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn calls(events: &[AgentEvent]) -> Vec<&ToolCall> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolCall { call, .. } => Some(call),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The stream ends once steering closes and the runtime is idle.
+async fn ends(mut stream: Events, controls: Controls) {
+    drop(controls.steer);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    })
+    .await
+    .expect("runtime did not shut down");
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+async fn models_include_the_configured_model(backend: Backend) {
+    let s = setup(backend, "models");
+    // Model discovery launches Droid with this process's environment.
+    // SAFETY: the variables are read only by the processes the tests spawn,
+    // and every session run sets its own.
+    unsafe {
+        for (key, value) in &s.env {
+            std::env::set_var(key, value);
+        }
+    }
+    let models = s.harness.models().await.unwrap();
+    let wanted = std::env::var("DROID_LIVE_MODEL").unwrap_or_else(|_| RECORDED_MODEL.into());
+    assert!(models.iter().any(|m| m.id == wanted), "{wanted} not in {models:?}");
+}
+
+async fn tools_run_and_the_session_resumes(backend: Backend) {
+    let s = setup(backend, "tools");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Read README.md, create notes.txt containing exactly `hello`, then run \
+                 `git --version`. Use your todo list for the three steps. Finish with one line \
+                 that includes the word marmalade.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, session) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    assert!(matches!(&events[0], AgentEvent::SessionStarted { harness: HarnessId::Droid, .. }));
+    let calls = calls(&events);
+    assert!(
+        calls.iter().any(|c| matches!(c, ToolCall::ReadFile { path } if path.ends_with("README.md"))),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| matches!(c, ToolCall::Exec { command } if command.contains("git"))),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| matches!(c, ToolCall::Todo { items } if !items.is_empty())),
+        "{calls:?}"
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolResult { is_error: false, .. })));
+    assert!(text(&events).to_lowercase().contains("marmalade"));
+    s.assert_file("notes.txt", |t| t.is_some_and(|t| t.trim() == "hello"));
+    ends(stream, controls).await;
+
+    // A new runtime resumes the session with its context.
+    let (run, controls) = answering("Yes");
+    let mut request = s.request(
+        "Which unusual word did your last reply include? Reply with just that word.",
+        AccessMode::FullAccess,
+    );
+    request.resume = session.clone();
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+    assert_eq!(done(&events).2, session);
+    assert!(text(&events).to_lowercase().contains("marmalade"), "{}", text(&events));
+    ends(stream, controls).await;
+
+    // A session Droid does not have starts fresh, with a notice.
+    let (run, controls) = answering("Yes");
+    let mut request = s.request("Reply with exactly: fresh", AccessMode::FullAccess);
+    request.resume = Some("00000000-0000-0000-0000-000000000000".into());
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::Error { message } if message.contains("could not restore"))
+    ));
+    ends(stream, controls).await;
+}
+
+async fn supervised_runs_ask_and_honor_the_answer(backend: Backend) {
+    let s = setup(backend, "supervised");
+    let prompt = "Create a file named {} containing the word ok, then run the command \
+                  `echo done`. Do not ask me anything first.";
+    for (answer, name, created) in [("Yes", "allowed.txt", true), ("No", "refused.txt", false)] {
+        let (run, mut controls) = answering(answer);
+        let mut stream = s
+            .harness
+            .run(s.request(&prompt.replace("{}", name), AccessMode::Supervised), run)
+            .await
+            .unwrap();
+        let events = turn(&mut stream).await;
+        let asked = controls.asked.try_recv().expect("the run asked");
+        assert!(asked[0].header.starts_with("Approve"), "{asked:?}");
+        s.assert_file(name, |t| t.is_some() == created);
+        let status = done(&events).0;
+        assert!(
+            matches!(status, DoneStatus::Completed | DoneStatus::Interrupted),
+            "{status:?}"
+        );
+        ends(stream, controls).await;
+    }
+}
+
+async fn steers_join_the_turn_and_a_stop_keeps_the_runtime(backend: Backend) {
+    let s = setup(backend, "steer");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Run a command that waits about 8 seconds (on Windows `Start-Sleep -Seconds 8`), \
+                 then say done.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    // Steer once the command runs.
+    let mut seen = Vec::new();
+    loop {
+        let event = next(&mut stream).await;
+        let running = matches!(event, AgentEvent::ToolCall { call: ToolCall::Exec { .. }, .. });
+        seen.push(event);
+        if running {
+            break;
+        }
+    }
+    controls
+        .steer
+        .send(SteerMessage::text(
+            "Also tell me the name of the file in src, in the same reply.",
+        ))
+        .await
+        .unwrap();
+    seen.extend(turn(&mut stream).await);
+    assert_eq!(done(&seen).0, DoneStatus::Completed);
+    assert!(seen.iter().any(|e| matches!(e, AgentEvent::Steered { .. })), "steer confirmed");
+    assert!(text(&seen).contains("main.ts"), "{}", text(&seen));
+
+    // A stop ends the turn in place; the runtime takes the next prompt.
+    controls
+        .steer
+        .send(SteerMessage::text(
+            "Run `Start-Sleep -Seconds 60` (or `sleep 60`) and report when it finishes.",
+        ))
+        .await
+        .unwrap();
+    while !matches!(
+        next(&mut stream).await,
+        AgentEvent::ToolCall { call: ToolCall::Exec { .. }, .. }
+    ) {}
+    controls.turn.stop_turn();
+    let stopped = turn(&mut stream).await;
+    assert_eq!(done(&stopped).0, DoneStatus::Interrupted);
+    controls
+        .steer
+        .send(SteerMessage::text("Reply with exactly: still here"))
+        .await
+        .unwrap();
+    let after = turn(&mut stream).await;
+    assert_eq!(done(&after).0, DoneStatus::Completed);
+    assert!(text(&after).to_lowercase().contains("still here"));
+    ends(stream, controls).await;
+}
+
+async fn subagents_stream_into_their_chip(backend: Backend) {
+    let s = setup(backend, "subagent");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Use the Task tool to spawn one subagent that reads README.md and reports its \
+                 first line. Wait for its result, then reply with what it said.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    let mut events = turn(&mut stream).await;
+    let spawn = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolCall { id, call } if call.is_subagent_spawn() => Some(id.clone()),
+            _ => None,
+        })
+        .expect("a spawn chip");
+    // The child's transcript may still be settling after the parent's Done.
+    let settled = |events: &[AgentEvent]| {
+        events.iter().any(|e| matches!(e, AgentEvent::Subagent { parent_tool_use_id, event }
+            if *parent_tool_use_id == spawn && matches!(**event, AgentEvent::Done { .. })))
+    };
+    while !settled(&events) {
+        events.push(next(&mut stream).await);
+    }
+    let child: Vec<&AgentEvent> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } if *parent_tool_use_id == spawn => Some(&**event),
+            _ => None,
+        })
+        .collect();
+    assert!(child.iter().any(|e| matches!(e, AgentEvent::UserMessage { .. })), "{child:?}");
+    assert!(child.iter().any(|e| matches!(e, AgentEvent::ToolCall { .. })), "{child:?}");
+    assert!(matches!(child.last(), Some(AgentEvent::Done { status: DoneStatus::Completed, .. })));
+    ends(stream, controls).await;
+}
+
+async fn plan_mode_asks_before_implementing(backend: Backend) {
+    let s = setup(backend, "plan");
+    let (run, mut controls) = answering("Yes");
+    let mut request = s.request(
+        "Add an exported subtract function to src/main.ts next to add. Plan it in at most three \
+         bullets first.",
+        AccessMode::AutoAcceptEdits,
+    );
+    request.plan = true;
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed, "{:?}", done(&events).1);
+    let mut asked = Vec::new();
+    while let Ok(questions) = controls.asked.try_recv() {
+        asked.extend(questions);
+    }
+    assert!(asked.iter().any(|q| q.header == "Approve plan"), "{asked:?}");
+    s.assert_file("src/main.ts", |t| t.is_some_and(|t| t.contains("subtract")));
+    ends(stream, controls).await;
+}
+
+async fn titles_come_from_a_session_without_tools(backend: Backend) {
+    let s = setup(backend, "title");
+    let (run, controls) = answering("No");
+    let mut stream = s
+        .harness
+        .run_title(
+            s.request("Fix the flaky login test in the auth service", AccessMode::FullAccess),
+            run,
+        )
+        .await
+        .unwrap();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed);
+    assert!(calls(&events).is_empty(), "{events:?}");
+    let title = text(&events);
+    assert!(!title.trim().is_empty() && title.split_whitespace().count() <= 8, "{title}");
+    ends(stream, controls).await;
+}
+
+macro_rules! both {
+    ($($scenario:ident => $live:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $scenario() {
+            super::$scenario(super::Backend::Replay).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+        async fn $live() {
+            super::$scenario(super::Backend::Live).await;
+        }
+    )+};
+}
+
+mod run {
+    both! {
+        models_include_the_configured_model => live_models_include_the_configured_model,
+        tools_run_and_the_session_resumes => live_tools_run_and_the_session_resumes,
+        supervised_runs_ask_and_honor_the_answer => live_supervised_runs_ask_and_honor_the_answer,
+        steers_join_the_turn_and_a_stop_keeps_the_runtime => live_steers_join_the_turn_and_a_stop_keeps_the_runtime,
+        subagents_stream_into_their_chip => live_subagents_stream_into_their_chip,
+        plan_mode_asks_before_implementing => live_plan_mode_asks_before_implementing,
+        titles_come_from_a_session_without_tools => live_titles_come_from_a_session_without_tools,
+    }
+}

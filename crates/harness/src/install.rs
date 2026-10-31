@@ -53,6 +53,8 @@ fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
     let windows = platform == Platform::Windows;
     match id {
         Mock => vec![],
+        Droid if windows => vec![PowerShell("irm https://app.factory.ai/cli/windows | iex")],
+        Droid => vec![Shell("curl -fsSL https://app.factory.ai/cli | sh", "sh")],
         Antigravity => vec![Archive],
         Muse if windows => vec![PowerShell("irm https://dev.meta.ai/install.ps1 | iex")],
         Muse => vec![Shell("curl -fsSL https://dev.meta.ai/install.sh | sh", "sh")],
@@ -162,6 +164,7 @@ pub fn manual_command(id: HarnessId) -> Option<&'static str> {
         Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
         Muse => "curl -fsSL https://dev.meta.ai/install.sh | sh",
         Antigravity | Mock => return None,
+        Droid => "curl -fsSL https://app.factory.ai/cli | sh",
     })
 }
 
@@ -179,6 +182,7 @@ fn cli_and_dir(id: HarnessId) -> (&'static str, &'static str) {
         Antigravity => ("agy_acp_server", "~/.zeron/adapters"),
         Muse => ("muse", "~/.local/bin"),
         Mock => ("mock", "PATH"),
+        Droid => ("droid", "~/.local/bin or ~/bin"),
     }
 }
 
@@ -196,6 +200,7 @@ pub fn installed(id: HarnessId) -> bool {
         Antigravity => crate::AcpHarness::antigravity().installed(),
         Muse => crate::MuseHarness::new().installed(),
         Mock => false,
+        Droid => crate::DroidHarness::new().installed(),
     }
 }
 

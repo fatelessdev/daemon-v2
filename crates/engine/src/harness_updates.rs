@@ -387,6 +387,14 @@ fn provider(id: HarnessId) -> ProviderSpec {
             update_args: None,
             manual_command: "",
         },
+        // Droid can be a build from source (`DROID_EXECUTABLE`) whose own
+        // updater is off: it is updated by whoever builds it.
+        HarnessId::Droid => ProviderSpec {
+            version_args: &["--version"],
+            latest: LatestSource::Manual,
+            update_args: None,
+            manual_command: "droid update",
+        },
     }
 }
 

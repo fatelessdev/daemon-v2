@@ -224,6 +224,8 @@ icon_assets![
     (ZERON_LOGO, "zeron-logo"),
     // Harness brand marks (icons.tsx).
     (CLAUDE_MARK, "claude-mark"),
+    // Factory's mark (the Droid CLI's logo), monochrome.
+    (DROID_MARK, "droid-mark"),
     (OPENAI_MARK, "openai-mark"),
     (CURSOR_MARK, "cursor-mark"),
     (DEVIN_MARK, "devin-mark"),

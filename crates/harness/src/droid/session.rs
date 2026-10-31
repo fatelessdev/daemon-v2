@@ -1,0 +1,739 @@
+//! One Droid session over one process: open (or resume) it, run its turns,
+//! and carry Zeron's steering, stops, settings and answers in.
+//!
+//! - TURNS. Every prompt is `droid.add_user_message`. Droid echoes it
+//!   (`create_message` naming our request id) when it enters the
+//!   conversation and ends the turn with `agent_turn_completed` —
+//!   authoritative, also for the wake turns Droid starts on its own when
+//!   background work (a subagent, a background command) finishes.
+//! - STEERING. A prompt sent while a turn runs waits in Droid's queue and
+//!   joins that turn at its next response boundary (Droid drains the queue
+//!   there, also after a final text reply); its echo confirms it
+//!   (`Steered`). One that reaches Droid after the turn ended starts the
+//!   next turn, which the run waits for instead of ending.
+//! - STOP. `droid.interrupt_session` ends the turn in place (`cancelled`);
+//!   the process, its session and its background work stay. Droid drops
+//!   prompts still queued.
+//! - SETTINGS. A changed model, effort, access or plan mode applies to the
+//!   live session (`droid.update_session_settings`) before the prompt it
+//!   came with. Approving a plan leaves Droid's spec mode; the next turn of
+//!   a chat still in plan mode returns to it.
+//! - REQUESTS. Permission prompts, questions and pickers are answered from
+//!   the run's access mode or asked of the person ([`super::permission`]).
+use super::{
+    catalog,
+    host::{Host, failed},
+    normalize::{Normalizer, string, terminal},
+    permission::{self, Decision},
+    rpc::{Client, Failure, Inbound},
+    subagent::Subagents,
+};
+use crate::{HarnessError, SteerMessage, TurnControl};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{AbortHandle, JoinSet},
+};
+use zeron_proto::{
+    AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, UserInputAnswer, UserInputQuestion,
+};
+
+pub(super) type Input =
+    dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync;
+
+/// Droid's own budget for opening a session (its SDK waits as long).
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Image types Droid inlines from a path.
+const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+/// Droid's subagent tools (by tool id): off when Zeron's side chats replace them.
+const SUBAGENT_TOOLS: [&str; 3] = ["task-cli", "task-output-cli", "task-stop-cli"];
+/// A tool id no tool has: restricting a session to it leaves no tools.
+const NO_TOOLS: &str = "zeron-title-no-tools";
+
+/// What a request in flight was for.
+enum Pending {
+    /// A prompt's `add_user_message`.
+    Prompt,
+    /// `get_context_stats` after a turn.
+    Context,
+    /// Anything else: only a refusal matters.
+    Other(&'static str),
+}
+
+pub(super) struct Runner {
+    pub host: Host,
+    client: Client,
+    pub tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    request: RunRequest,
+    title: bool,
+    session: String,
+    assistant: String,
+    model: String,
+    norm: Normalizer,
+    /// A turn is running: one of ours, or a wake.
+    active: bool,
+    /// The first prompt was sent and its turn has not ended.
+    first: bool,
+    stopping: bool,
+    /// What Droid reported going wrong during the turn.
+    pub error: Option<String>,
+    pending: HashMap<String, Pending>,
+    /// Steers sent but not yet seen entering the conversation, by request id.
+    deliveries: HashSet<String>,
+    /// The request id of the prompt that opened the running turn.
+    opener: Option<String>,
+    /// The chat is in plan mode and an approved plan took Droid out of it.
+    left_plan: bool,
+    pub input: Option<Arc<Input>>,
+    dialogs: JoinSet<()>,
+    /// Droid's requests waiting on the person, by request id.
+    asking: HashMap<String, AbortHandle>,
+    pub turn: TurnControl,
+    subagents: Subagents,
+    lost_context: Option<String>,
+}
+
+impl Runner {
+    pub fn new(
+        host: Host,
+        tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+        request: RunRequest,
+        title: bool,
+    ) -> Self {
+        let client = host.client();
+        let subagents = Subagents::new(tx.clone(), &request.env);
+        Self {
+            host,
+            client,
+            tx,
+            request,
+            title,
+            session: String::new(),
+            assistant: uuid::Uuid::new_v4().to_string(),
+            model: String::new(),
+            norm: Normalizer::default(),
+            active: false,
+            first: false,
+            stopping: false,
+            error: None,
+            pending: HashMap::new(),
+            deliveries: HashSet::new(),
+            opener: None,
+            left_plan: false,
+            input: None,
+            dialogs: JoinSet::new(),
+            asking: HashMap::new(),
+            turn: TurnControl::default(),
+            subagents,
+            lost_context: None,
+        }
+    }
+
+    async fn emit(&self, event: AgentEvent) -> Result<(), HarnessError> {
+        self.tx
+            .send(Ok(event))
+            .await
+            .map_err(|_| HarnessError::Protocol("Droid event consumer closed".into()))
+    }
+
+    async fn started(&self) -> Result<(), HarnessError> {
+        self.emit(AgentEvent::SessionStarted {
+            harness: HarnessId::Droid,
+            model: self.model.clone(),
+            tools: vec![],
+            cwd: self.request.cwd.clone(),
+            session_id: self.session.clone(),
+            assistant_message_id: self.assistant.clone(),
+        })
+        .await
+    }
+
+    /// The run's last word: an unfinished turn ends (teardown, crash), and
+    /// children still running end with the runtime.
+    pub async fn finish(&mut self) -> Result<(), HarnessError> {
+        self.subagents.stop();
+        self.dialogs.abort_all();
+        if !self.active && !self.first {
+            return Ok(());
+        }
+        self.active = false;
+        self.first = false;
+        let status = if self.error.is_some() {
+            DoneStatus::Errored
+        } else {
+            DoneStatus::Interrupted
+        };
+        self.emit(AgentEvent::Done {
+            status,
+            result: None,
+            error: self.error.clone(),
+            session_id: (!self.session.is_empty()).then(|| self.session.clone()),
+        })
+        .await
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        self.request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+    }
+
+    fn access(&self) -> AccessMode {
+        if self.request.auto_approve {
+            AccessMode::FullAccess
+        } else {
+            self.request.access
+        }
+    }
+
+    /// The session settings this run asks for. A title run is spec mode with
+    /// no autonomy (and, at open, no tools).
+    fn settings(&self) -> Value {
+        let (mode, autonomy) = if self.title {
+            ("spec", "off")
+        } else {
+            let autonomy = match self.access() {
+                AccessMode::Supervised => "off",
+                AccessMode::AutoAcceptEdits => "low",
+                AccessMode::FullAccess => "high",
+            };
+            (if self.request.plan { "spec" } else { "auto" }, autonomy)
+        };
+        let mut settings = json!({"interactionMode": mode, "autonomyLevel": autonomy});
+        if let Some(model) = self.model_id() {
+            settings["modelId"] = json!(model);
+        }
+        if let Some(effort) = catalog::effort(self.request.reasoning) {
+            settings["reasoningEffort"] = json!(effort);
+        }
+        if self.request.mcp.as_ref().is_some_and(|m| m.side_chats_only()) {
+            settings["disabledToolIds"] = json!(SUBAGENT_TOOLS);
+        }
+        settings
+    }
+
+    /// Zeron's MCP server, added to the session beside the user's own.
+    fn mcp_servers(&self) -> Option<Value> {
+        let mcp = self.request.mcp.as_ref()?;
+        Some(json!([{
+            "name": mcp.name,
+            "command": mcp.command,
+            "args": mcp.args,
+            "env": mcp.env,
+        }]))
+    }
+
+    /// Open the session: resume the stored one, or start fresh — also when
+    /// the stored one is gone, with a notice (the engine would otherwise try
+    /// the same dead id forever). Returns the session's settings.
+    async fn open(&mut self, backlog: &mut Vec<Inbound>) -> Result<Value, HarnessError> {
+        if let Some(id) = self.request.resume.clone() {
+            let mut params = json!({"sessionId": id});
+            if let Some(servers) = self.mcp_servers() {
+                params["mcpServers"] = servers;
+            }
+            match self.host.call("droid.load_session", params, backlog).await? {
+                Ok(loaded) => {
+                    self.session = id;
+                    self.call("droid.update_session_settings", self.settings(), backlog)
+                        .await?;
+                    // A resumed session keeps the directory it was created
+                    // in; pin it to this run's checkout so edits land where
+                    // Zeron tracks them.
+                    if let Some(cwd) = loaded["cwd"].as_str()
+                        && !same_dir(cwd, &self.request.cwd)
+                    {
+                        let params = json!({"workingDirectory": self.request.cwd});
+                        self.call("droid.change_working_directory", params, backlog)
+                            .await?;
+                    }
+                    return Ok(loaded["settings"].clone());
+                }
+                Err(failure) if failure.not_found() => {
+                    self.lost_context = Some(format!(
+                        "Droid could not restore session {id}; starting a new session without \
+                         the previous context."
+                    ));
+                    self.request.resume = None;
+                }
+                Err(failure) => return Err(failed("load_session", &failure)),
+            }
+        }
+        let mut params = self.settings();
+        params["machineId"] = json!("local");
+        params["cwd"] = json!(self.request.cwd);
+        if let Some(servers) = self.mcp_servers() {
+            params["mcpServers"] = servers;
+        }
+        if self.title {
+            params["restrictToolIds"] = json!([NO_TOOLS]);
+            params["autoRejectPermissionRequests"] = json!(true);
+            params["disableBuiltinSkills"] = json!(true);
+        }
+        let opened = self.call("droid.initialize_session", params, backlog).await?;
+        self.session = string(&opened, "sessionId").to_owned();
+        if self.session.is_empty() {
+            return Err(HarnessError::Protocol(
+                "Droid opened a session without an id".into(),
+            ));
+        }
+        Ok(opened["settings"].clone())
+    }
+
+    async fn call(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        backlog: &mut Vec<Inbound>,
+    ) -> Result<Value, HarnessError> {
+        self.host
+            .call(method, params, backlog)
+            .await?
+            .map_err(|f| failed(method.trim_start_matches("droid."), &f))
+    }
+
+    /// Run the opening prompt, then every steer, until steering closes and
+    /// the last turn has ended.
+    pub async fn run(
+        &mut self,
+        steering: &mut mpsc::Receiver<SteerMessage>,
+    ) -> Result<(), HarnessError> {
+        let mut backlog = Vec::new();
+        let settings = tokio::time::timeout(OPEN_TIMEOUT, self.open(&mut backlog))
+            .await
+            .map_err(|_| HarnessError::Protocol("Droid startup timed out".into()))??;
+        self.model = settings["modelId"]
+            .as_str()
+            .or(self.model_id())
+            .unwrap_or("default")
+            .to_owned();
+        self.started().await?;
+        if let Some(message) = self.lost_context.take() {
+            self.emit(AgentEvent::Error { message }).await?;
+        }
+        let prompt = if self.title {
+            format!(
+                "{}\n\n<session_request>\n{}\n</session_request>",
+                crate::TITLE_INSTRUCTIONS,
+                self.request.prompt
+            )
+        } else {
+            self.request.prompt.clone()
+        };
+        let attachments = self.request.attachments.clone();
+        let opener = self.submit(&prompt, &attachments)?;
+        self.begin();
+        self.opener = Some(opener);
+        self.first = true;
+        for frame in backlog {
+            self.frame(frame).await?;
+        }
+        let mut open = !self.title;
+        loop {
+            if !open && !self.active && self.pending_prompts() == 0 {
+                return Ok(());
+            }
+            tokio::select! {
+                frame = self.host.next() => self.frame(frame?).await?,
+                steer = steering.recv(), if open => match steer {
+                    Some(steer) => self.steer(steer)?,
+                    None => open = false,
+                },
+                _ = self.turn.stop_requested() => self.stop(),
+            }
+        }
+    }
+
+    fn pending_prompts(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|p| matches!(p, Pending::Prompt))
+            .count()
+    }
+
+    /// `add_user_message` for `prompt`; returns its request id, which Droid
+    /// names when the message enters the conversation.
+    fn submit(&mut self, prompt: &str, attachments: &[String]) -> Result<String, HarnessError> {
+        let images: Vec<&String> = attachments
+            .iter()
+            .filter(|path| {
+                let path = Path::new(path);
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+            })
+            .collect();
+        let text = if prompt.trim().is_empty() && images.is_empty() {
+            "(no message)"
+        } else {
+            prompt
+        };
+        let mut params = json!({
+            "messageId": uuid::Uuid::new_v4().to_string(),
+            "text": text,
+        });
+        // The path refs already ride the prompt text; Droid inlines the
+        // images themselves from these.
+        if !images.is_empty() {
+            params["imagePaths"] = json!(images);
+        }
+        let id = self.client.request("droid.add_user_message", params)?;
+        self.pending.insert(id.clone(), Pending::Prompt);
+        Ok(id)
+    }
+
+    fn update_settings(&mut self) -> Result<(), HarnessError> {
+        let id = self
+            .client
+            .request("droid.update_session_settings", self.settings())?;
+        self.pending
+            .insert(id, Pending::Other("update_session_settings"));
+        Ok(())
+    }
+
+    fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
+        // Settings apply on the live session before the prompt they came
+        // with: Droid handles requests in order.
+        if let Some(next) = steer.config {
+            let changed = next.model != self.request.model
+                || next.reasoning != self.request.reasoning
+                || next.access != self.request.access
+                || next.auto_approve != self.request.auto_approve
+                || next.plan != self.request.plan;
+            self.request.model = next.model;
+            self.request.reasoning = next.reasoning;
+            self.request.model_options = next.model_options;
+            self.request.access = next.access;
+            self.request.auto_approve = next.auto_approve;
+            self.request.plan = next.plan;
+            if changed {
+                self.left_plan = false;
+                self.update_settings()?;
+            }
+        }
+        if !self.active && self.request.plan && self.left_plan {
+            // A new turn of a chat still in plan mode plans again.
+            self.left_plan = false;
+            self.update_settings()?;
+        }
+        let id = self.submit(&steer.prompt, &steer.attachments)?;
+        self.deliveries.insert(id.clone());
+        if !self.active {
+            // Idle: this prompt starts the next turn.
+            self.begin();
+            self.opener = Some(id);
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self) {
+        self.active = true;
+        self.stopping = false;
+        self.error = None;
+        self.opener = None;
+        self.norm.reset();
+    }
+
+    /// End the turn in place; `agent_turn_completed` (cancelled) ends it.
+    fn stop(&mut self) {
+        if !self.active || self.stopping || self.session.is_empty() {
+            return;
+        }
+        self.stopping = true;
+        if let Ok(id) = self.client.request("droid.interrupt_session", json!({})) {
+            self.pending.insert(id, Pending::Other("interrupt_session"));
+        }
+    }
+
+    /// Runtime teardown: stop the turn, give Droid `grace` to confirm.
+    pub async fn interrupt(&mut self, grace: Duration) {
+        self.dialogs.abort_all();
+        if !self.active || self.session.is_empty() {
+            return;
+        }
+        self.stop();
+        let _ = tokio::time::timeout(grace, async {
+            while self.active {
+                let Ok(frame) = self.host.next().await else {
+                    break;
+                };
+                if self.frame(frame).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn confirm_delivery(&mut self, request: &str) -> Result<(), HarnessError> {
+        if self.deliveries.remove(request) {
+            let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
+            self.emit(AgentEvent::Steered {
+                assistant_message_id: Some(old),
+                next_assistant_message_id: Some(self.assistant.clone()),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn frame(&mut self, frame: Inbound) -> Result<(), HarnessError> {
+        match frame {
+            Inbound::Response { id, result } => self.response(&id, result).await,
+            Inbound::Request { id, method, params } => self.request(id, &method, &params),
+            // Only this session's traffic (streamed tool calls name none).
+            Inbound::Notification {
+                session: Some(session),
+                ..
+            } if session != self.session => Ok(()),
+            Inbound::Notification { notification, .. } => self.notification(&notification).await,
+        }
+    }
+
+    async fn response(&mut self, id: &str, result: Result<Value, Failure>) -> Result<(), HarnessError> {
+        let Some(pending) = self.pending.remove(id) else {
+            return Ok(());
+        };
+        match (pending, result) {
+            (Pending::Prompt, Ok(_)) | (Pending::Other(_), Ok(_)) => {}
+            (Pending::Prompt, Err(failure)) => {
+                let message = format!("Droid could not take the message: {}", failure.message);
+                self.deliveries.remove(id);
+                if self.active && self.opener.as_deref() == Some(id) {
+                    // The turn this prompt would have opened never began.
+                    self.error = Some(message);
+                    return self.end(DoneStatus::Errored).await;
+                }
+                self.emit(AgentEvent::Error { message }).await?;
+            }
+            (Pending::Context, Ok(stats)) => {
+                let tokens = |key: &str| stats[key].as_f64().map(|n| n.max(0.0).round() as u64);
+                self.emit(AgentEvent::ContextUsage {
+                    tokens: tokens("used"),
+                    window: tokens("limit"),
+                })
+                .await?;
+            }
+            (Pending::Context, Err(_)) => {}
+            (Pending::Other(method), Err(failure)) => {
+                tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
+                if method == "update_session_settings" {
+                    self.emit(AgentEvent::Error {
+                        message: format!("Droid kept its previous settings: {}", failure.message),
+                    })
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn notification(&mut self, n: &Value) -> Result<(), HarnessError> {
+        match string(n, "type") {
+            "create_message" => {
+                let message = &n["message"];
+                match string(message, "role") {
+                    "user" => {
+                        if let Some(request) = n["requestId"].as_str() {
+                            self.confirm_delivery(request).await?;
+                        }
+                    }
+                    "assistant" if self.active => {
+                        for event in self.norm.message(message) {
+                            self.emit(event).await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            kind @ ("assistant_text_delta" | "thinking_text_delta") if self.active => {
+                for event in self.norm.delta(n, kind == "thinking_text_delta") {
+                    self.emit(event).await?;
+                }
+            }
+            "tool_call" => self.norm.tool_streaming(n),
+            "tool_result" if self.active => {
+                for event in self.norm.tool_result(n) {
+                    self.emit(event).await?;
+                }
+            }
+            "child_session_available" => {
+                self.subagents
+                    .bind(string(n, "childSessionId"), string(n, "toolUseId"));
+            }
+            "droid_working_state_changed" => {
+                if string(n, "newState") == "idle" {
+                    self.turn
+                        .set_background(n["backgroundWork"].as_u64().unwrap_or(0) as usize);
+                } else if !self.active {
+                    // A wake: Droid resumed on its own (background work ended).
+                    self.begin();
+                    self.assistant = uuid::Uuid::new_v4().to_string();
+                    self.started().await?;
+                }
+            }
+            "agent_turn_completed" if self.active => self.completed(n).await?,
+            "error" => {
+                let message = string(n, "message").trim().to_owned();
+                if self.active {
+                    // Shown if it ends the turn; one Droid recovered from is not.
+                    self.error = Some(message).filter(|m| !m.is_empty());
+                } else if !message.is_empty() {
+                    self.emit(AgentEvent::Error { message }).await?;
+                }
+            }
+            "queued_messages_discarded" => {
+                if let Some(request) = n["requestId"].as_str() {
+                    self.deliveries.remove(request);
+                }
+            }
+            "permission_resolved" => {
+                // Settled without this run's answer (Droid timed out, or the
+                // turn ended): stop asking.
+                if let Some(task) = self.asking.remove(string(n, "requestId")) {
+                    task.abort();
+                }
+            }
+            "session_token_usage_changed" => {
+                let last = &n["lastCallTokenUsage"];
+                if let Some(input) = last["inputTokens"].as_u64() {
+                    self.emit(AgentEvent::ContextUsage {
+                        tokens: Some(input + last["cacheReadTokens"].as_u64().unwrap_or(0)),
+                        window: None,
+                    })
+                    .await?;
+                }
+            }
+            "settings_updated" => {
+                let settings = &n["settings"];
+                if let Some(model) = settings["modelId"].as_str() {
+                    self.model = model.to_owned();
+                }
+                if self.request.plan && settings["interactionMode"].as_str().is_some_and(|m| m != "spec")
+                {
+                    self.left_plan = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn completed(&mut self, n: &Value) -> Result<(), HarnessError> {
+        let usage = &n["tokenUsage"];
+        if let (Some(input), Some(output)) = (usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64()) {
+            self.emit(AgentEvent::Usage {
+                input_tokens: input + usage["cacheReadTokens"].as_u64().unwrap_or(0),
+                output_tokens: output,
+            })
+            .await?;
+        }
+        let (status, error) = terminal(string(n, "reason"), self.error.take(), self.stopping);
+        if status == DoneStatus::Completed && !self.deliveries.is_empty() {
+            // A prompt reached Droid after this turn ended: it runs as the
+            // next turn, which is still this run's.
+            self.norm.reset();
+            return Ok(());
+        }
+        self.error = error;
+        self.end(status).await
+    }
+
+    async fn end(&mut self, status: DoneStatus) -> Result<(), HarnessError> {
+        self.active = false;
+        self.first = false;
+        self.stopping = false;
+        self.deliveries.clear();
+        let error = self.error.take();
+        self.emit(AgentEvent::Done {
+            status,
+            result: None,
+            error,
+            session_id: Some(self.session.clone()),
+        })
+        .await?;
+        self.norm.reset();
+        if let Ok(id) = self.client.request("droid.get_context_stats", json!({})) {
+            self.pending.insert(id, Pending::Context);
+        }
+        Ok(())
+    }
+
+    /// Answer one of Droid's requests, asking the person when it must.
+    fn request(&mut self, id: String, method: &str, params: &Value) -> Result<(), HarnessError> {
+        let input = self.input.clone().filter(|_| !self.title);
+        match method {
+            "droid.request_permission" => {
+                match permission::decide(params, self.access(), self.title) {
+                    Decision::Answer(answer) => self.client.reply(&id, answer),
+                    Decision::Ask { question, yes, no } => {
+                        let Some(input) = input else {
+                            return self.client.reply(&id, no);
+                        };
+                        let answers = (input)(vec![question.clone()]);
+                        let client = self.client.clone();
+                        let reply_to = id.clone();
+                        let task = self.dialogs.spawn(async move {
+                            let answers = answers.await.unwrap_or_default();
+                            let answer = if crate::approval::approved(&question, &answers) {
+                                yes
+                            } else {
+                                no
+                            };
+                            let _ = client.reply(&reply_to, answer);
+                        });
+                        self.asking.insert(id, task);
+                        Ok(())
+                    }
+                }
+            }
+            "droid.ask_user" => {
+                let questions = permission::ask_user_questions(params);
+                let Some(input) = input.filter(|_| !questions.is_empty()) else {
+                    return self.client.reply(&id, permission::ask_user_result(&questions, &[]));
+                };
+                let answers = (input)(questions.clone());
+                let client = self.client.clone();
+                let reply_to = id.clone();
+                let task = self.dialogs.spawn(async move {
+                    let answers = answers.await.unwrap_or_default();
+                    let _ = client.reply(&reply_to, permission::ask_user_result(&questions, &answers));
+                });
+                self.asking.insert(id, task);
+                Ok(())
+            }
+            "droid.pick_options" => {
+                let (question, rows) = permission::pick_question(params);
+                let Some(input) = input.filter(|_| !rows.is_empty()) else {
+                    return self.client.reply(&id, permission::pick_result(&rows, &[]));
+                };
+                let answers = (input)(vec![question]);
+                let client = self.client.clone();
+                let reply_to = id.clone();
+                let task = self.dialogs.spawn(async move {
+                    let answers = answers.await.unwrap_or_default();
+                    let _ = client.reply(&reply_to, permission::pick_result(&rows, &answers));
+                });
+                self.asking.insert(id, task);
+                Ok(())
+            }
+            other => self.client.reply_unknown(&id, other),
+        }
+    }
+}
+
+/// Whether two spellings name one directory (Droid canonicalizes its cwd).
+fn same_dir(a: &str, b: &str) -> bool {
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    a == b || canonical(a) == canonical(b)
+}

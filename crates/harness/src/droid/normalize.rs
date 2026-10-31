@@ -1,0 +1,538 @@
+//! Droid session notifications → [`AgentEvent`]s.
+//!
+//! An assistant message streams per content block (`assistant_text_delta`,
+//! `thinking_text_delta`), then arrives whole in a `create_message`. Text is
+//! emitted as the suffix past what already went out, so the whole message
+//! never repeats its deltas. A tool call's input streams in `tool_call`
+//! notifications and is final in that same message, which is where its chip
+//! is announced; its result is a `tool_result`.
+//!
+//! Not shown: user and system messages (the prompt itself, Droid's context
+//! injections) and `AskUser`, whose questions reach the person directly.
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use zeron_proto::{AgentEvent, DoneStatus, TodoItem, TodoStatus, ToolCall, ToolDiff};
+
+/// Tools whose own exchange carries the work: their chip would duplicate it.
+const SHADOWED_TOOLS: &[&str] = &["AskUser"];
+pub(super) const OUTPUT_CAP: usize = 16384;
+const DIFF_CAP: usize = 65536;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Text,
+    Thinking,
+}
+
+/// What went out of one message's text or thinking.
+#[derive(Default)]
+struct Emitted {
+    text: String,
+    last_block: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct Normalizer {
+    emitted: HashMap<(String, Kind), Emitted>,
+    /// The message whose text went out last: a different one starts a new
+    /// paragraph. Likewise for reasoning.
+    last_text: Option<String>,
+    last_reasoning: Option<String>,
+    /// Each tool call's name and latest input, by id.
+    inputs: HashMap<String, (String, Value)>,
+    announced: HashSet<String>,
+    finished: HashSet<String>,
+}
+
+impl Normalizer {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// An `assistant_text_delta` or `thinking_text_delta`.
+    pub fn delta(&mut self, notification: &Value, thinking: bool) -> Vec<AgentEvent> {
+        let message = string(notification, "messageId");
+        let delta = string(notification, "textDelta");
+        if message.is_empty() || delta.is_empty() {
+            return vec![];
+        }
+        let kind = if thinking { Kind::Thinking } else { Kind::Text };
+        let block = notification["blockIndex"].as_u64().unwrap_or(0);
+        let entry = self.emitted.entry((message.into(), kind)).or_default();
+        let mut text = entry.text.clone();
+        // Blocks of one message are paragraphs, as the whole message joins them.
+        if entry.last_block.is_some_and(|last| last != block) && !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        entry.last_block = Some(block);
+        text.push_str(delta);
+        self.text(message, kind, &text)
+    }
+
+    /// A `create_message`: an assistant message, whole.
+    pub fn message(&mut self, message: &Value) -> Vec<AgentEvent> {
+        if string(message, "role") != "assistant" {
+            return vec![];
+        }
+        let id = string(message, "id");
+        let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let joined = |kind: &str, field: &str| {
+            blocks
+                .iter()
+                .filter(|b| string(b, "type") == kind)
+                .map(|b| string(b, field))
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let mut events = self.text(id, Kind::Thinking, &joined("thinking", "thinking"));
+        events.extend(self.text(id, Kind::Text, &joined("text", "text")));
+        for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
+            events.extend(self.tool_use(block));
+        }
+        events
+    }
+
+    fn text(&mut self, message: &str, kind: Kind, text: &str) -> Vec<AgentEvent> {
+        if message.is_empty() || text.is_empty() {
+            return vec![];
+        }
+        let entry = self.emitted.entry((message.into(), kind)).or_default();
+        let Some(suffix) = text.strip_prefix(entry.text.as_str()) else {
+            // A rewrite, not a growth: what went out stands.
+            return vec![];
+        };
+        if suffix.is_empty() {
+            return vec![];
+        }
+        let first = entry.text.is_empty();
+        let mut suffix = suffix.to_owned();
+        entry.text = text.into();
+        let last = match kind {
+            Kind::Text => &mut self.last_text,
+            Kind::Thinking => &mut self.last_reasoning,
+        };
+        if first && last.as_deref().is_some_and(|last| last != message) {
+            suffix.insert_str(0, "\n\n");
+        }
+        *last = Some(message.into());
+        vec![match kind {
+            Kind::Text => AgentEvent::TextDelta { text: suffix },
+            Kind::Thinking => AgentEvent::ReasoningDelta { text: suffix },
+        }]
+    }
+
+    fn tool_use(&mut self, block: &Value) -> Vec<AgentEvent> {
+        let id = string(block, "id");
+        let name = string(block, "name");
+        if id.is_empty() || self.announced.contains(id) {
+            return vec![];
+        }
+        self.inputs
+            .insert(id.into(), (name.into(), block["input"].clone()));
+        if SHADOWED_TOOLS.contains(&name) {
+            return vec![];
+        }
+        self.announced.insert(id.into());
+        vec![AgentEvent::ToolCall {
+            id: id.into(),
+            call: tool_call(name, &block["input"]),
+        }]
+    }
+
+    /// A `tool_call` notification: the input as streamed so far.
+    pub fn tool_streaming(&mut self, notification: &Value) {
+        let tool = &notification["toolUse"];
+        let id = string(tool, "id");
+        if !id.is_empty() && !self.announced.contains(id) {
+            self.inputs
+                .insert(id.into(), (string(tool, "name").into(), tool["input"].clone()));
+        }
+    }
+
+    /// A `tool_result`. A call whose message never arrived is announced from
+    /// its streamed input first, so no result is orphaned.
+    pub fn tool_result(&mut self, notification: &Value) -> Vec<AgentEvent> {
+        let id = string(notification, "toolUseId");
+        if id.is_empty() || !self.finished.insert(id.into()) {
+            return vec![];
+        }
+        let (name, input) = self.inputs.get(id).cloned().unwrap_or_default();
+        if SHADOWED_TOOLS.contains(&name.as_str()) {
+            return vec![];
+        }
+        let mut events = Vec::new();
+        if self.announced.insert(id.into()) {
+            events.push(AgentEvent::ToolCall {
+                id: id.into(),
+                call: tool_call(&name, &input),
+            });
+        }
+        let is_error = notification["isError"] == true;
+        events.push(AgentEvent::ToolResult {
+            id: id.into(),
+            is_error,
+            output: content_text(&notification["content"]).map(|text| cap(&text, OUTPUT_CAP)),
+            diff: (!is_error).then(|| diff(&name, &input)).flatten(),
+        });
+        events
+    }
+}
+
+/// How an `agent_turn_completed` reason reads: `(status, error)`. `error` is
+/// what Droid reported while the turn ran; `stopping` means Zeron asked for
+/// the stop.
+pub(super) fn terminal(
+    reason: &str,
+    error: Option<String>,
+    stopping: bool,
+) -> (DoneStatus, Option<String>) {
+    match reason {
+        "completed" | "spec_handoff" => (DoneStatus::Completed, None),
+        "cancelled" if stopping => (DoneStatus::Interrupted, None),
+        "cancelled" => (DoneStatus::Interrupted, error),
+        // The person refused an approval and Droid ended the turn there.
+        "permission_rejected" => (DoneStatus::Interrupted, None),
+        other => (
+            DoneStatus::Errored,
+            Some(error.unwrap_or_else(|| describe(other).into())),
+        ),
+    }
+}
+
+fn describe(reason: &str) -> &'static str {
+    match reason {
+        "model_usage_exhausted" => "The model's usage limit is exhausted.",
+        "model_authentication_failed" => "The model provider rejected the credentials.",
+        "model_request_rejected" => "The model provider rejected the request.",
+        "model_provider_unreachable" => "The model provider is unreachable.",
+        "model_provider_unavailable" => "The model provider is unavailable.",
+        "model_rate_limited" => "The model provider is rate limiting requests.",
+        "prompt_rejected" => "The prompt was rejected.",
+        "process_exit" => "Droid exited during the turn.",
+        "no_approver_available" => "Droid needed an approval that nobody could give.",
+        "completion_persistence_failed" => "Droid could not save the turn.",
+        "structured_output_missing"
+        | "structured_output_invalid"
+        | "structured_output_schema_invalid" => "Droid did not produce the requested output.",
+        _ => "Droid ended the turn with an error.",
+    }
+}
+
+fn arg<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| input[*key].as_str())
+}
+
+/// A Droid tool call as the chip Zeron renders. Droid's tools follow the
+/// model family (`ApplyPatch` for OpenAI models, `Create`/`Edit` for the
+/// rest); MCP tools are `<server>___<tool>`.
+pub(super) fn tool_call(name: &str, input: &Value) -> ToolCall {
+    let path = || arg(input, &["file_path", "path"]).unwrap_or("").to_owned();
+    match name {
+        "Execute" => ToolCall::Exec {
+            command: arg(input, &["command"]).unwrap_or("").into(),
+        },
+        "Read" => ToolCall::ReadFile { path: path() },
+        "Create" => ToolCall::WriteFile {
+            path: path(),
+            content: arg(input, &["content"]).map(str::to_owned),
+        },
+        "Edit" => ToolCall::EditFile {
+            path: path(),
+            old_string: arg(input, &["old_str", "old_string"]).map(str::to_owned),
+            new_string: arg(input, &["new_str", "new_string"]).map(str::to_owned),
+        },
+        "MultiEdit" => ToolCall::EditFile {
+            path: path(),
+            old_string: None,
+            new_string: None,
+        },
+        "ApplyPatch" => ToolCall::ApplyPatch {
+            path: arg(input, &["input", "patch"])
+                .and_then(|patch| patch_paths(patch).next())
+                .map(str::to_owned),
+        },
+        "Grep" => ToolCall::Search {
+            pattern: arg(input, &["pattern"]).unwrap_or("").into(),
+            path: arg(input, &["path"]).map(str::to_owned),
+        },
+        "Glob" => ToolCall::Glob {
+            pattern: match &input["patterns"] {
+                Value::Array(patterns) => patterns
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                other => other.as_str().unwrap_or("").into(),
+            },
+        },
+        "LS" => ToolCall::Glob {
+            pattern: arg(input, &["directory_path", "path"]).unwrap_or("").into(),
+        },
+        "FetchUrl" => ToolCall::WebFetch {
+            url: arg(input, &["url"]).unwrap_or("").into(),
+            prompt: None,
+        },
+        "WebSearch" => ToolCall::WebSearch {
+            query: arg(input, &["query"]).unwrap_or("").into(),
+        },
+        "TodoWrite" => ToolCall::Todo {
+            items: todos(&input["todos"]),
+        },
+        // A subagent spawn: the `Agent: <description>` chip its transcript
+        // binds to (see `subagent`).
+        "Task" => ToolCall::Unknown {
+            name: format!(
+                "Agent: {}",
+                [arg(input, &["description"]), arg(input, &["subagent_type"])]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .find(|label| !label.is_empty())
+                    .unwrap_or("Droid subagent")
+            ),
+            input: Some(json!({"subagent_type": input["subagent_type"]})),
+        },
+        name => match name.split_once("___") {
+            Some((server, tool)) if !server.is_empty() && !tool.is_empty() => ToolCall::Mcp {
+                server: server.into(),
+                tool: tool.into(),
+                input: Some(input.clone()),
+            },
+            _ => ToolCall::Unknown {
+                name: name.into(),
+                input: (!input.is_null()).then(|| input.clone()),
+            },
+        },
+    }
+}
+
+/// The files an `ApplyPatch` envelope touches.
+fn patch_paths(patch: &str) -> impl Iterator<Item = &str> {
+    patch.lines().filter_map(|line| {
+        ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .map(str::trim)
+    })
+}
+
+/// `TodoWrite` takes a list as numbered lines (`1. [in_progress] Read X`) or
+/// as `{content, status}` items.
+fn todos(raw: &Value) -> Vec<TodoItem> {
+    let item = |text: &str, status: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| TodoItem::new(text, TodoStatus::parse(status)))
+    };
+    match raw {
+        Value::String(lines) => lines
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let line = line
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start_matches(['.', ')'])
+                    .trim_start();
+                match line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+                    Some((status, text)) => item(text, status.trim()),
+                    None => item(line, ""),
+                }
+            })
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|todo| {
+                item(
+                    arg(todo, &["content", "text", "description"])?,
+                    string(todo, "status"),
+                )
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn diff(name: &str, input: &Value) -> Option<ToolDiff> {
+    let path = arg(input, &["file_path", "path"])?.to_owned();
+    match name {
+        "Edit" => Some(ToolDiff {
+            path,
+            old_text: arg(input, &["old_str", "old_string"]).map(|s| cap(s, DIFF_CAP)),
+            new_text: cap(arg(input, &["new_str", "new_string"])?, DIFF_CAP),
+        }),
+        "Create" => Some(ToolDiff {
+            path,
+            old_text: None,
+            new_text: cap(arg(input, &["content"])?, DIFF_CAP),
+        }),
+        _ => None,
+    }
+}
+
+/// A tool result's text: a string, or the text blocks of a content list.
+pub(super) fn content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => {
+            let text: Vec<&str> = blocks
+                .iter()
+                .filter(|b| string(b, "type") == "text")
+                .map(|b| string(b, "text"))
+                .collect();
+            (!text.is_empty()).then(|| text.join("\n"))
+        }
+        _ => None,
+    }
+    .filter(|text| !text.is_empty())
+}
+
+pub(super) fn string<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
+}
+
+pub(super) fn cap(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.into();
+    }
+    let mut at = limit;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    format!("{}\n… [truncated]", &text[..at])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delta(message: &str, block: u64, text: &str) -> Value {
+        json!({"messageId": message, "blockIndex": block, "textDelta": text})
+    }
+
+    #[test]
+    fn text_streams_once_across_deltas_and_the_whole_message() {
+        let mut n = Normalizer::default();
+        let a = n.delta(&delta("m", 0, "Hel"), false);
+        assert!(matches!(&a[..], [AgentEvent::TextDelta { text }] if text == "Hel"));
+        n.delta(&delta("m", 0, "lo"), false);
+        let whole = n.message(&json!({"id":"m","role":"assistant","content":[
+            {"type":"text","text":"Hello!"}
+        ]}));
+        assert!(matches!(&whole[..], [AgentEvent::TextDelta { text }] if text == "!"));
+        // A second message is its own paragraph, also when never streamed.
+        let next = n.message(&json!({"id":"m2","role":"assistant","content":[
+            {"type":"text","text":"Next"}
+        ]}));
+        assert!(matches!(&next[..], [AgentEvent::TextDelta { text }] if text == "\n\nNext"));
+        // User and system messages are not the reply.
+        assert!(
+            n.message(&json!({"id":"u","role":"user","content":[{"type":"text","text":"hi"}]}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn thinking_blocks_are_reasoning_paragraphs() {
+        let mut n = Normalizer::default();
+        let a = n.delta(&delta("m", 0, "Plan"), true);
+        let b = n.delta(&delta("m", 1, "Then"), true);
+        assert!(matches!(&a[..], [AgentEvent::ReasoningDelta { text }] if text == "Plan"));
+        assert!(matches!(&b[..], [AgentEvent::ReasoningDelta { text }] if text == "\n\nThen"));
+        // The whole message adds nothing new; an empty (encrypted-only)
+        // block is not text.
+        let whole = n.message(&json!({"id":"m","role":"assistant","content":[
+            {"type":"thinking","thinking":"Plan"},
+            {"type":"thinking","thinking":""},
+            {"type":"thinking","thinking":"Then"},
+        ]}));
+        assert!(whole.is_empty());
+    }
+
+    #[test]
+    fn tools_announce_from_the_message_and_end_with_their_result() {
+        let mut n = Normalizer::default();
+        let edit = json!({"file_path":"a.rs","old_str":"a","new_str":"b"});
+        n.tool_streaming(&json!({"toolUse":{"id":"t","name":"Edit","input":{"file_path":"a.rs"}}}));
+        let started = n.message(&json!({"id":"m","role":"assistant","content":[
+            {"type":"tool_use","id":"t","name":"Edit","input":edit}
+        ]}));
+        assert!(matches!(&started[..], [AgentEvent::ToolCall { id, call: ToolCall::EditFile { path, .. } }]
+            if id == "t" && path == "a.rs"));
+        let done = n.tool_result(&json!({"toolUseId":"t","content":"ok","isError":false}));
+        assert!(matches!(&done[..], [AgentEvent::ToolResult { output: Some(o), diff: Some(d), is_error: false, .. }]
+            if o == "ok" && d.new_text == "b"));
+        // A repeated result is not a second one.
+        assert!(n.tool_result(&json!({"toolUseId":"t","content":"ok"})).is_empty());
+        // A result whose message never came is announced from what streamed.
+        n.tool_streaming(&json!({"toolUse":{"id":"x","name":"Execute","input":{"command":"ls"}}}));
+        let orphan = n.tool_result(&json!({"toolUseId":"x","content":[{"type":"text","text":"a"}],"isError":true}));
+        assert!(matches!(&orphan[..], [
+            AgentEvent::ToolCall { call: ToolCall::Exec { command }, .. },
+            AgentEvent::ToolResult { is_error: true, diff: None, .. },
+        ] if command == "ls"));
+        // AskUser's questions reach the person directly: no chip.
+        let asked = n.message(&json!({"id":"m3","role":"assistant","content":[
+            {"type":"tool_use","id":"q","name":"AskUser","input":{"questionnaire":"1. [question] ?"}}
+        ]}));
+        assert!(asked.is_empty());
+        assert!(n.tool_result(&json!({"toolUseId":"q","content":"[answer] Red"})).is_empty());
+    }
+
+    #[test]
+    fn droid_tools_map_to_typed_calls() {
+        let todo = tool_call(
+            "TodoWrite",
+            &json!({"todos":"1. [completed] Read README\n2. [in_progress] Edit it\n3. [pending] Test"}),
+        );
+        let ToolCall::Todo { items } = todo else {
+            panic!("todo")
+        };
+        assert_eq!(
+            items.iter().map(|i| (i.text.as_str(), i.status())).collect::<Vec<_>>(),
+            [
+                ("Read README", TodoStatus::Completed),
+                ("Edit it", TodoStatus::InProgress),
+                ("Test", TodoStatus::Pending)
+            ]
+        );
+        assert!(matches!(
+            tool_call("ApplyPatch", &json!({"input":"*** Begin Patch\n*** Update File: C:\\a\\main.ts\n@@\n"})),
+            ToolCall::ApplyPatch { path: Some(p) } if p == "C:\\a\\main.ts"
+        ));
+        assert!(matches!(tool_call("github___create_pr", &json!({})),
+            ToolCall::Mcp { server, tool, .. } if server == "github" && tool == "create_pr"));
+        let spawn = tool_call(
+            "Task",
+            &json!({"subagent_type":"explorer","description":"Read README","prompt":"long"}),
+        );
+        assert!(spawn.is_subagent_spawn());
+        assert!(matches!(&spawn, ToolCall::Unknown { name, input: Some(input) }
+            if name == "Agent: Read README" && input.get("prompt").is_none()));
+        assert!(matches!(tool_call("Glob", &json!({"patterns":["*.rs","*.ts"]})),
+            ToolCall::Glob { pattern } if pattern == "*.rs, *.ts"));
+    }
+
+    #[test]
+    fn turn_reasons_map_to_done_statuses() {
+        assert_eq!(
+            terminal("completed", None, false),
+            (DoneStatus::Completed, None)
+        );
+        assert_eq!(
+            terminal("cancelled", Some("x".into()), true),
+            (DoneStatus::Interrupted, None)
+        );
+        assert_eq!(
+            terminal("permission_rejected", None, false),
+            (DoneStatus::Interrupted, None)
+        );
+        assert_eq!(
+            terminal("model_rate_limited", None, false).0,
+            DoneStatus::Errored
+        );
+        assert_eq!(
+            terminal("error", Some("429 Too Many Requests".into()), false),
+            (DoneStatus::Errored, Some("429 Too Many Requests".into()))
+        );
+    }
+}

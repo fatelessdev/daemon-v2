@@ -6742,6 +6742,8 @@ pub(crate) fn harness_brand_icon(harness: HarnessId) -> (&'static str, Option<gp
             crate::icons::CLAUDE_MARK,
             Some(crate::icons::claude_brand()),
         ),
+        // Factory's mark, monochrome like OpenAI's.
+        HarnessId::Droid => (crate::icons::DROID_MARK, None),
         HarnessId::Codex => (crate::icons::OPENAI_MARK, None),
         HarnessId::Cursor => (crate::icons::CURSOR_MARK, None),
         // Cognition's mark (the Devin product icon), monochrome.

@@ -788,6 +788,24 @@ fn full_registry() -> HarnessRegistry {
             },
         ],
     }));
+    // Factory's Droid over its native stream-jsonrpc protocol, same lazy
+    // pattern: the static descriptor mirrors DroidHarness exactly.
+    registry.register_lazy(
+        HarnessDescriptor {
+            id: HarnessId::Droid,
+            name: "Droid".into(),
+            supports_steering: true,
+            steering_mode: SteeringMode::StepBoundary,
+            reasoning_levels: Vec::new(),
+            installed: true,
+            can_install: false,
+            enabled: None,
+            access_modes: AccessMode::ALL.to_vec(),
+            supports_plan: true,
+        },
+        Box::new(|| zeron_harness::DroidHarness::new().installed()),
+        Box::new(|| Ok(Arc::new(zeron_harness::DroidHarness::new()) as Arc<dyn Harness>)),
+    );
     registry.register_lazy(
         HarnessDescriptor {
             id: HarnessId::ClaudeCode,
@@ -1102,6 +1120,7 @@ mod tests {
             ids,
             vec![
                 HarnessId::Mock,
+                HarnessId::Droid,
                 HarnessId::ClaudeCode,
                 HarnessId::Codex,
                 HarnessId::Cursor,
@@ -1796,6 +1815,7 @@ mod gate_tests {
             HarnessId::Opencode,
             HarnessId::Antigravity,
             HarnessId::Muse,
+            HarnessId::Droid,
         ] {
             assert!(!registry.is_registered(hidden), "{hidden:?}");
             // Never resolved, so never probed or spawned.

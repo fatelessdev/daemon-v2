@@ -315,6 +315,7 @@ pub mod claude;
 pub mod codex;
 pub mod agent_ports;
 pub mod cursor;
+pub mod droid;
 pub(crate) mod executable;
 pub mod install;
 pub(crate) mod jsonl_tail;
@@ -608,6 +609,7 @@ pub use acp::AcpHarness;
 pub use claude::ClaudeHarness;
 pub use codex::CodexHarness;
 pub use cursor::CursorHarness;
+pub use droid::DroidHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
 pub use pi::PiHarness;
@@ -723,7 +725,7 @@ pub fn supports_titles(id: HarnessId) -> bool {
     matches!(
         id,
         HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Mock
-    )
+    ) || id == HarnessId::Droid
 }
 
 /// Drivers that launch without the provider's own subagent tools when the
@@ -735,6 +737,7 @@ pub fn supports_titles(id: HarnessId) -> bool {
 /// a chat that ran while they were off.
 pub fn switches_native_subagents(id: HarnessId) -> bool {
     matches!(id, HarnessId::ClaudeCode)
+        || id == HarnessId::Droid
 }
 
 #[cfg(test)]

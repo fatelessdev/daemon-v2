@@ -168,6 +168,7 @@ pub fn harness_label(id: &str) -> String {
         "antigravity" => "Antigravity",
         "muse" => "Muse Code",
         "mock" => "Mock",
+        "droid" => "Droid",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -342,6 +343,15 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
+        // Droid's models are the user's own settings: until its catalog
+        // arrives, the session uses whatever model Droid is set to.
+        "droid" => vec![model(
+            "default",
+            "Droid default",
+            "The model Droid's settings choose",
+            &[],
+            vec![],
+        )],
         // claude-code (mock shares it), as Claude Code 2.1.307 reports them.
         _ => vec![
             model(

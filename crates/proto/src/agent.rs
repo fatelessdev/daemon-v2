@@ -28,11 +28,14 @@ pub enum HarnessId {
     Muse,
     /// Test harness; never shown in production pickers.
     Mock,
+    /// Factory's Droid, driven natively over its stream-jsonrpc protocol
+    /// (`droid exec --input-format stream-jsonrpc`, the Droid SDK's wire).
+    Droid,
 }
 
 impl HarnessId {
     /// Every harness, in declaration order.
-    pub const ALL: [HarnessId; 11] = [
+    pub const ALL: [HarnessId; 12] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -44,6 +47,7 @@ impl HarnessId {
         HarnessId::Antigravity,
         HarnessId::Muse,
         HarnessId::Mock,
+        HarnessId::Droid,
     ];
 
     /// The wire slug (`claude-code`, `codex`, ...) — what serde writes.
@@ -60,6 +64,7 @@ impl HarnessId {
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
             HarnessId::Mock => "mock",
+            HarnessId::Droid => "droid",
         }
     }
 
