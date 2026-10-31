@@ -97,6 +97,8 @@ pub(super) struct Runner {
     pub turn: TurnControl,
     subagents: Subagents,
     lost_context: Option<String>,
+    /// A browser sign-in the model needs before the first prompt.
+    pub sign_in: Option<super::proxy::SignIn>,
 }
 
 impl Runner {
@@ -132,6 +134,7 @@ impl Runner {
             turn: TurnControl::default(),
             subagents,
             lost_context: None,
+            sign_in: None,
         }
     }
 
@@ -318,6 +321,15 @@ impl Runner {
         self.started().await?;
         if let Some(message) = self.lost_context.take() {
             self.emit(AgentEvent::Error { message }).await?;
+        }
+        // The model's provider lost its sign-in at the proxy: sign in
+        // through the browser before the prompt goes out.
+        if let Some(sign_in) = self.sign_in.take() {
+            let mut login = sign_in.start()?;
+            let url = login.url().await;
+            let message = sign_in.notice(url.as_deref());
+            self.emit(AgentEvent::Error { message }).await?;
+            login.finish().await?;
         }
         let prompt = if self.title {
             format!(

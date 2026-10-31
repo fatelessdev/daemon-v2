@@ -19,13 +19,18 @@
 //!   which needs no session); titles from a session with no tools.
 //! - Droid's own settings (`~/.factory`, or `FACTORY_HOME_OVERRIDE`) decide
 //!   its models and providers, so a BYOK or airgapped build works unchanged.
+//! - Custom models served by a local CLIProxyAPI get it started and signed in
+//!   to on demand ([`proxy`]).
 mod catalog;
 mod host;
 mod normalize;
 mod permission;
+mod proxy;
 mod rpc;
 mod session;
 mod subagent;
+
+pub use proxy::prewarm as prewarm_model_proxy;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -112,6 +117,7 @@ impl DroidHarness {
     /// `droid.list_models` from a short-lived process.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
+        proxy::ensure_running(factory_home(&Default::default())).await?;
         let cwd = std::env::current_dir()?;
         let mut host = Host::spawn(&exe, &cwd, &Default::default())?;
         let grace = self.kill_grace;
@@ -150,7 +156,16 @@ impl DroidHarness {
         let kill_grace = self.kill_grace;
         let interrupt_grace = self.interrupt_grace;
         tokio::spawn(async move {
+            // A title is never worth a browser window.
+            let sign_in = if title {
+                None
+            } else {
+                let model = request.model.as_deref().map(str::trim);
+                let model = model.filter(|m| !m.is_empty() && *m != "default");
+                proxy::sign_in_needed(&factory_home(&request.env), model).await
+            };
             let mut runner = session::Runner::new(host, tx, request, title);
+            runner.sign_in = sign_in;
             // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
                 realtime: _,
@@ -268,6 +283,7 @@ impl Harness for DroidHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        proxy::ensure_running(factory_home(&request.env)).await?;
         self.start(request, controls, true)
     }
     async fn run(
@@ -275,6 +291,7 @@ impl Harness for DroidHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        proxy::ensure_running(factory_home(&request.env)).await?;
         self.start(request, controls, false)
     }
 }

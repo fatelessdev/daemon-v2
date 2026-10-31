@@ -743,6 +743,11 @@ fn full_registry() -> HarnessRegistry {
     // Warm the login-shell PATH snapshot in the background so the first
     // claude/codex resolve doesn't pay the shell-startup latency inline.
     zeron_harness::shell_env::prewarm();
+    // Droid's local model proxy starts with Zeron, so its models are up
+    // before the first chat.
+    if !cfg!(test) {
+        zeron_harness::droid::prewarm_model_proxy();
+    }
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(MockHarness {
         script: vec![
