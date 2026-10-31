@@ -1,3 +1,15 @@
 # Factory's recovered files are stored byte for byte, so each release imports
 # and diffs exactly. Nothing here is normalized for line endings.
 * -text
+
+# Files this repo adds around Factory's are text with LF line endings: git
+# converts any CRLF on commit and checks them out as LF on every machine.
+# patches/ stays byte for byte, since each patch must apply exactly.
+/README.md text eol=lf
+/package.json text eol=lf
+/bun.lock text eol=lf
+/bunfig.toml text eol=lf
+/tsconfig.json text eol=lf
+/reconstructed.json text eol=lf
+/.gitignore text eol=lf
+/scripts/** text eol=lf

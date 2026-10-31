@@ -19,8 +19,11 @@ A new Droid release is imported on `droid/upstream` and merged into
 `daemon/droid`, the same way zeron upstream is merged. Git then shows Factory's
 changes and ours apart.
 
-`.gitattributes` stores every file in `droid/` byte for byte (`* -text`), so
-imports diff exactly. Write new files here with LF line endings.
+`.gitattributes` stores Factory's files byte for byte (`* -text`), so
+imports diff exactly. The files this repo adds (`scripts/`, the manifests,
+this README) are marked `text eol=lf`, so git stores them with LF whatever
+line endings an editor writes. A new top-level file of ours needs its own
+line there.
 
 ## Layout
 
