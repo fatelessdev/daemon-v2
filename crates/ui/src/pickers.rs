@@ -907,6 +907,18 @@ fn is_toggle(group: &SettingGroup) -> bool {
     matches!(group.id, ModelSetting::Option(_)) && group.choices.len() == 2
 }
 
+/// A switch reads on for the `on` choice of an off/on pair, whichever one is
+/// the model's default (Droid's Script mode defaults on for some models);
+/// any other pair is on when its non-default choice is picked.
+fn switch_on(group: &SettingGroup) -> bool {
+    let has = |value: &str| group.choices.iter().any(|c| c.value == value);
+    let off_on = has("off") && has("on");
+    group
+        .choices
+        .iter()
+        .any(|c| c.selected && if off_on { c.value == "on" } else { !c.default })
+}
+
 #[derive(Clone)]
 struct SettingChoice {
     label: String,
@@ -5710,7 +5722,7 @@ impl Pickers {
             .filter(is_toggle)
             .enumerate()
             .map(|(i, group)| {
-                let on = group.choices.iter().any(|c| c.selected && !c.default);
+                let on = switch_on(&group);
                 let label = SharedString::from(group.label.clone());
                 popover::menu_row_nav(&theme, false, false, format!("card-toggle-{i}"))
                     .id(("card-toggle", i))
@@ -7998,6 +8010,33 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn an_off_on_switch_shows_the_on_choice_whatever_the_default() {
+        let group = |values: &[&str], default: &str, selected: &str| SettingGroup {
+            id: ModelSetting::Option("x".into()),
+            label: "X".into(),
+            choices: values
+                .iter()
+                .map(|v| SettingChoice {
+                    label: (*v).into(),
+                    reasoning: None,
+                    value: (*v).into(),
+                    selected: *v == selected,
+                    default: *v == default,
+                })
+                .collect(),
+        };
+        // Fast Mode: default off.
+        assert!(!switch_on(&group(&["off", "on"], "off", "off")));
+        assert!(switch_on(&group(&["off", "on"], "off", "on")));
+        // Droid's Script mode on a Script-by-default model.
+        assert!(switch_on(&group(&["off", "on"], "on", "on")));
+        assert!(!switch_on(&group(&["off", "on"], "on", "off")));
+        // Any other pair: on is the non-default pick.
+        assert!(!switch_on(&group(&["standard", "fast"], "standard", "standard")));
+        assert!(switch_on(&group(&["standard", "fast"], "standard", "fast")));
     }
 
     #[test]

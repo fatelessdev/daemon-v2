@@ -1,8 +1,43 @@
 //! `droid.list_models` → [`Model`]s, and the reasoning efforts both ways.
-use serde_json::Value;
-use zeron_proto::{Model, ReasoningLevel};
+use serde_json::{Map, Value};
+use zeron_proto::{Model, ModelOption, ModelOptionChoice, ReasoningLevel};
 
 use super::normalize::string;
+
+/// The chat's Script mode choice (`model_options`), offered on every model.
+/// Its default is the model's own surface; either explicit choice wins for
+/// any model, keeping the model's prompt and tool variants.
+pub(super) const SCRIPT_MODE: &str = "scriptMode";
+
+/// Droid's `toolExecutionMode` for the chat's choice; `None` leaves the
+/// model's default.
+pub(super) fn tool_execution_mode(options: &Map<String, Value>) -> Option<&'static str> {
+    match options.get(SCRIPT_MODE)?.as_str()? {
+        "on" => Some("script_only"),
+        "off" => Some("direct_only"),
+        _ => None,
+    }
+}
+
+fn script_mode(row: &Value) -> ModelOption {
+    let default = if string(row, "defaultToolExecutionMode") == "script_only" {
+        "on"
+    } else {
+        "off"
+    };
+    ModelOption {
+        id: SCRIPT_MODE.into(),
+        label: "Script mode".into(),
+        choices: [("off", "Off"), ("on", "On")]
+            .into_iter()
+            .map(|(id, label)| ModelOptionChoice {
+                id: id.into(),
+                label: label.into(),
+            })
+            .collect(),
+        default_choice: default.into(),
+    }
+}
 
 /// Droid's effort for a Zeron reasoning level. Levels Droid has no effort
 /// for (`ultra`, `ultracode`, `ultrathink`) leave the model's default.
@@ -67,7 +102,7 @@ pub(super) fn models(result: &Value) -> Vec<Model> {
                 label: label.into(),
                 description: (row["isCustom"] == true).then(|| "Your own model (BYOK)".into()),
                 reasoning_levels: levels,
-                options: vec![],
+                options: vec![script_mode(row)],
             })
         })
         .collect()
@@ -105,6 +140,31 @@ mod tests {
         );
         assert_eq!(models[1].label, "GPT-6 Luna");
         assert!(models[1].description.is_some() && models[0].description.is_none());
+    }
+
+    #[test]
+    fn script_mode_defaults_to_the_models_own_surface() {
+        let models = models(&json!({"models": [
+            {"id":"gpt-6.1-sol","defaultToolExecutionMode":"script_only"},
+            {"id":"custom:Gemini-3.8-Flash-2","defaultToolExecutionMode":"direct_only"},
+            {"id":"older-droid-without-the-field"},
+        ]}));
+        let defaults: Vec<_> = models
+            .iter()
+            .map(|m| (m.options[0].id.as_str(), m.options[0].default_choice.as_str()))
+            .collect();
+        assert_eq!(
+            defaults,
+            [(SCRIPT_MODE, "on"), (SCRIPT_MODE, "off"), (SCRIPT_MODE, "off")]
+        );
+        let pick = |choice: &str| {
+            let mut options = Map::new();
+            options.insert(SCRIPT_MODE.into(), json!(choice));
+            tool_execution_mode(&options)
+        };
+        assert_eq!(pick("on"), Some("script_only"));
+        assert_eq!(pick("off"), Some("direct_only"));
+        assert_eq!(tool_execution_mode(&Map::new()), None);
     }
 
     #[test]

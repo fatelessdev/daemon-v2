@@ -220,6 +220,27 @@ impl Runner {
         if self.request.mcp.as_ref().is_some_and(|m| m.side_chats_only()) {
             settings["disabledToolIds"] = json!(SUBAGENT_TOOLS);
         }
+        if let Some(mode) = self.tool_execution_mode() {
+            settings["toolExecutionMode"] = json!(mode);
+        }
+        settings
+    }
+
+    /// The chat's Script mode choice; a title keeps the model's default.
+    fn tool_execution_mode(&self) -> Option<&'static str> {
+        (!self.title)
+            .then(|| catalog::tool_execution_mode(&self.request.model_options))
+            .flatten()
+    }
+
+    /// [`Self::settings`] for a live session: no Script mode choice is a
+    /// return to the model's default (null), which a new session needs no
+    /// word for.
+    fn update_params(&self) -> Value {
+        let mut settings = self.settings();
+        if !self.title && self.tool_execution_mode().is_none() {
+            settings["toolExecutionMode"] = Value::Null;
+        }
         settings
     }
 
@@ -246,7 +267,7 @@ impl Runner {
             match self.host.call("droid.load_session", params, backlog).await? {
                 Ok(loaded) => {
                     self.session = id;
-                    self.call("droid.update_session_settings", self.settings(), backlog)
+                    self.call("droid.update_session_settings", self.update_params(), backlog)
                         .await?;
                     // A resumed session keeps the directory it was created
                     // in; pin it to this run's checkout so edits land where
@@ -407,7 +428,7 @@ impl Runner {
     fn update_settings(&mut self) -> Result<(), HarnessError> {
         let id = self
             .client
-            .request("droid.update_session_settings", self.settings())?;
+            .request("droid.update_session_settings", self.update_params())?;
         self.pending
             .insert(id, Pending::Other("update_session_settings"));
         Ok(())
@@ -419,6 +440,8 @@ impl Runner {
         if let Some(next) = steer.config {
             let changed = next.model != self.request.model
                 || next.reasoning != self.request.reasoning
+                || catalog::tool_execution_mode(&next.model_options)
+                    != catalog::tool_execution_mode(&self.request.model_options)
                 || next.access != self.request.access
                 || next.auto_approve != self.request.auto_approve
                 || next.plan != self.request.plan;
