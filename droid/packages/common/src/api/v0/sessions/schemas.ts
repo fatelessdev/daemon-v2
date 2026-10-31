@@ -48,6 +48,7 @@ const DAEMON_OWNED_SETTINGS_KEYS = {
   // Resolution bookkeeping; callers set the mode through `toolExecutionMode`.
   toolExecutionModeOverride: true,
   toolExecutionModeModelId: true,
+  toolExecutionModeRefreshPending: true,
   toolExecutionModeLegacyPin: true,
   // Surfaced as the top-level `artifacts` field on the session, never inside
   // settings.

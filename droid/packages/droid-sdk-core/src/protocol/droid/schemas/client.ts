@@ -497,6 +497,11 @@ export const UpdateSessionSettingsRequestParamsSchema = z
     tags: z.array(SessionTagSchema).optional(),
     compactionTokenLimit: z.number().optional(),
     compactionThresholdCheckEnabled: z.boolean().optional(),
+    /**
+     * Explicit tool surface for any model; null returns to the model's
+     * default. Applies from the next turn.
+     */
+    toolExecutionMode: ToolExecutionModeSchema.nullable().optional(),
   })
   .merge(ToolOverrideParamsSchema);
 

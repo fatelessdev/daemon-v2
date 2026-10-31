@@ -70,6 +70,19 @@ again after a fresh `bun install`, since part of it lands in `node_modules`.
 - **Feature-flag overrides allowed.** `FACTORY_FEATURE_FLAGS_OVERRIDES` works,
   as it does in Factory's development builds.
 
+Behaviour changes in Factory's code (commits on `daemon/droid`):
+
+- **Script mode for any model.** Factory runs Script only for models in the
+  account's `script_tool_models`, and an explicit mode could only turn it off.
+  Here an explicit `toolExecutionMode` wins for any model
+  (`src/repl/toolExecutionMode.ts`); the model keeps its own prompt, file-edit
+  tools and Script variant. `droid.update_session_settings` accepts
+  `toolExecutionMode` (`null` = the model's default) and applies it at the next
+  turn boundary, like a model switch; the transition notice says the tool
+  setup changed instead of the model. `droid.list_models` reports each model's
+  `defaultToolExecutionMode`. Daemon's Droid driver offers this as the "Script
+  mode" option in the model picker.
+
 ## Scripts
 
 | Script | Does |

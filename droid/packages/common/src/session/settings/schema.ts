@@ -240,14 +240,20 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   toolExecutionMode: ToolExecutionModeSchema.optional(),
 
   /**
-   * Explicit mode requested at creation. It becomes `toolExecutionMode` only
-   * while the active model is in `script_tool_models`; unlisted models use
-   * direct tools regardless.
+   * Explicit mode, requested at creation or by a settings update. It becomes
+   * `toolExecutionMode` for any active model; without it the model's
+   * `script_tool_models` membership decides.
    */
   toolExecutionModeOverride: ToolExecutionModeSchema.optional(),
 
   /** Model `toolExecutionMode` was last resolved for. */
   toolExecutionModeModelId: z.string().optional(),
+
+  /**
+   * `toolExecutionModeOverride` changed since the last resolution: the next
+   * turn boundary resolves again even though the model did not change.
+   */
+  toolExecutionModeRefreshPending: z.boolean().optional(),
 
   /**
    * Marks `toolExecutionModeOverride` as the compatibility pin for a session

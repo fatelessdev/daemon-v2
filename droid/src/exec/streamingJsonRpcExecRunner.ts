@@ -236,6 +236,7 @@ import {
   getParentDeliveryEligibleTaskInvocationIds,
   getScriptRunsIfStarted,
 } from '@/repl/ScriptRuns';
+import { resolveToolExecutionMode } from '@/repl/toolExecutionMode';
 import {
   bindAgentRuntimeScope,
   getAgentEnvironmentVariable,
@@ -6168,6 +6169,7 @@ export class JsonRpcStreamingExecRunner {
       tags,
       compactionTokenLimit,
       compactionThresholdCheckEnabled,
+      toolExecutionMode,
       additionalToolIds,
       enabledToolIds,
       disabledToolIds,
@@ -6371,6 +6373,12 @@ export class JsonRpcStreamingExecRunner {
     if (compactionThresholdCheckEnabled !== undefined) {
       sessionService.setCompactionThresholdCheckEnabled(
         compactionThresholdCheckEnabled
+      );
+    }
+
+    if (toolExecutionMode !== undefined) {
+      sessionService.setToolExecutionModeOverride(
+        toolExecutionMode ?? undefined
       );
     }
 
@@ -6749,7 +6757,16 @@ export class JsonRpcStreamingExecRunner {
     logInfo('[Daemon] JSON-RPC handling list_models');
 
     try {
-      const models = await listAvailableModels(request.params);
+      // Each model's own tool surface, so a client can offer an explicit
+      // Script/direct choice against the right default.
+      const models = (await listAvailableModels(request.params)).map(
+        (model) => ({
+          ...model,
+          defaultToolExecutionMode: resolveToolExecutionMode({
+            modelId: model.id,
+          }),
+        })
+      );
       this.protocolAdapter.emitResponse(request.id, { models });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to list models');

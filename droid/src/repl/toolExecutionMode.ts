@@ -24,9 +24,10 @@ import { getSettingsService } from '@/services/SettingsService';
 import { canonicalizeAnnouncedSet } from '@/utils/systemReminderUtils';
 
 /**
- * `script_tool_models` decides which models use Script. An explicit mode
- * (exec flag or protocol) applies only to listed models; unlisted models
- * always use direct tools.
+ * `script_tool_models` decides which models use Script by default. An
+ * explicit mode (exec flag or protocol) wins for any model: listed models can
+ * turn Script off, and unlisted ones can turn it on while keeping their own
+ * prompt and tool variants.
  */
 export function resolveToolExecutionMode(params: {
   modelId: string;
@@ -43,15 +44,17 @@ export function resolveToolExecutionMode(params: {
     scriptOnlyModelIds?.some(
       (modelId) => modelId === params.modelId || modelId === capabilityId
     ) ?? false;
-  if (!listed) return ToolExecutionMode.DirectOnly;
-  return params.override ?? ToolExecutionMode.ScriptOnly;
+  return (
+    params.override ??
+    (listed ? ToolExecutionMode.ScriptOnly : ToolExecutionMode.DirectOnly)
+  );
 }
 
 const TOOL_EXECUTION_MODE_TRANSITION_TEXT: Record<ToolExecutionMode, string> = {
   [ToolExecutionMode.DirectOnly]:
-    'The active model changed. Script is no longer available; call tools directly from now on. Earlier Script runs are shown as the direct tool calls they made.',
+    'The tool setup for this session changed. Script is no longer available; call tools directly from now on. Earlier Script runs are shown as the direct tool calls they made.',
   [ToolExecutionMode.ScriptOnly]:
-    'The active model changed. Most tools are now available only inside Script; call them through Script from now on, and call the remaining top-level tools directly. Earlier direct tool calls remain in the conversation as history.',
+    'The tool setup for this session changed. Most tools are now available only inside Script; call them through Script from now on, and call the remaining top-level tools directly. Earlier direct tool calls remain in the conversation as history.',
 };
 
 export function getToolExecutionModeTransitionText(

@@ -4735,6 +4735,24 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * Choose the tool surface explicitly (undefined: the model's default). It
+   * applies at the next turn boundary, like a model switch; the pending mark
+   * is saved, so a respawn before that turn still applies it.
+   */
+  public setToolExecutionModeOverride(mode: ToolExecutionMode | undefined): void {
+    if (
+      mode === this.sessionSettings.toolExecutionModeOverride &&
+      !this.sessionSettings.toolExecutionModeLegacyPin
+    ) {
+      return;
+    }
+    this.sessionSettings.toolExecutionModeOverride = mode;
+    this.sessionSettings.toolExecutionModeLegacyPin = undefined;
+    this.sessionSettings.toolExecutionModeRefreshPending = true;
+    this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
+  }
+
+  /**
    * Model id matched against `script_tool_models`: the active slot's choice,
    * or for Auto Model the model the router dispatches to, after any BYOK
    * swap, so a BYOK model gets the same mode whether picked by hand or by the
@@ -4793,25 +4811,26 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Re-resolve the tool execution mode when the active model changed since
-   * the last resolution. Call only at a turn boundary: the mode must stay
-   * fixed while a turn's requests and Script runs are in flight. Returns the
-   * new mode when it changed.
+   * Re-resolve the tool execution mode when the active model or the explicit
+   * mode changed since the last resolution. Call only at a turn boundary: the
+   * mode must stay fixed while a turn's requests and Script runs are in
+   * flight. Returns the new mode when it changed.
    */
   public refreshToolExecutionModeForActiveModel():
     | { previous: ToolExecutionMode; next: ToolExecutionMode }
     | undefined {
     if (!this.currentSessionId) return undefined;
-    const { toolExecutionModeModelId } = this.sessionSettings;
-    // An explicit mode applies only to listed models, so it cannot pin the
-    // mode across a model switch.
+    const { toolExecutionModeModelId, toolExecutionModeRefreshPending } =
+      this.sessionSettings;
     if (
+      !toolExecutionModeRefreshPending &&
       toolExecutionModeModelId !== undefined &&
       this.getToolExecutionModeModelId() === toolExecutionModeModelId
     ) {
       return undefined;
     }
     const previous = this.getToolExecutionMode();
+    this.sessionSettings.toolExecutionModeRefreshPending = undefined;
     this.resolveToolExecutionModeForActiveModel();
     const next = this.getToolExecutionMode();
     this.saveSessionSettings({
