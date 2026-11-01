@@ -76,6 +76,7 @@ mod command_palette;
 mod file_mutations;
 mod files_panel;
 mod harness_updates;
+mod missions_page;
 mod mode_switch;
 mod navigation_focus;
 #[cfg(test)]
@@ -311,7 +312,9 @@ fn composer_target_width(panel_width: f32, content_width: f32, docked: bool) -> 
 }
 
 fn titlebar_new_session_alpha(route: &Route, has_selected_chat: bool) -> f32 {
-    if matches!(route, Route::PullRequests) || (matches!(route, Route::Chat) && has_selected_chat) {
+    if matches!(route, Route::PullRequests | Route::Missions)
+        || (matches!(route, Route::Chat) && has_selected_chat)
+    {
         1.0
     } else {
         0.0
@@ -829,6 +832,8 @@ fn settings_open_route(route: &str, remembered: SettingsSection) -> Option<Setti
 pub enum Route {
     Chat,
     PullRequests,
+    /// Harness mode's Missions page.
+    Missions,
     Settings(SettingsSection),
 }
 
@@ -985,6 +990,8 @@ pub enum NavEntry {
     /// A chat route; the id of the selected chat ("" = the new-chat canvas).
     Chat(String),
     PullRequests,
+    /// Harness mode's Missions page.
+    Missions,
     /// One pull request's detail view over the board, and the device whose
     /// `gh` reads it (`None` = this device).
     PullRequest {
@@ -2230,6 +2237,11 @@ pub struct Shell {
     /// (`mode_switch`).
     parked_mode: Option<mode_switch::ParkedMode>,
     pull_requests_page: Option<Entity<PullRequestsPage>>,
+    /// Harness mode's Missions page, made on first visit.
+    missions_page: Option<(
+        Entity<crate::mission_control::page::MissionsPage>,
+        gpui::Subscription,
+    )>,
     /// Droid's Mission Control, open over its mission chat's column.
     mission_control: Option<(
         Entity<crate::mission_control::MissionControl>,
@@ -2734,6 +2746,7 @@ impl Shell {
         let nav = NavHistory::new(match route {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::PullRequests => NavEntry::PullRequests,
+            Route::Missions => NavEntry::Missions,
             Route::Settings(section) => NavEntry::Settings(section),
         });
         // Parent notifications carry presentation changes (session status,
@@ -2823,6 +2836,7 @@ impl Shell {
             parked_mode: None,
             pull_requests_page: None,
             mission_control: None,
+            missions_page: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -5934,6 +5948,7 @@ impl Shell {
                 self.enter_pull_requests_route(cx);
                 self.dismiss_pull_request_detail(cx);
             }
+            NavEntry::Missions => self.enter_missions_route(cx),
             NavEntry::PullRequest { url, device } => {
                 self.enter_pull_requests_route(cx);
                 // The detail view needs the window; the next render opens it.
@@ -10739,8 +10754,15 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Pull requests sits just left of Settings, in the same action group.
+        // Pull requests sits just left of Settings, in the same action group;
+        // harness mode's Missions just left of it.
         let pull_requests = self.render_pull_requests_button(theme, cx);
+        let missions = self
+            .state
+            .read(cx)
+            .mode
+            .is_harness()
+            .then(|| self.render_missions_button(theme, cx));
         let theme = &theme.for_popup();
         let open = self.user_menu.is_open();
         let action = account_menu_action(self.state.read(cx).workspace_scope, self.sync_flow);
@@ -10961,6 +10983,7 @@ impl Shell {
                     .items_center()
                     .gap(px(2.0))
                     .children(voice_trigger)
+                    .children(missions)
                     .child(pull_requests)
                     .child(
                         div()
@@ -11635,6 +11658,9 @@ impl Shell {
         let theme = &theme_owned;
         let (border, text, faint) = (theme.border, theme.text, theme.text_faint);
 
+        if matches!(self.route, Route::Missions) {
+            return self.render_missions_page(window, cx);
+        }
         if matches!(self.route, Route::PullRequests) {
             if self.pull_requests_page.is_none() {
                 self.pull_requests_page =
@@ -12217,17 +12243,21 @@ impl Shell {
 
     /// A mission found on disk with no chat: a new Droid chat in Mission mode
     /// on its orchestrator session, in the project holding its directory.
-    // Harness mode's Missions page (P2) resumes missions found on disk.
-    #[allow(dead_code)]
-    fn resume_mission(&mut self, listing: zeron_proto::mission::MissionListing, cx: &mut Context<Self>) {
+    /// `device`: the device whose disk holds the mission (else the selected
+    /// chat's or project's).
+    fn resume_mission(
+        &mut self,
+        listing: zeron_proto::mission::MissionListing,
+        device: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
         let (space_id, device_id) = {
             let state = self.state.read(cx);
-            let device = state
-                .selected_chat_row()
-                .map(|chat| chat.device_id.clone())
+            let device = device
+                .or_else(|| state.selected_chat_row().map(|chat| chat.device_id.clone()))
                 .or_else(|| state.selected_space_row().map(|space| space.device_id.clone()))
                 .or_else(|| state.local_device_id.clone());
             let wanted = listing
@@ -12242,7 +12272,12 @@ impl Shell {
                         && wanted.as_deref()
                             == Some(space.path.trim_end_matches(['/', '\\']).to_lowercase().as_str())
                 })
-                .or_else(|| state.selected_space_row())
+                // Else the selected project, when it is on that device.
+                .or_else(|| {
+                    state
+                        .selected_space_row()
+                        .filter(|space| Some(space.device_id.as_str()) == device.as_deref())
+                })
                 .map(|space| space.id.clone());
             (space, device)
         };

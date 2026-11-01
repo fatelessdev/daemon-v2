@@ -12,7 +12,7 @@
 //!   `WatchMission`) and each worker's doc (`worker_doc_id`).
 //! - Controls reach the orchestrator through the chat (Stop = Droid's pause,
 //!   a "Resume the mission" prompt) and `MissionCommand` (workers, models).
-pub mod missions;
+pub mod page;
 pub mod onboarding;
 #[cfg(test)]
 mod tests;

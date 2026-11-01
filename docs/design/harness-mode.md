@@ -125,6 +125,14 @@ Title · Folder · Device · Progress (bar + n/m) · Created. Rows open the
 mission chat; missions found on disk without a chat resume into one.
 Sources: Zeron's mission chats + `ListMissions` per device.
 
+Built (`mission_control/page.rs`, `shell/missions_page.rs`): `Route::Missions`
+and its history entry; the entry is a footer icon beside Pull requests, shown
+in harness mode only. Laid out like Settings → Archived (header, subtitle,
+actions, card rows) with the Pull Requests page's segmented tabs. Running =
+every state but Paused and Completed. Devices read: this one and every device
+with a project; unreachable ones are named under the list. New mission opens
+the canvas and enters Mission mode (onboarding/readiness as before).
+
 ## P3: mission workspace
 
 - **Sidebar inside a mission:** "← Missions", Orchestrator, then workers
