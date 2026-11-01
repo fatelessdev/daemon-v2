@@ -308,6 +308,15 @@ impl MissionControl {
         self.snapshot.as_ref()
     }
 
+    /// A model id as the picker names it: the catalog's label, else the id
+    /// tidied ([`fallback_model_name`]) while the catalog loads.
+    fn model_label(&self, id: &str) -> String {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .map_or_else(|| fallback_model_name(id), |model| model.label.clone())
+    }
+
     fn view(&self) -> &View {
         &self.stack.last().expect("stack never empty").view
     }
@@ -699,6 +708,18 @@ fn spawn_mission_watch(
             cx.background_executor().timer(RETRY_DELAY).await;
         }
     })
+}
+
+/// `custom:Gemini-3.8-Flash-2` → `Gemini 3.8 Flash`: Droid ids a custom model
+/// by its display name and its place in the settings list, so the trailing
+/// number is the list index, not part of the name.
+fn fallback_model_name(id: &str) -> String {
+    let name = id.strip_prefix("custom:").unwrap_or(id);
+    let name = match name.rsplit_once('-') {
+        Some((head, index)) if id.starts_with("custom:") && index.parse::<usize>().is_ok() => head,
+        _ => name,
+    };
+    name.replace('-', " ")
 }
 
 /// Droid's model catalog on the chat's device (`ListModels`).

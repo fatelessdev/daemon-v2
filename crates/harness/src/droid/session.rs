@@ -42,7 +42,8 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use zeron_proto::{
-    AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, UserInputAnswer, UserInputQuestion,
+    AccessMode, AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
+    UserInputQuestion,
     mission::MissionCommand,
 };
 
@@ -85,6 +86,8 @@ pub(super) struct Runner {
     /// The first prompt was sent and its turn has not ended.
     first: bool,
     stopping: bool,
+    /// This turn already said Droid is retrying the model.
+    retry_noticed: bool,
     /// What Droid reported going wrong during the turn.
     pub error: Option<String>,
     pending: HashMap<String, Pending>,
@@ -139,6 +142,7 @@ impl Runner {
             active: false,
             first: false,
             stopping: false,
+            retry_noticed: false,
             error: None,
             pending: HashMap::new(),
             deliveries: HashSet::new(),
@@ -548,6 +552,7 @@ impl Runner {
     fn begin(&mut self) {
         self.active = true;
         self.stopping = false;
+        self.retry_noticed = false;
         self.error = None;
         self.opener = None;
         self.norm.reset();
@@ -777,6 +782,46 @@ impl Runner {
                     task.abort();
                 }
             }
+            // Droid backing off a failed model call has nothing on the wire:
+            // keep the turn visibly alive, and once retries add up, say why
+            // it is slow — once (the Claude driver's api_retry treatment).
+            "llm_retry" if self.active => {
+                let attempt = n["attempt"].as_u64().unwrap_or(1);
+                let reason = string(n, "reason");
+                tracing::info!(target: "zeron_harness::droid", attempt, reason, "model retry");
+                self.emit(AgentEvent::ReasoningDelta {
+                    text: String::new(),
+                })
+                .await?;
+                if attempt >= 3 && !self.retry_noticed {
+                    self.retry_noticed = true;
+                    let why = match reason {
+                        "rate_limited" => "is rate limiting requests",
+                        "overloaded" => "is overloaded",
+                        "timeout" => "is timing out",
+                        "network" => "could not be reached",
+                        "empty_response" => "returned empty replies",
+                        _ => "returned an error",
+                    };
+                    self.emit(AgentEvent::Error {
+                        message: format!(
+                            "The model provider {why} — still retrying (attempt {attempt})."
+                        ),
+                    })
+                    .await?;
+                }
+            }
+            // Droid's model-written title; its first-message stand-in and a
+            // manual rename are not titles to adopt.
+            "session_title_updated" if string(n, "updateType") == "llm_generated" => {
+                let title = string(n, "title").trim();
+                if !title.is_empty() {
+                    self.emit(AgentEvent::SessionTitle {
+                        title: title.to_owned(),
+                    })
+                    .await?;
+                }
+            }
             "session_token_usage_changed" => {
                 let last = &n["lastCallTokenUsage"];
                 if let Some(input) = last["inputTokens"].as_u64() {
@@ -785,6 +830,14 @@ impl Runner {
                         window: None,
                     })
                     .await?;
+                }
+                // Droid keeps cached input apart from the rest, for the
+                // session (restored on resume) and the latest call.
+                let session = cache_usage(&n["tokenUsage"]);
+                let last_call = cache_usage(last);
+                if session.is_some() || last_call.is_some() {
+                    self.emit(AgentEvent::CacheUsage { session, last_call })
+                        .await?;
                 }
             }
             "settings_updated" => {
@@ -966,4 +1019,18 @@ impl Runner {
 fn same_dir(a: &str, b: &str) -> bool {
     let canonical = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
     a == b || canonical(a) == canonical(b)
+}
+
+/// A Droid `TokenUsage` as the cache split; `None` when it carries no input
+/// count (the last call is absent until the first model call).
+fn cache_usage(usage: &Value) -> Option<CacheUsage> {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    usage["inputTokens"]
+        .as_u64()
+        .map(|input_tokens| CacheUsage {
+            input_tokens,
+            cache_read_tokens: count("cacheReadTokens"),
+            cache_write_tokens: count("cacheCreationTokens"),
+            output_tokens: count("outputTokens"),
+        })
 }

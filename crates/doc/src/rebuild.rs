@@ -55,6 +55,7 @@ pub fn rebuild_thin_doc(source: &SessionDoc) -> Result<ThinRebuild, DocError> {
 
     if let Some(usage) = source.context_usage() {
         thin.update_context_usage(usage.tokens, usage.window)?;
+        thin.update_cache_usage(usage.session_cache, usage.last_call_cache)?;
     }
     if let Some(mission) = source.mission() {
         thin.write_mission(&mission)?;

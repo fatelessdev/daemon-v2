@@ -1226,8 +1226,12 @@ impl SessionsEngine {
         // exchange completes ("called New session for a long time for no
         // reason"; the titler only needs the prompt and skips titled chats;
         // the Done-time call below stays as the retry for a failed
-        // generation).
-        if !idle && let Some(titles) = self.inner.titles.get() {
+        // generation). A harness that titles its own sessions reports it as
+        // the turn runs; only the Done-time fallback is made for it.
+        if !idle
+            && !zeron_harness::titles_own_sessions(harness_id)
+            && let Some(titles) = self.inner.titles.get()
+        {
             titles.maybe_generate(chat_id, harness_id, &request.prompt, &request.cwd);
         }
 
@@ -4722,6 +4726,18 @@ async fn drive_run(
         if let AgentEvent::ContextUsage { tokens, window } = &event {
             if let Err(err) = doc_ref.update_context_usage(*tokens, *window) {
                 tracing::warn!(%chat_id, error = %err, "context usage write failed");
+            }
+            continue;
+        }
+        if let AgentEvent::CacheUsage { session, last_call } = &event {
+            if let Err(err) = doc_ref.update_cache_usage(*session, *last_call) {
+                tracing::warn!(%chat_id, error = %err, "cache usage write failed");
+            }
+            continue;
+        }
+        if let AgentEvent::SessionTitle { title } = &event {
+            if let Some(titles) = inner.titles.get() {
+                titles.adopt(&chat_id, title);
             }
             continue;
         }

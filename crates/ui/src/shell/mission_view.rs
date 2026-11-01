@@ -2,7 +2,7 @@
 //! mission chat open, the sidebar lists the mission's sessions (the
 //! orchestrator, then each worker and validator under its milestone) and the
 //! conversation column shows the one picked — the orchestrator's chat, or a
-//! worker's own transcript with its assignment pinned above it. The Mission
+//! worker's own transcript, its assignment the first message. The Mission
 //! tab in the right pane carries the mission itself.
 use super::*;
 use crate::mission_control::{MissionControl, MissionControlEvent, panel};
@@ -348,8 +348,8 @@ impl Shell {
         )
     }
 
-    /// The conversation column while a worker is picked: its assignment
-    /// pinned on top, its transcript, and where it stands at the bottom.
+    /// The conversation column while a worker is picked: its transcript
+    /// (assignment first) and where it stands at the bottom.
     pub(super) fn render_mission_worker(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_chat(cx)?;
         if let Some(page) = self.render_mission_feature(&chat_id, cx) {
@@ -359,24 +359,6 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let worker = view.worker.clone();
         let transcript = view.transcript.clone();
-        let assignment = self
-            .state
-            .read(cx)
-            .sub_transcript(&view.doc_id)
-            .iter()
-            .find(|entry| entry.role == zeron_doc::MessageRole::User)
-            .map(|entry| {
-                entry
-                    .parts
-                    .iter()
-                    .filter_map(|part| match part {
-                        zeron_doc::MessagePart::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
         let status = self
             .mission_snapshot(&chat_id, cx)
             .and_then(|snapshot| {
@@ -442,15 +424,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .pt(px(Theme::TITLEBAR_HEIGHT))
-                .children(assignment.map(|text| {
-                    div().px(px(24.0)).pt(px(8.0)).child(
-                        card(&theme)
-                            .text_color(theme.text)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .truncate()
-                            .child(text),
-                    )
-                }))
+                // The assignment opens the transcript as its first message.
                 .child(div().flex_1().min_h_0().child(transcript))
                 .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
                 .into_any_element(),

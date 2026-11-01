@@ -2,7 +2,7 @@
 //! the harness and model; restricted title drivers run outside the repository.
 //! Failures fall back to the prompt's first words. A user rename always wins.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -27,6 +27,8 @@ struct Inner {
     registry: Arc<HarnessRegistry>,
     repos: Repos,
     in_flight: Mutex<HashSet<String>>,
+    /// Chats named by the prompt-words fallback, with that title.
+    fallbacks: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -42,6 +44,7 @@ impl TitleGenerator {
                 registry,
                 repos,
                 in_flight: Mutex::new(HashSet::new()),
+                fallbacks: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -90,7 +93,13 @@ impl TitleGenerator {
             return Ok(()); // already named
         }
 
-        let generated = self.run_title_model(harness_id, prompt, cwd).await;
+        // A harness that titles its own sessions sends its title as an event
+        // ([`Self::adopt`]); only its fallback is made here.
+        let generated = if zeron_harness::titles_own_sessions(harness_id) {
+            None
+        } else {
+            self.run_title_model(harness_id, prompt, cwd).await
+        };
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
@@ -100,20 +109,68 @@ impl TitleGenerator {
             .chars()
             .take(48)
             .collect();
+        let provisional = generated.is_none();
         let title = generated.unwrap_or(fallback);
         if title.is_empty() {
             return Ok(());
         }
+        if provisional {
+            // A harness title that lands later, even while this one is being
+            // written, may still replace it.
+            self.lock_fallbacks()
+                .insert(chat_id.to_owned(), title.clone());
+        }
+        let named = self.apply(chat_id, &title, None).await;
+        if provisional && !matches!(named, Ok(true)) {
+            self.lock_fallbacks().remove(chat_id);
+        }
+        named.map(drop)
+    }
 
-        // Re-read after the model call: a user may have named the chat or checked
-        // out another branch while the throwaway generation was live.
-        let latest = self.inner.workspace.chat(chat_id)?.unwrap_or(chat);
+    /// A title the harness made for its own session: taken while the chat is
+    /// untitled or still wears the prompt-words fallback; a rename wins.
+    pub fn adopt(&self, chat_id: &str, title: &str) {
+        let title = clean_title(title);
+        if title.is_empty() {
+            return;
+        }
+        let this = self.clone();
+        let chat_id = chat_id.to_owned();
+        tokio::spawn(async move {
+            let fallback = this.lock_fallbacks().remove(&chat_id);
+            if let Err(err) = this.apply(&chat_id, &title, fallback.as_deref()).await {
+                tracing::debug!(chat = %chat_id, error = %err, "harness chat title skipped");
+            }
+        });
+    }
+
+    fn lock_fallbacks(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.inner
+            .fallbacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Name `chat_id` unless it already has a title other than `replaceable`.
+    /// Returns whether it was named.
+    async fn apply(
+        &self,
+        chat_id: &str,
+        title: &str,
+        replaceable: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        // Re-read: a user may have named the chat or checked out another
+        // branch while a throwaway generation was live.
+        let Some(latest) = self.inner.workspace.chat(chat_id)? else {
+            return Ok(false);
+        };
         if latest
             .title
             .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && Some(t) != replaceable)
         {
-            return Ok(());
+            return Ok(false);
         }
 
         // Rename the worktree branch when the chat still sits on its original
@@ -124,7 +181,7 @@ impl TitleGenerator {
             match self
                 .inner
                 .repos
-                .rename_worktree_branch(std::path::Path::new(chat_cwd), branch, &title)
+                .rename_worktree_branch(std::path::Path::new(chat_cwd), branch, title)
                 .await
             {
                 Ok(renamed) if &renamed != branch => {
@@ -139,9 +196,9 @@ impl TitleGenerator {
             }
         }
 
-        self.inner.workspace.rename_chat(chat_id, &title)?;
+        self.inner.workspace.rename_chat(chat_id, title)?;
         tracing::info!(chat = %chat_id, title = %title, "chat auto-titled");
-        Ok(())
+        Ok(true)
     }
 
     /// One-shot titling run: collect TextDeltas until Done; retries on failure.

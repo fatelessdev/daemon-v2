@@ -8077,11 +8077,13 @@ impl Transcript {
                     // item can't shrink, `justify_end` pushes the overflow off the
                     // left edge, and long prompts render as one clipped line
                     // instead of wrapping inside the 80% column cap.
+                    let wide = markdown.as_ref().is_some_and(UserMarkdown::has_wide_block);
                     column = column.child(
                         div().w_full().flex().justify_end().child(
                             div()
                                 .min_w_0()
                                 .max_w(px(self.content_width * 0.8))
+                                .when(wide, |el| el.w(px(self.content_width * 0.8)))
                                 .bg(crate::theme::user_bubble_bg())
                                 .rounded(px(Theme::BUBBLE_RADIUS))
                                 .px(px(16.0))
@@ -9498,6 +9500,21 @@ pub(crate) fn agent_message_sender(text: &str) -> Option<(AgentSender, &str)> {
 pub struct UserMarkdown {
     pub full: Arc<BlockTree>,
     pub folded: Option<Arc<BlockTree>>,
+}
+
+impl UserMarkdown {
+    /// A code block, table or display math fills whatever width it is given
+    /// and adds none of its own to the bubble's content width, so a prompt
+    /// carrying one would shrink to its widest prose line: such a bubble
+    /// takes the whole column cap instead.
+    fn has_wide_block(&self) -> bool {
+        self.full.blocks.iter().any(|top| {
+            matches!(
+                top.block,
+                Block::CodeBlock { .. } | Block::Table { .. } | Block::Math { .. }
+            )
+        })
+    }
 }
 
 /// The leading part of `tree` that fills `lines` lines: whole blocks, then

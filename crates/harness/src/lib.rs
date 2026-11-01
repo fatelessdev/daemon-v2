@@ -808,7 +808,14 @@ pub fn supports_titles(id: HarnessId) -> bool {
     matches!(
         id,
         HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Mock
-    ) || id == HarnessId::Droid
+    )
+}
+
+/// Drivers whose agent titles its own session with a model call and reports
+/// it ([`zeron_proto::AgentEvent::SessionTitle`]): a second titling run would
+/// only repeat that call (Droid's title step runs on every new session).
+pub fn titles_own_sessions(id: HarnessId) -> bool {
+    id == HarnessId::Droid
 }
 
 /// Drivers that launch without the provider's own subagent tools when the

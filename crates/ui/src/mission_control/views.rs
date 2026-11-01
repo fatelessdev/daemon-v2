@@ -1907,8 +1907,8 @@ fn models_view(
 ) -> AnyElement {
     let settings = mc.mission_settings();
     let model_value = |model: &Option<String>, effort: &Option<String>| match (model, effort) {
-        (Some(m), Some(e)) => format!("{m} ({e})"),
-        (Some(m), None) => m.clone(),
+        (Some(m), Some(e)) => format!("{} ({e})", mc.model_label(m)),
+        (Some(m), None) => mc.model_label(m),
         (None, _) => "Default".to_owned(),
     };
     let row = |ix: usize,

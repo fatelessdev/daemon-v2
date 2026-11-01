@@ -115,3 +115,16 @@ fn controls_follow_the_state(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(window.into(), "ctrl-t");
     assert!(closed.get());
 }
+
+#[test]
+fn custom_model_ids_drop_their_list_index() {
+    assert_eq!(
+        fallback_model_name("custom:Gemini-3.8-Flash-2"),
+        "Gemini 3.8 Flash"
+    );
+    assert_eq!(
+        fallback_model_name("custom:GPT-6.1-Sol-(local-proxy)-0"),
+        "GPT 6.1 Sol (local proxy)"
+    );
+    assert_eq!(fallback_model_name("gpt-6-luna"), "gpt 6 luna");
+}

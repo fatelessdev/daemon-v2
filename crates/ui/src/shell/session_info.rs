@@ -105,6 +105,30 @@ fn info_row(theme: &Theme, glyph: AnyElement, label: SharedString) -> gpui::Div 
         .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
+/// The cache row's breakdown: where the session's and the last call's input
+/// tokens came from.
+fn cache_tooltip(
+    session: zeron_proto::CacheUsage,
+    last_call: Option<zeron_proto::CacheUsage>,
+) -> String {
+    let count = crate::context_usage::with_separators;
+    let block = |title: &str, cache: zeron_proto::CacheUsage| {
+        format!(
+            "{title}\n{} cached · {} uncached · {} written\n{} output",
+            count(cache.cache_read_tokens),
+            count(cache.input_tokens),
+            count(cache.cache_write_tokens),
+            count(cache.output_tokens),
+        )
+    };
+    let mut text = block("This session", session);
+    if let Some(last) = last_call {
+        text.push_str("\n\n");
+        text.push_str(&block("Last call", last));
+    }
+    text
+}
+
 fn row_glyph(path: &'static str, theme: &Theme) -> AnyElement {
     icon(path)
         .size(px(15.0))
@@ -574,6 +598,45 @@ impl Shell {
                     .child(popover::kbd_hint(&theme, "Ctrl+T"))
             });
 
+        // ── How well the provider's prompt cache held, for a Droid chat (the
+        // one harness that reports the split): the session and its last call.
+        let cache_row = {
+            let state = self.state.read(cx);
+            let droid = chat
+                .config
+                .as_ref()
+                .is_some_and(|config| config.harness == zeron_proto::HarnessId::Droid);
+            let usage = state
+                .context_usage
+                .filter(|_| droid && state.mode.is_harness());
+            usage.and_then(|usage| {
+                let session = usage.session_cache?;
+                let rate = |cache: zeron_proto::CacheUsage| {
+                    cache
+                        .hit_rate()
+                        .map_or("—".to_owned(), |rate| format!("{:.0}%", rate * 100.0))
+                };
+                let label = format!("Cache hits {}", rate(session));
+                let last = usage
+                    .last_call_cache
+                    .map(|last| format!("last call {}", rate(last)));
+                let tooltip = cache_tooltip(session, usage.last_call_cache);
+                Some(
+                    info_row(&theme, row_glyph(icons::FAST_TIER, &theme), label.into())
+                        .id("session-info-cache")
+                        .debug_selector(|| "session-info-cache".into())
+                        .tooltip(crate::settings::widgets::text_tooltip(tooltip))
+                        .children(last.map(|text| {
+                            div()
+                                .flex_none()
+                                .text_size(crate::typography::ui_rems(11.5))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(text))
+                        })),
+                )
+            })
+        };
+
         // ── The project's run actions.
         let actions = self.render_session_info_actions(&theme, cx);
 
@@ -596,6 +659,7 @@ impl Shell {
             .child(project_row)
             .children(branch_row)
             .children(mission_row)
+            .children(cache_row)
             .children(actions);
 
         // ── The ports its agents and terminals serve, at most a third of the

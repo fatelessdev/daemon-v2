@@ -431,10 +431,39 @@ impl SessionDoc {
         window: Option<u64>,
     ) -> Result<(), DocError> {
         let previous = self.context_usage().unwrap_or_default();
-        let next = zeron_proto::ContextUsage {
-            tokens: tokens.or(previous.tokens),
-            window: window.filter(|n| *n > 0).or(previous.window),
-        };
+        self.write_context_usage(
+            previous,
+            zeron_proto::ContextUsage {
+                tokens: tokens.or(previous.tokens),
+                window: window.filter(|n| *n > 0).or(previous.window),
+                ..previous
+            },
+        )
+    }
+
+    /// Prompt-cache figures ride the same snapshot; a missing side keeps
+    /// what was measured before.
+    pub fn update_cache_usage(
+        &self,
+        session: Option<zeron_proto::CacheUsage>,
+        last_call: Option<zeron_proto::CacheUsage>,
+    ) -> Result<(), DocError> {
+        let previous = self.context_usage().unwrap_or_default();
+        self.write_context_usage(
+            previous,
+            zeron_proto::ContextUsage {
+                session_cache: session.or(previous.session_cache),
+                last_call_cache: last_call.or(previous.last_call_cache),
+                ..previous
+            },
+        )
+    }
+
+    fn write_context_usage(
+        &self,
+        previous: zeron_proto::ContextUsage,
+        next: zeron_proto::ContextUsage,
+    ) -> Result<(), DocError> {
         if next != previous {
             self.doc
                 .get_map("meta")
@@ -2513,11 +2542,32 @@ mod context_usage_tests {
             replica.context_usage(),
             Some(zeron_proto::ContextUsage {
                 tokens: Some(0),
-                window: Some(200_000)
+                window: Some(200_000),
+                ..Default::default()
             })
         );
         host.update_context_usage(None, Some(1_000_000)).unwrap();
         assert_eq!(host.context_usage().unwrap().tokens, Some(0));
+        // Cache figures share the snapshot without disturbing occupancy, and
+        // a call that reports only one side keeps the other.
+        let session = zeron_proto::CacheUsage {
+            input_tokens: 100,
+            cache_read_tokens: 900,
+            ..Default::default()
+        };
+        host.update_cache_usage(Some(session), None).unwrap();
+        let cold = zeron_proto::CacheUsage {
+            input_tokens: 500,
+            ..Default::default()
+        };
+        host.update_cache_usage(None, Some(cold)).unwrap();
+        let usage = host.context_usage().unwrap();
+        assert_eq!(usage.tokens, Some(0));
+        assert_eq!(usage.session_cache, Some(session));
+        assert_eq!(usage.last_call_cache, Some(cold));
+        assert_eq!(session.hit_rate(), Some(0.9));
+        assert_eq!(cold.hit_rate(), Some(0.0));
+        assert_eq!(zeron_proto::CacheUsage::default().hit_rate(), None);
         let rebuilt = crate::rebuild_thin_doc(&host).unwrap().doc;
         assert_eq!(rebuilt.context_usage(), host.context_usage());
         rebuilt.clear_context_usage().unwrap();

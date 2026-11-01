@@ -876,6 +876,22 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_label: Option<String>,
     },
+    /// The title the agent made for its own session (Droid's model-written
+    /// one). The engine names an untitled chat with it; never persisted.
+    SessionTitle {
+        title: String,
+    },
+    /// Prompt-cache traffic from a harness that keeps cached tokens apart
+    /// (Droid): its running session totals and the latest model call. The
+    /// engine folds it into the doc's context snapshot; a missing side keeps
+    /// the previous measurement.
+    #[serde(rename_all = "camelCase")]
+    CacheUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<CacheUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_call: Option<CacheUsage>,
+    },
     /// Kept as a harness passthrough (rate-limit probes); never persisted to docs.
     #[serde(rename_all = "camelCase")]
     Usage {
@@ -1181,11 +1197,43 @@ mod tests {
 pub struct ContextUsage {
     pub tokens: Option<u64>,
     pub window: Option<u64>,
+    /// How much of the session's input the provider served from its prompt
+    /// cache. Only harnesses that report the split fill it (Droid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cache: Option<CacheUsage>,
+    /// The same for the latest model call: one cold call hides in a healthy
+    /// session total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_call_cache: Option<CacheUsage>,
 }
 
 impl ContextUsage {
     pub fn fraction(self) -> Option<f64> {
         Some(self.tokens? as f64 / self.window.filter(|n| *n > 0)? as f64)
+    }
+}
+
+/// Input tokens split by how the provider's prompt cache treated them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheUsage {
+    /// Input read fresh, neither from nor into the cache.
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl CacheUsage {
+    /// Every input token the model was sent.
+    pub fn sent_tokens(self) -> u64 {
+        self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+    }
+
+    /// The share of sent input served from the cache; `None` before any.
+    pub fn hit_rate(self) -> Option<f64> {
+        let sent = self.sent_tokens();
+        (sent > 0).then(|| self.cache_read_tokens as f64 / sent as f64)
     }
 }
 

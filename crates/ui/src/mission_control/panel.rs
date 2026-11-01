@@ -52,11 +52,6 @@ pub(crate) fn milestone_title(index: usize, id: &str) -> String {
     format!("Milestone {}: {}", index + 1, name.join(" "))
 }
 
-/// `custom:Gemini-3.8-Flash-2` → `Gemini 3.8 Flash 2`.
-fn model_name(id: &str) -> String {
-    id.strip_prefix("custom:").unwrap_or(id).replace('-', " ")
-}
-
 /// The mission's tokens across its orchestrator and workers, as Droid
 /// reports them per session (`—` until it has). Factory shows credits here;
 /// a proxy model has none, so tokens are what can be shown honestly.
@@ -352,11 +347,11 @@ fn models(
                     .gap(px(6.0))
                     .min_w_0()
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.text)
-                            .child(model.as_deref().map_or("Default".into(), model_name)),
+                        div().min_w_0().truncate().text_color(theme.text).child(
+                            model
+                                .as_deref()
+                                .map_or("Default".into(), |id| mc.model_label(id)),
+                        ),
                     )
                     .children(effort.map(|e| {
                         div()
@@ -508,6 +503,5 @@ mod tests {
             "Calculator css themes and styling"
         );
         assert_eq!(milestone_title(1, "ui-and-theme"), "Milestone 2: Ui And Theme");
-        assert_eq!(model_name("custom:Gemini-3.8-Flash-2"), "Gemini 3.8 Flash 2");
     }
 }
