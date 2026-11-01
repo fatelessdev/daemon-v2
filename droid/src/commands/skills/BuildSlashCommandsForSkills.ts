@@ -22,7 +22,6 @@ import type {
   DeferredPromptResolveContext,
   SlashCommand,
 } from '@/commands/types';
-import { isAirgapEnabled } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
@@ -33,7 +32,6 @@ import {
 } from '@/services/migration/store';
 import { isMissionV1Session } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
-import { injectShallowSecurityReviewAirgapContext } from '@/skills/review/customGuidelines';
 import { SkillActivationSource } from '@/telemetry/enums';
 import { trackSkillUsage } from '@/telemetry/trackSkillUsage';
 import { findSkillTokens } from '@/utils/commandMatching';
@@ -243,13 +241,8 @@ function buildSkillCommandMessage(skill: Skill, userText: string): string {
   const description = escapeUserMessageSystemTags(
     skill.metadata.description || 'No description provided'
   );
-  const systemPrompt = escapeUserMessageSystemTags(
-    injectShallowSecurityReviewAirgapContext({
-      skillName: skill.metadata.name,
-      systemPrompt: skill.systemPrompt,
-      airgapEnabled: isAirgapEnabled(),
-    })
-  );
+  // No airgap runtime context for /security-review: see SkillExecutor.
+  const systemPrompt = escapeUserMessageSystemTags(skill.systemPrompt);
 
   return (
     `${SYSTEM_NOTIFICATION_START}\n` +

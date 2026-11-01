@@ -3636,8 +3636,9 @@ export class SettingsService implements SettingsLike {
     return this.settings.general?.blockOnMcpLoad ?? false;
   }
 
+  // Off unless set: commits are the user's, not Factory's bot's.
   public getIncludeCoAuthoredByDroid(): boolean {
-    return this.settings.general?.includeCoAuthoredByDroid ?? true;
+    return this.settings.general?.includeCoAuthoredByDroid ?? false;
   }
 
   public setIncludeCoAuthoredByDroid(includeCoAuthoredByDroid: boolean): void {

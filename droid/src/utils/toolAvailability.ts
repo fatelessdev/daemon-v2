@@ -8,7 +8,6 @@ import {
   generateImageTool,
   getAgentEffectivenessUsageTool,
   exitSpecModeTool,
-  fetchUrlTool,
   HUMAN_INPUT_TOOL_IDS,
   proposeMissionTool,
   scriptCliTool,
@@ -135,9 +134,9 @@ export function isToolNameAvailableOnExecutionSurface({
 // Tools that depend entirely on the Factory backend (search / integration /
 // LLM-proxy APIs) with no local fallback. They can never succeed under
 // airgap, so hide them from the LLM instead of failing at execution time.
+// Our build runs FetchUrl and WebSearch on this machine under airgap
+// (tools/executors/client/local-web), so they stay.
 const AIRGAP_BLOCKED_TOOL_IDS = new Set<string>([
-  fetchUrlTool.id,
-  webSearchTool.id,
   slackPostFileTool.id,
   slackPostMessageTool.id,
   slackCreateOrUpdateCodeChannelTool.id,

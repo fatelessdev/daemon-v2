@@ -10,7 +10,6 @@ import { isInMissionV2Session } from '@factory/utils/session';
 import { sanitizeSkillName } from '@factory/utils/skills';
 
 import { escapeAttributeValue } from '@/commands/skills/BuildSlashCommandsForSkills';
-import { isAirgapEnabled } from '@/environment';
 import { getI18n } from '@/i18n';
 import { getSessionService } from '@/services/SessionService';
 import { getAllSkills } from '@/skills/builtin';
@@ -18,7 +17,6 @@ import { SKILL_NAME_HANDOFF_TO_DROID_COMPUTER } from '@/skills/builtin/constants
 import {
   injectCustomReviewGuidelines,
   injectCustomSecurityReviewGuidelines,
-  injectShallowSecurityReviewAirgapContext,
 } from '@/skills/review/customGuidelines';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
@@ -37,10 +35,6 @@ import type {
 interface SkillToolParams {
   skill: string;
 }
-
-const DEEP_SECURITY_REVIEW_AIRGAP_CONTEXT = `<runtime-context airgap-enabled="true">
-Airgap Mode is enabled by the CLI's resolved runtime configuration. This signal is authoritative, including for binaries compiled with --airgap. Do not probe public connectivity. Follow the skill's airgap path before any network, prior-art, registry, disclosure-target, or model-family operation.
-</runtime-context>`;
 
 /**
  * Executor for the Skill tool
@@ -154,16 +148,10 @@ export class SkillExecutor implements ClientToolExecutor<
             sanitized === 'deep-security-review'
           ? injectCustomSecurityReviewGuidelines(skill.systemPrompt, allSkills)
           : skill.systemPrompt;
-    const airgapEnabled = isAirgapEnabled();
-    const systemPromptWithDeepAirgap =
-      sanitized === 'deep-security-review' && airgapEnabled
-        ? `${DEEP_SECURITY_REVIEW_AIRGAP_CONTEXT}\n\n${systemPromptWithGuidelines}`
-        : systemPromptWithGuidelines;
-    const systemPrompt = injectShallowSecurityReviewAirgapContext({
-      skillName: sanitized,
-      systemPrompt: systemPromptWithDeepAirgap,
-      airgapEnabled,
-    });
+    // Our build keeps airgap only to stay off Factory's servers; the machine
+    // has internet, so neither security review is told the public network
+    // is off (Factory's deep and shallow airgap runtime contexts).
+    const systemPrompt = systemPromptWithGuidelines;
 
     // Return full skill content so model sees it immediately this turn.
     // Attribute values are escaped: `filePath` is arbitrary filesystem text,

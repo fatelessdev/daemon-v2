@@ -20,7 +20,7 @@ import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 const BASH_DESCRIPTION = getExecuteCliDescription({
-  includeCoAuthoredByDroid: true,
+  includeCoAuthoredByDroid: false,
 });
 
 // Note: We reuse the same tool ID so it overwrites the standard execute tool in the registry

@@ -775,7 +775,7 @@ export async function getDefaultSettings(
         DEFAULT_WORKTREE_AUTO_DELETE_LIMIT,
       subagentAutonomyLevel: settings.general?.subagentAutonomyLevel,
       includeCoAuthoredByDroid:
-        settings.general?.includeCoAuthoredByDroid ?? true,
+        settings.general?.includeCoAuthoredByDroid ?? false,
       enableDroidShield: settings.general?.enableDroidShield ?? true,
       hooksDisabled: settings.hooks?.hooksDisabled ?? false,
       outputStyle: settings.general?.outputStyle ?? OutputStyle.Default,

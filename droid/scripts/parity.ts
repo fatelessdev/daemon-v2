@@ -12,8 +12,9 @@
  * the system prompt line up.
  *
  * Factory's binary runs twice. Whatever differs between those two runs
- * (session ids, timestamps) is run-to-run noise and is left out; anything
- * else where ours differs from Factory's is reported. Exits 1 on any
+ * (session ids, timestamps) is run-to-run noise and is left out, and so are
+ * the differences this build makes on purpose (INTENDED_TEXT, INTENDED_TOOLS);
+ * anything else where ours differs from Factory's is reported. Exits 1 on any
  * difference.
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -125,6 +126,44 @@ async function runOnce(binary: string, modelId: string, home: string, work: stri
   return { exitCode: await child.exited, output };
 }
 
+/**
+ * Where this build's requests differ from Factory's on purpose (README, "How
+ * this build differs"). Both sides lose these before the comparison, so any
+ * other difference still fails it.
+ */
+const INTENDED_TEXT = [
+  // Airgap keeps Factory's servers away but not the internet: Factory's
+  // "treat the internet as unreachable" bullet gives way to its docs bullet.
+  /\n- Airgap Mode: this machine is on an isolated network\.[^\n]*\n- Internal-network destinations may still work:[^\n]*/g,
+  /\n- Use FetchUrl to read the Factory docs[^\n]*/g,
+  // No Factory bot co-author on the user's commits.
+  / Include `Co-authored-by: factory-droid\[bot\] <[^>]+>` in commit messages\./g,
+  // FetchUrl and WebSearch run on this machine under airgap, so they are
+  // listed as deferred tools, with the reminder's sentence about them.
+  / Examples: FetchUrl instead of `curl\/wget\/gh pr view`, WebSearch instead of Execute `gh search` or scraping search engines\./g,
+  /\n(?:WebSearch|FetchUrl)(?=\n)/g,
+];
+const INTENDED_TOOLS = new Set(['WebSearch', 'FetchUrl']);
+
+function withoutIntended(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return INTENDED_TEXT.reduce((text, pattern) => text.replace(pattern, ''), value);
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => {
+        const tool = item as { name?: unknown; function?: { name?: unknown } } | null;
+        const name = tool?.name ?? tool?.function?.name;
+        return !(typeof name === 'string' && INTENDED_TOOLS.has(name));
+      })
+      .map(withoutIntended);
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withoutIntended(item)]));
+  }
+  return value;
+}
+
 /** Leaf values by JSON path. Long strings are split into lines so a diff points at the line. */
 function flatten(value: unknown, path = '', out = new Map<string, string>()) {
   if (Array.isArray(value)) {
@@ -194,7 +233,7 @@ async function main() {
       }
       if (runs.factory.length === 0 || runs.ours.length === 0) continue;
 
-      const flat = (label: string) => flatten(runs[label]);
+      const flat = (label: string) => flatten(withoutIntended(runs[label]));
       const [factory, again, ours] = [flat('factory'), flat('factory-again'), flat('ours')];
       const noise = differingPaths(factory, again);
       const differences = [...differingPaths(factory, ours)].filter((path) => !noise.has(path));

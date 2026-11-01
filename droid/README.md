@@ -93,6 +93,28 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   `mission_worker_started` to its `mission_worker_completed`
   (`src/adapters/JsonRpcProtocolAdapter.ts`). Daemon's Mission Control uses
   them for its live worker view.
+- **Internet under airgap.** Airgap here keeps Droid off Factory's servers,
+  not off the internet. FetchUrl and WebSearch, which Factory runs on its
+  backend and airgap hides, run on this machine instead
+  (`src/tools/executors/client/local-web/`): WebSearch asks TinyFish's Search
+  API when `TINYFISH_API_KEY` is set, then DuckDuckGo's and Bing's HTML pages;
+  FetchUrl reads the page itself (Readability, then Turndown to Markdown,
+  redirects and private addresses checked hop by hop) and hands script-built
+  or blocked pages to TinyFish's Fetch API. Factory's docs read as Markdown.
+  The system prompt keeps Factory's docs bullet instead of the airgap "the
+  internet is unreachable" bullet, the security reviews get no airgap
+  network policy, and plugin marketplaces (git repositories) sync as usual.
+  Factory's backend paths for both tools are left in place.
+- **No Factory co-author.** `includeCoAuthoredByDroid` defaults to off, so
+  Execute no longer asks for a `Co-authored-by: factory-droid[bot]` trailer;
+  the setting turns it back on.
+- **agent-browser skill text.** `import-upstream.ts` matched a module that
+  embeds one `SKILL.md` to the first SKILL.md in any chunk, which gave
+  agent-browser the browse-wiki skill's text; it now matches a skill by the
+  `name:` in its front matter.
+
+`parity.ts` strips these differences from both sides before comparing
+(`INTENDED_TEXT`, `INTENDED_TOOLS`), so it still reports any other drift.
 
 ## Scripts
 

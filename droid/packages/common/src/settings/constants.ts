@@ -604,7 +604,8 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   commandAllowlist: DEFAULT_COMMAND_ALLOWLIST,
   commandDenylist: [...DEFAULT_COMMAND_DENYLIST],
   commandBlocklist: [...DEFAULT_COMMAND_BLOCKLIST],
-  includeCoAuthoredByDroid: true,
+  // Our build: commits are the user's, not Factory's bot's.
+  includeCoAuthoredByDroid: false,
   enableDroidShield: true,
   enableOneHourAnthropicCaching: false,
   todoDisplayMode: TodoDisplayMode.Pinned,

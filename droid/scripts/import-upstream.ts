@@ -115,6 +115,25 @@ function findRun(chunks: string[][], wanted: string[]): string[] | undefined {
   return undefined;
 }
 
+/**
+ * A skill's `<name>/SKILL.md` is the embedded SKILL.md whose front matter
+ * names that folder. Matching by run alone is ambiguous for a module that
+ * embeds one SKILL.md: every chunk carrying any skill has a run of one, and
+ * the first won (agent-browser came out as browse-wiki's text).
+ */
+function skillFor(
+  path: string,
+  candidates: Map<string, Set<string>>,
+  modules: Map<string, GraphModule>,
+): string | undefined {
+  if (basename(path) !== 'SKILL.md') return undefined;
+  const folder = basename(dirname(path));
+  return [...(candidates.get('SKILL.md') ?? [])].find((ref) => {
+    const module = modules.get(ref);
+    return module && /^name:\s*['"]?([^'"\r\n]+)/m.exec(moduleText(module))?.[1].trim() === folder;
+  });
+}
+
 /** The asset as it was in the source tree: text back to UTF-8, files as stored. */
 function assetBytes(module: GraphModule): Uint8Array {
   return module.encoding === Encoding.Binary ? module.contents : Buffer.from(moduleText(module), 'utf8');
@@ -146,7 +165,7 @@ function restoreAssets(dest: string, graph: GraphModule[]): { written: number; u
     );
     targets.forEach(({ spec, path }, i) => {
       if (NATIVE.test(path.split(sep).join('/'))) return;
-      let bundled = run?.[i];
+      let bundled = skillFor(path, candidates, modules) ?? run?.[i];
       if (!bundled) {
         const options = candidates.get(basename(path));
         bundled = options?.size === 1 ? [...options][0] : undefined;

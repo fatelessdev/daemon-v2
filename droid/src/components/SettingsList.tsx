@@ -519,7 +519,7 @@ export function SettingsList({
   const getIdeAutoConnect = () =>
     currentSettings.general?.ideAutoConnect ?? false;
   const getCoAuthor = () =>
-    currentSettings.general?.includeCoAuthoredByDroid ?? true;
+    currentSettings.general?.includeCoAuthoredByDroid ?? false;
   const getDroidShield = () =>
     currentSettings.general?.enableDroidShield ?? true;
   const getHooksDisabled = () => currentSettings.hooks?.hooksDisabled ?? false;

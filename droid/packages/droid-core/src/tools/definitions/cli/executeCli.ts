@@ -92,7 +92,7 @@ export function getExecuteCliDescription({
 }
 
 const BASH_DESCRIPTION = getExecuteCliDescription({
-  includeCoAuthoredByDroid: true,
+  includeCoAuthoredByDroid: false,
 });
 
 /**

@@ -23,31 +23,26 @@ export async function discoverPluginsForRepository(
     waitForInstallTurn?: () => Promise<void>;
   } = {}
 ): Promise<DynamicPluginDiscoveryResult> {
-  const { getRuntimeAuthConfig } = await import('@/environment');
-  const airgap = getRuntimeAuthConfig().airgapEnabled;
-
+  // Marketplaces are git repositories, not Factory services: our build syncs
+  // them under airgap too.
   const rootManager = PluginMarketplaceManager.getInstance();
   const manager = rootManager.forWorkingDirectory(repoRoot);
   try {
-    let setupNeeded = !airgap;
-    if (!airgap) {
-      try {
-        setupNeeded = await withTimeout(
-          manager.hasPendingConfiguredPluginWork(),
-          PLUGIN_SETUP_DECISION_TIMEOUT_MS
-        );
-      } catch {
-        // Fail open. The install pass owns repair and diagnostics.
-      }
+    let setupNeeded = true;
+    try {
+      setupNeeded = await withTimeout(
+        manager.hasPendingConfiguredPluginWork(),
+        PLUGIN_SETUP_DECISION_TIMEOUT_MS
+      );
+    } catch {
+      // Fail open. The install pass owns repair and diagnostics.
     }
     options.onSetupDecision?.(setupNeeded);
     await options.waitForInstallTurn?.();
 
-    if (!airgap) {
-      // The queue must remain owned until the actual install settles. A
-      // timeout here only rejects the waiter, not the running install.
-      await rootManager.ensureInstalledForDirectory(repoRoot);
-    }
+    // The queue must remain owned until the actual install settles. A
+    // timeout here only rejects the waiter, not the running install.
+    await rootManager.ensureInstalledForDirectory(repoRoot);
     // An incomplete sync may owe a rebind, so its checkout can predate the
     // configured source.
     if (!manager.isLastSyncComplete()) {
@@ -61,8 +56,7 @@ export async function discoverPluginsForRepository(
         .filter((entry) => entry.origin === SettingsOrigin.ProjectPlugin)
         .flatMap((entry) => entry.settings.skills ?? []);
       return {
-        setupComplete:
-          airgap || !(await manager.hasPendingConfiguredPluginWork()),
+        setupComplete: !(await manager.hasPendingConfiguredPluginWork()),
         skills,
       };
     } finally {

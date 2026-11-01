@@ -19,6 +19,7 @@ import { getFactoryApiConfig } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
 import { enforceSandboxNetworkAccess } from '@/sandbox/sandboxGuard';
 import { withToolApprovedProxyHost } from '@/sandbox/SandboxPermissionPrompt';
+import { fetchUrlLocally } from '@/tools/executors/client/local-web';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -338,6 +339,18 @@ export class FetchUrlExecutor implements ClientToolExecutor<
 
     if (getCustomerPremOrigin(getRuntimeAuthConfig())) {
       yield await fetchFactoryDocsLocally(dependencies, parameters);
+      return;
+    }
+
+    // Our build: airgap keeps Droid off Factory's servers, so pages are read
+    // from this machine (local-web), Factory's docs included.
+    if (getRuntimeAuthConfig().airgapEnabled) {
+      yield await fetchUrlLocally(dependencies, parameters, {
+        isFactoryDocsUrl,
+        toFactoryDocsMarkdownUrl,
+        format: formatFetchedUrlContent,
+        curlHint: curlMitigationHint,
+      });
       return;
     }
 

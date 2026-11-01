@@ -16,6 +16,8 @@ import {
 import { ToolAbortError } from '@factory/logging/errors';
 
 import { getFactoryApiConfig } from '@/api/config';
+import { getRuntimeAuthConfig } from '@/environment';
+import { searchWebLocally } from '@/tools/executors/client/local-web';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -279,6 +281,13 @@ export class WebSearchExecutor implements ClientToolExecutor<
   ): AsyncGenerator<DraftToolFeedback<WebSearchToolResult>> {
     if (dependencies.abortSignal?.aborted) {
       throw new ToolAbortError();
+    }
+
+    // Our build: airgap keeps Droid off Factory's servers, so the search runs
+    // from this machine (local-web).
+    if (getRuntimeAuthConfig().airgapEnabled) {
+      yield await searchWebLocally(dependencies, parameters);
+      return;
     }
 
     const query =
