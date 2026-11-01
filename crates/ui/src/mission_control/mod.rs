@@ -14,6 +14,7 @@
 //!   a "Resume the mission" prompt) and `MissionCommand` (workers, models).
 pub mod page;
 pub mod onboarding;
+pub(crate) mod panel;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -298,6 +299,11 @@ impl MissionControl {
         &self.chat_id
     }
 
+    /// The mission as last watched (`None` until its first frame).
+    pub fn snapshot(&self) -> Option<&MissionSnapshot> {
+        self.snapshot.as_ref()
+    }
+
     fn view(&self) -> &View {
         &self.stack.last().expect("stack never empty").view
     }
@@ -516,7 +522,7 @@ impl MissionControl {
         dir.is_dir().then_some(dir)
     }
 
-    fn command(&self, command: MissionCommand, cx: &mut Context<Self>) {
+    pub(crate) fn command(&self, command: MissionCommand, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
@@ -729,16 +735,21 @@ fn spawn_models_load(
 impl Render for MissionControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let body = views::body(self, &theme, window, cx);
-        div()
+        let root = div()
             .id("mission-control")
             .key_context("MissionControl")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
             .flex()
-            .flex_col()
-            .child(views::header(self, &theme, cx))
+            .flex_col();
+        // Main is Factory's mission panel, all clicks; the views it opens
+        // (feature detail, models, workers) keep Droid's frame and keys.
+        if *self.view() == View::Main {
+            return root.child(panel::panel(self, &theme, cx));
+        }
+        let body = views::body(self, &theme, window, cx);
+        root.child(views::header(self, &theme, cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(views::footer(self, &theme, cx))
     }

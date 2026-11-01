@@ -76,6 +76,7 @@ mod command_palette;
 mod file_mutations;
 mod files_panel;
 mod harness_updates;
+mod mission_view;
 mod missions_page;
 mod mode_switch;
 mod navigation_focus;
@@ -2252,8 +2253,14 @@ pub struct Shell {
         (
             Entity<crate::mission_control::MissionControl>,
             gpui::Subscription,
+            gpui::Subscription,
         ),
     >,
+    /// The worker whose transcript the conversation column shows in place
+    /// of its mission's orchestrator (`mission_view`).
+    mission_worker: Option<mission_view::MissionWorkerView>,
+    /// Mission chats whose Mission tab was put on show on their first open.
+    missions_opened: std::collections::HashSet<String>,
     /// Droid's mission onboarding / readiness warning before Mission mode.
     mission_onboarding: Option<(
         Entity<crate::mission_control::onboarding::MissionOnboarding>,
@@ -2843,6 +2850,8 @@ impl Shell {
             parked_mode: None,
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
+            mission_worker: None,
+            missions_opened: std::collections::HashSet::new(),
             missions_page: None,
             mission_onboarding: None,
             _mission_requests: None,
@@ -10314,6 +10323,9 @@ impl Shell {
         // it leans on the user-menu block's padding like the strip does.
         let github_star_banner = self.render_github_star_banner(update_strip.is_some(), theme, cx);
 
+        // A mission chat's sidebar lists the mission's sessions instead.
+        let mission_sidebar = self.render_mission_sidebar(theme, cx);
+        let harness_nav = self.render_harness_nav(theme, cx);
         div()
             .w(px(self.sidebar_content_width()))
             .h_full()
@@ -10321,9 +10333,13 @@ impl Shell {
             .flex_col()
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
-            .child(filter_row)
-            .children(self.render_harness_nav(theme, cx))
-            .child(sidebar_lists)
+            .map(|column| match mission_sidebar {
+                Some(mission) => column.child(mission),
+                None => column
+                    .child(filter_row)
+                    .children(harness_nav)
+                    .child(sidebar_lists),
+            })
             // Global connection pill (durable-by-design UI truth): appears
             // whenever the edge posture is degraded; hidden while healthy —
             // appearing IS the signal.
@@ -11668,6 +11684,9 @@ impl Shell {
         if matches!(self.route, Route::Missions) {
             return self.render_missions_page(window, cx);
         }
+        if let Some(worker) = self.render_mission_worker(cx) {
+            return worker;
+        }
         if matches!(self.route, Route::PullRequests) {
             if self.pull_requests_page.is_none() {
                 self.pull_requests_page =
@@ -12355,31 +12374,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.load_mission_history(&chat_id, cx);
-        if !self.mission_tabs.contains_key(&chat_id) {
-            let state = self.state.clone();
-            let mc = cx.new(|cx| {
-                crate::mission_control::MissionControl::new(state, chat_id.clone(), cx)
-            });
-            let subscription = cx.subscribe_in(&mc, window, |this, mc, event, window, cx| {
-                use crate::mission_control::MissionControlEvent as E;
-                let chat_id = mc.read(cx).chat_id().to_owned();
-                match event {
-                    E::Close => this.close_mission_control(window, cx),
-                    E::Pause => this
-                        .composer
-                        .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx)),
-                    E::Resume => this.composer.update(cx, |composer, cx| {
-                        composer.send_prompt(crate::mission_control::RESUME_PROMPT.into(), cx)
-                    }),
-                }
-            });
-            self.mission_tabs.insert(chat_id.clone(), (mc, subscription));
-        }
+        self.ensure_mission_tab(&chat_id, cx);
         self.set_surfaces_open(true, cx);
         let key = self.panel_key(cx);
         push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
         self.set_right_active(RightSurface::Mission, cx);
-        if let Some((mc, _)) = self.mission_tabs.get(&chat_id) {
+        if let Some((mc, _, _)) = self.mission_tabs.get(&chat_id) {
             window.focus(&mc.focus_handle(cx), cx);
         }
         cx.notify();
@@ -12784,7 +12784,7 @@ impl Shell {
                     .render_chat_pull_request(id, cx)
                     .unwrap_or_else(|| self.render_surface_picker(cx)),
                 RightSurface::Mission => match self.mission_tabs.get(&self.panel_key(cx)) {
-                    Some((mission, _)) => mission.clone().into_any_element(),
+                    Some((mission, _, _)) => mission.clone().into_any_element(),
                     None => self.render_surface_picker(cx),
                 },
                 RightSurface::Subagent(id) if self.subagent_tabs.contains_key(&id) => {

@@ -37,7 +37,7 @@ fn rule(p: &Palette) -> gpui::Div {
     div().h(px(1.0)).w_full().bg(p.border)
 }
 
-fn shorten_home(path: &str) -> String {
+pub(super) fn shorten_home(path: &str) -> String {
     let home =
         std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
     if !home.is_empty() && path.starts_with(&home) {
@@ -47,7 +47,7 @@ fn shorten_home(path: &str) -> String {
     }
 }
 
-fn state_indicator(
+pub(super) fn state_indicator(
     state: MissionState,
     resuming: bool,
     p: &Palette,
@@ -66,7 +66,7 @@ fn state_indicator(
     }
 }
 
-fn feature_icon(status: FeatureStatus, p: &Palette) -> (&'static str, gpui::Hsla) {
+pub(super) fn feature_icon(status: FeatureStatus, p: &Palette) -> (&'static str, gpui::Hsla) {
     match status {
         FeatureStatus::Completed => ("✓", p.done),
         FeatureStatus::InProgress => ("●", p.active),
@@ -155,7 +155,7 @@ fn numbered(description: &str) -> Vec<(Option<String>, String)> {
     items
 }
 
-fn progress_entry(entry: &ProgressLogEntry, p: &Palette) -> Vec<(String, gpui::Hsla)> {
+pub(super) fn progress_entry(entry: &ProgressLogEntry, p: &Palette) -> Vec<(String, gpui::Hsla)> {
     let w = |id: &str| {
         (
             format!("#{}", id.chars().take(8).collect::<String>()),
@@ -254,7 +254,7 @@ fn progress_entry(entry: &ProgressLogEntry, p: &Palette) -> Vec<(String, gpui::H
     }
 }
 
-fn spans(parts: Vec<(String, gpui::Hsla)>) -> gpui::Div {
+pub(super) fn spans(parts: Vec<(String, gpui::Hsla)>) -> gpui::Div {
     div()
         .flex()
         .flex_row()
