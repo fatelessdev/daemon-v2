@@ -6,6 +6,9 @@
 //! the proxy substituting the token), for Antigravity's quota summary —
 //! the 5-hour and weekly pools pi-antigravity's `/antigravity.usage` shows.
 //! The reading lists as Droid's account in [`crate::AgentAccounts`].
+//! It is read only while Google models are in use: a Droid run on a Gemini
+//! model marks use ([`note_use`]) and the poll skips once ten minutes pass
+//! without any.
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -16,6 +19,23 @@ use serde_json::{Value, json};
 use zeron_proto::{AgentAccount, AgentUsageWindow, HarnessId};
 
 const POLL: Duration = Duration::from_secs(120);
+/// How long after a Google model's last event the quota keeps being read.
+const IN_USE: Duration = Duration::from_secs(600);
+
+static LAST_USE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A Droid run on a Google model did something just now.
+pub fn note_use() {
+    LAST_USE_MS.store(
+        Utc::now().timestamp_millis(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn in_use() -> bool {
+    let last = LAST_USE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    last > 0 && Utc::now().timestamp_millis() - last < IN_USE.as_millis() as i64
+}
 const QUOTA_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 /// The Antigravity CLI's wire identity, as pi-antigravity sends it.
@@ -62,6 +82,10 @@ pub fn start(data_dir: &Path) {
 async fn poll(file: PathBuf) {
     let client = reqwest::Client::new();
     loop {
+        if !in_use() {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            continue;
+        }
         let reading = match read_config(&file) {
             Some(config) => match fetch(&client, &config).await {
                 Ok(reading) => reading,

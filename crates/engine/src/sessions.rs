@@ -3621,6 +3621,15 @@ async fn drive_run(
     let device_id = inner.device_id.clone();
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
+    // Daemon: a Droid run on a Google model keeps its quota reading fresh.
+    let google_run = harness_id == HarnessId::Droid
+        && request
+            .model
+            .as_deref()
+            .is_some_and(|model| model.to_lowercase().contains("gemini"));
+    if google_run {
+        crate::droid_quota::note_use();
+    }
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let resumed_session = request.resume.clone();
@@ -4262,7 +4271,12 @@ async fn drive_run(
                     continue;
                 }
                 next = stream.next() => match next {
-                    Some(Ok(event)) => event,
+                    Some(Ok(event)) => {
+                        if google_run {
+                            crate::droid_quota::note_use();
+                        }
+                        event
+                    }
                     // A stream error while PARKED is a post-turn child death —
                     // the turn was already finalized, so the run ends clean
                     // instead of stamping a completed session Errored.
