@@ -801,6 +801,7 @@ struct ModelRowsKey {
     locked: bool,
     catalog_rev: u64,
     selected: Option<String>,
+    mode: crate::harness_mode::Mode,
 }
 
 /// One row of the model list: the model plus the harness it belongs to —
@@ -1410,11 +1411,16 @@ impl Pickers {
     }
 
     /// The harnesses this picker offers: runnable ones for the composer,
-    /// narrowed to title-capable agents when bound to thread naming.
-    fn offered(&self, list: &[HarnessDescriptor]) -> Vec<HarnessDescriptor> {
+    /// narrowed to title-capable agents when bound to thread naming. The
+    /// composer offers only the app mode's harnesses (Droid in harness mode,
+    /// every other in Zeron's).
+    fn offered_in(&self, list: &[HarnessDescriptor], cx: &App) -> Vec<HarnessDescriptor> {
         let mut offered = offered_harnesses(list);
         if self.title.is_some() {
             offered.retain(|d| zeron_harness::supports_titles(d.id) && d.id != HarnessId::Mock);
+        } else {
+            let mode = self.state.read(cx).mode;
+            offered.retain(|d| mode.offers(d.id));
         }
         offered
     }
@@ -1465,7 +1471,12 @@ impl Pickers {
 
     /// Effective harness: picked, or the chat's config, or the first listed.
     fn effective_harness(&self, cx: &App) -> Option<HarnessId> {
-        if let Some(harness) = self.config.harness {
+        let mode = self.state.read(cx).mode;
+        if let Some(harness) = self
+            .config
+            .harness
+            .filter(|h| self.title.is_some() || mode.offers(*h))
+        {
             return Some(harness);
         }
         if let Some(title) = &self.title {
@@ -1473,7 +1484,7 @@ impl Pickers {
             return title.harness.or_else(|| {
                 self.harnesses
                     .ready()
-                    .and_then(|list| self.offered(list).first().map(|d| d.id))
+                    .and_then(|list| self.offered_in(list, cx).first().map(|d| d.id))
             });
         }
         if let Some(config) = self
@@ -1491,9 +1502,9 @@ impl Pickers {
         // offer harnesses this device lacks, and what the chip shows must be
         // what a send would carry.
         let fresh = self.harnesses.ready().filter(|_| !self.harnesses_stale);
-        if let Some(harness) = self.defaults.harness {
+        if let Some(harness) = self.defaults.harness.filter(|h| mode.offers(*h)) {
             let offered = match fresh {
-                Some(list) => offered_harnesses(list).iter().any(|d| d.id == harness),
+                Some(list) => self.offered_in(list, cx).iter().any(|d| d.id == harness),
                 None => true, // catalog not loaded yet — trust the memory
             };
             if offered {
@@ -1504,7 +1515,7 @@ impl Pickers {
         // harness first, and resolving chips against it would boot the
         // new-chat canvas onto "Mock" instead of Claude Code + its default
         // model (it stays available under `ZERON_HARNESS=mock`).
-        fresh.and_then(|list| offered_harnesses(list).first().map(|d| d.id))
+        fresh.and_then(|list| self.offered_in(list, cx).first().map(|d| d.id))
     }
 
     /// Effective model id: the draft pick, the selected chat's config, or (on
@@ -1574,7 +1585,7 @@ impl Pickers {
     }
 
     fn model_name(&self, cx: &App) -> ModelName {
-        if self.no_agents_available() && self.effective_harness(cx).is_none() {
+        if self.no_agents_available(cx) && self.effective_harness(cx).is_none() {
             return ModelName::None { no_agents: true };
         }
         if let Some(label) = self.selected_model_label(cx) {
@@ -1659,12 +1670,12 @@ impl Pickers {
     /// state (every enabled harness is missing its CLI, or nothing is
     /// enabled). False while the catalog is still loading or failed
     /// (nothing to conclude yet; offline sends must not be blocked on it).
-    pub fn no_agents_available(&self) -> bool {
+    pub fn no_agents_available(&self, cx: &App) -> bool {
         // The previous device's list can't speak for this one.
         self.harnesses
             .ready()
             .filter(|_| !self.harnesses_stale)
-            .is_some_and(|list| self.offered(list).is_empty())
+            .is_some_and(|list| self.offered_in(list, cx).is_empty())
     }
 
     pub(crate) fn steers_mid_turn(&self, cx: &App) -> bool {
@@ -2144,7 +2155,7 @@ impl Pickers {
     /// its slot state, so re-running this every catalog load/render is free.
     fn prefetch_models(&mut self, force: bool, cx: &mut Context<Self>) {
         let mut targets: Vec<HarnessId> = match self.harnesses.ready() {
-            Some(list) => self.offered(list).iter().map(|d| d.id).collect(),
+            Some(list) => self.offered_in(list, cx).iter().map(|d| d.id).collect(),
             None => Vec::new(),
         };
         // The committed chat's harness may be outside the offered set (e.g.
@@ -2815,7 +2826,7 @@ impl Pickers {
         let Some(list) = self.harnesses.ready() else {
             return Vec::new();
         };
-        let mut descriptors = self.offered(list);
+        let mut descriptors = self.offered_in(list, cx);
         if let Some(effective) = self.effective_harness(cx)
             && !descriptors.iter().any(|d| d.id == effective)
             && let Some(descriptor) = list.iter().find(|d| d.id == effective && d.installed)
@@ -2847,6 +2858,7 @@ impl Pickers {
             locked: self.harness_locked(cx),
             catalog_rev: self.catalog_rev,
             selected: self.effective_model_id(cx).map(str::to_owned),
+            mode: self.state.read(cx).mode,
         };
         if let Some((cached_key, rows)) = self.model_rows_cache.borrow().as_ref()
             && *cached_key == key
@@ -7149,7 +7161,7 @@ impl Render for Pickers {
         // No-agents state: nothing runnable resolved (and the catalog is
         // loaded, so that's a conclusion, not a loading gap) — the chip says
         // so instead of wearing a brand mark for an agent that can't run.
-        let no_agents = self.no_agents_available() && self.effective_harness(cx).is_none();
+        let no_agents = self.no_agents_available(cx) && self.effective_harness(cx).is_none();
         let model_name = self.model_name(cx);
         let model_label: SharedString = if let Some(title) = &self.title {
             // The saved choice, not the tab being browsed.

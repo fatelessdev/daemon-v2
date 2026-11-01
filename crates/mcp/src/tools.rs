@@ -880,7 +880,7 @@ impl Tools {
             Some(key) => Some(self.zeron.resolve_device_id(Some(key)).await?),
             None => None,
         };
-        let harnesses = self.zeron.harnesses_on(device.as_deref()).await?;
+        let harnesses = delegable(self.zeron.harnesses_on(device.as_deref()).await?);
         Ok(json!({
             "harnesses": harnesses.iter().map(|h| json!({
                 "id": h.id,
@@ -1034,7 +1034,7 @@ impl Tools {
             .zeron
             .resolve_target(args.project.as_deref(), args.device.as_deref())
             .await?;
-        let harnesses = self.zeron.harnesses_on(Some(&device_id)).await?;
+        let harnesses = delegable(self.zeron.harnesses_on(Some(&device_id)).await?);
         let harness = match args.harness.as_deref() {
             // Cloud runs its own agents, with your Cloud accounts.
             Some(raw) if args.cloud => {
@@ -1700,6 +1700,13 @@ impl Tools {
 
 /// claude-code when it is ready here, else the first ready harness — a
 /// provider that is installed but signed out only when nothing else is.
+/// Daemon: Droid lives in its own app mode (docs/design/harness-mode.md), so
+/// it is never a delegation target. Its chats stay readable and reachable.
+fn delegable(mut harnesses: Vec<HarnessInfo>) -> Vec<HarnessInfo> {
+    harnesses.retain(|h| h.id != HarnessId::Droid);
+    harnesses
+}
+
 fn default_harness(harnesses: &[HarnessInfo]) -> anyhow::Result<HarnessId> {
     let real = |h: &&HarnessInfo| h.id != HarnessId::Mock;
     harnesses

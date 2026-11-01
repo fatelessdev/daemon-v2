@@ -749,7 +749,7 @@ impl Shell {
         let mut chats: Vec<_> = state
             .chats
             .iter()
-            .filter(|chat| chat.is_top_level() && !chat.archived && chat.id != self.active_chat)
+            .filter(|chat| state.listed(chat) && !chat.archived && chat.id != self.active_chat)
             .collect();
         chats
             .sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at.unwrap_or(chat.created_at)));
@@ -767,11 +767,12 @@ impl Shell {
         let terms = thread_search::search_terms(query);
         // Global history deliberately ignores the sidebar's project filter and
         // collapsed groups. Archived conversations remain searchable too.
-        // Like the sidebar, only list top-level sessions, not side chats or MCP workers.
+        // Like the sidebar, only list this mode's top-level sessions, not
+        // side chats or MCP workers.
         let scored = state
             .chats
             .iter()
-            .filter(|chat| chat.is_top_level())
+            .filter(|chat| state.listed(chat))
             .filter_map(|chat| {
                 let pull_request = state
                     .change_request_for_chat(chat)

@@ -76,6 +76,7 @@ mod command_palette;
 mod file_mutations;
 mod files_panel;
 mod harness_updates;
+mod mode_switch;
 mod navigation_focus;
 #[cfg(test)]
 mod navigation_tests;
@@ -141,7 +142,8 @@ actions!(
         OpenSettings,
         NextSession,
         PrevSession,
-        ArchiveSession
+        ArchiveSession,
+        ToggleHarnessMode
     ]
 );
 
@@ -362,8 +364,10 @@ pub const TITLEBAR_IDENTITY_GAP: f32 = Theme::SPACE_MD;
 /// shift lands 6px from the top; use the same inset at the trailing edge.
 pub const TITLEBAR_ACTION_EDGE_INSET: f32 = 6.0;
 /// Width of the persistent top-left button cluster itself: a 24px sidebar
-/// trigger, an 8px group gap, then two 24px history buttons on a 2px rhythm.
-pub const CLUSTER_BUTTONS_WIDTH: f32 = 24.0 * 3.0 + TITLEBAR_GROUP_GAP + TITLEBAR_CONTROL_GAP;
+/// trigger, an 8px group gap, then two 24px history buttons and Daemon's
+/// 24px mode toggle on a 2px rhythm.
+pub const CLUSTER_BUTTONS_WIDTH: f32 =
+    24.0 * 4.0 + TITLEBAR_GROUP_GAP + TITLEBAR_CONTROL_GAP * 2.0;
 /// Extra width consumed when the collapsed-sidebar New Session action joins
 /// the left controls as its own group.
 pub const TITLEBAR_ACTION_SLOT_WIDTH: f32 = TITLEBAR_GROUP_GAP + 24.0;
@@ -503,6 +507,14 @@ pub fn apply_keymap(
         KeyBinding::new(
             &valid_or_default(&keymap.archive_session, "mod-shift-a"),
             ArchiveSession,
+            None,
+        ),
+        KeyBinding::new(
+            &valid_or_default(
+                &keymap.toggle_harness_mode,
+                ShortcutId::ToggleHarnessMode.default_combo(),
+            ),
+            ToggleHarnessMode,
             None,
         ),
         KeyBinding::new(
@@ -2214,6 +2226,9 @@ pub struct Shell {
     settings_search: Option<settings_search::SettingsSearch>,
     /// Route history behind the titlebar back/forward buttons (§ nav history).
     nav: NavHistory,
+    /// What the other app mode was showing, put back when it returns
+    /// (`mode_switch`).
+    parked_mode: Option<mode_switch::ParkedMode>,
     pull_requests_page: Option<Entity<PullRequestsPage>>,
     /// Droid's Mission Control, open over its mission chat's column.
     mission_control: Option<(
@@ -2226,11 +2241,6 @@ pub struct Shell {
         gpui::Subscription,
     )>,
     _mission_requests: Option<gpui::Subscription>,
-    /// Droid's `/missions` picker, open over the chat column.
-    missions_picker: Option<(
-        Entity<crate::mission_control::missions::MissionsPicker>,
-        gpui::Subscription,
-    )>,
     /// Opened pull requests, as tabs in a pane beside the board.
     pull_request_pane: pull_request_pane::PullRequestPane,
     /// A detail view a history step landed on, opened by the next render
@@ -2659,6 +2669,7 @@ impl Shell {
         let mut settings = settings::current(cx);
         state.update(cx, |state, cx| {
             state.watch_clock_transitions(cx);
+            state.mode = crate::harness_mode::Mode::from_setting(settings.harness_mode);
             state.set_change_requests_visible(settings.sidebar_show_pull_request, cx)
         });
         crate::appshots::set_enabled(settings.appshots_enabled);
@@ -2809,9 +2820,9 @@ impl Shell {
             settings_return_route: Route::Chat,
             settings_search: None,
             nav,
+            parked_mode: None,
             pull_requests_page: None,
             mission_control: None,
-            missions_picker: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -3409,6 +3420,9 @@ impl Shell {
             self.last_appshot_chat = Some(selected.clone());
         }
         if selected != self.active_chat {
+            // Selected from outside the sidebar (a link, a notification):
+            // a chat of the other mode brings its mode along.
+            self.enter_mode_of(&selected, cx);
             self.suspend_file_images(cx);
             if !self.active_chat.is_empty() {
                 let expanded = self.right_pane_expanded;
@@ -8142,7 +8156,8 @@ impl Shell {
                         can_forward,
                         &theme,
                         cx.listener(|this, _, _, cx| this.navigate_forward(cx)),
-                    )),
+                    ))
+                    .child(self.render_mode_toggle(&theme, cx)),
             )
             .children(show_plus.then(|| {
                 div()
@@ -11844,6 +11859,22 @@ impl Shell {
                         ),
                 ))
                 .into_any_element()
+        } else if self.state.read(cx).mode.is_harness() {
+            // Harness mode's canvas: Zeron's, with Droid's mark above the
+            // centered composer (faint, like the no-project canvas's logo).
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(
+                    icon(icons::DROID_MARK)
+                        .size(px(48.0))
+                        .mb(px(260.0))
+                        .text_color(theme.text.opacity(0.09)),
+                )
+                .into_any_element()
         } else {
             Empty.into_any_element()
         };
@@ -12042,7 +12073,6 @@ impl Shell {
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
             .children(self.mission_control_overlay(theme, cx))
-            .children(self.missions_picker_overlay())
             .children(self.mission_onboarding_overlay())
             .into_any_element()
     }
@@ -12065,25 +12095,6 @@ impl Shell {
                 .bg(theme.bg.opacity(0.88))
                 .occlude()
                 .child(mc.clone())
-                .into_any_element(),
-        )
-    }
-
-    /// The `/missions` picker, centered over the column.
-    fn missions_picker_overlay(&self) -> Option<AnyElement> {
-        let (picker, _) = self.missions_picker.as_ref()?;
-        Some(
-            div()
-                .id("missions-picker-overlay")
-                .absolute()
-                .inset_0()
-                .pt(px(Theme::TITLEBAR_HEIGHT + 48.0))
-                .px(px(16.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .occlude()
-                .child(picker.clone())
                 .into_any_element(),
         )
     }
@@ -12204,59 +12215,10 @@ impl Shell {
         });
     }
 
-    /// `/missions`: the selected chat's device's missions, and Zeron's.
-    pub(crate) fn open_missions_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let device = {
-            let state = self.state.read(cx);
-            state
-                .selected_chat_row()
-                .map(|chat| chat.device_id.clone())
-                .or_else(|| state.selected_space_row().map(|space| space.device_id.clone()))
-                .filter(|device| state.local_device_id.as_deref() != Some(device.as_str()))
-        };
-        let state = self.state.clone();
-        let picker = cx.new(|cx| {
-            crate::mission_control::missions::MissionsPicker::new(state, device, cx)
-        });
-        let subscription = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
-            use crate::mission_control::missions::MissionsEvent as E;
-            match event {
-                E::Close => {}
-                E::Begin => this.request_mission(window, cx),
-                E::Exit => {
-                    // Droid's Exit Mission pauses a running mission first.
-                    let working = {
-                        let state = this.state.read(cx);
-                        state.selected_chat_row().map(|chat| {
-                            (
-                                chat.id.clone(),
-                                state.display_status_for(chat, chrono::Utc::now())
-                                    == zeron_proto::ChatIndicator::Working,
-                            )
-                        })
-                    };
-                    if let Some((chat_id, true)) = working {
-                        this.composer
-                            .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx));
-                    }
-                    this.composer.update(cx, |composer, cx| {
-                        composer.pickers().update(cx, |pickers, cx| pickers.set_mission(false, cx))
-                    });
-                }
-                E::Open(chat_id) => this.open_chat(chat_id.clone(), cx),
-                E::Resume(listing) => this.resume_mission(listing.clone(), cx),
-            }
-            this.missions_picker = None;
-            window.focus(&this.composer.focus_handle(cx), cx);
-            cx.notify();
-        });
-        window.focus(&picker.focus_handle(cx), cx);
-        self.missions_picker = Some((picker, subscription));
-        cx.notify();
-    }
-
     /// A mission found on disk with no chat: a new Droid chat in Mission mode
     /// on its orchestrator session, in the project holding its directory.
+    // Harness mode's Missions page (P2) resumes missions found on disk.
+    #[allow(dead_code)]
     fn resume_mission(&mut self, listing: zeron_proto::mission::MissionListing, cx: &mut Context<Self>) {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
@@ -14099,7 +14061,6 @@ impl Render for Shell {
                 WorkspaceCommand::Stop => {
                     self.composer.update(cx, |c, cx| c.interrupt_selected(cx))
                 }
-                WorkspaceCommand::Missions => self.open_missions_picker(window, cx),
                 _ => {}
             }
         }
@@ -14492,6 +14453,7 @@ impl Render for Shell {
             // New session works from anywhere — `open_new_session` routes back
             // to chat itself, so Settings is not a dead spot.
             .on_action(cx.listener(|this, _: &NewSession, _, cx| this.open_new_session(None, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHarnessMode, _, cx| this.toggle_mode(cx)))
             // Native Settings menu item and the platform convention (Cmd+, on
             // macOS, Ctrl+, elsewhere) toggle the modal from any section.
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.toggle_settings(cx)))
@@ -16004,7 +15966,7 @@ mod tests {
         assert_eq!(TITLEBAR_CONTROL_GAP, 2.0);
         assert_eq!(TITLEBAR_GROUP_GAP, Theme::SPACE_SM);
         assert_eq!(TITLEBAR_IDENTITY_GAP, Theme::SPACE_MD);
-        assert_eq!(CLUSTER_BUTTONS_WIDTH, 82.0);
+        assert_eq!(CLUSTER_BUTTONS_WIDTH, 108.0);
         assert_eq!(TITLEBAR_ACTION_SLOT_WIDTH, 32.0);
         assert_eq!(TITLEBAR_ACTION_EDGE_INSET, 6.0);
     }
@@ -16057,12 +16019,13 @@ mod tests {
 
     #[test]
     fn cluster_clearance_clears_the_overlay_buttons() {
-        // Linux: buttons at 10..92; a 16px-padded header needs 84 more px to
-        // put content at 92 + 8 breathing room.
-        assert_eq!(cluster_clearance(false, false, 0, 16.0), 84.0);
-        assert_eq!(cluster_clearance(false, false, 0, 10.0), 90.0);
+        // Linux: buttons at 10..118 (Daemon's mode toggle included); a
+        // 16px-padded header needs 110 more px to put content at 118 + 8
+        // breathing room.
+        assert_eq!(cluster_clearance(false, false, 0, 16.0), 110.0);
+        assert_eq!(cluster_clearance(false, false, 0, 10.0), 116.0);
         // Linux with a left-side close caption: everything shifts one slot.
-        assert_eq!(cluster_clearance(false, false, 1, 16.0), 84.0 + 26.0);
+        assert_eq!(cluster_clearance(false, false, 1, 16.0), 110.0 + 26.0);
         // macOS: buttons start at the 88px traffic-light cluster start.
         assert_eq!(
             cluster_clearance(true, false, 0, 16.0),

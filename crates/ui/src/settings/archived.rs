@@ -15,9 +15,13 @@ use crate::state::AppState;
 use crate::theme::Theme;
 
 /// Archived rows in sidebar (recency) order. Pure. Side chats stay listed:
-/// once archived and closed, this is the only place to restore them.
-pub fn archived_chats(chats: &[Chat]) -> Vec<&Chat> {
-    chats.iter().filter(|c| c.archived).collect()
+/// once archived and closed, this is the only place to restore them. Only
+/// `mode`'s chats ([`crate::harness_mode`]).
+pub fn archived_chats(chats: &[Chat], mode: crate::harness_mode::Mode) -> Vec<&Chat> {
+    chats
+        .iter()
+        .filter(|c| c.archived && mode.admits(c))
+        .collect()
 }
 
 const ARCHIVE_PAGE_SIZE: usize = 40;
@@ -87,7 +91,8 @@ impl ArchivedPage {
         if self.delete_all_task.is_some() {
             return;
         }
-        let ids: Vec<String> = archived_chats(&self.state.read(cx).chats)
+        let state = self.state.read(cx);
+        let ids: Vec<String> = archived_chats(&state.chats, state.mode)
             .into_iter()
             .map(|chat| chat.id.clone())
             .collect();
@@ -250,7 +255,7 @@ impl Render for ArchivedPage {
             usize,
         ) = {
             let state = self.state.read(cx);
-            let archived = archived_chats(&state.chats);
+            let archived = archived_chats(&state.chats, state.mode);
             let count = archived.len();
             let page = archive_page(count, self.page);
             if self.page != page {
@@ -646,7 +651,7 @@ mod tests {
     #[test]
     fn only_archived_rows_show() {
         let chats = vec![chat("a", false), chat("b", true), chat("c", true)];
-        let rows = archived_chats(&chats);
+        let rows = archived_chats(&chats, Default::default());
         let ids: Vec<&str> = rows.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["b", "c"]);
     }
@@ -779,7 +784,7 @@ mod tests {
         let mut side = chat("side", true);
         side.parent_chat_id = Some("main".into());
         let chats = vec![chat("main", false), side];
-        let ids: Vec<&str> = archived_chats(&chats)
+        let ids: Vec<&str> = archived_chats(&chats, Default::default())
             .iter()
             .map(|c| c.id.as_str())
             .collect();

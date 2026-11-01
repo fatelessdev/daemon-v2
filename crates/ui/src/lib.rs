@@ -38,6 +38,7 @@ pub mod files;
 pub mod frost;
 mod glass;
 mod haptics;
+pub mod harness_mode;
 pub mod history;
 pub mod icons;
 pub(crate) mod image_media;

@@ -981,6 +981,10 @@ pub struct AppState {
     /// canvas always reopens where the user left it.
     pub(crate) canvas_target: Option<CanvasTarget>,
     pub selected_chat: Option<String>,
+    /// Zeron's screens or harness mode's (Droid): every chat list a view
+    /// draws — sidebar, jump keys, palette, archived — shows only this mode's
+    /// chats ([`Self::listed`]).
+    pub mode: crate::harness_mode::Mode,
     /// Boot auto-select happened (or a manual selection superseded it).
     pub auto_selected: bool,
     /// First chats / spaces watch frame has landed — device-local state that
@@ -1172,6 +1176,7 @@ impl AppState {
             selected_device: None,
             canvas_target: None,
             selected_chat: None,
+            mode: Default::default(),
             transcript: Vec::new(),
             queue: Vec::new(),
             context_usage: None,
@@ -2453,7 +2458,13 @@ impl AppState {
     pub fn visible_chats(&self) -> impl Iterator<Item = &Chat> {
         self.chats
             .iter()
-            .filter(|c| !c.archived && c.is_top_level())
+            .filter(|c| !c.archived && self.listed(c))
+    }
+
+    /// A chat this mode's lists show, archived or not: a top-level session
+    /// of the current mode ([`crate::harness_mode`]).
+    pub fn listed(&self, chat: &Chat) -> bool {
+        chat.is_top_level() && self.mode.admits(chat)
     }
 
     pub(crate) fn restore_composer_target(
@@ -7559,6 +7570,46 @@ mod tests {
         assert_eq!(rows, ["parent"]);
         // The child row itself is still addressable (deep links, tabs).
         assert!(state.chats.iter().any(|c| c.id == "child"));
+    }
+
+    /// Daemon's harness mode lists Droid chats and Zeron's lists the rest
+    /// (`crate::harness_mode`); both stay addressable by id.
+    #[test]
+    fn chat_lists_show_only_the_current_modes_chats() {
+        let now = Utc::now();
+        let mut state = AppState::new();
+        let mut droid = chat("droid", 0, Some(1));
+        droid.config = Some(zeron_proto::ChatConfig {
+            harness: zeron_proto::HarnessId::Droid,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: Default::default(),
+            plan: false,
+        });
+        let mut archived = droid.clone();
+        archived.id = "droid-archived".into();
+        archived.archived = true;
+        state.apply_chats(vec![droid, archived, chat("zeron", 1, Some(2))]);
+        let visible = |state: &AppState| -> Vec<String> {
+            state
+                .sidebar_chats(now, None)
+                .into_iter()
+                .map(|(_, c)| c.id.clone())
+                .collect()
+        };
+        assert_eq!(visible(&state), ["zeron"]);
+        state.mode = crate::harness_mode::Mode::Harness;
+        assert_eq!(visible(&state), ["droid"]);
+        let archived: Vec<&str> = state
+            .chats
+            .iter()
+            .filter(|c| c.archived && state.listed(c))
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(archived, ["droid-archived"]);
+        assert!(state.chats.iter().any(|c| c.id == "zeron"));
     }
 
     #[test]

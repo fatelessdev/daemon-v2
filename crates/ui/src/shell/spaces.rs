@@ -6287,7 +6287,7 @@ impl Shell {
             .iter()
             // Spawned children stay out of the Archived section too — the
             // same top-level rule as `visible_chats`.
-            .filter(|c| c.archived && c.is_top_level())
+            .filter(|c| c.archived && state.listed(c))
             .filter(|chat| in_filter(chat))
             .cloned()
             .collect();

@@ -736,7 +736,8 @@ pub(super) fn group(id: ShortcutId) -> &'static str {
         | ShortcutId::NewSession
         | ShortcutId::NextSession
         | ShortcutId::PrevSession
-        | ShortcutId::ArchiveSession => "Sessions",
+        | ShortcutId::ArchiveSession
+        | ShortcutId::ToggleHarnessMode => "Sessions",
         ShortcutId::JumpSession(_) => "Jump to session",
     }
 }

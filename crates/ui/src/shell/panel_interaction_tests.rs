@@ -300,10 +300,11 @@ fn panels_share_space_and_keep_rendered_geometry_through_their_lifecycle(cx: &mu
         Default::default(),
     );
     cx.simulate_mouse_up(sidebar_seam(300.0), MouseButton::Left, Default::default());
-    // A squeezed sidebar lays its rows and menus out within its column.
-    cx.simulate_resize(gpui::size(px(1130.0), px(900.0)));
-    near(draw(&shell, cx, 0).widths[0], 250.0);
-    near(shell.read_with(cx, |s, _| s.sidebar_content_width()), 250.0);
+    // A squeezed sidebar lays its rows and menus out within its column
+    // (Daemon's minimum is 26px wider, for the mode toggle).
+    cx.simulate_resize(gpui::size(px(1156.0), px(900.0)));
+    near(draw(&shell, cx, 0).widths[0], 276.0);
+    near(shell.read_with(cx, |s, _| s.sidebar_content_width()), 276.0);
     cx.simulate_resize(gpui::size(px(1600.0), px(900.0)));
     expect(settled(&shell, cx), ordinary.widths);
 
