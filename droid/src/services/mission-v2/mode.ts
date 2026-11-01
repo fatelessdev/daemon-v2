@@ -4,6 +4,7 @@ import {
 } from '@factory/common/session';
 import { getCachedPremBaseHost } from '@factory/runtime/auth';
 
+import { isAirgapEnabled } from '@/environment';
 import { MissionStorageMode } from '@/services/mission-v2/enums';
 import type { MissionStorageModeInputs } from '@/services/mission-v2/types';
 import { getSettingsService } from '@/services/SettingsService';
@@ -32,8 +33,10 @@ function readMissionStorageSettings(): Pick<
 > {
   return {
     premRouted: !!getCachedPremBaseHost(),
+    // Airgap has no backend to sync with, so missions discover locally.
     cloudSessionSync:
-      getSettingsService().getSettings().general?.cloudSessionSync ?? true,
+      !isAirgapEnabled() &&
+      (getSettingsService().getSettings().general?.cloudSessionSync ?? true),
   };
 }
 

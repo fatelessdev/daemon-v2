@@ -673,14 +673,11 @@ async function hydrateTuiTools(
     if (state.disposed) return;
     registerLoopTool();
   }
-  // Automations sync with and report to the Factory backend, which an
-  // airgapped install cannot reach.
-  if (!getRuntimeAuthConfig().airgapEnabled) {
-    const { registerAutomationTools } =
-      await import('@/tools/automation-tools');
-    if (state.disposed) return;
-    registerAutomationTools();
-  }
+  // Airgap keeps local automations: the daemon schedules and runs them
+  // without the backend; remote ones fail on the airgap veto.
+  const { registerAutomationTools } = await import('@/tools/automation-tools');
+  if (state.disposed) return;
+  registerAutomationTools();
   if (getFlag(FactoryFeatureFlags.LinkWork)) {
     const { registerLinkWorkTools } = await import('@/tools/link-work-tools');
     if (state.disposed) return;

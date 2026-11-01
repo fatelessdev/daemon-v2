@@ -142,8 +142,20 @@ const INTENDED_TEXT = [
   // listed as deferred tools, with the reminder's sentence about them.
   / Examples: FetchUrl instead of `curl\/wget\/gh pr view`, WebSearch instead of Execute `gh search` or scraping search engines\./g,
   /\n(?:WebSearch|FetchUrl)(?=\n)/g,
+  // Local automations stay under airgap, so their tools are listed too.
+  /\n(?:ListAutomationTemplates|(?:Create|Read|Edit|Delete|Run)Automation|ListAutomations)(?=\n)/g,
 ];
-const INTENDED_TOOLS = new Set(['WebSearch', 'FetchUrl']);
+const INTENDED_TOOLS = new Set([
+  'WebSearch',
+  'FetchUrl',
+  'ListAutomationTemplates',
+  'CreateAutomation',
+  'ListAutomations',
+  'ReadAutomation',
+  'EditAutomation',
+  'DeleteAutomation',
+  'RunAutomation',
+]);
 
 function withoutIntended(value: unknown): unknown {
   if (typeof value === 'string') {

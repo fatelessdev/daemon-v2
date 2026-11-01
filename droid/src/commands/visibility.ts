@@ -72,8 +72,6 @@ export function isSlashCommandVisible(
       return isLinkWorkFeatureEnabled({
         isLinkWorkEnabled: options.isLinkWorkEnabled,
       });
-    case 'automations':
-      return !options.airgapEnabled;
     case 'settings-debug':
       return factoryEnv !== 'production';
     case 'cost':

@@ -67,6 +67,24 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
 }
 
 /**
+ * Flags this build turns on in Airgap Mode whatever the account answered:
+ * features that run on this machine alone. Missions 2.0's local half (lead
+ * and agents on this machine); `missions_v2` stays the account's, since its
+ * shared context spaces need Factory's Context API.
+ */
+const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
+  [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
+};
+
+function withAirgapPins(
+  flags: Record<string, boolean>
+): Record<string, boolean> {
+  return getFactoryApiConfig()?.airgapEnabled?.()
+    ? { ...flags, ...AIRGAP_PINNED_FLAGS }
+    : flags;
+}
+
+/**
  * Budget for each phase of a `fetchFeatureFlags()` call that can stall:
  * resolving the principal, and the remote answer (request preparation and
  * the network call, whether requested here or claimed from a startup root).
@@ -522,7 +540,7 @@ export function getFlag(
   // pins. Skip the disk tier so a read that lands before the warm-up
   // commit cannot observe them.
   if (getFactoryApiConfig()?.airgapEnabled?.()) {
-    return defaultValue;
+    return AIRGAP_PINNED_FLAGS[statsigName] ?? defaultValue;
   }
   const disk = currentPrincipal && getDiskCacheSnapshot();
   if (
@@ -1073,14 +1091,14 @@ async function loadFeatureFlags({
           flags?: Record<string, boolean>;
           configs?: Record<string, unknown>;
         };
-        snapshotFlags = mergeWithDefaults(raw.flags ?? {});
+        snapshotFlags = withAirgapPins(mergeWithDefaults(raw.flags ?? {}));
         snapshotConfigs = ingestRoutingConfigs(raw.configs ?? {});
       } catch (error) {
         logWarn('Failed to load feature flags snapshot, using defaults', {
           error,
           path: snapshotPath,
         });
-        snapshotFlags = buildDefaultFlags();
+        snapshotFlags = withAirgapPins(buildDefaultFlags());
         snapshotConfigs = {};
       }
       commitFlagsAndConfigs(snapshotFlags, snapshotConfigs);
@@ -1099,7 +1117,7 @@ async function loadFeatureFlags({
       logInfo(
         '[FeatureFlags] Airgap Mode is enabled; using default flag values'
       );
-      commitFlagsAndConfigs(buildDefaultFlags(), {});
+      commitFlagsAndConfigs(withAirgapPins(buildDefaultFlags()), {});
     }
     return committedAnswer();
   }

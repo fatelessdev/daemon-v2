@@ -1366,11 +1366,11 @@ export class AutomationSyncService {
    * cycle-level gate: the backend's answer from the last sync that carried
    * an automation, else enabled. `undefined` means the daemon does not know
    * yet: the first sync has not finished and the backend has not answered.
-   * The poller holds dispatch while it is unknown. Always off in airgap
-   * mode, where no backend can attribute a run's outcome.
+   * The poller holds dispatch while it is unknown. Always on in airgap
+   * mode: local automations run without a backend to gate them.
    */
   isAutomationsProductEnabled(): boolean | undefined {
-    if (this.runtimeAuthConfig.airgapEnabled) return false;
+    if (this.runtimeAuthConfig.airgapEnabled) return true;
     if (this.backendAutomationsEnabled !== null) {
       return this.backendAutomationsEnabled;
     }
@@ -2160,9 +2160,10 @@ export class AutomationSyncService {
       // Upload to S3 if authenticated (auth + URL resolved inside helper). A
       // customer deployment has no visual store: the on-disk snapshot is the
       // publish there, and the fingerprint below is recorded so an unchanged
-      // visual is not rewritten on every idle.
+      // visual is not rewritten on every idle. Airgap has no store either.
       if (
         info.automationUuid &&
+        !this.runtimeAuthConfig.airgapEnabled &&
         !getCustomerPremOrigin(this.runtimeAuthConfig)
       ) {
         try {
@@ -2239,8 +2240,9 @@ export class AutomationSyncService {
         // fails runs whose messages never land (AUT-2072). It joins the
         // shutdown drain like the failure report: for routed orgs it is the
         // write that settles the backend run record, so a daemon exiting
-        // right behind a finished run must not drop it.
-        if (info.automationUuid) {
+        // right behind a finished run must not drop it. Airgap has no run
+        // record to settle.
+        if (info.automationUuid && !this.runtimeAuthConfig.airgapEnabled) {
           const { automationUuid, outcome } = info;
           const { executionLocation, triggerSource, chainSource } = outcome;
           const sendVerdict = (read: RunTranscriptRead | undefined) =>
@@ -2663,6 +2665,11 @@ export class AutomationSyncService {
   }): Promise<boolean> {
     if (this.runReportsInFlight.has(report.runId)) {
       return false;
+    }
+    // No backend can take the report in airgap, so replaying it is pointless.
+    if (this.runtimeAuthConfig.airgapEnabled) {
+      this.settleRunReport(automationPath, report.runId);
+      return true;
     }
     this.runReportsInFlight.add(report.runId);
     try {
@@ -3357,6 +3364,11 @@ export class AutomationSyncService {
       // exists, so discovery below reads the authoritative identity instead
       // of minting one mid-scaffold.
       const pendingSetups = this.evaluatePendingSetups();
+      // Airgap keeps the local half (setup identity above); the backend
+      // mirror below has no reachable backend.
+      if (this.runtimeAuthConfig.airgapEnabled) {
+        return false;
+      }
 
       // Caller-supplied discovery is a *partial* report (the tracked-run path
       // filters to a single automation), so it must never produce a snapshot

@@ -6,14 +6,10 @@ import {
   readAutomationCliTool,
   runAutomationCliTool,
 } from '@factory/droid-core/tools/definitions';
-import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { Metrics } from '@factory/logging';
 
 import { AUTOMATIONS_COMMAND_METRIC } from '@/commands/constants';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
-import { isAirgapEnabled } from '@/environment';
-import { MessageType } from '@/hooks/enums';
-import { getI18n } from '@/i18n';
 import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
 import { getSessionService } from '@/services/SessionService';
 
@@ -55,18 +51,6 @@ export function automationsCommand(): SlashCommand {
       _args: string[],
       context: CommandContext
     ): Promise<CommandResult> => {
-      // Automations depend on the Factory backend, which airgap cannot reach.
-      if (isAirgapEnabled()) {
-        logAutomationsCommand('unavailable_airgap');
-        context.addEphemeralSystemMessage(
-          getI18n().t('commands:slashMessages.unavailableForDeployment'),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-        return { handled: true };
-      }
       const sessionId = getSessionService().getCurrentSessionId();
       // A remote droid's tools live in its machine's session, not this one.
       if (sessionId && !context.remoteDroid) {

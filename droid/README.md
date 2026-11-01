@@ -105,6 +105,21 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   internet is unreachable" bullet, the security reviews get no airgap
   network policy, and plugin marketplaces (git repositories) sync as usual.
   Factory's backend paths for both tools are left in place.
+- **Local automations under airgap.** Factory hides automations in airgap
+  and its daemon still posted each sync to Factory's host, since its airgap
+  veto covered only a customer deployment. Here the automation tools and
+  `/automations` stay, the due-run poller dispatches without the backend's
+  product gate, and every backend write-back (sync, run reports, visuals,
+  verdicts, events, catch-up) is skipped or vetoed
+  (`packages/daemon-core/src/automations/`). Local automations are
+  schedule-only, as in Factory; remote ones fail on the airgap veto.
+- **Local Missions 2.0 under airgap.** The flag layer pins `missions_v2_tui`
+  on in airgap (`AIRGAP_PINNED_FLAGS`,
+  `packages/runtime/feature-flags/src/service.ts`) and mission discovery
+  treats cloud session sync as off (`src/services/mission-v2/mode.ts`), so a
+  mission's lead and agents run and list on this machine. `missions_v2`
+  (shared context spaces, listeners) stays the account's, since it needs
+  Factory's Context API.
 - **No Factory co-author.** `includeCoAuthoredByDroid` defaults to off, so
   Execute no longer asks for a `Co-authored-by: factory-droid[bot]` trailer;
   the setting turns it back on.

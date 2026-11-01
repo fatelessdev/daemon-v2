@@ -3570,6 +3570,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     },
     basePath: string
   ): Promise<void> {
+    // Events only feed the backend's run history, which airgap cannot reach.
+    if (this.runtimeAuthConfig.airgapEnabled) return;
     try {
       const { discoverAllAutomations } =
         await import('@factory/droid-core/automations');
@@ -3616,6 +3618,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     },
     basePath: string
   ): Promise<void> {
+    // Catch-up context only feeds the backend's run history; see above.
+    if (this.runtimeAuthConfig.airgapEnabled) return;
     try {
       const { discoverAllAutomations } =
         await import('@factory/droid-core/automations');
@@ -11141,7 +11145,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     DaemonListAutomationsResult['automations']
   > {
     const apiClient = getApiClient();
-    if (!apiClient) return [];
+    // Computer automations live on the backend, which airgap cannot reach.
+    if (!apiClient || apiClient.getRuntimeAuthConfig().airgapEnabled) {
+      return [];
+    }
 
     // No trigger opt-ins here: this projection carries no trigger type, so a
     // webhook or chained record would render as a schedule with a blank

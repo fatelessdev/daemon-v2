@@ -174,10 +174,12 @@ async function resolveWriteBackBaseUrl(
   runtimeAuthConfig: RuntimeAuthConfig
 ): Promise<string> {
   const customerOrigin = getCustomerPremOrigin(runtimeAuthConfig);
+  // Airgap vetoes every write-back, not only a customer deployment's: without
+  // a deployment origin the write would fall through to Factory's host.
+  if (runtimeAuthConfig.airgapEnabled) {
+    throw new AirgapBlockedError(customerOrigin ?? new URL(backendUrl).origin);
+  }
   if (customerOrigin) {
-    if (runtimeAuthConfig.airgapEnabled) {
-      throw new AirgapBlockedError(customerOrigin);
-    }
     return customerOrigin;
   }
   try {
@@ -388,10 +390,7 @@ export async function recordRunFailureToBackend(
   }
   // Skipped quietly for the same reason: airgap is configuration, not a
   // report the deployment dropped. Other write-backs throw the airgap veto.
-  if (
-    runtimeAuthConfig.airgapEnabled &&
-    getCustomerPremOrigin(runtimeAuthConfig)
-  ) {
+  if (runtimeAuthConfig.airgapEnabled) {
     logWarn('[Automation] Run-failure record skipped: airgap mode');
     return RunReportDelivery.Airgapped;
   }
