@@ -867,6 +867,9 @@ pub enum RightSurface {
     SideChat(u64),
     /// A pull request opened from the chat — keys [`Shell::chat_pull_requests`].
     PullRequest(u64),
+    /// Daemon: a Droid mission's Mission Control, one per mission chat —
+    /// keyed by the chat in [`Shell::mission_tabs`].
+    Mission,
 }
 
 fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {
@@ -2242,11 +2245,15 @@ pub struct Shell {
         Entity<crate::mission_control::page::MissionsPage>,
         gpui::Subscription,
     )>,
-    /// Droid's Mission Control, open over its mission chat's column.
-    mission_control: Option<(
-        Entity<crate::mission_control::MissionControl>,
-        gpui::Subscription,
-    )>,
+    /// Droid's Mission Control per mission chat, shown as the chat's Mission
+    /// tab in the right pane ([`RightSurface::Mission`]).
+    mission_tabs: std::collections::HashMap<
+        String,
+        (
+            Entity<crate::mission_control::MissionControl>,
+            gpui::Subscription,
+        ),
+    >,
     /// Droid's mission onboarding / readiness warning before Mission mode.
     mission_onboarding: Option<(
         Entity<crate::mission_control::onboarding::MissionOnboarding>,
@@ -2835,7 +2842,7 @@ impl Shell {
             nav,
             parked_mode: None,
             pull_requests_page: None,
-            mission_control: None,
+            mission_tabs: std::collections::HashMap::new(),
             missions_page: None,
             mission_onboarding: None,
             _mission_requests: None,
@@ -3780,6 +3787,7 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .chat_pull_request_title(*id, cx)
                     .map(|(title, detail)| (*surface, title, false, Some(detail))),
+                RightSurface::Mission => Some((*surface, "Mission".into(), false, None)),
                 RightSurface::Picker => None,
             })
             .collect()
@@ -3833,7 +3841,8 @@ impl Shell {
             | RightSurface::SideChat(_)
             | RightSurface::Subagent(_)
             | RightSurface::Browser(_)
-            | RightSurface::PullRequest(_) => {
+            | RightSurface::PullRequest(_)
+            | RightSurface::Mission => {
                 return None;
             }
         };
@@ -3974,8 +3983,10 @@ impl Shell {
                     });
                 }
             }
-            RightSurface::Subagent(_) | RightSurface::Browser(_) | RightSurface::PullRequest(_) => {
-            }
+            RightSurface::Subagent(_)
+            | RightSurface::Browser(_)
+            | RightSurface::PullRequest(_)
+            | RightSurface::Mission => {}
             RightSurface::Picker => {}
         }
         self.sync_explorer_selection(cx);
@@ -4934,6 +4945,9 @@ impl Shell {
                     self.state
                         .update(cx, |s, _| s.unwatch_subagent_doc(&tab.doc_id));
                 }
+            }
+            RightSurface::Mission => {
+                self.mission_tabs.remove(&key);
             }
             RightSurface::Picker => {}
         }
@@ -12091,31 +12105,8 @@ impl Shell {
             })
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
-            .children(self.mission_control_overlay(theme, cx))
             .children(self.mission_onboarding_overlay(window.viewport_size()))
             .into_any_element()
-    }
-
-    /// Mission Control, when open over the selected chat: the whole column
-    /// below the titlebar, over the transcript and composer, as Droid's
-    /// covers its terminal; the chat's wallpaper shows through.
-    fn mission_control_overlay(&self, theme: &Theme, cx: &App) -> Option<AnyElement> {
-        let (mc, _) = self.mission_control.as_ref()?;
-        let selected = self.state.read(cx).selected_chat.clone()?;
-        if mc.read(cx).chat_id() != selected {
-            return None;
-        }
-        Some(
-            div()
-                .id("mission-control-overlay")
-                .absolute()
-                .inset_0()
-                .pt(px(Theme::TITLEBAR_HEIGHT))
-                .bg(theme.bg.opacity(0.88))
-                .occlude()
-                .child(mc.clone())
-                .into_any_element(),
-        )
     }
 
     /// Droid's onboarding / readiness modal, as Zeron's dialogs are: over
@@ -12334,30 +12325,29 @@ impl Shell {
         .detach();
     }
 
-    /// Ctrl+T: Mission Control over a mission orchestrator chat, or back to
-    /// the chat. Another chat gets Droid's notice instead.
+    /// Ctrl+T: the mission chat's Mission tab in the right pane — shown, or
+    /// left for the conversation when it is the tab on show. Another chat
+    /// gets Droid's notice.
     pub(crate) fn toggle_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.state.read(cx).selected_chat.clone();
-        if let Some((mc, _)) = &self.mission_control
-            && Some(mc.read(cx).chat_id()) == selected.as_deref()
-        {
+        let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
+            return;
+        };
+        if self.resolved_right_active(cx) == RightSurface::Mission && self.right_pane_open(cx) {
             self.close_mission_control(window, cx);
             return;
         }
-        let Some(chat_id) = selected else {
-            return;
-        };
         if !crate::mission_control::is_mission_chat(&self.state.read(cx), &chat_id) {
             crate::toast::info(
                 cx,
-                "Mission Control is only available in orchestrator sessions. Run /missions and \
-                 select + New Mission first.",
+                "Mission Control is only available in mission sessions. Open one from \
+                 Missions, or start one with New mission.",
             );
             return;
         }
         self.open_mission_control(chat_id, window, cx);
     }
 
+    /// Show `chat_id`'s Mission tab (made on first use) in the right pane.
     pub(crate) fn open_mission_control(
         &mut self,
         chat_id: String,
@@ -12365,28 +12355,55 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.load_mission_history(&chat_id, cx);
-        let state = self.state.clone();
-        let mc = cx.new(|cx| crate::mission_control::MissionControl::new(state, chat_id, cx));
-        let subscription = cx.subscribe_in(&mc, window, |this, mc, event, window, cx| {
-            use crate::mission_control::MissionControlEvent as E;
-            let chat_id = mc.read(cx).chat_id().to_owned();
-            match event {
-                E::Close => this.close_mission_control(window, cx),
-                E::Pause => this
-                    .composer
-                    .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx)),
-                E::Resume => this.composer.update(cx, |composer, cx| {
-                    composer.send_prompt(crate::mission_control::RESUME_PROMPT.into(), cx)
-                }),
-            }
-        });
-        window.focus(&mc.focus_handle(cx), cx);
-        self.mission_control = Some((mc, subscription));
+        if !self.mission_tabs.contains_key(&chat_id) {
+            let state = self.state.clone();
+            let mc = cx.new(|cx| {
+                crate::mission_control::MissionControl::new(state, chat_id.clone(), cx)
+            });
+            let subscription = cx.subscribe_in(&mc, window, |this, mc, event, window, cx| {
+                use crate::mission_control::MissionControlEvent as E;
+                let chat_id = mc.read(cx).chat_id().to_owned();
+                match event {
+                    E::Close => this.close_mission_control(window, cx),
+                    E::Pause => this
+                        .composer
+                        .update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx)),
+                    E::Resume => this.composer.update(cx, |composer, cx| {
+                        composer.send_prompt(crate::mission_control::RESUME_PROMPT.into(), cx)
+                    }),
+                }
+            });
+            self.mission_tabs.insert(chat_id.clone(), (mc, subscription));
+        }
+        self.set_surfaces_open(true, cx);
+        let key = self.panel_key(cx);
+        push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
+        self.set_right_active(RightSurface::Mission, cx);
+        if let Some((mc, _)) = self.mission_tabs.get(&chat_id) {
+            window.focus(&mc.focus_handle(cx), cx);
+        }
         cx.notify();
     }
 
+    /// Back to the conversation (Ctrl+T, Esc at Main): the pane shows the
+    /// chat's previous tab, or closes when the Mission tab is its only one.
+    /// The tab stays, keeping its place, as Droid's Mission Control does.
     fn close_mission_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mission_control = None;
+        let key = self.panel_key(cx);
+        let fallback = self.panels.right_surface_fallback(
+            &key,
+            self.right_tabs
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|surface| *surface != RightSurface::Mission),
+        );
+        if fallback == RightSurface::Picker {
+            self.set_surfaces_open(false, cx);
+        } else {
+            self.set_right_active(fallback, cx);
+        }
         window.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();
     }
@@ -12766,6 +12783,10 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .render_chat_pull_request(id, cx)
                     .unwrap_or_else(|| self.render_surface_picker(cx)),
+                RightSurface::Mission => match self.mission_tabs.get(&self.panel_key(cx)) {
+                    Some((mission, _)) => mission.clone().into_any_element(),
+                    None => self.render_surface_picker(cx),
+                },
                 RightSurface::Subagent(id) if self.subagent_tabs.contains_key(&id) => {
                     let transcript = self
                         .subagent_tabs
@@ -13138,6 +13159,7 @@ impl Shell {
                 RightSurface::Terminal(_) => icons::TERMINAL,
                 RightSurface::Browser(_) => icons::GLOBE,
                 RightSurface::PullRequest(_) => icons::PULL_REQUEST,
+                RightSurface::Mission => icons::CHECKLIST,
                 RightSurface::Picker => icons::PLUS,
             };
             // Working chats and subagents swap their harness icon for the

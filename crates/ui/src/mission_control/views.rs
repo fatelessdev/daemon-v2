@@ -641,7 +641,12 @@ fn main_view(
                 .rounded(px(5.0))
                 .when(active, |r| r.bg(theme.accent_wash))
                 .child(label(icon, if active { p.active } else { color }))
-                .child(label(f.id.clone(), if active { p.emphasis } else { p.tertiary }).truncate())
+                .child(
+                    label(f.id.clone(), if active { p.emphasis } else { p.tertiary })
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
         }))
         .when(hidden > 0, |b| {
             b.child(label(format!("+{hidden} more"), p.ghost))
@@ -694,39 +699,37 @@ fn main_view(
                         .gap(px(10.0))
                         .text_size(crate::typography::ui_rems(12.0))
                         .child(div().w(px(64.0)).flex_none().text_color(p.ghost).child(age))
-                        .child(spans(progress_entry(entry, p)))
+                        .child(spans(progress_entry(entry, p)).flex_1().min_w_0())
                 }),
         );
+    // One column in the right pane: the active feature, the features, the
+    // log (Droid's side-by-side boxes need its full terminal width).
     let columns = div()
+        .id("mc-main-column")
         .flex()
-        .flex_row()
+        .flex_col()
         .flex_1()
         .min_h_0()
+        .overflow_y_scroll()
         .border_t_1()
         .border_color(p.border)
         .child(
             div()
-                .w(gpui::relative(0.55))
+                .min_w_0()
                 .p(px(16.0))
-                .border_r_1()
+                .border_b_1()
                 .border_color(p.border)
                 .child(left),
         )
         .child(
             div()
-                .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .p(px(16.0))
-                        .border_b_1()
-                        .border_color(p.border)
-                        .child(features_box),
-                )
-                .child(div().p(px(16.0)).flex_1().child(progress_box)),
-        );
+                .p(px(16.0))
+                .border_b_1()
+                .border_color(p.border)
+                .child(features_box),
+        )
+        .child(div().min_w_0().p(px(16.0)).child(progress_box));
 
     let worker_section =
         active_worker.map(|w| active_worker_section(mc, snapshot, &w, p, theme, rows, cx));
@@ -755,7 +758,7 @@ fn active_feature_card(feature: &MissionFeature, p: &Palette) -> gpui::Div {
                     .gap(px(6.0))
                     .pl(px(10.0))
                     .child(label("·", p.tertiary))
-                    .child(label(item.clone(), p.emphasis).truncate())
+                    .child(label(item.clone(), p.emphasis).flex_1().min_w_0().truncate())
             }))
             .when(items.len() > COLLAPSED_LIST_ITEMS, |d| {
                 d.child(label(
@@ -817,7 +820,7 @@ fn active_feature_card(feature: &MissionFeature, p: &Palette) -> gpui::Div {
                             .when_some(n, |r, n| {
                                 r.child(label(format!("{n}."), p.tertiary).flex_none())
                             })
-                            .child(label(t, p.emphasis))
+                            .child(label(t, p.emphasis).flex_1().min_w_0())
                     })),
             )
         })
@@ -1323,7 +1326,7 @@ fn feature_detail(
                     .flex_row()
                     .gap(px(6.0))
                     .child(label("·", p.tertiary))
-                    .child(label(item.clone(), p.emphasis))
+                    .child(label(item.clone(), p.emphasis).flex_1().min_w_0())
             }))
             .when(!expanded && items.len() > shown, |d| {
                 d.child(label(
@@ -1350,8 +1353,15 @@ fn feature_detail(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .items_baseline()
                 .gap(px(6.0))
-                .child(section_title("", p).child(feature.id.clone()))
+                .child(
+                    text(12.0)
+                        .text_color(p.emphasis)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(feature.id.clone()),
+                )
                 .child(label("·", p.tertiary))
                 .child(label(
                     format!("{icon} {}", feature_status_label(feature.status)),
@@ -1376,7 +1386,7 @@ fn feature_detail(
                         .when_some(n, |r, n| {
                             r.child(label(format!("{n}."), p.tertiary).flex_none())
                         })
-                        .child(label(t, p.emphasis))
+                        .child(label(t, p.emphasis).flex_1().min_w_0())
                 })),
         )
         .when(!feature.preconditions.is_empty(), |d| {
@@ -1678,7 +1688,7 @@ fn session_viewer(
                     status.map_or("Unknown", worker_status_label),
                     status.map_or(p.tertiary, |s| worker_status_color(s, p)),
                 ))
-                .when_some(duration, |d, t| d.child(label(" · Duration: ", p.tertiary)).child(label(t, p.emphasis))),
+                .when_some(duration, |d, t| d.child(label(" · Duration: ", p.tertiary)).child(label(t, p.emphasis).flex_1().min_w_0())),
         )
         .child(rule(p).mt(px(4.0)))
         .when_some(activity, |d, a| d.child(a))
