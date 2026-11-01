@@ -135,6 +135,10 @@ export class HeartbeatService {
    * Computers always heartbeat (see `sendHeartbeat`).
    */
   start(): void {
+    // Heartbeats report liveness to Factory's backend, which airgap forbids.
+    if (this.apiClient.getRuntimeAuthConfig().airgapEnabled) {
+      return;
+    }
     if (this.intervalId !== null) {
       logException(
         new MetaError('HeartbeatService is already running'),

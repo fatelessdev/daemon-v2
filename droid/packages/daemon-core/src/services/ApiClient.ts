@@ -271,8 +271,12 @@ export class FactoryApiClient {
     // own origin; this hosted client otherwise targets Factory or
     // Factory-managed Prem, never a customer deployment.
     const customerOrigin = getCustomerPremOrigin(this.runtimeAuthConfig);
-    if (customerOrigin && this.runtimeAuthConfig.airgapEnabled) {
-      throw new AirgapBlockedError(customerOrigin);
+    // Airgap vetoes every backend request, not only a customer deployment's:
+    // without one the request would reach Factory (heartbeats did).
+    if (this.runtimeAuthConfig.airgapEnabled) {
+      throw new AirgapBlockedError(
+        customerOrigin ?? explicitBaseUrl ?? String(endpoint)
+      );
     }
     const customerUrl =
       customerOrigin &&
