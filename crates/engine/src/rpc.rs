@@ -3191,6 +3191,9 @@ impl RpcService for EngineRpc {
                     &p.cwd,
                     Some(HarnessId::Droid),
                 );
+                self.sessions
+                    .hydrate_droid_mission(&p.chat_id, &p.session_id)
+                    .await;
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::MISSION_COMMAND => {

@@ -10308,6 +10308,7 @@ impl Shell {
             // (No titlebar strip: the unified window titlebar spans the whole
             // window above this column.)
             .child(filter_row)
+            .children(self.render_harness_nav(theme, cx))
             .child(sidebar_lists)
             // Global connection pill (durable-by-design UI truth): appears
             // whenever the edge posture is degraded; hidden while healthy —
@@ -10754,15 +10755,8 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Pull requests sits just left of Settings, in the same action group;
-        // harness mode's Missions just left of it.
+        // Pull requests sits just left of Settings, in the same action group.
         let pull_requests = self.render_pull_requests_button(theme, cx);
-        let missions = self
-            .state
-            .read(cx)
-            .mode
-            .is_harness()
-            .then(|| self.render_missions_button(theme, cx));
         let theme = &theme.for_popup();
         let open = self.user_menu.is_open();
         let action = account_menu_action(self.state.read(cx).workspace_scope, self.sync_flow);
@@ -10983,7 +10977,6 @@ impl Shell {
                     .items_center()
                     .gap(px(2.0))
                     .children(voice_trigger)
-                    .children(missions)
                     .child(pull_requests)
                     .child(
                         div()
@@ -12099,7 +12092,7 @@ impl Shell {
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
             .children(self.mission_control_overlay(theme, cx))
-            .children(self.mission_onboarding_overlay())
+            .children(self.mission_onboarding_overlay(window.viewport_size()))
             .into_any_element()
     }
 
@@ -12125,21 +12118,15 @@ impl Shell {
         )
     }
 
-    fn mission_onboarding_overlay(&self) -> Option<AnyElement> {
+    /// Droid's onboarding / readiness modal, as Zeron's dialogs are: over
+    /// the whole window (composer included) behind a scrim.
+    fn mission_onboarding_overlay(&self, viewport: gpui::Size<Pixels>) -> Option<AnyElement> {
         let (modal, _) = self.mission_onboarding.as_ref()?;
-        Some(
-            div()
-                .id("mission-onboarding-overlay")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(16.0))
-                .occlude()
-                .child(modal.clone())
-                .into_any_element(),
-        )
+        Some(popover::modal(
+            "mission-onboarding-overlay",
+            viewport,
+            modal.clone().into_any_element(),
+        ))
     }
 
     /// Listen for Mission mode being switched on in the pickers (once).

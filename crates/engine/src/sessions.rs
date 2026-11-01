@@ -506,6 +506,75 @@ impl SessionsEngine {
             .is_some_and(|h| h.turn.send_mission_command(command))
     }
 
+    /// A chat just bound to a Droid mission started elsewhere: write the
+    /// orchestrator's history, the mission's state and each worker's
+    /// transcript from Droid's files, so the chat and Mission Control show
+    /// the mission before Droid runs it here. A chat with entries is left
+    /// alone.
+    pub async fn hydrate_droid_mission(&self, chat_id: &str, session_id: &str) {
+        let session = session_id.to_owned();
+        let Ok((history, snapshot, workers)) = tokio::task::spawn_blocking(move || {
+            let snapshot = zeron_harness::droid::mission_snapshot(&session);
+            let workers: Vec<(String, Vec<AgentEvent>)> = snapshot
+                .iter()
+                .flat_map(|s| s.worker_session_ids.clone())
+                .filter_map(|worker| {
+                    let history = zeron_harness::droid::session_history(&worker)?;
+                    Some((worker, history))
+                })
+                .collect();
+            (zeron_harness::droid::session_history(&session), snapshot, workers)
+        })
+        .await
+        else {
+            return;
+        };
+        let Some(host) = self.inner.doc_host() else {
+            return;
+        };
+        let device_id = self.inner.device_id.clone();
+        let write = |doc_id: String, events: &[AgentEvent]| {
+            let handle = match host.open(&doc_id) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    tracing::warn!(doc = %doc_id, error = %err, "mission history open failed");
+                    return None;
+                }
+            };
+            if handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty()) {
+                return Some(handle);
+            }
+            let mut sink = SubagentSink {
+                doc_id,
+                doc: handle.writer(),
+                entry_id: new_id(),
+                started_at: now_ms(),
+                entry_index: None,
+                written: Vec::new(),
+                folded: Vec::new(),
+                dirty: false,
+            };
+            for event in events {
+                match event {
+                    AgentEvent::UserMessage { text } => sink.push_user(&device_id, text),
+                    other => zeron_doc::fold_event_into_parts(&mut sink.folded, other),
+                }
+            }
+            sink.finish(&device_id, MessageStatus::Complete);
+            Some(handle)
+        };
+        let chat_doc = write(chat_id.to_owned(), history.as_deref().unwrap_or_default());
+        if let (Some(handle), Some(snapshot)) = (chat_doc, snapshot)
+            && handle.doc().mission().is_none()
+            && let Err(err) = handle.writer().write_mission(&snapshot)
+        {
+            tracing::warn!(%chat_id, error = %err, "mission hydrate write failed");
+        }
+        for (worker, events) in workers {
+            write(mission_worker_doc_id(chat_id, &worker), &events);
+        }
+    }
+
     /// The tail of one background process's output; `None` when no live
     /// runtime lists it.
     pub async fn background_task_output(

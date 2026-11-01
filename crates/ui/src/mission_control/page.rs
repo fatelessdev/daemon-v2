@@ -82,6 +82,8 @@ pub struct MissionsPage {
     state: Entity<AppState>,
     scroll: widgets::PageScroll,
     tab: Tab,
+    /// The sidebar's project filter: only that folder's missions.
+    scope: Option<String>,
     /// Per device: its missions, or why they couldn't be read.
     listings: HashMap<String, Result<Vec<MissionListing>, String>>,
     loading: bool,
@@ -96,6 +98,7 @@ impl MissionsPage {
             state,
             scroll: widgets::PageScroll::default(),
             tab: Tab::All,
+            scope: None,
             listings: HashMap::new(),
             loading: false,
             _load: None,
@@ -153,6 +156,14 @@ impl MissionsPage {
         cx.notify();
     }
 
+    /// Follow the sidebar's project filter (`None` = All projects).
+    pub fn set_scope(&mut self, scope: Option<String>, cx: &mut Context<Self>) {
+        if self.scope != scope {
+            self.scope = scope;
+            cx.notify();
+        }
+    }
+
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         cx.notify();
@@ -160,7 +171,12 @@ impl MissionsPage {
 
     /// Every mission found, newest first, with its chat when one holds it.
     pub fn rows(&self, cx: &gpui::App) -> Vec<Row> {
-        rows(&self.listings, self.state.read(cx))
+        let state = self.state.read(cx);
+        let mut rows = rows(&self.listings, state);
+        if let Some(space) = self.scope.as_deref().and_then(|id| state.space_row(id)) {
+            rows.retain(|row| in_folder(row, &space.device_id, &space.path));
+        }
+        rows
     }
 
     fn open(&mut self, row: Row, cx: &mut Context<Self>) {
@@ -235,6 +251,22 @@ impl popover::ScrollRailHost for MissionsPage {
     }
 }
 
+/// The mission runs in `path` on `device` (paths compared the way Windows
+/// and macOS file systems do: case and trailing separators aside).
+fn in_folder(row: &Row, device: &str, path: &str) -> bool {
+    let norm = |p: &str| {
+        p.trim_end_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_lowercase()
+    };
+    row.device == device
+        && row
+            .listing
+            .working_directory
+            .as_deref()
+            .is_some_and(|dir| norm(dir) == norm(path))
+}
+
 /// Folder name, the full path in the tooltip.
 fn folder_name(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
@@ -257,6 +289,7 @@ fn render_row(
     row: &Row,
     ix: usize,
     first: bool,
+    last: bool,
     theme: &Theme,
     state: &AppState,
 ) -> gpui::Stateful<gpui::Div> {
@@ -288,8 +321,20 @@ fn render_row(
     let created = timestamp(listing)
         .map(|at| crate::pull_requests::relative_time(at, Utc::now()))
         .unwrap_or_else(|| "-".into());
-    widgets::card_row(theme, first)
+    // The Pull Requests table's row: edge to edge in its card, so the hover
+    // fills it (the card's own corners on the first and last).
+    div()
         .id(("mission-row", ix))
+        .px(px(16.0))
+        .py(px(12.0))
+        .min_h(px(60.0))
+        .when(!first, |el| {
+            el.border_t_1().border_color(widgets::row_divider(theme))
+        })
+        .when(first, |row| row.rounded_t(px(12.0)))
+        .when(last, |row| row.rounded_b(px(12.0)))
+        .flex()
+        .items_center()
         .flex_nowrap()
         .gap(px(Theme::SPACE_LG))
         .cursor_pointer()
@@ -453,7 +498,7 @@ impl Render for MissionsPage {
             widgets::section_card(&theme)
                 .children(rows.iter().enumerate().map(|(ix, row)| {
                     let picked = row.clone();
-                    render_row(row, ix, ix == 0, &theme, state)
+                    render_row(row, ix, ix == 0, ix + 1 == rows.len(), &theme, state)
                         .on_click(cx.listener(move |page, _, _, cx| page.open(picked.clone(), cx)))
                 }))
                 .into_any_element()

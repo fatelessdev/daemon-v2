@@ -62,6 +62,15 @@ impl Mode {
     }
 }
 
+/// A Droid chat in Mission mode: a mission's orchestrator. Harness mode lists
+/// these on the Missions page, not with the sessions.
+pub fn is_mission(chat: &Chat) -> bool {
+    chat.config.as_ref().is_some_and(|config| {
+        config.harness == HarnessId::Droid
+            && zeron_proto::mission::mission_mode(&config.model_options)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2462,9 +2462,10 @@ impl AppState {
     }
 
     /// A chat this mode's lists show, archived or not: a top-level session
-    /// of the current mode ([`crate::harness_mode`]).
+    /// of the current mode ([`crate::harness_mode`]). Mission chats list on
+    /// harness mode's Missions page instead.
     pub fn listed(&self, chat: &Chat) -> bool {
-        chat.is_top_level() && self.mode.admits(chat)
+        chat.is_top_level() && self.mode.admits(chat) && !crate::harness_mode::is_mission(chat)
     }
 
     pub(crate) fn restore_composer_target(
@@ -7610,6 +7611,14 @@ mod tests {
             .collect();
         assert_eq!(archived, ["droid-archived"]);
         assert!(state.chats.iter().any(|c| c.id == "zeron"));
+        // A mission's chat lists on the Missions page, not with sessions.
+        if let Some(config) = state.chats.iter_mut().find(|c| c.id == "droid").and_then(|c| c.config.as_mut()) {
+            config.model_options.insert(
+                zeron_proto::mission::MISSION_MODE_OPTION.into(),
+                serde_json::Value::String("on".into()),
+            );
+        }
+        assert!(visible(&state).is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Harness mode's Missions page in the shell: its route, its sidebar footer
-//! entry (beside Pull requests, like it) and what its rows ask for.
+//! Harness mode's Missions page in the shell: its route, its sidebar
+//! entry (a row under the project switcher) and what its rows ask for.
 use super::*;
 use crate::mission_control::page::{MissionsPage, MissionsPageEvent};
 
@@ -57,6 +57,10 @@ impl Shell {
                 });
             self.missions_page = Some((page, subscription));
         }
+        if let Some((page, _)) = &self.missions_page {
+            let scope = self.settings.space_filter.clone();
+            page.update(cx, |page, cx| page.set_scope(scope, cx));
+        }
         let page = self
             .missions_page
             .as_ref()
@@ -72,47 +76,70 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Drawn like [`Self::render_pull_requests_button`], its neighbour.
-    pub(super) fn render_missions_button(
+    /// Harness mode's pages, listed under the project switcher and drawn
+    /// like it: Missions now, Workstreams and Automations as they land. Each
+    /// page follows the switcher's project.
+    pub(super) fn render_harness_nav(
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        if !self.state.read(cx).mode.is_harness() {
+            return None;
+        }
         let active = matches!(self.route, Route::Missions);
-        div()
-            .id("open-missions")
+        let row = div()
+            .id("harness-nav-missions")
             .role(gpui::Role::Button)
             .aria_label("Missions")
             .tab_index(0)
-            .debug_selector(|| "open-missions".into())
             .focus_visible(|style| style.border_2().border_color(theme.accent))
-            .size(px(SIDEBAR_FOOTER_ACTION_SIZE))
-            .flex_none()
+            .flex_1()
+            .min_w_0()
+            .h(px(29.0))
             .flex()
             .items_center()
-            .justify_center()
+            .gap(px(Theme::SPACE_SM))
             .rounded(px(8.0))
+            .px(px(Theme::SPACE_SM))
+            .text_size(crate::typography::ui_rems(13.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(if active {
+                theme.text
+            } else {
+                motion::hover_blend("harness-nav-missions", theme.text.opacity(0.8), theme.text)
+            })
             .bg(if active {
                 theme.glass_hover()
             } else {
                 motion::hover_blend(
-                    "open-missions",
+                    "harness-nav-missions",
                     theme.glass_hover().opacity(0.0),
                     theme.glass_hover(),
                 )
             })
-            .on_hover(motion::hover_listener("open-missions"))
+            .on_hover(motion::hover_listener("harness-nav-missions"))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings_focus_pending = false;
                 this.open_missions(cx);
             }))
-            .tooltip(crate::settings::widgets::text_tooltip("Missions"))
-            .child(icon(icons::CHECKLIST).size(px(15.0)).text_color(if active {
-                theme.text
-            } else {
-                motion::hover_blend("open-missions", theme.text_muted, theme.text)
-            }))
-            .into_any_element()
+            .child(popover::picker_icon_slot(
+                icon(icons::CHECKLIST)
+                    .size(px(16.0))
+                    .text_color(theme.text_muted)
+                    .into_any_element(),
+            ))
+            .child("Missions");
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .px(px(Theme::SPACE_SM))
+                .pb(px(4.0))
+                .child(row)
+                .into_any_element(),
+        )
     }
 }

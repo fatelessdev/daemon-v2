@@ -50,6 +50,17 @@ pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
     listing::list_missions(&factory_home(&Default::default()).join("missions"))
 }
 
+/// A mission's state read from its directory (see `listing::read_snapshot`).
+pub fn mission_snapshot(session: &str) -> Option<zeron_proto::mission::MissionSnapshot> {
+    let dir = factory_home(&Default::default()).join("missions").join(session);
+    listing::read_snapshot(&dir, session)
+}
+
+/// A Droid session's transcript as events, from its session file.
+pub fn session_history(session: &str) -> Option<Vec<AgentEvent>> {
+    subagent::history(&factory_home(&Default::default()).join("sessions"), session)
+}
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

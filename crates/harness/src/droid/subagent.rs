@@ -130,6 +130,27 @@ async fn tail(
     }
 }
 
+/// A finished session's transcript as untagged events, read once from its
+/// file (`None` when there is none): user prompts, then each reply's
+/// reasoning, text and tool calls.
+pub(super) fn history(sessions: &Path, session: &str) -> Option<Vec<AgentEvent>> {
+    let mut reader = TailReader::new(locate(sessions, session)?);
+    let mut transcript = Transcript::default();
+    let mut events = Vec::new();
+    for entry in reader.read_new() {
+        let entry_events = transcript.entry(&entry).0;
+        // A prompt starts a fresh reply: no separator carried over.
+        if entry_events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::UserMessage { .. }))
+        {
+            transcript.wrote_text = false;
+        }
+        events.extend(entry_events);
+    }
+    Some(events)
+}
+
 fn done(status: DoneStatus, error: Option<String>, child: &str) -> AgentEvent {
     AgentEvent::Done {
         status,
@@ -242,6 +263,30 @@ mod tests {
             } => (parent_tool_use_id, *event),
             other => panic!("untagged {other:?}"),
         }
+    }
+
+    /// A whole session file reads as one history: prompts, replies, tools.
+    #[test]
+    fn a_session_file_reads_as_history() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("-C-work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"Build it"}]}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main"}]}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}),
+        ];
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(dir.join("s1.jsonl"), body).unwrap();
+        let events = history(home.path(), "s1").unwrap();
+        assert!(matches!(&events[0], AgentEvent::UserMessage { text } if text == "Build it"));
+        assert!(matches!(&events[1], AgentEvent::TextDelta { text } if text == "On it"));
+        assert!(matches!(&events[2], AgentEvent::ToolCall { id, .. } if id == "t1"));
+        assert!(matches!(&events[3], AgentEvent::ToolResult { id, .. } if id == "t1"));
+        // The reply continues after its tool, in the same turn.
+        assert!(matches!(&events[4], AgentEvent::TextDelta { text } if text == "\n\nDone"));
+        assert!(history(home.path(), "absent").is_none());
     }
 
     #[tokio::test]

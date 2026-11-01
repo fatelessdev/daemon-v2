@@ -105,6 +105,63 @@ fn read_mission(dir: &Path, session: &str) -> Option<MissionListing> {
     })
 }
 
+/// A mission's state from its directory alone, for a chat that takes it over
+/// before any Droid runs it (resuming a mission started elsewhere): what
+/// `load_session` would report, short of live usage and worker activity.
+pub fn read_snapshot(dir: &Path, session: &str) -> Option<MissionSnapshot> {
+    let listing = read_mission(dir, session)?;
+    let read_json = |file: &str| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(file)).ok()?).ok()
+    };
+    let features = read_json("features.json")
+        .map(|json| match json {
+            Value::Object(mut map) => map.remove("features").unwrap_or_default(),
+            other => other,
+        })
+        .and_then(|list| match list {
+            Value::Array(list) => Some(list),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|feature| serde_json::from_value(feature).ok())
+        .collect();
+    let progress_log: Vec<ProgressLogEntry> =
+        std::fs::read_to_string(dir.join("progress_log.jsonl"))
+            .map(|log| {
+                log.lines()
+                    .filter_map(|line| serde_json::from_str(line.trim()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+    // Workers in the order they started (`worker-transcripts.jsonl`).
+    let mut worker_session_ids: Vec<String> = Vec::new();
+    for line in std::fs::read_to_string(dir.join("worker-transcripts.jsonl"))
+        .unwrap_or_default()
+        .lines()
+    {
+        if let Some(id) = serde_json::from_str::<Value>(line.trim())
+            .ok()
+            .and_then(|v| v["workerSessionId"].as_str().map(str::to_owned))
+            && !worker_session_ids.contains(&id)
+        {
+            worker_session_ids.push(id);
+        }
+    }
+    Some(MissionSnapshot {
+        state: listing.state,
+        updated_at: listing.updated_at,
+        title: listing.title,
+        working_directory: listing.working_directory,
+        features,
+        progress_log,
+        worker_session_ids,
+        mission_settings: read_json("model-settings.json")
+            .and_then(|json| serde_json::from_value(json).ok()),
+        ..Default::default()
+    })
+}
+
 /// `readMissionFeatureCounts`: completed and total from `features.json`.
 fn feature_counts(dir: &Path) -> (Option<usize>, Option<usize>) {
     let Some(json) = std::fs::read_to_string(dir.join("features.json"))
@@ -179,5 +236,46 @@ mod tests {
         );
         assert_eq!(listed[2].state, MissionState::Planning);
         assert!(list_missions(&dir.path().join("absent")).is_empty());
+    }
+
+    /// A mission resumed into a new chat reads its state from its directory:
+    /// features, log, workers in start order and the mission's models.
+    #[test]
+    fn a_mission_directory_reads_as_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, body: &str| std::fs::write(dir.path().join(file), body).unwrap();
+        write(
+            "state.json",
+            r#"{"state":"paused","workingDirectory":"C:\\calc","updatedAt":"2026-10-31T23:49:59Z"}"#,
+        );
+        write("mission.md", "# Calculator\n");
+        write(
+            "features.json",
+            r#"{"features":[{"id":"core","description":"Core","status":"completed","skillName":"worker","milestone":"m1"},{"broken":true}]}"#,
+        );
+        write(
+            "worker-transcripts.jsonl",
+            "{\"workerSessionId\":\"w1\"}\n{\"workerSessionId\":\"w2\"}\n{\"workerSessionId\":\"w1\"}\n",
+        );
+        write(
+            "model-settings.json",
+            r#"{"workerModel":"custom:Gemini","skipScrutiny":false}"#,
+        );
+        let snapshot = read_snapshot(dir.path(), "s").unwrap();
+        assert_eq!(snapshot.state, MissionState::Paused);
+        assert_eq!(snapshot.title.as_deref(), Some("Calculator"));
+        assert_eq!(
+            snapshot.features.len(),
+            1,
+            "unreadable features are skipped"
+        );
+        assert_eq!(snapshot.worker_session_ids, ["w1", "w2"]);
+        assert_eq!(
+            snapshot
+                .mission_settings
+                .and_then(|m| m.worker_model)
+                .as_deref(),
+            Some("custom:Gemini")
+        );
     }
 }
