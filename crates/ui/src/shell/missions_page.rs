@@ -19,6 +19,43 @@ impl Shell {
         }
     }
 
+    /// Fill a mission chat that is still empty (one opened before missions
+    /// loaded their history) from Droid's files: `ResumeMission` binds the
+    /// chat to its session again and writes what the doc lacks.
+    pub(crate) fn load_mission_history(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let (engine, bind) = {
+            let state = self.state.read(cx);
+            let Some(chat) = state.chats.iter().find(|chat| chat.id == chat_id) else {
+                return;
+            };
+            let Some(session) = chat.harness_session_id.clone().filter(|s| !s.is_empty()) else {
+                return;
+            };
+            if !crate::harness_mode::is_mission(chat) {
+                return;
+            }
+            let mut bind = serde_json::json!({
+                "chatId": chat.id,
+                "sessionId": session,
+                "cwd": chat.harness_session_cwd.clone().or_else(|| chat.cwd.clone()).unwrap_or_default(),
+            });
+            if state.local_device_id.as_deref() != Some(chat.device_id.as_str()) {
+                bind["targetDeviceId"] = serde_json::Value::String(chat.device_id.clone());
+            }
+            (state.engine().cloned(), bind)
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = engine.client().call(methods::RESUME_MISSION, bind).await {
+                    tracing::warn!(error = %err, "mission history load failed");
+                }
+            })
+            .detach();
+    }
+
     /// Show the page without recording a navigation.
     pub(super) fn enter_missions_route(&mut self, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Missions) {

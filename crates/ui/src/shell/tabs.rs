@@ -228,6 +228,7 @@ impl Shell {
     pub(crate) fn open_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.command_palette = None;
         self.enter_mode_of(&chat_id, cx);
+        self.load_mission_history(&chat_id, cx);
         // Opening any session steps the voice stage aside — including the one
         // already selected under it. The call keeps running in the background.
         self.set_voice_stage_open(false, cx);

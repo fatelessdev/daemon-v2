@@ -512,6 +512,16 @@ impl SessionsEngine {
     /// the mission before Droid runs it here. A chat with entries is left
     /// alone.
     pub async fn hydrate_droid_mission(&self, chat_id: &str, session_id: &str) {
+        let Some(host) = self.inner.doc_host() else {
+            return;
+        };
+        // Already filled (or run here since): nothing to read.
+        if let Ok(handle) = host.open(chat_id)
+            && handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty())
+            && handle.doc().mission().is_some()
+        {
+            return;
+        }
         let session = session_id.to_owned();
         let Ok((history, snapshot, workers)) = tokio::task::spawn_blocking(move || {
             let snapshot = zeron_harness::droid::mission_snapshot(&session);
@@ -527,9 +537,6 @@ impl SessionsEngine {
         })
         .await
         else {
-            return;
-        };
-        let Some(host) = self.inner.doc_host() else {
             return;
         };
         let device_id = self.inner.device_id.clone();
@@ -6222,6 +6229,67 @@ mod tests {
         );
         feed.send(done(DoneStatus::Completed)).unwrap();
         core.sessions.shutdown().await;
+    }
+
+    /// A mission opened in a chat before Droid runs it here shows its
+    /// history, its state and its workers' transcripts, read from Droid's
+    /// files; a second load leaves a filled chat alone.
+    #[tokio::test]
+    async fn a_resumed_mission_fills_its_chat_from_droids_files() {
+        use zeron_proto::mission::MissionState;
+        let home = tempfile::tempdir().unwrap();
+        let factory = home.path().join(".factory");
+        let mission = factory.join("missions").join("s1");
+        let sessions = factory.join("sessions").join("-C-calc");
+        std::fs::create_dir_all(&mission).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(mission.join("state.json"), r#"{"state":"paused"}"#).unwrap();
+        std::fs::write(mission.join("mission.md"), "# Calculator\n").unwrap();
+        std::fs::write(
+            mission.join("worker-transcripts.jsonl"),
+            "{\"workerSessionId\":\"w1\"}\n",
+        )
+        .unwrap();
+        let line = |role: &str, text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"message","message":{"role":role,"content":[{"type":"text","text":text}]}})
+            )
+        };
+        std::fs::write(
+            sessions.join("s1.jsonl"),
+            line("user", "Build a calculator") + &line("assistant", "Planned it"),
+        )
+        .unwrap();
+        std::fs::write(sessions.join("w1.jsonl"), line("assistant", "Built the core")).unwrap();
+        // SAFETY: test-only; the override names this test's own directory.
+        unsafe { std::env::set_var("FACTORY_HOME_OVERRIDE", home.path()) };
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(),
+            Arc::new(HarnessRegistry::new()),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        let chat = "chat-resumed";
+        core.sessions.hydrate_droid_mission(chat, "s1").await;
+        core.sessions.hydrate_droid_mission(chat, "s1").await;
+        let entries_of = |doc_id: &str| {
+            core.doc_host
+                .open(doc_id)
+                .ok()
+                .and_then(|h| h.doc().read_entries().ok())
+                .unwrap_or_default()
+        };
+        let roles: Vec<_> = entries_of(chat).iter().map(|e| e.role).collect();
+        assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
+        let snapshot = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(snapshot.state, MissionState::Paused);
+        assert_eq!(snapshot.title.as_deref(), Some("Calculator"));
+        let worker = entries_of(&zeron_proto::mission::worker_doc_id(chat, "w1"));
+        assert_eq!(worker.len(), 1);
+        unsafe { std::env::remove_var("FACTORY_HOME_OVERRIDE") };
     }
 
     fn done(status: DoneStatus) -> AgentEvent {

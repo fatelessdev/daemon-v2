@@ -12364,6 +12364,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.load_mission_history(&chat_id, cx);
         let state = self.state.clone();
         let mc = cx.new(|cx| crate::mission_control::MissionControl::new(state, chat_id, cx));
         let subscription = cx.subscribe_in(&mc, window, |this, mc, event, window, cx| {
