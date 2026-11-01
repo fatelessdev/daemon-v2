@@ -139,11 +139,19 @@ async fn management(
 
 async fn fetch(client: &reqwest::Client, config: &Config) -> Result<Reading, String> {
     let files = management(client, config, reqwest::Method::GET, "auth-files", None).await?;
-    let login = files["files"]
+    // The sign-in the proxy serves from (fill-first: the first one not out
+    // of quota), else the first, whose quota then reads as spent.
+    let logins: Vec<&Value> = files["files"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|f| f["provider"] == "antigravity" && f["disabled"] != true)
+        .filter(|f| f["provider"] == "antigravity" && f["disabled"] != true)
+        .collect();
+    let login = logins
+        .iter()
+        .find(|f| f["unavailable"] != true)
+        .or(logins.first())
+        .copied()
         .ok_or("the proxy has no Antigravity sign-in")?;
     let auth_index = login["auth_index"]
         .as_str()
