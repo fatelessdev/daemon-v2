@@ -283,8 +283,13 @@ impl EngineHandle {
         static BOOTSTRAP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _gate = BOOTSTRAP_GATE.lock().await;
 
+        let launching = LAUNCH_BACKGROUND_ENGINE.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(handle) = Self::attach_to_daemon(config.ipc_port, &config.data_dir).await {
-            return Ok(handle);
+            if !(launching
+                && Self::retire_stale_engine(&handle, config.ipc_port, &config.data_dir).await)
+            {
+                return Ok(handle);
+            }
         }
 
         let engine_config = EngineConfig {
@@ -296,7 +301,6 @@ impl EngineHandle {
             org_id: config.org_id,
             workos_client_id: config.workos_client_id,
         };
-        let launching = LAUNCH_BACKGROUND_ENGINE.load(std::sync::atomic::Ordering::SeqCst);
         if Self::should_launch_background(launching, engine_config.ipc_port).await
             && let Some(handle) = Self::launch_background(&engine_config).await
         {
@@ -386,6 +390,73 @@ impl EngineHandle {
             return Err(anyhow::anyhow!(message));
         }
         Ok(handle)
+    }
+
+    /// Daemon: the background engine outlives the window, so a reinstalled
+    /// app would keep talking to the engine of the build before. Stop an
+    /// engine whose build differs from this binary's, unless one of its
+    /// sessions is working or waiting on the person; the caller then starts
+    /// a fresh one. True when the engine was told to stop.
+    async fn retire_stale_engine(
+        handle: &EngineHandle,
+        ipc_port: u16,
+        data_dir: &std::path::Path,
+    ) -> bool {
+        let ours = zeron_engine::build_identity();
+        let info = handle.engine_info();
+        if ours.is_none() || info.build == ours {
+            return false;
+        }
+        let device = info.device_id.clone();
+        let first_frame = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut rx = handle
+                .client()
+                .subscribe(methods::WATCH_SESSIONS, serde_json::json!({}))
+                .await
+                .ok()?;
+            rx.recv().await
+        })
+        .await;
+        let busy = match first_frame {
+            Ok(Some(value)) => serde_json::from_value::<Vec<Session>>(value).map_or(true, |sessions| {
+                sessions.iter().any(|session| {
+                    session.device_id == device
+                        && matches!(
+                            session.status,
+                            zeron_proto::SessionStatus::Working
+                                | zeron_proto::SessionStatus::AwaitingInput
+                        )
+                })
+            }),
+            _ => true,
+        };
+        if busy {
+            tracing::info!(theirs = ?info.build, ?ours, "engine is from another build but busy; keeping it");
+            return false;
+        }
+        tracing::info!(theirs = ?info.build, ?ours, "replacing an engine from another build");
+        if let Err(err) = handle
+            .client()
+            .call(methods::STOP_ENGINE, serde_json::json!({}))
+            .await
+        {
+            tracing::warn!(error = %err, "couldn't stop the older engine; keeping it");
+            return false;
+        }
+        handle.shutdown().await;
+        // Wait for it to let go of the port and the data directory; the new
+        // engine's own lock wait covers a slow drain past this.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            let port_free = tokio::net::TcpStream::connect(("127.0.0.1", ipc_port))
+                .await
+                .is_err();
+            if port_free && InstanceLock::acquire(data_dir).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        true
     }
 
     /// Whether to start the background engine rather than embed: launching
@@ -537,6 +608,7 @@ impl EngineHandle {
                     .iter()
                     .map(|c| c.to_string())
                     .collect(),
+                build: None,
             },
             deferred_state: None,
         }
@@ -594,6 +666,7 @@ async fn query_engine_info(client: &RpcClient) -> Result<EngineInfo, RpcError> {
                 workspace_scope: WorkspaceScope::Synced,
                 cursor_sdk_version: None,
                 capabilities: Vec::new(),
+                build: None,
             })
         }
         Err(err) => Err(err),
@@ -5170,6 +5243,7 @@ mod tests {
                     workspace_scope: WorkspaceScope::Local,
                     cursor_sdk_version: None,
                     capabilities: zeron_proto::capabilities::current(),
+                    build: None,
                 },
                 state: state_rx,
             }),

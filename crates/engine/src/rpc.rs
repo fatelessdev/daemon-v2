@@ -835,6 +835,7 @@ impl EngineRpc {
     ) -> Self {
         sessions.track_terminal_activity(terminals.clone(), workspace.clone());
         let engine_info = EngineInfo {
+            build: crate::build_identity(),
             device_id: doc_host.device_id().to_string(),
             workspace_scope,
             cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),

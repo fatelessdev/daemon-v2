@@ -11,6 +11,26 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 pub use zeron_proto::{EngineInfo, HarnessId, WorkspaceScope};
+
+/// Daemon: this binary's build, as its file's size and modification time
+/// when first asked (the engine asks at start, before an install can replace
+/// the file). Two processes of one install agree; a process left running
+/// across a reinstall does not. See [`EngineInfo::build`].
+pub fn build_identity() -> Option<String> {
+    static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILD
+        .get_or_init(|| {
+            let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+            let modified = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            Some(format!("{}-{modified}", meta.len()))
+        })
+        .clone()
+}
 use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 
 use zeron_sync::DocsStore;
@@ -842,6 +862,7 @@ impl Engine {
     ) -> Result<EngineInfo, EngineError> {
         std::fs::create_dir_all(&config.data_dir)?;
         Ok(EngineInfo {
+            build: build_identity(),
             device_id: load_or_create_device_id(&config.data_dir)?,
             workspace_scope,
             cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),
