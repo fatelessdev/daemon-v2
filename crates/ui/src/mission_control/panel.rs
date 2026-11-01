@@ -57,6 +57,22 @@ fn model_name(id: &str) -> String {
     id.strip_prefix("custom:").unwrap_or(id).replace('-', " ")
 }
 
+/// The mission's tokens across its orchestrator and workers, as Droid
+/// reports them per session (`—` until it has). Factory shows credits here;
+/// a proxy model has none, so tokens are what can be shown honestly.
+fn usage(snapshot: &MissionSnapshot) -> String {
+    let total: f64 = snapshot
+        .token_usage_by_session_id
+        .values()
+        .map(|u| u.input_tokens + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens)
+        .sum();
+    if total > 0.0 {
+        format!("{} tok", mission::format_token_count(total))
+    } else {
+        "—".into()
+    }
+}
+
 fn caption(text: &'static str, theme: &Theme) -> gpui::Div {
     div()
         .text_size(crate::typography::ui_rems(11.0))
@@ -129,16 +145,31 @@ pub(super) fn panel(
             })
             .into_any_element();
     };
+    // Header and models stay; the features and the log share the rest,
+    // each scrolling on its own (Factory's panel).
     div()
         .id("mission-panel")
         .size_full()
-        .overflow_y_scroll()
         .flex()
         .flex_col()
         .child(header(mc, &snapshot, &p, theme, cx))
         .child(models(mc, &snapshot, theme, cx))
-        .child(features(&snapshot, &p, theme, cx))
-        .child(progress_log(&snapshot, theme))
+        .child(
+            div()
+                .id("mission-features-scroll")
+                .flex_1()
+                .min_h(px(120.0))
+                .overflow_y_scroll()
+                .child(features(&snapshot, &p, theme, cx)),
+        )
+        .child(
+            div()
+                .id("mission-log-scroll")
+                .flex_1()
+                .min_h(px(120.0))
+                .overflow_y_scroll()
+                .child(progress_log(&snapshot, theme, cx)),
+        )
         .into_any_element()
 }
 
@@ -224,7 +255,7 @@ fn header(
                     "PROGRESS",
                     format!("{}/{}", counts.completed, active_total),
                 ))
-                .child(metric("USAGE", "—".into())),
+                .child(metric("USAGE", usage(snapshot))),
         )
         .child(
             div()
@@ -412,13 +443,7 @@ fn features(
                     )
                     .on_click(cx.listener(move |mc, _, _, cx| {
                         mc.feature_selected = Some(id.clone());
-                        mc.push(
-                            View::FeatureDetail {
-                                feature_id: id.clone(),
-                            },
-                            None,
-                            cx,
-                        );
+                        cx.emit(MissionControlEvent::OpenFeature(id.clone()));
                     })),
             );
             ix += 1;
@@ -427,7 +452,11 @@ fn features(
     list
 }
 
-fn progress_log(snapshot: &MissionSnapshot, theme: &Theme) -> gpui::Div {
+fn progress_log(
+    snapshot: &MissionSnapshot,
+    theme: &Theme,
+    cx: &mut Context<MissionControl>,
+) -> gpui::Div {
     let p = Palette::of(theme);
     let now = mission::now_ms();
     let entries: Vec<_> = snapshot
@@ -442,17 +471,22 @@ fn progress_log(snapshot: &MissionSnapshot, theme: &Theme) -> gpui::Div {
         .when(entries.is_empty(), |el| {
             el.child(caption("No progress entries yet.", theme))
         })
-        .children(entries.into_iter().map(|entry| {
+        .children(entries.into_iter().enumerate().map(|(ix, entry)| {
             let age = entry
                 .timestamp()
                 .map(|ts| mission::format_log_age(ts, now))
                 .unwrap_or_default();
-            div()
-                .flex()
-                .items_center()
+            let worker = entry.worker_session_id().map(str::to_owned);
+            row(("mission-log", ix), theme)
                 .gap(px(10.0))
                 .min_h(px(24.0))
                 .text_size(crate::typography::ui_rems(12.5))
+                .when(worker.is_none(), |el| el.cursor_default())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(worker) = worker.clone() {
+                        cx.emit(MissionControlEvent::OpenWorker(worker));
+                    }
+                }))
                 .child(spans(progress_entry(entry, &p)).flex_1().min_w_0())
                 .child(
                     div()

@@ -36,6 +36,7 @@ use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 use zeron_sync::DocsStore;
 
 pub mod agent_accounts;
+mod droid_quota;
 pub mod auth;
 mod change_request_store;
 pub mod change_requests;

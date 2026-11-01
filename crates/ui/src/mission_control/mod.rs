@@ -197,6 +197,10 @@ pub enum MissionControlEvent {
     Pause,
     /// R: the TUI resumes with a prompt to the orchestrator.
     Resume,
+    /// The panel's feature row: the feature's page in the conversation column.
+    OpenFeature(String),
+    /// A progress log entry: its worker's transcript.
+    OpenWorker(String),
 }
 
 /// Lines per entry in the session viewer (`[` `]`).

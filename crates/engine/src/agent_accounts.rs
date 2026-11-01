@@ -826,6 +826,7 @@ impl AgentAccounts {
         endpoints: ProbeEndpoints,
         callback_routes: zeron_preview::login::CallbackRoutes,
     ) -> Self {
+        crate::droid_quota::start(&config.data_dir);
         // Startup sweep: a previous process that crashed mid-login leaves
         // `.login-<uuid>` throwaway CODEX_HOME dirs — each may hold live OAuth
         // tokens — with no owner to clean them. Reclaim them at boot.
@@ -1103,6 +1104,10 @@ impl AgentAccounts {
         // one active, unswitchable row, and no usage (it has no quota view).
         if let Some(login) = antigravity {
             accounts.push(login.account());
+        }
+        // Daemon: Droid's Antigravity quota, read through its proxy.
+        if let Some(account) = crate::droid_quota::account() {
+            accounts.push(account);
         }
         Ok(AgentAccountsSnapshot { accounts, warnings })
     }

@@ -2259,6 +2259,8 @@ pub struct Shell {
     /// The worker whose transcript the conversation column shows in place
     /// of its mission's orchestrator (`mission_view`).
     mission_worker: Option<mission_view::MissionWorkerView>,
+    /// The feature whose page the conversation column shows (chat, feature).
+    mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
     missions_opened: std::collections::HashSet<String>,
     /// Droid's mission onboarding / readiness warning before Mission mode.
@@ -2851,6 +2853,7 @@ impl Shell {
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
             mission_worker: None,
+            mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
             mission_onboarding: None,

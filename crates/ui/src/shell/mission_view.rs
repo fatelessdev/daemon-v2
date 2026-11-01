@@ -54,6 +54,14 @@ impl Shell {
                 MissionControlEvent::Resume => this.composer.update(cx, |composer, cx| {
                     composer.send_prompt(crate::mission_control::RESUME_PROMPT.into(), cx)
                 }),
+                MissionControlEvent::OpenWorker(worker) => {
+                    this.show_mission_worker(&chat_id, Some(worker.clone()), cx)
+                }
+                MissionControlEvent::OpenFeature(feature) => {
+                    this.show_mission_worker(&chat_id, None, cx);
+                    this.mission_feature = Some((chat_id.clone(), feature.clone()));
+                    cx.notify();
+                }
             }
             cx.notify();
         });
@@ -105,6 +113,7 @@ impl Shell {
     /// Show a worker's transcript in the conversation column (`None`: the
     /// orchestrator's chat).
     fn show_mission_worker(&mut self, chat_id: &str, worker: Option<String>, cx: &mut Context<Self>) {
+        self.mission_feature = None;
         if let Some(old) = self.mission_worker.take() {
             self.state
                 .update(cx, |state, _| state.unwatch_subagent_doc(&old.doc_id));
@@ -343,6 +352,9 @@ impl Shell {
     /// pinned on top, its transcript, and where it stands at the bottom.
     pub(super) fn render_mission_worker(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_chat(cx)?;
+        if let Some(page) = self.render_mission_feature(&chat_id, cx) {
+            return Some(page);
+        }
         let view = self.mission_worker.as_ref().filter(|v| v.chat_id == chat_id)?;
         let theme = Theme::of(cx).clone();
         let worker = view.worker.clone();
@@ -441,6 +453,148 @@ impl Shell {
                 }))
                 .child(div().flex_1().min_h_0().child(transcript))
                 .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
+                .into_any_element(),
+        )
+    }
+}
+
+impl Shell {
+    /// A feature's page in the conversation column (Factory's): milestone,
+    /// title and state, then its description, preconditions, expected
+    /// behaviour, what it fulfills and the sessions that worked on it.
+    fn render_mission_feature(&mut self, chat_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (chat, feature_id) = self.mission_feature.clone()?;
+        if chat != chat_id {
+            return None;
+        }
+        let snapshot = self.mission_snapshot(chat_id, cx)?;
+        let feature = snapshot.features.iter().find(|f| f.id == feature_id)?.clone();
+        let theme = Theme::of(cx).clone();
+        let (status, color) = match feature.status {
+            mission::FeatureStatus::Completed => ("Completed", theme.success),
+            mission::FeatureStatus::InProgress => ("In progress", theme.accent),
+            mission::FeatureStatus::Cancelled => ("Cancelled", theme.text_faint),
+            _ => ("Pending", theme.text_muted),
+        };
+        let heading = |text: &'static str| {
+            div()
+                .mt(px(28.0))
+                .mb(px(8.0))
+                .text_size(crate::typography::ui_rems(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child(text)
+        };
+        let bullets = |items: &[String]| {
+            div().flex().flex_col().gap(px(4.0)).children(items.iter().map(|item| {
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text)
+                    .child(div().flex_none().text_color(theme.text_muted).child("•"))
+                    .child(div().flex_1().min_w_0().child(item.clone()))
+            }))
+        };
+        let workers = mission::worker_sessions(&snapshot, mission::now_ms());
+        let sessions: Vec<(String, String)> = feature
+            .worker_session_ids
+            .iter()
+            .flatten()
+            .filter_map(|id| {
+                let w = workers.iter().find(|w| &w.session_id == id)?;
+                Some((id.clone(), format!("Worker #{} · {}", w.worker_number, w.duration)))
+            })
+            .collect();
+        let back_chat = chat_id.to_owned();
+        let page = div()
+            .w_full()
+            .max_w(px(760.0))
+            .mx_auto()
+            .px(px(24.0))
+            .pb(px(48.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("mission-feature-back")
+                    .mt(px(8.0))
+                    .mb(px(24.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text_muted)
+                    .hover(|s| s.text_color(theme.text))
+                    .child(icon(icons::ARROW_LEFT).size(px(14.0)).text_color(theme.text_muted))
+                    .child("Back to chat")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_mission_worker(&back_chat, None, cx)
+                    })),
+            )
+            .children(feature.milestone.clone().map(|m| {
+                div()
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_muted)
+                    .child(format!("Milestone: {m}"))
+            }))
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(crate::typography::ui_rems(22.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(panel::humanize(&feature.id)),
+            )
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(color)
+                    .child(status),
+            )
+            .child(heading("Description"))
+            .child(
+                div()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text)
+                    .child(feature.description.clone()),
+            )
+            .when(!feature.preconditions.is_empty(), |el| {
+                el.child(heading("Preconditions")).child(bullets(&feature.preconditions))
+            })
+            .when(!feature.expected_behavior.is_empty(), |el| {
+                el.child(heading("Expected Behavior"))
+                    .child(bullets(&feature.expected_behavior))
+            })
+            .when_some(feature.fulfills.clone().filter(|f| !f.is_empty()), |el, f| {
+                el.child(heading("Fulfills")).child(bullets(&f))
+            })
+            .when(!sessions.is_empty(), |el| {
+                el.child(heading("Sessions")).children(sessions.into_iter().map(|(id, label)| {
+                    let chat = chat_id.to_owned();
+                    div()
+                        .id(SharedString::from(format!("mission-feature-session-{id}")))
+                        .cursor_pointer()
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .text_color(theme.accent)
+                        .hover(|s| s.underline())
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_mission_worker(&chat, Some(id.clone()), cx)
+                        }))
+                }))
+            });
+        Some(
+            div()
+                .id("mission-feature-page")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .child(page)
                 .into_any_element(),
         )
     }
