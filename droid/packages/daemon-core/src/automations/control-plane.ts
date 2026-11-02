@@ -58,7 +58,6 @@ import {
   getMaxRunHistory,
   notFoundError,
   setAutomationStatus,
-  setPauseUnwritten,
   skeletonState,
 } from './skeleton-state';
 
@@ -438,11 +437,9 @@ async function persistAutomationPauseState(
     // claim an Active the disk does not hold.
     if (paused) {
       setAutomationStatus(automation.id, AutomationStatus.Paused);
-      setPauseUnwritten(automation.id, true);
     }
     throw error;
   }
-  setPauseUnwritten(automation.id, false);
   setAutomationStatus(automation.id, desiredStatus);
   return descriptorToRuntimeState(automation, desiredStatus);
 }

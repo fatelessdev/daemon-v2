@@ -131,7 +131,6 @@ import { isMcpToolAllowedByConfig } from '@factory/utils/mcp';
 import { tryExtractSessionId } from '@factory/utils/protocol';
 import {
   getMissionV2SessionTagMetadata,
-  getMissionV2SessionTagPointer,
   getSubagentCallingMetadata,
   hasExecSessionTag,
   hasMissionV2SessionTag,
@@ -265,7 +264,6 @@ import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { SessionTurnMessage } from '@/services/daemon/types';
 import { shouldAutoRejectPermissionRequest } from '@/services/delegatedSession/detection';
 import { maybeAutoRejectDelegatedPermission } from '@/services/delegatedSession/permissionGate';
-import { renameDroid, stopDroid } from '@/services/droids-view/droidActions';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { ProcessCleanupTrigger } from '@/services/enums';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
@@ -305,7 +303,6 @@ import {
   upsertMissionSessionTag,
 } from '@/services/mission/sessionTags';
 import { readMissionAgentModelSettings } from '@/services/mission-v2/agents';
-import { registerLocalMissionRecipient } from '@/services/mission-v2/localRecipients';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { processTracker } from '@/services/ProcessTracker';
 import {
@@ -1959,32 +1956,14 @@ export class JsonRpcStreamingExecRunner {
       return;
     }
     this.unregisterSessionTurnHost();
-    const unregisterTurnHost = registerLocalSessionTurnHost(sessionId, {
-      deliverTurn: (turn) =>
-        this.admitBackgroundCompletionTurn(sessionId, turn).promise,
-      cancelTurn: (messageId) => this.cancelBackgroundCompletionTurn(messageId),
-    });
-    // The same trap for Missions 2.0 messages: an agent this process's daemon
-    // core hosts that messages a lead this exec runs would otherwise reach a
-    // copy of the lead the core loads from disk. Only a process-owned exec:
-    // an in-process host (the TUI's lead, an in-process agent) is in the
-    // core's registry already.
-    const unregisterMissionRecipient = this.ownsProcess
-      ? registerLocalMissionRecipient(sessionId, async ({ text, sender }) => {
-          this.enqueueRequest({
-            ...this.oneShotEnvelope(),
-            id: `mission-message-${generateUUID()}`,
-            method: DroidServerMethod.ADD_USER_MESSAGE,
-            params: { sessionId, messageId: generateUUID(), text, sender },
-          });
-        })
-      : undefined;
     this.sessionTurnHostRegistration = {
       sessionId,
-      unregister: () => {
-        unregisterTurnHost();
-        unregisterMissionRecipient?.();
-      },
+      unregister: registerLocalSessionTurnHost(sessionId, {
+        deliverTurn: (turn) =>
+          this.admitBackgroundCompletionTurn(sessionId, turn).promise,
+        cancelTurn: (messageId) =>
+          this.cancelBackgroundCompletionTurn(messageId),
+      }),
     };
   }
 
@@ -3297,19 +3276,6 @@ export class JsonRpcStreamingExecRunner {
                 await this.handleKillWorkerSession(request);
                 break;
 
-              case DroidServerMethod.INTERRUPT_WORKER_SESSION:
-                await this.handleInterruptWorkerSession(request);
-                break;
-
-              case DroidServerMethod.SEND_WORKER_MESSAGE:
-                await this.handleSendWorkerMessage(request);
-                break;
-
-              case DroidServerMethod.STOP_AGENT_SESSION:
-              case DroidServerMethod.RENAME_AGENT_SESSION:
-                await this.handleAgentSessionAction(request);
-                break;
-
               case DroidServerMethod.UPDATE_SESSION_SETTINGS:
                 await this.handleUpdateSessionSettings(request);
                 break;
@@ -3744,12 +3710,7 @@ export class JsonRpcStreamingExecRunner {
         disableBuiltinSkills,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
-        forwardMissionWorkerNotifications,
       } = request.params;
-
-      this.protocolAdapter.setForwardMissionWorkerNotifications(
-        forwardMissionWorkerNotifications === true
-      );
 
       this.blockOnMcpLoad = blockOnMcpLoad;
       this.lastMcpStatusNoticeKey = undefined;
@@ -4044,12 +4005,7 @@ export class JsonRpcStreamingExecRunner {
       enabledToolIds,
       disabledToolIds,
       structuredOutputFormat,
-      forwardMissionWorkerNotifications,
     } = request.params;
-
-    this.protocolAdapter.setForwardMissionWorkerNotifications(
-      forwardMissionWorkerNotifications === true
-    );
 
     // load_session carries no blockOnMcpLoad override, and MCP notice dedup
     // state is per-session; clear both so a previously initialized session's
@@ -6016,118 +5972,6 @@ export class JsonRpcStreamingExecRunner {
       });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC error killing worker session');
-      this.emitError(request.id, {
-        code: JsonRpcErrorCode.INTERNAL_ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  /**
-   * Mission Control's interrupt: stops a worker's running turn, as the TUI's
-   * session viewer does. The worker session stays, so a message can follow.
-   */
-  private async handleInterruptWorkerSession(
-    request: Extract<
-      ClientRequest,
-      { method: DroidServerMethod.INTERRUPT_WORKER_SESSION }
-    >
-  ): Promise<void> {
-    const { workerSessionId } = request.params;
-    logInfo('[Daemon] JSON-RPC handling interrupt_worker_session', {
-      workerSessionId,
-    });
-    try {
-      await getTuiDaemonAdapter().interruptSession(workerSessionId);
-      this.protocolAdapter.emitResponse(request.id, {});
-    } catch (error) {
-      logException(error, '[Daemon] JSON-RPC error interrupting worker session');
-      this.emitError(request.id, {
-        code: JsonRpcErrorCode.INTERNAL_ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  /**
-   * Mission Control's chat: sends a worker a message from the person, as the
-   * TUI's session viewer does.
-   */
-  /**
-   * The person's Stop or Rename on one of this lead's workstream agents, done
-   * as the mission roster does them (`stopDroid`, `renameDroid` as a mission
-   * session): a rename is the person's, so the lead keeps that name. Refused
-   * for a session that is not one of this lead's agents.
-   */
-  private async handleAgentSessionAction(
-    request: Extract<
-      ClientRequest,
-      {
-        method:
-          | DroidServerMethod.STOP_AGENT_SESSION
-          | DroidServerMethod.RENAME_AGENT_SESSION;
-      }
-    >
-  ): Promise<void> {
-    const { agentSessionId } = request.params;
-    logInfo('[Daemon] JSON-RPC handling workstream agent action', {
-      method: request.method,
-      agentSessionId,
-    });
-    try {
-      const lead = this.sessionController.getSessionId();
-      const pointer = getMissionV2SessionTagPointer(
-        getSessionService().readSavedSessionTagsById(agentSessionId)
-      );
-      if (
-        !lead ||
-        pointer?.kind !== MissionV2SessionKind.Agent ||
-        pointer.missionId !== lead
-      ) {
-        throw new MetaError('That session is not one of this lead’s agents', {
-          agentSessionId,
-          reason: 'not_this_leads_agent',
-        });
-      }
-      const target = { sessionId: agentSessionId, machineId: LOCAL_MACHINE_ID };
-      switch (request.method) {
-        case DroidServerMethod.STOP_AGENT_SESSION:
-          await stopDroid(target);
-          break;
-        case DroidServerMethod.RENAME_AGENT_SESSION:
-          await renameDroid(target, request.params.title, {
-            missionSession: true,
-          });
-          break;
-      }
-      this.protocolAdapter.emitResponse(request.id, {});
-    } catch (error) {
-      logException(error, '[Daemon] JSON-RPC error acting on a workstream agent');
-      this.emitError(request.id, {
-        code: JsonRpcErrorCode.INTERNAL_ERROR,
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  private async handleSendWorkerMessage(
-    request: Extract<
-      ClientRequest,
-      { method: DroidServerMethod.SEND_WORKER_MESSAGE }
-    >
-  ): Promise<void> {
-    const { workerSessionId, text } = request.params;
-    logInfo('[Daemon] JSON-RPC handling send_worker_message', {
-      workerSessionId,
-    });
-    try {
-      await getTuiDaemonAdapter().addUserMessage({
-        sessionId: workerSessionId,
-        text,
-      });
-      this.protocolAdapter.emitResponse(request.id, {});
-    } catch (error) {
-      logException(error, '[Daemon] JSON-RPC error messaging worker session');
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message: error instanceof Error ? error.message : String(error),

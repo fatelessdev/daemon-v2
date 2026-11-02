@@ -21,7 +21,6 @@ import {
   getStartupTraceRecorder,
 } from '@factory/logging/tracing/startup';
 
-import { makeCommand as makeAutomationCmd } from '@/entrypoints/automation/command';
 import { makeCommand as makeComputerCmd } from '@/entrypoints/computer/command';
 import { makeCommand as makeDaemonCmd } from '@/entrypoints/daemon/command';
 import { registerCommand as registerDatasetCmd } from '@/entrypoints/dataset/command';
@@ -460,7 +459,6 @@ program.addCommand(makeUpdateCmd());
 program.addCommand(makeMcpCmd());
 program.addCommand(makePluginCmd());
 program.addCommand(makeComputerCmd());
-program.addCommand(makeAutomationCmd());
 program.addCommand(makeDoctorCmd());
 
 // Hidden commands

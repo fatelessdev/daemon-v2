@@ -59,37 +59,6 @@ export function setAutomationStatus(
   skeletonState.statuses.set(automationId, status);
 }
 
-/**
- * Pauses held in memory because writing them to HEARTBEAT.md failed
- * (AUT-2752). Only these may stay ahead of the file.
- */
-const unwrittenPauses = new Set<string>();
-
-export function setPauseUnwritten(automationId: string, unwritten: boolean): void {
-  if (unwritten) {
-    unwrittenPauses.add(automationId);
-  } else {
-    unwrittenPauses.delete(automationId);
-  }
-}
-
-/**
- * Takes the pause from HEARTBEAT.md. Other processes (`droid automation
- * pause|resume`, a TUI's own daemon core) change it there, so a listing
- * follows the file both ways, not only into a pause; a degraded status and a
- * pause whose write failed are kept.
- */
-function followHeartbeatPause(automationId: string, paused: boolean): void {
-  const held = skeletonState.statuses.get(automationId);
-  if (held === AutomationStatus.Degraded || unwrittenPauses.has(automationId)) {
-    return;
-  }
-  skeletonState.statuses.set(
-    automationId,
-    paused ? AutomationStatus.Paused : AutomationStatus.Active
-  );
-}
-
 export function notFoundError(id: string): AutomationError {
   return {
     code: AutomationErrorCode.NotFound,
@@ -143,9 +112,8 @@ export function descriptorToRuntimeState(
   },
   status?: AutomationStatus
 ): AutomationRuntimeState {
-  // A caller passing `status` just wrote it, from a descriptor read before.
-  if (status === undefined) {
-    followHeartbeatPause(descriptor.id, descriptor.config.paused === true);
+  if (!skeletonState.statuses.has(descriptor.id) && descriptor.config.paused) {
+    skeletonState.statuses.set(descriptor.id, AutomationStatus.Paused);
   }
   const automationStatus = status ?? getAutomationStatus(descriptor.id);
   const runs = skeletonState.runHistory.get(descriptor.id) ?? [];

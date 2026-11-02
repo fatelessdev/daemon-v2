@@ -82,17 +82,6 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   setup changed instead of the model. `droid.list_models` reports each model's
   `defaultToolExecutionMode`. Daemon's Droid driver offers this as the "Script
   mode" option in the model picker.
-- **Mission workers over exec.** Mission workers run inside the orchestrator's
-  process, and Factory's exec protocol could only kill one. Two methods do
-  what the TUI's Mission Control session viewer does with a worker:
-  `droid.interrupt_worker_session {workerSessionId}` stops its turn and
-  `droid.send_worker_message {workerSessionId, text}` sends it a message.
-  With `forwardMissionWorkerNotifications: true` on `initialize_session` or
-  `load_session`, each worker's own session notifications reach the client
-  as `mission_worker_notification {workerSessionId, notification}` from its
-  `mission_worker_started` to its `mission_worker_completed`
-  (`src/adapters/JsonRpcProtocolAdapter.ts`). Daemon's Mission Control uses
-  them for its live worker view.
 - **Internet under airgap.** Airgap here keeps Droid off Factory's servers,
   not off the internet. FetchUrl and WebSearch, which Factory runs on its
   backend and airgap hides, run on this machine instead
@@ -113,30 +102,6 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   verdicts, events, catch-up) is skipped or vetoed
   (`packages/daemon-core/src/automations/`). Local automations are
   schedule-only, as in Factory; remote ones fail on the airgap veto.
-- **`droid automation pause|resume|run|delete <id>`** (`src/entrypoints/automation/`),
-  for Daemon's Automations page. Pause and resume write `HEARTBEAT.md`;
-  the daemon now follows the file both ways (Factory's only took a pause
-  from it), keeping only a pause whose own write failed
-  (`skeleton-state.ts`). Run leaves `memory/run-requested`, which the
-  daemon's poller takes at once (a folder watch brings the check forward)
-  and dispatches as a manual run (`run-request.ts`, `poller.ts`). Delete
-  removes the folder.
-- **Missions 2.0 messages reach an exec-hosted lead.** A `droid exec` that
-  owns its process (how Daemon drives Droid) registers its live session as a
-  local mission recipient (`src/services/mission-v2/localRecipients.ts`), so
-  an agent's SendMessage to its lead is queued there as an ordinary
-  `droid.add_user_message` with its sender. Factory delivered it through the
-  process's daemon core, which loaded a second copy of the lead from disk:
-  the exec client never saw the turn and two hosts wrote one transcript.
-  Same fix Factory made for background Task completions
-  (`registerLocalSessionTurnHost`).
-- **Workstream agents' questions reach an exec client.** A workstream agent's
-  AskUser or permission request is left pending in Factory's daemon core for
-  the agent's own window. With `forwardMissionWorkerNotifications`, a `droid
-  exec` lead now relays its agents' requests to its client (marked
-  `agentSessionId`, `agentTitle`) and sends the answers back
-  (`relayWorkstreamAgentPrompts` in `src/adapters/JsonRpcProtocolAdapter.ts`);
-  without it such an agent waited forever under Daemon.
 - **Local Missions 2.0 under airgap.** The flag layer pins `missions_v2_tui`
   on in airgap (`AIRGAP_PINNED_FLAGS`,
   `packages/runtime/feature-flags/src/service.ts`) and mission discovery
@@ -144,6 +109,10 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   mission's lead and agents run and list on this machine. `missions_v2`
   (shared context spaces, listeners) stays the account's, since it needs
   Factory's Context API.
+  Mission turns take that pin for a desktop client's sessions too
+  (`isMissionsV2FlagEnabled`, `src/services/mission/missionV2Access.ts`):
+  Factory admits a desktop session only on `missions_v2`, and Daemon drives
+  this daemon as the desktop app does (`web-desktop`).
 - **No Factory co-author.** `includeCoAuthoredByDroid` defaults to off, so
   Execute no longer asks for a `Co-authored-by: factory-droid[bot]` trailer;
   the setting turns it back on.

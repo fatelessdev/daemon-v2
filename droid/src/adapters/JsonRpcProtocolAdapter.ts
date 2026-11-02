@@ -1,11 +1,4 @@
-import {
-  DroidEvent,
-  visibleMessageContent,
-  type PendingAskUserRequest,
-  type PendingPermission,
-} from '@factory/daemon-sdk';
-import { MissionV2SessionKind } from '@factory/common/session';
-import { getMissionV2SessionTagPointer } from '@factory/utils/session';
+import { visibleMessageContent } from '@factory/daemon-sdk';
 import {
   isFactoryDisplayable402,
   isTimeoutError,
@@ -80,7 +73,6 @@ import { countOwedBackgroundWork } from '@/exec/owedWork';
 import type { JsonRpcWire } from '@/exec/wire/types';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import { BACKGROUND_PROCESSES_NOTIFICATION_DEBOUNCE_MS } from '@/services/constants';
-import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { missionAgentAttentionKind } from '@/services/mission-v2/session';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -154,23 +146,6 @@ export class JsonRpcProtocolAdapter {
   >();
 
   private unsubscribeBackgroundProcesses: () => void = () => {};
-
-  /** The client asked for its mission workers' own session notifications. */
-  private forwardMissionWorkerNotifications = false;
-
-  /** Live relays of mission workers' notifications, by worker session id. */
-  private missionWorkerRelays = new Map<string, () => void>();
-
-  /**
-   * Questions and permission requests of this lead's workstream agents,
-   * relayed to this client under these ids (see `relayWorkstreamAgentPrompts`).
-   */
-  private agentPrompts = new Map<
-    string,
-    { kind: 'ask' | 'permission'; requestId: string; sessionId: string }
-  >();
-
-  private stopAgentPromptRelay: (() => void) | null = null;
 
   private backgroundProcessesTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -579,15 +554,6 @@ export class JsonRpcProtocolAdapter {
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           notification: params.notification,
         });
-        const { notification } = params;
-        if (notification.type === SessionNotificationType.MISSION_WORKER_STARTED) {
-          this.relayMissionWorker(notification.workerSessionId);
-        } else if (
-          notification.type === SessionNotificationType.MISSION_WORKER_COMPLETED
-        ) {
-          this.missionWorkerRelays.get(notification.workerSessionId)?.();
-          this.missionWorkerRelays.delete(notification.workerSessionId);
-        }
       },
 
       [AgentEvent.QueuedMessagesDiscarded]: (params) => {
@@ -904,12 +870,6 @@ export class JsonRpcProtocolAdapter {
     }
 
     const requestId = String(response.id);
-    const agentPrompt = this.agentPrompts.get(requestId);
-    if (agentPrompt) {
-      this.agentPrompts.delete(requestId);
-      this.answerAgentPrompt(agentPrompt, response);
-      return true;
-    }
     const hasPendingPermission = this.pendingPermissionRequests.has(requestId);
     const hasPendingAskUser = this.pendingAskUserRequests.has(requestId);
     const hasPendingPickOptions =
@@ -1781,208 +1741,7 @@ export class JsonRpcProtocolAdapter {
   /**
    * Clean up subscriptions
    */
-  /**
-   * Relay mission workers' own session notifications to this client (see
-   * `forwardMissionWorkerNotifications` on initialize and load).
-   */
-  setForwardMissionWorkerNotifications(forward: boolean): void {
-    this.forwardMissionWorkerNotifications = forward;
-    if (!forward) {
-      this.stopMissionWorkerRelays();
-      this.stopAgentPromptRelay?.();
-      this.stopAgentPromptRelay = null;
-    } else {
-      this.relayWorkstreamAgentPrompts();
-    }
-  }
-
-  /**
-   * A workstream's agents run in this process's daemon core, which leaves an
-   * agent's AskUser or permission request pending for that agent's own
-   * surface (its window in Factory's apps). A client driving the lead over
-   * exec is that surface, so the requests of this lead's agents go to it,
-   * marked with the agent (`agentSessionId`, `agentTitle`), and its answers go
-   * back to the agent. Without it such an agent waits forever. The agents'
-   * own session notifications go along too, wrapped as a mission worker's
-   * (`workerSessionId` is the agent), so the client streams each agent's
-   * transcript live as it does a mission worker's.
-   */
-  private relayWorkstreamAgentPrompts(): void {
-    if (this.stopAgentPromptRelay) {
-      return;
-    }
-    const adapter = getTuiDaemonAdapter();
-    // Notifications stream per delta: a session's role is read once.
-    const roles = new Map<string, string | undefined>();
-    const agentOf = (sessionId: string): string | undefined => {
-      if (roles.has(sessionId)) return roles.get(sessionId);
-      const title = readAgentTitle(sessionId);
-      // An agent is tagged when it is created, before it says anything.
-      roles.set(sessionId, title);
-      return title;
-    };
-    const readAgentTitle = (sessionId: string): string | undefined => {
-      const lead = this.sessionController.getSessionId();
-      const pointer = getMissionV2SessionTagPointer(
-        getSessionService().readSavedSessionTagsById(sessionId)
-      );
-      if (
-        !lead ||
-        pointer?.kind !== MissionV2SessionKind.Agent ||
-        pointer.missionId !== lead
-      ) {
-        return undefined;
-      }
-      return getSessionService().getSessionTitle(sessionId) ?? 'Agent';
-    };
-    const send = (
-      kind: 'ask' | 'permission',
-      requestId: string,
-      sessionId: string,
-      method: DroidClientMethod,
-      params: Record<string, unknown>
-    ): void => {
-      const id = `agent-${kind}-${requestId}`;
-      this.agentPrompts.set(id, { kind, requestId, sessionId });
-      this.write({
-        type: 'request',
-        jsonrpc: JSONRPC_VERSION,
-        factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-        factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-        method,
-        id,
-        params,
-      } as unknown as RequestPermissionRequest);
-    };
-    const offAsk = adapter.onControllerEvent(
-      DroidEvent.AskUserRequested,
-      (request: PendingAskUserRequest) => {
-        const agentTitle = agentOf(request.sessionId);
-        if (agentTitle === undefined) return;
-        send('ask', request.requestId, request.sessionId, DroidClientMethod.ASK_USER, {
-          toolCallId: request.toolCallId,
-          questions: request.questions,
-          agentSessionId: request.sessionId,
-          agentTitle,
-        });
-      }
-    );
-    const offPermission = adapter.onControllerEvent(
-      DroidEvent.PermissionRequested,
-      (permission: PendingPermission) => {
-        const agentTitle = agentOf(permission.sessionId);
-        if (agentTitle === undefined) return;
-        send(
-          'permission',
-          permission.requestId,
-          permission.sessionId,
-          DroidClientMethod.REQUEST_PERMISSION,
-          {
-            toolUses: permission.toolUses,
-            options: permission.options,
-            agentSessionId: permission.sessionId,
-            agentTitle,
-          }
-        );
-      }
-    );
-    const offNotifications = adapter.onControllerEvent(
-      DroidEvent.SessionNotification,
-      ({
-        sessionId,
-        notification,
-      }: {
-        sessionId: string;
-        notification: Record<string, unknown>;
-      }) => {
-        if (agentOf(sessionId) === undefined) return;
-        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-          notification: {
-            type: SessionNotificationType.MISSION_WORKER_NOTIFICATION,
-            workerSessionId: sessionId,
-            notification,
-          },
-        });
-      }
-    );
-    this.stopAgentPromptRelay = () => {
-      offAsk();
-      offPermission();
-      offNotifications();
-      this.agentPrompts.clear();
-    };
-  }
-
-  /** The client's answer to a relayed agent prompt, sent on to the agent. */
-  private answerAgentPrompt(
-    prompt: { kind: 'ask' | 'permission'; requestId: string; sessionId: string },
-    response: JsonRpcBaseResponseSuccess | JsonRpcBaseResponseFailure
-  ): void {
-    const adapter = getTuiDaemonAdapter();
-    const result = 'result' in response ? response.result : undefined;
-    const answered =
-      prompt.kind === 'ask'
-        ? (() => {
-            const parsed = AskUserResultSchema.safeParse(result);
-            return adapter.respondToAskUser({
-              requestId: prompt.requestId,
-              sessionId: prompt.sessionId,
-              result: parsed.success ? parsed.data : { cancelled: true, answers: [] },
-            });
-          })()
-        : (() => {
-            const parsed = RequestPermissionResultSchema.safeParse(result);
-            return adapter.respondToPermission({
-              permissionId: prompt.requestId,
-              sessionId: prompt.sessionId,
-              selectedOption: parsed.success
-                ? parsed.data.selectedOption
-                : ToolConfirmationOutcome.Cancel,
-              ...(parsed.success && parsed.data.comment
-                ? { comment: parsed.data.comment }
-                : {}),
-            });
-          })();
-    void answered.catch((cause: unknown) => {
-      logWarn('[JsonRpcAdapter] Could not answer a workstream agent prompt', {
-        requestId: prompt.requestId,
-        sessionId: prompt.sessionId,
-        cause,
-      });
-    });
-  }
-
-  private relayMissionWorker(workerSessionId: string): void {
-    if (
-      !this.forwardMissionWorkerNotifications ||
-      this.missionWorkerRelays.has(workerSessionId)
-    ) {
-      return;
-    }
-    const unsubscribe = getTuiDaemonAdapter().subscribeToSessionNotifications(
-      workerSessionId,
-      (notification) => {
-        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-          notification: {
-            type: SessionNotificationType.MISSION_WORKER_NOTIFICATION,
-            workerSessionId,
-            notification: notification as unknown as Record<string, unknown>,
-          },
-        });
-      }
-    );
-    this.missionWorkerRelays.set(workerSessionId, unsubscribe);
-  }
-
-  private stopMissionWorkerRelays(): void {
-    for (const unsubscribe of this.missionWorkerRelays.values()) {
-      unsubscribe();
-    }
-    this.missionWorkerRelays.clear();
-  }
-
   dispose(): void {
-    this.stopMissionWorkerRelays();
     this.unsubscribeBackgroundProcesses();
     this.unsubscribeBackgroundProcesses = () => {};
     clearTimeout(this.backgroundProcessesTimer);

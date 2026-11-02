@@ -345,16 +345,6 @@ export const MissionWorkerCompletedNotificationSchema = z.object({
   exitCode: z.number(),
 });
 
-/**
- * One of a mission worker's own session notifications, relayed to a client
- * that asked for them (`forwardMissionWorkerNotifications`).
- */
-export const MissionWorkerNotificationSchema = z.object({
-  type: z.literal(SessionNotificationType.MISSION_WORKER_NOTIFICATION),
-  workerSessionId: z.string(),
-  notification: z.record(z.unknown()),
-});
-
 const McpAuthRequiredNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.MCP_AUTH_REQUIRED),
   serverName: z.string(),
@@ -536,7 +526,6 @@ export const SessionNotificationSchemaList = [
   MissionHeartbeatNotificationSchema,
   MissionWorkerStartedNotificationSchema,
   MissionWorkerCompletedNotificationSchema,
-  MissionWorkerNotificationSchema,
   McpAuthRequiredNotificationSchema,
   McpAuthCompletedNotificationSchema,
   HookExecutionStartedNotificationSchema,

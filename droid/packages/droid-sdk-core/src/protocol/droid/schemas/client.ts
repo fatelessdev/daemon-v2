@@ -280,12 +280,6 @@ export const InitializeSessionRequestParamsSchema = z
     autoRejectPermissionRequests: z.boolean().optional(),
     // When true, Factory-provided builtin skills are unavailable in this session.
     disableBuiltinSkills: z.boolean().optional(),
-    /**
-     * When true, each mission worker's session notifications are relayed
-     * to this client as `mission_worker_notification`, so a client can show
-     * a worker live (Mission Control's session viewer).
-     */
-    forwardMissionWorkerNotifications: z.boolean().optional(),
     // OAuth callback URI for MCP auth relay (set by frontend based on web vs desktop client)
     mcpOAuthCallbackUri: z.string().optional(),
     /**
@@ -407,8 +401,6 @@ export const LoadSessionRequestParamsSchema = z
      * session. Omission preserves the daemon's current value.
      */
     structuredOutputFormat: OutputFormatSchema.nullable().optional(),
-    /** See InitializeSessionRequestParamsSchema. */
-    forwardMissionWorkerNotifications: z.boolean().optional(),
   })
   .merge(ToolOverrideParamsSchema.omit({ restrictToolIds: true }));
 
@@ -485,31 +477,6 @@ export const KillWorkerSessionRequestParamsSchema = z.object({
 });
 
 export const KillWorkerSessionResultSchema = z.object({});
-
-/** Stops a mission worker's running turn (Mission Control's interrupt). */
-export const InterruptWorkerSessionRequestParamsSchema = z.object({
-  workerSessionId: z.string(),
-});
-
-/** Sends a mission worker a message from the person (Mission Control's chat). */
-export const SendWorkerMessageRequestParamsSchema = z.object({
-  workerSessionId: z.string(),
-  text: z.string(),
-});
-
-/**
- * The person stops or renames one of this lead's workstream agents, as the
- * mission roster does (a Daemon addition: a client driving the lead over
- * exec has no roster of its own).
- */
-export const AgentSessionRequestParamsSchema = z.object({
-  agentSessionId: z.string(),
-});
-
-export const RenameAgentSessionRequestParamsSchema =
-  AgentSessionRequestParamsSchema.extend({
-    title: z.string().trim().min(1),
-  });
 
 export const UpdateSessionSettingsRequestParamsSchema = z
   .object({
@@ -837,28 +804,6 @@ export const KillWorkerSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DroidServerMethod.KILL_WORKER_SESSION),
   params: KillWorkerSessionRequestParamsSchema,
 });
-
-export const InterruptWorkerSessionRequestSchema =
-  JsonRpcBaseRequestSchema.extend({
-    method: z.literal(DroidServerMethod.INTERRUPT_WORKER_SESSION),
-    params: InterruptWorkerSessionRequestParamsSchema,
-  });
-
-export const SendWorkerMessageRequestSchema = JsonRpcBaseRequestSchema.extend({
-  method: z.literal(DroidServerMethod.SEND_WORKER_MESSAGE),
-  params: SendWorkerMessageRequestParamsSchema,
-});
-
-export const StopAgentSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
-  method: z.literal(DroidServerMethod.STOP_AGENT_SESSION),
-  params: AgentSessionRequestParamsSchema,
-});
-
-export const RenameAgentSessionRequestSchema =
-  JsonRpcBaseRequestSchema.extend({
-    method: z.literal(DroidServerMethod.RENAME_AGENT_SESSION),
-    params: RenameAgentSessionRequestParamsSchema,
-  });
 
 export const UpdateSessionSettingsRequestSchema =
   JsonRpcBaseRequestSchema.extend({
@@ -1497,10 +1442,6 @@ export const ClientRequestSchema = z.discriminatedUnion('method', [
   InterruptSessionRequestSchema,
   CloseSessionRequestSchema,
   KillWorkerSessionRequestSchema,
-  InterruptWorkerSessionRequestSchema,
-  SendWorkerMessageRequestSchema,
-  StopAgentSessionRequestSchema,
-  RenameAgentSessionRequestSchema,
   AddUserMessageRequestSchema,
   AppendMessagesRequestSchema,
   ResolveQueuedUserMessageRequestSchema,

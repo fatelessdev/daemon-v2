@@ -301,9 +301,7 @@ export class DaemonConnectionHandler {
 
   async dispatchAutomationRun(
     automationId: string,
-    basePath: string,
-    /** `manual` for a run request the poller took (run-request.ts). */
-    triggerSource: 'scheduled' | 'manual' = 'scheduled'
+    basePath: string
   ): Promise<{ sessionId: string } | null> {
     const context: IAuthedDaemonConnection | null =
       this.getDispatchConnection() ??
@@ -322,7 +320,6 @@ export class DaemonConnectionHandler {
       automationId,
       context,
       basePath,
-      triggerSource,
     });
   }
 
