@@ -114,8 +114,8 @@ impl Shell {
     }
 
     /// Harness mode's pages, listed under the project switcher and drawn
-    /// like it: Missions and Automations now, Workstreams as it lands.
-    /// Missions follows the switcher's project; automations aren't tied to
+    /// like it: Missions, Workstreams and Automations. Missions and
+    /// Workstreams follow the switcher's project; automations aren't tied to
     /// one.
     pub(super) fn render_harness_nav(
         &mut self,
@@ -136,6 +136,17 @@ impl Shell {
             this.settings_focus_pending = false;
             this.open_missions(cx);
         }));
+        let workstreams = Self::harness_nav_row(
+            "harness-nav-workstreams",
+            "Workstreams",
+            icons::USERS_GROUP_ROUNDED,
+            matches!(self.route, Route::Workstreams),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_focus_pending = false;
+            this.open_workstreams(cx);
+        }));
         let automations = Self::harness_nav_row(
             "harness-nav-automations",
             "Automations",
@@ -155,6 +166,7 @@ impl Shell {
                 .px(px(Theme::SPACE_SM))
                 .pb(px(4.0))
                 .child(missions)
+                .child(workstreams)
                 .child(automations)
                 .into_any_element(),
         )

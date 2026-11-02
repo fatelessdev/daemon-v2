@@ -1,10 +1,11 @@
-//! Harness mode's Missions 2.0 workspace, laid out like the 1.0 one
-//! (`mission_view`): with a lead chat open, the sidebar lists the lead and
-//! its agents, and the conversation column shows the one picked — the lead's
-//! chat, or an agent's transcript. Agents are sessions of their own that
-//! Droid runs beside the lead and only the lead talks to, so an agent's
-//! transcript is read from Droid's files, read-only (`MissionV2Transcript`);
-//! opening it as a chat would load a second copy of a live session.
+//! Harness mode's workstream (Missions 2.0) workspace: the lead is an
+//! ordinary chat in the sessions list, and its team lives in the right
+//! pane's Workstream tab (Factory's roster: the lead, then its agents
+//! grouped needs attention / working / ready). Picking an agent shows its
+//! transcript in the conversation column. Agents are sessions of their own
+//! that only the lead talks to, so a transcript is read from Droid's files,
+//! read-only (`MissionV2Transcript`); opening one as a chat would load a
+//! second copy of a live session.
 use super::*;
 use zeron_proto::mission::{
     MissionV2AgentStatus, MissionV2Listing, MissionV2TranscriptEntry,
@@ -24,7 +25,7 @@ pub(super) struct MissionV2View {
 
 impl Shell {
     /// The selected chat when it is a Missions 2.0 lead in harness mode.
-    fn mission_v2_chat(&self, cx: &App) -> Option<String> {
+    pub(super) fn mission_v2_chat(&self, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
         if !state.mode.is_harness() || !matches!(self.route, Route::Chat) {
             return None;
@@ -143,36 +144,51 @@ impl Shell {
         cx.notify();
     }
 
-    /// The sidebar while a Missions 2.0 lead chat is open: back to Missions,
-    /// the lead, then its agents.
-    pub(super) fn render_mission_v2_sidebar(
-        &mut self,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let chat_id = self.mission_v2_chat(cx)?;
-        self.ensure_mission_v2(&chat_id, cx);
-        let view = self.mission_v2.as_ref()?;
-        let selected = view.agent.clone();
-        let agents = view
-            .listing
-            .as_ref()
-            .map(|listing| listing.agents.clone())
-            .unwrap_or_default();
-        let row = |id: SharedString, active: bool| {
-            div()
-                .id(id)
-                .h(px(30.0))
-                .flex()
-                .items_center()
-                .gap(px(Theme::SPACE_SM))
-                .px(px(Theme::SPACE_SM))
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .text_size(crate::typography::ui_rems(13.0))
-                .when(active, |el| el.bg(theme.glass_hover()))
-                .hover(|style| style.bg(theme.glass_hover()))
+    /// The tab's name in the right pane: Mission Control for a mission, the
+    /// roster for a workstream.
+    pub(super) fn mission_tab_label(&self, cx: &App) -> &'static str {
+        if self.mission_v2_chat(cx).is_some() {
+            "Workstream"
+        } else {
+            "Mission"
+        }
+    }
+
+    /// Each render while a lead chat is open: keep its team read, and on its
+    /// first open in this run put the Workstream tab on show (as a mission's
+    /// first open shows Mission Control).
+    pub(super) fn prepare_mission_v2(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.mission_v2_chat(cx) else {
+            return;
         };
+        self.ensure_mission_v2(&chat_id, cx);
+        if self.active_chat == chat_id && self.missions_opened.insert(chat_id) {
+            self.open_workstream_roster(cx);
+        }
+    }
+
+    /// Show the lead chat's Workstream tab in the right pane (Ctrl+T).
+    pub(super) fn open_workstream_roster(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.mission_v2_chat(cx) {
+            self.ensure_mission_v2(&chat_id, cx);
+        }
+        self.set_surfaces_open(true, cx);
+        let key = self.panel_key(cx);
+        push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
+        self.set_right_active(RightSurface::Mission, cx);
+        cx.notify();
+    }
+
+    /// The Workstream tab: the lead, then its agents grouped as Factory's
+    /// roster groups them (needs attention, working, ready). Picking one
+    /// shows it in the conversation column.
+    pub(super) fn render_workstream_roster(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat_id = self.mission_v2_chat(cx)?;
+        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+        let theme = Theme::of(cx).clone();
+        let selected = view.agent.clone();
+        let listing = view.listing.clone();
+        let agents = listing.as_ref().map(|l| l.agents.clone()).unwrap_or_default();
         let age = |at: Option<&str>| {
             at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|at| {
@@ -183,108 +199,143 @@ impl Shell {
                 })
                 .unwrap_or_default()
         };
+        let row = |id: SharedString, active: bool| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .when(active, |el| el.bg(theme.glass_hover()))
+                .hover(|style| style.bg(theme.glass_hover()))
+        };
+        let heading = |text: String| {
+            div()
+                .mt(px(12.0))
+                .px(px(10.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .text_size(crate::typography::ui_rems(12.0))
+                .text_color(theme.text_muted)
+                .child(text)
+        };
+        let summary = match agents.len() {
+            0 => "No agents yet: the lead spawns them as it goes.".to_string(),
+            1 => "1 agent · only the lead talks to it".to_string(),
+            n => format!("{n} agents · only the lead talks to them"),
+        };
         let mut list = div()
-            .id("mission-v2-sidebar-list")
+            .id("workstream-roster")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .px(px(Theme::SPACE_SM))
-            .pb(px(Theme::SPACE_SM))
-            .child(
-                row("mission-v2-back".into(), false)
-                    .text_color(theme.text_muted)
-                    .child(icon(icons::ARROW_LEFT).size(px(14.0)).text_color(theme.text_muted))
-                    .child("Back to Missions")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_mission_v2_agent(None, cx);
-                        this.open_missions(cx);
-                    })),
-            )
+            .px(px(8.0))
+            .pb(px(12.0))
             .child(
                 div()
-                    .mt(px(10.0))
-                    .px(px(Theme::SPACE_SM))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .pb(px(4.0))
                     .text_size(crate::typography::ui_rems(12.0))
-                    .text_color(theme.text_muted)
-                    .child("Sessions"),
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(summary)),
             )
             .child(
-                row("mission-v2-lead".into(), selected.is_none())
+                row("workstream-roster-lead".into(), selected.is_none())
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.text)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Lead"),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(crate::typography::ui_rems(11.5))
-                            .text_color(theme.text_faint)
-                            .child(age(view.listing.as_ref().and_then(|l| l.updated_at.as_deref()))),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("Lead"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(theme.text_faint)
+                                    .child(age(listing.as_ref().and_then(|l| l.updated_at.as_deref()))),
+                            ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
             );
-        for agent in agents {
-            let active = selected.as_deref() == Some(agent.session_id.as_str());
-            let dot = match agent.status {
-                MissionV2AgentStatus::Working => Some(theme.accent),
-                MissionV2AgentStatus::Failed => Some(theme.warning),
-                MissionV2AgentStatus::Idle => None,
-            };
-            let session = agent.session_id.clone();
-            list = list.child(
-                row(format!("mission-v2-agent-{}", agent.session_id).into(), active)
-                    .pl(px(Theme::SPACE_SM + 12.0))
-                    .relative()
-                    .children(dot.map(|color| {
-                        div()
-                            .absolute()
-                            .left(px(Theme::SPACE_SM))
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(color)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if active { theme.text } else { theme.text.opacity(0.85) })
-                            .child(SharedString::from(
-                                agent.title.clone().unwrap_or_else(|| "Agent".into()),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(crate::typography::ui_rems(11.5))
-                            .text_color(theme.text_faint)
-                            .child(age(agent.updated_at.as_deref())),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_mission_v2_agent(Some(session.clone()), cx)
-                    })),
-            );
+        let groups = [
+            ("Needs attention", MissionV2AgentStatus::Failed, theme.warning),
+            ("Working", MissionV2AgentStatus::Working, theme.accent),
+            ("Ready", MissionV2AgentStatus::Idle, theme.text_faint),
+        ];
+        for (label, status, dot) in groups {
+            let members: Vec<_> = agents.iter().filter(|a| a.status == status).cloned().collect();
+            if members.is_empty() {
+                continue;
+            }
+            list = list.child(heading(format!("{label} · {}", members.len())));
+            for agent in members {
+                let active = selected.as_deref() == Some(agent.session_id.as_str());
+                let session = agent.session_id.clone();
+                let preview = agent
+                    .last_text
+                    .as_deref()
+                    .and_then(|text| text.lines().next())
+                    .map(str::to_owned);
+                list = list.child(
+                    row(format!("workstream-roster-{}", agent.session_id).into(), active)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(crate::typography::ui_rems(13.0))
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(
+                                            agent.title.clone().unwrap_or_else(|| "Agent".into()),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(crate::typography::ui_rems(11.5))
+                                        .text_color(theme.text_faint)
+                                        .child(age(agent.updated_at.as_deref())),
+                                ),
+                        )
+                        .when_some(preview, |el, text| {
+                            el.child(
+                                div()
+                                    .pl(px(14.0))
+                                    .truncate()
+                                    .text_size(crate::typography::ui_rems(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(text)),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_mission_v2_agent(Some(session.clone()), cx)
+                        })),
+                );
+            }
         }
-        Some(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .pt(px(8.0))
-                .child(list)
-                .into_any_element(),
-        )
+        Some(div().size_full().flex().flex_col().child(list).into_any_element())
     }
 
     /// The conversation column while an agent is picked: its transcript,

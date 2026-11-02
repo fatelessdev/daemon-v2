@@ -77,6 +77,7 @@ mod file_mutations;
 mod files_panel;
 mod harness_updates;
 mod automations_page;
+mod workstreams_page;
 mod mission_v2_view;
 mod mission_view;
 mod missions_page;
@@ -317,7 +318,7 @@ fn composer_target_width(panel_width: f32, content_width: f32, docked: bool) -> 
 fn titlebar_new_session_alpha(route: &Route, has_selected_chat: bool) -> f32 {
     if matches!(
         route,
-        Route::PullRequests | Route::Missions | Route::Automations
+        Route::PullRequests | Route::Missions | Route::Workstreams | Route::Automations
     )
         || (matches!(route, Route::Chat) && has_selected_chat)
     {
@@ -840,6 +841,8 @@ pub enum Route {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
+    /// Harness mode's Workstreams page (Missions 2.0).
+    Workstreams,
     /// Harness mode's Automations page.
     Automations,
     Settings(SettingsSection),
@@ -1003,6 +1006,8 @@ pub enum NavEntry {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
+    /// Harness mode's Workstreams page (Missions 2.0).
+    Workstreams,
     /// Harness mode's Automations page.
     Automations,
     /// One pull request's detail view over the board, and the device whose
@@ -2255,6 +2260,11 @@ pub struct Shell {
         Entity<crate::mission_control::page::MissionsPage>,
         gpui::Subscription,
     )>,
+    /// Harness mode's Workstreams page, made on first visit.
+    workstreams_page: Option<(
+        Entity<crate::workstreams_page::WorkstreamsPage>,
+        gpui::Subscription,
+    )>,
     /// Harness mode's Automations page, made on first visit.
     automations_page: Option<(
         Entity<crate::automations_page::AutomationsPage>,
@@ -2779,6 +2789,7 @@ impl Shell {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::PullRequests => NavEntry::PullRequests,
             Route::Missions => NavEntry::Missions,
+            Route::Workstreams => NavEntry::Workstreams,
             Route::Automations => NavEntry::Automations,
             Route::Settings(section) => NavEntry::Settings(section),
         });
@@ -2875,6 +2886,7 @@ impl Shell {
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
             automations_page: None,
+            workstreams_page: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -3818,7 +3830,9 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .chat_pull_request_title(*id, cx)
                     .map(|(title, detail)| (*surface, title, false, Some(detail))),
-                RightSurface::Mission => Some((*surface, "Mission".into(), false, None)),
+                RightSurface::Mission => {
+                    Some((*surface, self.mission_tab_label(cx).into(), false, None))
+                }
                 RightSurface::Picker => None,
             })
             .collect()
@@ -5994,6 +6008,7 @@ impl Shell {
                 self.dismiss_pull_request_detail(cx);
             }
             NavEntry::Missions => self.enter_missions_route(cx),
+            NavEntry::Workstreams => self.enter_workstreams_route(cx),
             NavEntry::Automations => self.enter_automations_route(cx),
             NavEntry::PullRequest { url, device } => {
                 self.enter_pull_requests_route(cx);
@@ -10347,10 +10362,7 @@ impl Shell {
         let github_star_banner = self.render_github_star_banner(update_strip.is_some(), theme, cx);
 
         // A mission chat's sidebar lists the mission's sessions instead.
-        let mission_sidebar = match self.render_mission_sidebar(theme, cx) {
-            Some(sidebar) => Some(sidebar),
-            None => self.render_mission_v2_sidebar(theme, cx),
-        };
+        let mission_sidebar = self.render_mission_sidebar(theme, cx);
         let harness_nav = self.render_harness_nav(theme, cx);
         div()
             .w(px(self.sidebar_content_width()))
@@ -11710,12 +11722,16 @@ impl Shell {
         if matches!(self.route, Route::Missions) {
             return self.render_missions_page(window, cx);
         }
+        if matches!(self.route, Route::Workstreams) {
+            return self.render_workstreams_page(window, cx);
+        }
         if matches!(self.route, Route::Automations) {
             return self.render_automations_page(window, cx);
         }
         if let Some(worker) = self.render_mission_worker(cx) {
             return worker;
         }
+        self.prepare_mission_v2(cx);
         if let Some(agent) = self.render_mission_v2_agent(cx) {
             return agent;
         }
@@ -12392,6 +12408,10 @@ impl Shell {
             self.close_mission_control(window, cx);
             return;
         }
+        if self.mission_v2_chat(cx).as_deref() == Some(chat_id.as_str()) {
+            self.open_workstream_roster(cx);
+            return;
+        }
         if !crate::mission_control::is_mission_chat(&self.state.read(cx), &chat_id) {
             crate::toast::info(
                 cx,
@@ -12822,7 +12842,10 @@ impl Shell {
                     .unwrap_or_else(|| self.render_surface_picker(cx)),
                 RightSurface::Mission => match self.mission_tabs.get(&self.panel_key(cx)) {
                     Some((mission, _, _)) => mission.clone().into_any_element(),
-                    None => self.render_surface_picker(cx),
+                    None => match self.render_workstream_roster(cx) {
+                        Some(roster) => roster,
+                        None => self.render_surface_picker(cx),
+                    },
                 },
                 RightSurface::Subagent(id) if self.subagent_tabs.contains_key(&id) => {
                     let transcript = self

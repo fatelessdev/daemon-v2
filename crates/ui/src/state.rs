@@ -2536,9 +2536,10 @@ impl AppState {
 
     /// A chat this mode's lists show, archived or not: a top-level session
     /// of the current mode ([`crate::harness_mode`]). Mission chats list on
-    /// harness mode's Missions page instead.
+    /// harness mode's Missions page instead; a workstream's lead is a session
+    /// like any other, as in Factory's Droids view.
     pub fn listed(&self, chat: &Chat) -> bool {
-        chat.is_top_level() && self.mode.admits(chat) && !crate::harness_mode::is_mission(chat)
+        chat.is_top_level() && self.mode.admits(chat) && !crate::harness_mode::is_mission_v1(chat)
     }
 
     pub(crate) fn restore_composer_target(

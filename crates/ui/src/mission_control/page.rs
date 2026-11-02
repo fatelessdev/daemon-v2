@@ -138,30 +138,10 @@ impl MissionsPage {
                     }
                     let result = engine
                         .client()
-                        .call(methods::LIST_MISSIONS, params.clone())
+                        .call(methods::LIST_MISSIONS, params)
                         .await
                         .map_err(|err| err.to_string())
-                        .map(|value| {
-                            serde_json::from_value::<Vec<MissionListing>>(value).unwrap_or_default()
-                        });
-                    // Missions 2.0 beside them, each marked by its agents; a
-                    // device that can't answer (an older engine) has none.
-                    let v2: Vec<MissionListing> = engine
-                        .client()
-                        .call(methods::LIST_MISSIONS_V2, params)
-                        .await
-                        .ok()
-                        .and_then(|value| {
-                            serde_json::from_value::<Vec<zeron_proto::mission::MissionV2Listing>>(value).ok()
-                        })
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|mission| mission.as_listing())
-                        .collect();
-                    let result = result.map(|mut listings| {
-                        listings.extend(v2);
-                        listings
-                    });
+                        .map(|value| serde_json::from_value(value).unwrap_or_default());
                     (device, result)
                 }
             });
@@ -385,16 +365,6 @@ fn render_row(
                         .items_center()
                         .gap(px(6.0))
                         .text_size(crate::typography::ui_rems(11.5))
-                        .when(listing.v2_agents.is_some(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(crate::theme::wash(0.08))
-                                    .text_color(theme.text_muted)
-                                    .child("2.0"),
-                            )
-                        })
                         .child(
                             div()
                                 .text_color(state_color(listing.state, theme))
@@ -419,18 +389,7 @@ fn render_row(
             .tooltip(widgets::text_tooltip(SharedString::from(folder.clone()))),
         )
         .child(cell(device.into(), 110.0, theme.text_muted))
-        .when_some(listing.v2_agents, |el, agents| {
-            el.child(cell(
-                match agents {
-                    1 => "1 agent".to_string(),
-                    n => format!("{n} agents"),
-                }
-                .into(),
-                120.0,
-                theme.text_muted,
-            ))
-        })
-        .when(listing.v2_agents.is_none(), |el| el.child(
+        .child(
             div()
                 .w(px(120.0))
                 .flex_none()
@@ -462,7 +421,7 @@ fn render_row(
                             format!("{done}/{total}")
                         })),
                 ),
-        ))
+        )
         .child(cell(created.into(), 72.0, theme.text_faint).text_right())
 }
 

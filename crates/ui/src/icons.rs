@@ -170,6 +170,8 @@ icon_assets![
     (GALLERY, "gallery"),
     (GLOBAL, "global"),
     (CHECKLIST, "checklist"),
+    // Drawn here in the Solar linear weight: two people, for a team.
+    (USERS_GROUP_ROUNDED, "users-group"),
     (WIDGET, "widget"),
     (MAGIC_STICK_3, "magic-stick-3"),
     (WIFI_OFF, "wifi-off"),

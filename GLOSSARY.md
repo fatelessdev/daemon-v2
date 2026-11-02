@@ -1,0 +1,79 @@
+# Daemon: harness mode (Droid)
+
+Daemon is a fork of Zeron. Its harness mode is the home of Droid, Factory's
+coding agent, and of the ways Droid works beyond a single chat. These terms
+keep Droid's similar-sounding features apart.
+
+## Language
+
+### The app and Droid's service
+
+**Daemon**:
+This app: Zeron plus harness mode.
+_Avoid_: the daemon (unqualified)
+
+**Droid's daemon**:
+Droid's own background service on a machine; the one that runs automations on schedule.
+_Avoid_: daemon (unqualified), Daemon
+
+### Missions
+
+**Mission**:
+One orchestrator session that plans a piece of work as features and milestones and runs workers (and validators) through the plan; it has a state and progress.
+_Avoid_: Mission 1.0, classic mission, missions v1
+
+**Orchestrator**:
+The session that runs a mission.
+_Avoid_: lead (that is a workstream's)
+
+**Worker**:
+A session a mission's orchestrator starts for one feature; a validator is a worker that checks finished features.
+_Avoid_: agent (that is a workstream's)
+
+### Workstreams
+
+**Workstream**:
+A lead and the agents it spawns, each a long-lived session owning one area of the work, with no plan, state or progress of its own. Factory's name for what Droid's code and flags call Missions 2.0.
+_Avoid_: Mission 2.0, missions v2, mission (alone)
+
+**Lead**:
+The session that runs a workstream: it spawns the agents and is the only one they can message. Droid's own prompts call it the workstream's orchestrator; here that word is kept for missions.
+_Avoid_: orchestrator (that is a mission's)
+
+**Agent**:
+A session a lead spawns to own one area of a workstream; it talks only to its lead.
+_Avoid_: worker, droid, subagent, area agent
+
+**Listener**:
+A permanent agent of a workstream that watches an outside source (Sentry, GitHub, Linear, Slack…) and hands what it finds to the lead.
+_Avoid_: watcher, workstream (an older name for these)
+
+### Software Factory
+
+**Software Factory**:
+Factory's server-side system that turns incoming signals into tracked work, which Droid's daemon then carries out.
+_Avoid_: factory (unqualified), workstreams
+
+**Software Factory workstream**:
+Software Factory's unit of tracked work: a goal with its signals, changes, activities and owning team, kept in Factory's store. Always written in full.
+_Avoid_: workstream (unqualified; that is the lead and its agents)
+
+**Signal**:
+Something from outside (an issue, a message, an alert) that Software Factory takes in and triages into work.
+
+### Around them
+
+**Automation**:
+A prompt Droid's daemon runs on a cron schedule, each run in a session of its own.
+_Avoid_: cron, scheduled task, heartbeat
+
+**Connector**:
+A sign-in to an outside service (GitHub, Slack, Linear…) that Factory's gateway holds for Droid's tools.
+_Avoid_: integration, app
+
+## Relationships
+
+- A **mission** and a **workstream** are separate: neither contains the other.
+- A **workstream** can create a **Software Factory workstream** for its goal, which then names that workstream's lead; where **listeners** are on, they take that role instead.
+- **Software Factory** uses **automations** (scheduled triage) and takes its **signals** from outside services, the **connectors**' domain.
+- A **workstream** needs neither **Software Factory** nor **connectors** to run; its **listeners** watch the same outside services the **connectors** sign in to.

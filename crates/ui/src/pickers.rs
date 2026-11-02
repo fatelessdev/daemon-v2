@@ -867,6 +867,53 @@ impl gpui::EventEmitter<ReturnComposerFocus> for Pickers {}
 /// ([`Pickers::set_mission`]).
 pub(crate) struct MissionRequested;
 
+/// The composer's Mission choice: Droid's Missions (1.0, one orchestrator
+/// with a plan) or a Workstream (Missions 2.0, a lead whose agents are
+/// sessions of their own), or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissionKind {
+    Off,
+    Mission,
+    Workstream,
+}
+
+impl MissionKind {
+    const ALL: [MissionKind; 3] = [MissionKind::Off, MissionKind::Mission, MissionKind::Workstream];
+
+    fn label(self) -> &'static str {
+        match self {
+            MissionKind::Off => "Off",
+            MissionKind::Mission => "Mission",
+            MissionKind::Workstream => "Workstream",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            MissionKind::Off => "access-mission-off",
+            MissionKind::Mission => "access-mission-v1",
+            MissionKind::Workstream => "access-mission-workstream",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            MissionKind::Off => "Droid works in this chat on its own.",
+            MissionKind::Mission => "Plan features and run workers in one orchestrated mission.",
+            MissionKind::Workstream => "Lead a team of agents, each in its own session.",
+        }
+    }
+
+    /// Enter on the row steps through the choices.
+    fn next(self) -> Self {
+        match self {
+            MissionKind::Off => MissionKind::Mission,
+            MissionKind::Mission => MissionKind::Workstream,
+            MissionKind::Workstream => MissionKind::Off,
+        }
+    }
+}
+
 impl gpui::EventEmitter<MissionRequested> for Pickers {}
 
 /// A model picked while bound to thread naming (see [`Pickers::new_for_titles`]);
@@ -1800,6 +1847,45 @@ impl Pickers {
         } else {
             self.animate_close(cx);
             cx.emit(MissionRequested);
+        }
+    }
+
+    /// The Workstreams page's "New workstream": the draft becomes one.
+    pub(crate) fn start_workstream(&mut self, cx: &mut Context<Self>) {
+        self.pick_mission_kind(MissionKind::Workstream, cx);
+    }
+
+    /// Which kind of mission the chat (else the draft) is.
+    fn effective_mission_kind(&self, cx: &App) -> MissionKind {
+        if self.effective_mission(cx) {
+            MissionKind::Mission
+        } else if self.effective_mission_v2(cx) {
+            MissionKind::Workstream
+        } else {
+            MissionKind::Off
+        }
+    }
+
+    /// The Mission row's choice. Mission goes through Droid's readiness
+    /// check first (`MissionRequested`), as before; a workstream goes
+    /// straight in.
+    fn pick_mission_kind(&mut self, kind: MissionKind, cx: &mut Context<Self>) {
+        let current = self.effective_mission_kind(cx);
+        if kind == current {
+            return;
+        }
+        match kind {
+            MissionKind::Off => match current {
+                MissionKind::Mission => self.set_mission(false, cx),
+                _ => self.toggle_mission_v2(cx),
+            },
+            MissionKind::Mission => {
+                if current == MissionKind::Workstream {
+                    self.toggle_mission_v2(cx);
+                }
+                self.toggle_mission(cx);
+            }
+            MissionKind::Workstream => self.toggle_mission_v2(cx),
         }
     }
 
@@ -3943,7 +4029,7 @@ impl Pickers {
                     Some(PickerKind::Access) => {
                         self.offered_access(cx).len()
                             + usize::from(self.plan_offered(cx))
-                            + 2 * usize::from(self.mission_offered(cx))
+                            + usize::from(self.mission_offered(cx))
                     }
                     // Continue from model rows into the pinned settings triggers.
                     Some(PickerKind::HarnessModel) => {
@@ -3988,8 +4074,10 @@ impl Pickers {
                     match self.offered_access(cx).get(self.active).copied() {
                         Some(mode) => self.pick_access(mode, cx),
                         None if self.active < modes + plan => self.toggle_plan(cx),
-                        None if self.active == modes + plan => self.toggle_mission(cx),
-                        None => self.toggle_mission_v2(cx),
+                        None => {
+                            let next = self.effective_mission_kind(cx).next();
+                            self.pick_mission_kind(next, cx)
+                        }
                     }
                 } else {
                     self.on_search_submit(cx);
@@ -5100,38 +5188,39 @@ impl Pickers {
                     )))
             });
         let active = self.active;
-        let mission = self.mission_offered(cx).then(|| self.effective_mission(cx));
+        let mission = self.mission_offered(cx).then(|| self.effective_mission_kind(cx));
         let mission_ix = modes.len() + usize::from(plan.is_some());
-        let mission_row = mission.map(|on| {
+        // One row, one choice: Droid's two mission kinds exclude each other.
+        let mission_row = mission.map(|current| {
+            let segments = div()
+                .flex_none()
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(crate::theme::ink(0.05))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .children(MissionKind::ALL.into_iter().map(|kind| {
+                    let chosen = kind == current;
+                    crate::surface_chrome::tab_frame(kind.id(), chosen, &theme)
+                        .when(chosen, |el| el.shadow(crate::theme::card_selected_shadows()))
+                        .hover(|style| style.bg(crate::theme::wash(0.06)))
+                        .px(px(8.0))
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_color(if chosen { theme.text } else { theme.text_muted })
+                        .child(kind.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pick_mission_kind(kind, cx);
+                        }))
+                }));
             popover::menu_row_nav(&theme, false, mission_ix == active, "access-row-mission")
                 .id("access-row-mission")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_mission(cx)))
-                .child(access_row_text(
-                    "Mission mode",
-                    "Orchestrate missions (/missions).",
-                    &theme,
-                ))
-                .child(crate::settings::widgets::toggle_switch(
-                    &theme,
-                    on,
-                    "access-mission-switch",
-                ))
-        });
-        let mission_v2_row = self.mission_offered(cx).then(|| {
-            let on = self.effective_mission_v2(cx);
-            popover::menu_row_nav(&theme, false, mission_ix + 1 == active, "access-row-mission-v2")
-                .id("access-row-mission-v2")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_v2(cx)))
-                .child(access_row_text(
-                    "Mission 2.0",
-                    "Lead a mission whose agents run as their own sessions.",
-                    &theme,
-                ))
-                .child(crate::settings::widgets::toggle_switch(
-                    &theme,
-                    on,
-                    "access-mission-v2-switch",
-                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_mission_kind(current.next(), cx)
+                }))
+                .child(access_row_text("Mission", current.description(), &theme))
+                .child(segments)
         });
         let plan_row = plan.map(|on| {
             let ix = modes.len();
@@ -5174,7 +5263,6 @@ impl Pickers {
             })
             .when_some(plan_row, |menu, row| menu.child(row))
             .when_some(mission_row, |menu, row| menu.child(row))
-            .when_some(mission_v2_row, |menu, row| menu.child(row))
             .into_any_element()
     }
 
@@ -5194,7 +5282,7 @@ impl Pickers {
         let plan = if self.effective_mission(cx) {
             Some((SharedString::from("Mission"), Some(theme.accent)))
         } else if self.effective_mission_v2(cx) {
-            Some((SharedString::from("Mission 2.0"), Some(theme.accent)))
+            Some((SharedString::from("Workstream"), Some(theme.accent)))
         } else {
             self.effective_plan(cx)
                 .then(|| (SharedString::from("Plan"), Some(theme.accent)))
