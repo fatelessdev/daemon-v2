@@ -21,7 +21,7 @@
 use super::*;
 use crate::composer::AgentTarget;
 use zeron_proto::mission::{
-    AgentAttention, MissionSnapshot, MissionV2Agent, MissionV2AgentStatus, MissionV2Listing,
+    AgentAttention, MissionSnapshot, MissionV2Agent, MissionV2Listing,
 };
 
 /// How often the team is read from Droid's files besides the live triggers.
@@ -90,7 +90,6 @@ impl Standing {
         match self {
             Standing::NeedsYou(AgentAttention::Question) => "Asked you a question",
             Standing::NeedsYou(AgentAttention::Permission) => "Waits for your approval",
-            Standing::NeedsYou(AgentAttention::Failed) => "Its last turn failed",
             Standing::Working => "Working",
             Standing::Ready => "Ready",
         }
@@ -117,7 +116,7 @@ fn members(snapshot: Option<&MissionSnapshot>, listing: Option<&MissionV2Listing
             title: agent.title.clone().unwrap_or_else(|| short_title(&agent.session_id)),
             preview: agent.last_text.clone(),
             updated_at: agent.updated_at.clone(),
-            standing: standing(snapshot, &agent.session_id, Some(agent.status)),
+            standing: standing(snapshot, &agent.session_id),
         })
         .collect();
     if let Some(snapshot) = snapshot {
@@ -134,7 +133,7 @@ fn members(snapshot: Option<&MissionSnapshot>, listing: Option<&MissionV2Listing
                 title: short_title(session),
                 preview: None,
                 updated_at: None,
-                standing: standing(Some(snapshot), session, None),
+                standing: standing(Some(snapshot), session),
             });
         }
     }
@@ -145,11 +144,9 @@ fn short_title(session: &str) -> String {
     format!("Agent {}", session.chars().take(8).collect::<String>())
 }
 
-fn standing(
-    snapshot: Option<&MissionSnapshot>,
-    session: &str,
-    files: Option<MissionV2AgentStatus>,
-) -> Standing {
+/// Grouped as Factory's `droidState.ts` groups droids: a pending prompt needs
+/// you, a busy agent works, anything else (a failed turn too) is ready.
+fn standing(snapshot: Option<&MissionSnapshot>, session: &str) -> Standing {
     if let Some(snapshot) = snapshot {
         if let Some(attention) = snapshot.agent_attention.get(session) {
             return Standing::NeedsYou(*attention);
@@ -162,12 +159,8 @@ fn standing(
             };
         }
     }
-    // No live word: the agent does not run here now. Its files can still
-    // tell a failed last turn.
-    match files {
-        Some(MissionV2AgentStatus::Failed) => Standing::NeedsYou(AgentAttention::Failed),
-        _ => Standing::Ready,
-    }
+    // No live word: the agent does not run here now.
+    Standing::Ready
 }
 
 impl Shell {
@@ -903,9 +896,6 @@ impl Shell {
             Standing::NeedsYou(AgentAttention::Permission) => {
                 format!("{title} waits for your approval in the lead's chat.")
             }
-            Standing::NeedsYou(AgentAttention::Failed) => {
-                format!("{title}'s last turn failed. Message it below to try again.")
-            }
             Standing::Working => format!("{title} is working. Its progress streams here."),
             Standing::Ready => format!("{title} is ready. Message it below, or go back to the lead."),
         };
@@ -980,6 +970,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeron_proto::mission::MissionV2AgentStatus;
     use zeron_proto::mission::WorkerActivity;
 
     fn listed(session: &str, status: MissionV2AgentStatus) -> MissionV2Agent {
@@ -1019,8 +1010,8 @@ mod tests {
         let team = members(Some(&snapshot), Some(&listing));
         let of = |session: &str| team.iter().find(|m| m.session == session).unwrap().standing;
         assert_eq!(of("asker"), Standing::NeedsYou(AgentAttention::Question));
-        // No live word: the files' failure stands, "working" in a file does not.
-        assert_eq!(of("keeper"), Standing::NeedsYou(AgentAttention::Failed));
+        // No live word: ready, whatever the files last said (a failure too).
+        assert_eq!(of("keeper"), Standing::Ready);
         assert_eq!(of("idle"), Standing::Ready);
         // Live before the files list it.
         assert_eq!(of("fresh"), Standing::Working);

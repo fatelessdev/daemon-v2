@@ -489,8 +489,9 @@ pub struct MissionSnapshot {
     pub agent_attention: BTreeMap<String, AgentAttention>,
 }
 
-/// Why a workstream agent needs the person (Factory's `waitingOn`, plus a
-/// failed turn, which its roster also sorts first).
+/// Why a workstream agent needs the person: Factory's
+/// `missionAgentAttentionKind`, a pending prompt only (a failed turn is not
+/// one; Factory's roster reads that agent as ready).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAttention {
@@ -498,8 +499,6 @@ pub enum AgentAttention {
     Question,
     /// It waits for a tool approval.
     Permission,
-    /// Its last turn ended in an error.
-    Failed,
 }
 
 /// A worker's model and reasoning effort, as its session settings name them.
@@ -898,12 +897,6 @@ impl MissionSnapshot {
                 worker_session_id,
                 activity,
             } => {
-                // A failed agent that works again has recovered.
-                if activity.state != "idle"
-                    && self.agent_attention.get(&worker_session_id) == Some(&AgentAttention::Failed)
-                {
-                    self.agent_attention.remove(&worker_session_id);
-                }
                 self.worker_activity.insert(worker_session_id, activity);
             }
             MissionUpdate::AgentAttention {

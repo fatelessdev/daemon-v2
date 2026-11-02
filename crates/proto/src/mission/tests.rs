@@ -288,22 +288,15 @@ fn agent_attention_is_set_cleared_and_recovered_from() {
         },
     };
     mission.apply(attention("a", Some(AgentAttention::Question)));
-    mission.apply(attention("b", Some(AgentAttention::Failed)));
-    assert_eq!(mission.agent_attention.get("a"), Some(&AgentAttention::Question));
-    // Working again clears a failure, never a pending question.
+    mission.apply(attention("b", Some(AgentAttention::Permission)));
+    // Activity never clears a pending prompt; only its answer does.
     mission.apply(activity("a", "executing_tool"));
-    mission.apply(activity("b", "streaming_assistant_message"));
     assert_eq!(mission.agent_attention.get("a"), Some(&AgentAttention::Question));
-    assert_eq!(mission.agent_attention.get("b"), None);
-    // An idle report keeps a failure standing.
-    mission.apply(attention("b", Some(AgentAttention::Failed)));
-    mission.apply(activity("b", "idle"));
-    assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Failed));
     mission.apply(attention("a", None));
     assert_eq!(mission.agent_attention.get("a"), None);
     // A snapshot from Droid carries no Zeron maps: ours are kept.
     mission.apply(MissionUpdate::Snapshot {
         snapshot: Box::new(MissionSnapshot::default()),
     });
-    assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Failed));
+    assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Permission));
 }

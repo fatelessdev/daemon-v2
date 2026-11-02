@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use zeron_proto::{
     AgentEvent, DoneStatus,
-    mission::{AgentAttention, MissionUpdate, WorkerActivity, WorkerModel},
+    mission::{MissionUpdate, WorkerActivity, WorkerModel},
 };
 
 use super::normalize::{Normalizer, string};
@@ -214,19 +214,12 @@ impl Mission {
             "agent_turn_completed" => {
                 self.workers.remove(worker);
                 let (status, _) = super::normalize::terminal(string(n, "reason"), None, false);
-                let mut events = wrap(vec![AgentEvent::Done {
+                wrap(vec![AgentEvent::Done {
                     status,
                     result: None,
                     error: None,
                     session_id: None,
-                }]);
-                if status == DoneStatus::Errored {
-                    events.push(update(MissionUpdate::AgentAttention {
-                        session_id: worker.to_owned(),
-                        attention: Some(AgentAttention::Failed),
-                    }));
-                }
-                events
+                }])
             }
             "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {
                 worker_session_id: worker.to_owned(),
@@ -327,10 +320,8 @@ mod tests {
         let failed = mission
             .notification("lead", &relayed(json!({"type": "agent_turn_completed", "reason": "model_authentication_failed"})))
             .unwrap();
-        assert!(matches!(&failed[..], [
-            AgentEvent::MissionWorker { event, .. },
-            AgentEvent::Mission { update: MissionUpdate::AgentAttention { session_id, attention: Some(AgentAttention::Failed) } },
-        ] if session_id == "agent" && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Errored, .. })));
+        assert!(matches!(&failed[..], [AgentEvent::MissionWorker { event, .. }]
+            if matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Errored, .. })));
     }
 
     #[test]
