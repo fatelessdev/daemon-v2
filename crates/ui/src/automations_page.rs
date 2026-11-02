@@ -733,6 +733,13 @@ mod tests {
             last_run_session_id: None,
             run_count: None,
             path: format!("C:/home/.factory/automations/{id}"),
+            uuid: None,
+            prompt: None,
+            reasoning_effort: None,
+            next_run_at: None,
+            working_directory: None,
+            status: None,
+            valid: true,
         }
     }
 

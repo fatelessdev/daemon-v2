@@ -333,6 +333,26 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         AgentEvent::SessionStarted { .. } | AgentEvent::Steered { .. } => {
             out.clear();
         }
+        AgentEvent::AssistantTextRetracted { text, reasoning } => {
+            // The last part that ends with it gives it back; an emptied part
+            // stays (empty), so the segment's part ids keep their places.
+            if !text.is_empty()
+                && let Some(MessagePart::Text { text: tail, .. }) = out
+                    .iter_mut()
+                    .rev()
+                    .find(|p| matches!(p, MessagePart::Text { text: t, .. } if t.ends_with(text.as_str())))
+            {
+                tail.truncate(tail.len() - text.len());
+            }
+            if !reasoning.is_empty()
+                && let Some(MessagePart::Reasoning { text: tail, .. }) = out
+                    .iter_mut()
+                    .rev()
+                    .find(|p| matches!(p, MessagePart::Reasoning { text: t, .. } if t.ends_with(reasoning.as_str())))
+            {
+                tail.truncate(tail.len() - reasoning.len());
+            }
+        }
         AgentEvent::TextDelta { text } => {
             if let Some(MessagePart::Text { text: tail, .. }) = out.last_mut() {
                 tail.push_str(text);
@@ -1016,6 +1036,28 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_retraction_takes_its_text_back_off_the_end() {
+        let mut parts = Vec::new();
+        for event in [
+            AgentEvent::TextDelta { text: "Hello".into() },
+            AgentEvent::ReasoningDelta { text: "think".into() },
+            AgentEvent::TextDelta { text: "
+
+Half".into() },
+            AgentEvent::AssistantTextRetracted { text: "
+
+Half".into(), reasoning: "think".into() },
+        ] {
+            fold_event_into_parts(&mut parts, &event);
+        }
+        let texts: Vec<_> = parts.iter().filter_map(|p| match p {
+            MessagePart::Text { text, .. } | MessagePart::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, ["Hello", "", ""]);
     }
 
     #[test]

@@ -250,9 +250,9 @@ pub(super) fn mission_choice<'a>(
 }
 
 /// `droid.ask_user`'s questions; each keeps its 1-based index as its id.
-/// A workstream agent's question or permission, relayed by its lead
-/// (`agentTitle`, a Daemon addition to our Droid): its card names the agent,
-/// since only the lead's chat shows it.
+/// A workstream agent's question or permission, which reaches the lead's run
+/// on Droid's daemon labelled with the agent (`agentTitle`, set by the
+/// driver): its card names the agent, since only the lead's chat shows it.
 pub(super) fn label_agent(params: &Value, questions: &mut [UserInputQuestion]) {
     let Some(agent) = params["agentTitle"].as_str().filter(|t| !t.is_empty()) else {
         return;

@@ -184,43 +184,16 @@ impl Mission {
                 .collect::<Vec<_>>()
         };
         let norm = self.workers.entry(worker.to_owned()).or_default();
-        match string(n, "type") {
-            "create_message" => {
-                let message = &n["message"];
-                match string(message, "role") {
-                    "assistant" => wrap(norm.message(message)),
-                    "user" if message["visibility"] != "llm_only" => {
-                        let text = user_text(&message["content"]);
-                        if text.trim().is_empty() {
-                            vec![]
-                        } else {
-                            wrap(vec![AgentEvent::UserMessage { text }])
-                        }
-                    }
-                    _ => vec![],
-                }
-            }
-            kind @ ("assistant_text_delta" | "thinking_text_delta") => {
-                wrap(norm.delta(n, kind == "thinking_text_delta"))
-            }
-            "tool_call" => {
-                norm.tool_streaming(n);
-                vec![]
-            }
-            "tool_result" => wrap(norm.tool_result(n)),
-            // A workstream agent's turn ends on its own word (a mission worker's
-            // also ends with `mission_worker_completed`; its doc ignores the
-            // second end). A failed turn needs the person.
-            "agent_turn_completed" => {
+        // A workstream agent's turn ends on its own word (a mission worker's
+        // also ends with `mission_worker_completed`; its doc ignores the
+        // second end).
+        if let Some((events, ended)) = super::normalize::child_events(norm, n) {
+            if ended {
                 self.workers.remove(worker);
-                let (status, _) = super::normalize::terminal(string(n, "reason"), None, false);
-                wrap(vec![AgentEvent::Done {
-                    status,
-                    result: None,
-                    error: None,
-                    session_id: None,
-                }])
             }
+            return wrap(events);
+        }
+        match string(n, "type") {
             "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {
                 worker_session_id: worker.to_owned(),
                 activity: WorkerActivity {
@@ -274,7 +247,7 @@ fn usage(session: &str, n: &Value) -> Option<AgentEvent> {
 }
 
 /// A user message's visible text: its text blocks.
-fn user_text(content: &Value) -> String {
+pub(super) fn user_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks

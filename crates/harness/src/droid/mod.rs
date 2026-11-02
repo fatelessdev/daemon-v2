@@ -23,9 +23,10 @@
 //!   to on demand ([`proxy`]).
 //! - Droid's background service, which runs automations on schedule, is
 //!   kept running and told what the Automations page asks ([`daemon`]).
-mod automations;
+pub mod automations;
 mod catalog;
 mod daemon;
+mod daemon_client;
 mod host;
 mod listing;
 mod mission;
@@ -38,7 +39,8 @@ mod rpc;
 mod session;
 mod subagent;
 
-pub use daemon::{AutomationAction, automation_action, keep_running as keep_daemon_running};
+pub use automations::AutomationAction;
+pub use daemon::keep_running as keep_daemon_running;
 pub use proxy::prewarm as prewarm_model_proxy;
 
 /// What entering Mission mode in `cwd` shows first on this device.
@@ -56,15 +58,58 @@ pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
     listing::list_missions(&factory_home(&Default::default()).join("missions"))
 }
 
-/// The Missions 2.0 missions on this device's disk, most recently active
-/// first.
-pub fn list_missions_v2() -> Vec<zeron_proto::mission::MissionV2Listing> {
-    mission_v2::list(&factory_home(&Default::default()).join("sessions"))
+/// The workstreams Droid's daemon on `port` reports, live.
+pub async fn workstreams_on(
+    port: u16,
+) -> Result<Vec<zeron_proto::mission::MissionV2Listing>, HarnessError> {
+    let connection = daemon_client::Connection::shared(port).await?;
+    mission_v2::list_live(&connection).await
 }
 
-/// The automations on this device's disk, by name.
-pub fn list_automations() -> Vec<zeron_proto::automation::AutomationListing> {
-    automations::list_automations(&factory_home(&Default::default()).join("automations"))
+/// This device's workstreams, most recently active first: as Droid's daemon
+/// reports them (live status), or from disk while it can't be reached.
+pub async fn list_missions_v2() -> Vec<zeron_proto::mission::MissionV2Listing> {
+    let port = daemon_client::port(&Default::default());
+    let live = match daemon_client::Connection::shared(port).await {
+        Ok(connection) => mission_v2::list_live(&connection).await,
+        Err(error) => Err(error),
+    };
+    live.unwrap_or_else(|error| {
+        tracing::warn!(target: "zeron_harness::droid", %error, "listing workstreams from disk");
+        mission_v2::list(&factory_home(&Default::default()).join("sessions"))
+    })
+}
+
+/// This device's automations, by name: as Droid's daemon hosts them, or
+/// from disk while it can't be reached.
+pub async fn list_automations() -> Vec<zeron_proto::automation::AutomationListing> {
+    let dir = factory_home(&Default::default()).join("automations");
+    automations::list(&dir, daemon_client::port(&Default::default())).await
+}
+
+/// Pause, resume, run now or delete an automation through Droid's daemon;
+/// a run now answers with the session it started.
+pub async fn automation_action(
+    id: &str,
+    action: AutomationAction,
+) -> Result<Option<String>, HarnessError> {
+    automations::act(id, action, daemon_client::port(&Default::default())).await
+}
+
+/// What Run now opens for an automation (Droid's `run_automation`).
+pub async fn prepare_automation_run(
+    id: &str,
+) -> Result<zeron_proto::automation::AutomationRunSpec, HarnessError> {
+    automations::prepare_run(id, daemon_client::port(&Default::default())).await
+}
+
+/// A page of an automation's runs, newest first.
+pub async fn automation_history(
+    id: &str,
+    limit: u64,
+    offset: u64,
+) -> Result<zeron_proto::automation::AutomationHistory, HarnessError> {
+    automations::history(id, limit, offset, daemon_client::port(&Default::default())).await
 }
 
 /// A mission's state read from its directory (see `listing::read_snapshot`).
@@ -90,7 +135,7 @@ use zeron_proto::{
 };
 
 use crate::{Harness, HarnessError, RunControls};
-use host::Host;
+use host::{DaemonHost, ExecHost, Host};
 
 /// The Droid harness. Construct with [`DroidHarness::new`]; tests point it
 /// at a fake CLI with [`DroidHarness::with_executable`].
@@ -165,7 +210,7 @@ impl DroidHarness {
         let exe = self.resolve_executable()?;
         proxy::ensure_running(factory_home(&Default::default())).await?;
         let cwd = std::env::current_dir()?;
-        let mut host = Host::spawn(&exe, &cwd, &Default::default())?;
+        let mut host = ExecHost::spawn(&exe, &cwd, &Default::default())?;
         let grace = self.kill_grace;
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             host.call("droid.list_models", json!({}), &mut Vec::new())
@@ -197,11 +242,25 @@ impl DroidHarness {
         title: bool,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let exe = self.resolve_executable()?;
-        let host = Host::spawn(&exe, Path::new(&request.cwd), &request.env)?;
+        let host = if on_daemon(&request, title) {
+            None
+        } else {
+            Some(Host::Exec(ExecHost::spawn(&exe, Path::new(&request.cwd), &request.env)?))
+        };
         let (tx, rx) = mpsc::channel(256);
         let kill_grace = self.kill_grace;
         let interrupt_grace = self.interrupt_grace;
         tokio::spawn(async move {
+            let host = match host {
+                Some(host) => host,
+                None => match daemon_host(&exe, &request.env).await {
+                    Ok(host) => Host::Daemon(host),
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                },
+            };
             // A title is never worth a browser window.
             let sign_in = if title {
                 None
@@ -230,13 +289,7 @@ impl DroidHarness {
                 _ = consumer.closed() => Ok(()),
             };
             if let Err(error) = result {
-                let status = runner.host.child.try_wait().ok().flatten();
-                runner.error = Some(if status.is_some() {
-                    runner.host.tail.wait_closed().await;
-                    crate::crash_message("Droid", status, &runner.host.tail)
-                } else {
-                    error.to_string()
-                });
+                runner.error = Some(runner.host.crash(error).await);
             }
             runner.host.shutdown(kill_grace).await;
             let _ = runner.finish().await;
@@ -245,6 +298,51 @@ impl DroidHarness {
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|v| (v, rx)) })
                 .boxed(),
         )
+    }
+}
+
+/// The run's session on Droid's daemon. The daemon on Factory's port is
+/// restarted the desktop app's way when it is gone; there is no other way to
+/// run a chat, as in the desktop app. A test's own daemon is only connected.
+async fn daemon_host(
+    exe: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<DaemonHost, HarnessError> {
+    let port = daemon_client::port(env);
+    match DaemonHost::open(port).await {
+        Ok(host) => Ok(host),
+        Err(_) if port == daemon::PORT => {
+            daemon::ensure_running(exe).await?;
+            DaemonHost::open(port).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a run's session lives on Droid's daemon, as the Factory desktop
+/// app runs every session (factory-re `notes/10-daemon-plumbing.md`).
+/// A thread title stays a short-lived `droid exec` of its own, and so does a
+/// run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`): the daemon
+/// serves one home. `ZERON_DROID_TRANSPORT`, in the run's env or Zeron's,
+/// overrides: `exec` keeps every run on exec, `daemon` puts every one but
+/// titles on the daemon (a test's own daemon serving the test's home, on
+/// `ZERON_DROID_DAEMON_PORT`).
+fn on_daemon(request: &RunRequest, title: bool) -> bool {
+    if title {
+        return false;
+    }
+    let transport = request
+        .env
+        .get("ZERON_DROID_TRANSPORT")
+        .cloned()
+        .or_else(|| std::env::var("ZERON_DROID_TRANSPORT").ok());
+    match transport.as_deref() {
+        Some("exec") => false,
+        Some("daemon") => true,
+        _ => {
+            !request.env.contains_key("FACTORY_HOME_OVERRIDE")
+                && std::env::var_os("FACTORY_HOME_OVERRIDE").is_none()
+        }
     }
 }
 

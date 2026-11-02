@@ -394,9 +394,18 @@ pub mod methods {
     /// when the doc is still empty (it ran before the chat watched it).
     pub const LOAD_WORKER_HISTORY: &str = "LoadWorkerHistory";
     /// `{targetDeviceId?, id, action: "pause" | "resume" | "run" | "delete"}`
-    /// → `{}`: changes one of that device's Droid automations through
-    /// `droid automation <action> <id>`; Droid's daemon follows.
+    /// → `{sessionId?}`: changes one of that device's Droid automations
+    /// through Droid's daemon; a run answers with the session it started.
     pub const AUTOMATION_ACTION: &str = "AutomationAction";
+    /// `{targetDeviceId?, id, limit?, offset?}` → `AutomationHistory`: one
+    /// Droid automation's runs on that device, newest first, each with the
+    /// session that ran it.
+    pub const AUTOMATION_HISTORY: &str = "AutomationHistory";
+    /// `{targetDeviceId?, id}` → `AutomationRunSpec`: what Run now opens for
+    /// one of that device's Droid automations (Droid's `run_automation`):
+    /// the client opens a Droid chat with it, Full access, and sends its
+    /// prompt.
+    pub const PREPARE_AUTOMATION_RUN: &str = "PrepareAutomationRun";
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat resumes the
     /// mission whose orchestrator session is `sessionId` (one `/missions`
     /// found on disk). Routed to the chat's host device.

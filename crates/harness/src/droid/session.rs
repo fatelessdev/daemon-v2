@@ -68,6 +68,12 @@ enum Pending {
     Mission(&'static str),
     /// `get_context_stats` after a turn.
     Context,
+    /// On Droid's daemon: the sessions listing a resumed lead's agents
+    /// are read from.
+    Agents,
+    /// On Droid's daemon: a Task child's `load_session`, whose answer holds
+    /// its messages so far.
+    Child(String),
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -119,6 +125,11 @@ pub(super) struct Runner {
     /// message that follows it goes out, or Droid's interrupt drops it.
     mission_commands: std::collections::VecDeque<(&'static str, Value)>,
     mission_inflight: bool,
+    /// On Droid's daemon: the agents and workers this run listens to, by
+    /// session, with their titles ([`Runner::watch`]).
+    watched: HashMap<String, String>,
+    /// On Droid's daemon: the Task children this run listens to, by session.
+    children: HashMap<String, super::subagent::DaemonChild>,
 }
 
 /// A workstream agent waiting on the person for a relayed prompt.
@@ -187,6 +198,8 @@ impl Runner {
             loaded_mission: None,
             mission_commands: Default::default(),
             mission_inflight: false,
+            watched: HashMap::new(),
+            children: HashMap::new(),
         }
     }
 
@@ -214,6 +227,22 @@ impl Runner {
     pub async fn finish(&mut self) -> Result<(), HarnessError> {
         self.subagents.stop();
         self.dialogs.abort_all();
+        // Task children still running settle with the run, as a tailed one
+        // does.
+        for (child, state) in std::mem::take(&mut self.children) {
+            let _ = self
+                .tx
+                .send(Ok(AgentEvent::Subagent {
+                    parent_tool_use_id: state.tool_use,
+                    event: Box::new(AgentEvent::Done {
+                        status: DoneStatus::Interrupted,
+                        result: None,
+                        error: None,
+                        session_id: Some(child),
+                    }),
+                }))
+                .await;
+        }
         if !self.active && !self.first {
             return Ok(());
         }
@@ -418,6 +447,17 @@ impl Runner {
             params["tags"] = mission_v2::lead_tags(&json!([]), &id, self.agent_model());
             params["sessionId"] = json!(id);
         }
+        // A session opened for a purpose (an automation's run) starts with
+        // the launch fields the desktop app gives it.
+        if let Some(Value::Object(launch)) = self
+            .request
+            .model_options
+            .get(zeron_proto::mission::DROID_SESSION_OPTION)
+        {
+            for (key, value) in launch {
+                params[key] = value.clone();
+            }
+        }
         params["machineId"] = json!("local");
         params["cwd"] = json!(self.request.cwd);
         if let Some(servers) = self.mcp_servers() {
@@ -469,6 +509,9 @@ impl Runner {
             .unwrap_or("default")
             .to_owned();
         self.started().await?;
+        if self.client.scope().is_some() && mission_v2::is_lead(&self.tags) {
+            self.list_agents(None)?;
+        }
         if let Some(mission) = self.loaded_mission.take() {
             self.emit(mission).await?;
         }
@@ -607,6 +650,76 @@ impl Runner {
         Ok(())
     }
 
+    /// On Droid's daemon, listen to an agent's or worker's own session, as
+    /// the Factory desktop app does when it shows one: its stream comes to
+    /// this run, and its questions and permission requests (which the
+    /// daemon sends only to a session's listeners) with it.
+    fn watch(&mut self, session: &str, title: &str) -> Result<(), HarnessError> {
+        if session.is_empty() || session == self.session || self.watched.contains_key(session) {
+            return Ok(());
+        }
+        self.watched.insert(session.to_owned(), title.to_owned());
+        let id = self
+            .client
+            .request("droid.load_session", json!({"sessionId": session}))?;
+        self.pending.insert(id, Pending::Other("load_session"));
+        Ok(())
+    }
+
+    /// On Droid's daemon, listen to a Task child's own session (its history
+    /// comes with the load), as the desktop app's Subagents panel does.
+    fn watch_child(&mut self, child: &str, tool_use: &str) -> Result<(), HarnessError> {
+        if uuid::Uuid::parse_str(child).is_err()
+            || tool_use.is_empty()
+            || self.children.contains_key(child)
+        {
+            return Ok(());
+        }
+        self.children
+            .insert(child.to_owned(), super::subagent::DaemonChild::new(child, tool_use));
+        let id = self
+            .client
+            .request("droid.load_session", json!({"sessionId": child}))?;
+        self.pending.insert(id, Pending::Child(child.to_owned()));
+        Ok(())
+    }
+
+    /// One page of the daemon's workstream sessions, for a resumed lead's
+    /// agents.
+    fn list_agents(&mut self, end_before: Option<Value>) -> Result<(), HarnessError> {
+        let mut params = json!({
+            "limit": 100,
+            "filter": {"missionSessions": true, "missionVersion": "v2"},
+        });
+        if let Some(cursor) = end_before {
+            params["endBefore"] = cursor;
+        }
+        let id = self.client.request("droid.list_available_sessions", params)?;
+        self.pending.insert(id, Pending::Agents);
+        Ok(())
+    }
+
+    /// A lead's new agent (its `SpawnAgent` result) or a mission's new
+    /// worker: watch it.
+    fn watch_spawned(&mut self, n: &Value) -> Result<(), HarnessError> {
+        match string(n, "type") {
+            "tool_result" if n["isError"] != true => {
+                let spawned = self.norm.tool(string(n, "toolUseId")).and_then(|(name, input)| {
+                    super::daemon_client::spawned_agent(name, input, &n["content"])
+                });
+                if let Some((agent, title)) = spawned {
+                    self.watch(&agent, &title)?;
+                }
+            }
+            "mission_worker_started" => {
+                let worker = string(n, "workerSessionId").to_owned();
+                self.watch(&worker, "")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn begin(&mut self) {
         self.active = true;
         self.stopping = false;
@@ -718,6 +831,35 @@ impl Runner {
         match frame {
             Inbound::Response { id, result } => self.response(&id, result).await,
             Inbound::Request { id, method, params } => self.request(id, &method, &params),
+            // A watched Task child's own traffic, on Droid's daemon: into its
+            // chip's doc; its turn's end settles the chip.
+            Inbound::Notification {
+                session: Some(session),
+                notification,
+            } if self.children.contains_key(&session) => {
+                let child = self.children.get_mut(&session).expect("checked");
+                let (events, ended) = child.notification(&notification);
+                for event in events {
+                    self.emit(event).await?;
+                }
+                if ended {
+                    self.children.remove(&session);
+                }
+                Ok(())
+            }
+            // A watched agent's or worker's own traffic, on Droid's daemon:
+            // it reaches the mission as exec's relay delivers it.
+            Inbound::Notification {
+                session: Some(session),
+                notification,
+            } if session != self.session && self.watched.contains_key(&session) => {
+                let relayed = json!({
+                    "type": "mission_worker_notification",
+                    "workerSessionId": session,
+                    "notification": notification,
+                });
+                self.notification(&relayed).await
+            }
             // Only this session's traffic (streamed tool calls name none).
             Inbound::Notification {
                 session: Some(session),
@@ -752,6 +894,27 @@ impl Runner {
                 .await?;
             }
             (Pending::Context, Err(_)) => {}
+            (Pending::Agents, Ok(listing)) => {
+                for (agent, title) in super::daemon_client::lead_agents(&listing, &self.session) {
+                    self.watch(&agent, &title)?;
+                }
+                if listing["hasMore"] == true && !listing["nextCursor"].is_null() {
+                    self.list_agents(Some(listing["nextCursor"].clone()))?;
+                }
+            }
+            (Pending::Child(child), Ok(loaded)) => {
+                if let Some(state) = self.children.get_mut(&child) {
+                    for event in state.loaded(&loaded) {
+                        self.emit(event).await?;
+                    }
+                }
+            }
+            (Pending::Child(child), Err(failure)) => {
+                tracing::warn!(target: "zeron_harness::droid", %child, code = failure.code, "loading a subagent: {}", failure.message);
+            }
+            (Pending::Agents, Err(failure)) => {
+                tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing the lead's agents: {}", failure.message);
+            }
             (Pending::Mission(method), result) => {
                 if let Err(failure) = result {
                     tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
@@ -782,6 +945,9 @@ impl Runner {
     }
 
     async fn notification(&mut self, n: &Value) -> Result<(), HarnessError> {
+        if self.client.scope().is_some() {
+            self.watch_spawned(n)?;
+        }
         if let Some(events) = self.mission.notification(&self.session, n) {
             for event in events {
                 self.emit(event).await?;
@@ -814,14 +980,25 @@ impl Runner {
                 }
             }
             "tool_call" => self.norm.tool_streaming(n),
+            // Droid took back the reply it was streaming (a retried or
+            // fallen-back attempt): it comes off the transcript.
+            "assistant_message_retracted" if self.active => {
+                if let Some(event) = self.norm.retract(string(n, "messageId")) {
+                    self.emit(event).await?;
+                }
+            }
             "tool_result" if self.active => {
                 for event in self.norm.tool_result(n) {
                     self.emit(event).await?;
                 }
             }
             "child_session_available" => {
-                self.subagents
-                    .bind(string(n, "childSessionId"), string(n, "toolUseId"));
+                let (child, tool_use) = (string(n, "childSessionId"), string(n, "toolUseId"));
+                if self.client.scope().is_some() {
+                    self.watch_child(child, tool_use)?;
+                } else {
+                    self.subagents.bind(child, tool_use);
+                }
             }
             "droid_working_state_changed" => {
                 if string(n, "newState") == "idle" {
@@ -991,6 +1168,19 @@ impl Runner {
 
     /// Answer one of Droid's requests, asking the person when it must.
     fn request(&mut self, id: String, method: &str, params: &Value) -> Result<(), HarnessError> {
+        // On Droid's daemon an agent's request names its own session; it
+        // reads as exec's relay labels it.
+        let agent_params;
+        let params = match params["sessionId"].as_str().and_then(|s| self.watched.get_key_value(s)) {
+            Some((agent, title)) if *agent != self.session => {
+                let mut labelled = params.clone();
+                labelled["agentSessionId"] = json!(agent);
+                labelled["agentTitle"] = json!(title);
+                agent_params = labelled;
+                &agent_params
+            }
+            _ => params,
+        };
         let input = self.input.clone().filter(|_| !self.title);
         match method {
             "droid.request_permission" if !self.title && permission::mission_proposal(params).is_some() => {

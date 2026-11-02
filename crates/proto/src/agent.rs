@@ -816,6 +816,18 @@ pub enum AgentEvent {
     TextDelta {
         text: String,
     },
+    /// The agent took back a reply it was streaming (a failed or degenerate
+    /// attempt it retries, a model it fell back from): `text` and
+    /// `reasoning` are exactly what it had streamed of that reply, which
+    /// comes off the end of the transcript, as the Factory desktop app
+    /// removes a retracted message.
+    #[serde(rename_all = "camelCase")]
+    AssistantTextRetracted {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        reasoning: String,
+    },
     /// A raster image in the reply: one a harness generated (the engine
     /// materializes this path before publication) or one an agent showed with
     /// Zeron's `show_image` MCP tool (already stored in uploads).

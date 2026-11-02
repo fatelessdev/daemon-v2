@@ -888,14 +888,6 @@ impl MissionKind {
         }
     }
 
-    fn id(self) -> &'static str {
-        match self {
-            MissionKind::Off => "access-mission-off",
-            MissionKind::Mission => "access-mission-v1",
-            MissionKind::Workstream => "access-mission-workstream",
-        }
-    }
-
     fn description(self) -> &'static str {
         match self {
             MissionKind::Off => "Droid works in this chat on its own.",
@@ -1047,6 +1039,11 @@ pub struct Pickers {
     compact_motion: compact::CompactMotion,
     compact_keyboard: bool,
     effort_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    /// The Mission slider in the access popover, dragged like the effort
+    /// slider: its thumb follows the pointer and the choice lands on release.
+    mission_dragging: bool,
+    mission_motion: compact::MissionMotion,
+    mission_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     open: popover::Popup<PickerKind>,
     /// The harness/model picker's rail selection (favorites vs the effective
     /// harness's list). Re-primed on every open.
@@ -1367,6 +1364,9 @@ impl Pickers {
             compact_motion: compact::CompactMotion::default(),
             compact_keyboard: false,
             effort_bounds: None,
+            mission_dragging: false,
+            mission_motion: compact::MissionMotion::default(),
+            mission_bounds: None,
             config: DraftConfig {
                 checkout: if starts_on_cloud {
                     CheckoutKind::Cloud
@@ -2045,6 +2045,8 @@ impl Pickers {
     fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.focus_on_mount = false;
         self.effort_dragging = false;
+        self.mission_dragging = false;
+        self.mission_motion = compact::MissionMotion::default();
         self.cancel_setting_hover();
         self.setting_menu = None;
         self.setting_bounds = None;
@@ -4008,6 +4010,25 @@ impl Pickers {
                 return;
             }
         }
+        // Left and Right move the Mission slider one stop, as on the effort
+        // slider; they don't wrap.
+        if self.open_kind() == Some(PickerKind::Access)
+            && matches!(event.keystroke.key.as_str(), "left" | "right")
+            && self.mission_offered(cx)
+            && self.active == self.offered_access(cx).len() + usize::from(self.plan_offered(cx))
+        {
+            let current = self.effective_mission_kind(cx).index();
+            let last = MissionKind::ALL.len() - 1;
+            let next = if event.keystroke.key == "left" {
+                current.saturating_sub(1)
+            } else {
+                (current + 1).min(last)
+            };
+            self.pick_mission_kind(MissionKind::ALL[next], cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "right"
             && !self.compact_model_picker(cx)
             && self.open_kind() == Some(PickerKind::HarnessModel)
@@ -5191,7 +5212,7 @@ impl Pickers {
 
     /// The access modes the harness honors, each with what it allows, then
     /// the plan-mode switch when the harness has one.
-    fn render_access_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_access_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).for_popup();
         let modes = self.offered_access(cx);
         let current = self.effective_access(cx);
@@ -5218,7 +5239,9 @@ impl Pickers {
         // The model panel's effort card, for the mission kind: the choice as
         // the title, what it does under it, then the slider.
         let mission_row = mission.map(|current| {
-            let slider = self.mission_slider(current.index(), &theme, cx);
+            let slider = self.mission_slider(current.index(), &theme, window, cx);
+            // While the thumb is dragged, the card names the stop under it.
+            let current = self.mission_preview(current);
             div()
                 .id("access-row-mission")
                 .mx(px(2.0))
@@ -7409,7 +7432,7 @@ impl Render for Pickers {
             | Some(PickerKind::Space)
             | Some(PickerKind::Device) => None,
             Some(PickerKind::Access) => {
-                let content = self.render_access_popover(cx);
+                let content = self.render_access_popover(window, cx);
                 Some((PickerKind::Access, self.popover_frame(288.0, content, cx)))
             }
             Some(PickerKind::HarnessModel) => {

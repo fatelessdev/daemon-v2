@@ -40,13 +40,44 @@ fn envelope(kind: &str) -> Value {
     })
 }
 
+/// A request in Factory's envelope.
+pub(super) fn request_frame(id: &str, method: &str, params: Value) -> Value {
+    let mut frame = envelope("request");
+    frame["id"] = json!(id);
+    frame["method"] = json!(method);
+    frame["params"] = params;
+    frame
+}
+
 #[derive(Clone)]
 pub(super) struct Client {
     writer: mpsc::UnboundedSender<Value>,
     next_id: Arc<AtomicU64>,
+    /// Set when the client speaks to Droid's daemon for one run
+    /// ([`super::daemon_client`]): it turns the exec calls into the
+    /// daemon's and routes their answers.
+    scope: Option<Arc<super::daemon_client::Scope>>,
 }
 
 impl Client {
+    /// A client on the daemon connection's writer, for one run's scope.
+    pub(super) fn scoped(
+        writer: mpsc::UnboundedSender<Value>,
+        next_id: Arc<AtomicU64>,
+        scope: Arc<super::daemon_client::Scope>,
+    ) -> Self {
+        Self {
+            writer,
+            next_id,
+            scope: Some(scope),
+        }
+    }
+
+    /// The daemon scope, when the run is on Droid's daemon.
+    pub(super) fn scope(&self) -> Option<&Arc<super::daemon_client::Scope>> {
+        self.scope.as_ref()
+    }
+
     fn send(&self, frame: Value) -> Result<(), HarnessError> {
         self.writer
             .send(frame)
@@ -56,16 +87,19 @@ impl Client {
     /// Send `method`; returns the id its response will answer.
     pub fn request(&self, method: &str, params: Value) -> Result<String, HarnessError> {
         let id = format!("zeron-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let mut frame = envelope("request");
-        frame["id"] = json!(id);
-        frame["method"] = json!(method);
-        frame["params"] = params;
+        let mut frame = request_frame(&id, method, params);
+        if let Some(scope) = &self.scope {
+            scope.outgoing(&mut frame)?;
+        }
         self.send(frame)?;
         Ok(id)
     }
 
     /// Answer one of Droid's requests.
-    pub fn reply(&self, id: &str, result: Value) -> Result<(), HarnessError> {
+    pub fn reply(&self, id: &str, mut result: Value) -> Result<(), HarnessError> {
+        if let Some(scope) = &self.scope {
+            scope.answering(id, &mut result);
+        }
         let mut frame = envelope("response");
         frame["id"] = json!(id);
         frame["result"] = result;
@@ -225,6 +259,7 @@ impl Transport {
             client: Client {
                 writer: writer_tx,
                 next_id: Arc::new(AtomicU64::new(1)),
+                scope: None,
             },
             incoming,
             reader,

@@ -29,6 +29,8 @@ enum Kind {
 struct Emitted {
     text: String,
     last_block: Option<u64>,
+    /// Exactly what went out for it, paragraph breaks included.
+    sent: String,
 }
 
 #[derive(Default)]
@@ -116,10 +118,31 @@ impl Normalizer {
             suffix.insert_str(0, "\n\n");
         }
         *last = Some(message.into());
+        if let Some(entry) = self.emitted.get_mut(&(message.to_owned(), kind)) {
+            entry.sent.push_str(&suffix);
+        }
         vec![match kind {
             Kind::Text => AgentEvent::TextDelta { text: suffix },
             Kind::Thinking => AgentEvent::ReasoningDelta { text: suffix },
         }]
+    }
+
+    /// `assistant_message_retracted`: what went out of `message` comes back
+    /// off the transcript, and a later message starts as if it never was.
+    pub fn retract(&mut self, message: &str) -> Option<AgentEvent> {
+        let mut take = |kind: Kind| self.emitted.remove(&(message.to_owned(), kind)).map(|e| e.sent);
+        let text = take(Kind::Text).unwrap_or_default();
+        let reasoning = take(Kind::Thinking).unwrap_or_default();
+        for (last, sent) in [(&mut self.last_text, &text), (&mut self.last_reasoning, &reasoning)] {
+            // With no break before it, it was the first: nothing precedes the next.
+            if last.as_deref() == Some(message) && !sent.starts_with("
+
+") {
+                *last = None;
+            }
+        }
+        (!text.is_empty() || !reasoning.is_empty())
+            .then_some(AgentEvent::AssistantTextRetracted { text, reasoning })
     }
 
     fn tool_use(&mut self, block: &Value) -> Vec<AgentEvent> {
@@ -152,6 +175,11 @@ impl Normalizer {
 
     /// A `tool_result`. A call whose message never arrived is announced from
     /// its streamed input first, so no result is orphaned.
+    /// A streamed tool call's name and input, by its tool use id.
+    pub fn tool(&self, id: &str) -> Option<&(String, Value)> {
+        self.inputs.get(id)
+    }
+
     pub fn tool_result(&mut self, notification: &Value) -> Vec<AgentEvent> {
         let id = string(notification, "toolUseId");
         if id.is_empty() || !self.finished.insert(id.into()) {
@@ -370,6 +398,52 @@ fn diff(name: &str, input: &Value) -> Option<ToolDiff> {
 }
 
 /// A tool result's text: a string, or the text blocks of a content list.
+/// One of a child session's own notifications (a mission worker, a
+/// workstream agent, a Task subagent on Droid's daemon) as transcript events
+/// for the child's doc, and whether its turn ended. `None`: not transcript.
+pub(super) fn child_events(norm: &mut Normalizer, n: &Value) -> Option<(Vec<AgentEvent>, bool)> {
+    let events = match string(n, "type") {
+        "create_message" => {
+            let message = &n["message"];
+            match string(message, "role") {
+                "assistant" => norm.message(message),
+                "user" if message["visibility"] != "llm_only" => {
+                    let text = super::mission::user_text(&message["content"]);
+                    if text.trim().is_empty() {
+                        vec![]
+                    } else {
+                        vec![AgentEvent::UserMessage { text }]
+                    }
+                }
+                _ => vec![],
+            }
+        }
+        kind @ ("assistant_text_delta" | "thinking_text_delta") => {
+            norm.delta(n, kind == "thinking_text_delta")
+        }
+        "tool_call" => {
+            norm.tool_streaming(n);
+            vec![]
+        }
+        "tool_result" => norm.tool_result(n),
+        "assistant_message_retracted" => norm.retract(string(n, "messageId")).into_iter().collect(),
+        "agent_turn_completed" => {
+            let (status, _) = terminal(string(n, "reason"), None, false);
+            return Some((
+                vec![AgentEvent::Done {
+                    status,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }],
+                true,
+            ));
+        }
+        _ => return None,
+    };
+    Some((events, false))
+}
+
 pub(super) fn content_text(content: &Value) -> Option<String> {
     match content {
         Value::String(text) => Some(text.clone()),
@@ -534,5 +608,16 @@ mod tests {
             terminal("error", Some("429 Too Many Requests".into()), false),
             (DoneStatus::Errored, Some("429 Too Many Requests".into()))
         );
+    }
+
+    #[test]
+    fn a_retracted_message_gives_back_exactly_what_it_streamed() {
+        let mut norm = Normalizer::default();
+        norm.delta(&json!({"messageId":"a","textDelta":"Hello"}), false);
+        norm.delta(&json!({"messageId":"b","textDelta":"Half"}), false);
+        assert!(matches!(norm.retract("b"), Some(AgentEvent::AssistantTextRetracted { text, .. }) if text == "
+
+Half"));
+        assert!(norm.retract("b").is_none());
     }
 }

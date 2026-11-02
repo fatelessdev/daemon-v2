@@ -2174,6 +2174,8 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MISSIONS
             | methods::LIST_AUTOMATIONS
             | methods::AUTOMATION_ACTION
+            | methods::AUTOMATION_HISTORY
+            | methods::PREPARE_AUTOMATION_RUN
             | methods::LIST_MISSIONS_V2
             | methods::LOAD_WORKER_HISTORY
             | methods::MISSION_ENTRY
@@ -3205,17 +3207,10 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&missions)
             }
             methods::LIST_AUTOMATIONS => {
-                let automations =
-                    tokio::task::spawn_blocking(zeron_harness::droid::list_automations)
-                        .await
-                        .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&automations)
+                RpcReply::value(&zeron_harness::droid::list_automations().await)
             }
             methods::LIST_MISSIONS_V2 => {
-                let missions = tokio::task::spawn_blocking(zeron_harness::droid::list_missions_v2)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&missions)
+                RpcReply::value(&zeron_harness::droid::list_missions_v2().await)
             }
             methods::LOAD_WORKER_HISTORY => {
                 #[derive(Deserialize)]
@@ -3237,13 +3232,40 @@ impl RpcService for EngineRpc {
                     action: zeron_harness::droid::AutomationAction,
                 }
                 let Params { id, action } = parse_params(params)?;
-                tokio::task::spawn_blocking(move || {
-                    zeron_harness::droid::automation_action(&id, action)
-                })
+                let session = zeron_harness::droid::automation_action(&id, action)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({"sessionId": session}))
+            }
+            methods::PREPARE_AUTOMATION_RUN => {
+                #[derive(Deserialize)]
+                struct Params {
+                    id: String,
+                }
+                let Params { id } = parse_params(params)?;
+                let spec = zeron_harness::droid::prepare_automation_run(&id)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&spec)
+            }
+            methods::AUTOMATION_HISTORY => {
+                #[derive(Deserialize)]
+                struct Params {
+                    id: String,
+                    #[serde(default)]
+                    limit: Option<u64>,
+                    #[serde(default)]
+                    offset: Option<u64>,
+                }
+                let Params { id, limit, offset } = parse_params(params)?;
+                let history = zeron_harness::droid::automation_history(
+                    &id,
+                    limit.unwrap_or(50),
+                    offset.unwrap_or(0),
+                )
                 .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?
                 .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({}))
+                RpcReply::value(&history)
             }
             methods::RESUME_MISSION => {
                 #[derive(Deserialize)]

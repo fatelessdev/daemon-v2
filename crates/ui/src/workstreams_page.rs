@@ -553,6 +553,8 @@ mod tests {
                     status: *status,
                     updated_at: None,
                     last_text: None,
+                    pending_questions: 0,
+                    pending_permissions: 0,
                 })
                 .collect(),
         }

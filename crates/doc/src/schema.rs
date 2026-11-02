@@ -1449,6 +1449,38 @@ impl<'a> SegmentWriter<'a> {
                         ) if new.starts_with(old.as_str()) => Some(("reasoning", old, new)),
                         _ => None,
                     };
+                    // A retraction shortens a text-bodied part from its end.
+                    let shrunk = match (prev, part) {
+                        (
+                            MessagePart::Text { text: old, .. },
+                            MessagePart::Text { text: new, .. },
+                        ) if old.starts_with(new.as_str()) => Some(("text", old, new)),
+                        (
+                            MessagePart::Reasoning { text: old, .. },
+                            MessagePart::Reasoning { text: new, .. },
+                        ) if old.starts_with(new.as_str()) => Some(("reasoning", old, new)),
+                        _ => None,
+                    };
+                    if grown.is_none()
+                        && let Some((field, old, new)) = shrunk
+                    {
+                        let part_map = part_map_at(&parts, i)?;
+                        match part_map.get(field) {
+                            Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => {
+                                let keep = new.chars().count();
+                                let cut = old.chars().count() - keep;
+                                t.delete(keep, cut)?;
+                            }
+                            _ => {
+                                return Err(DocError::Schema(format!(
+                                    "{field} part missing LoroText"
+                                )));
+                            }
+                        }
+                        self.written[i] = part.clone();
+                        dirty = true;
+                        continue;
+                    }
                     match grown {
                         Some((field, old, new)) => {
                             let delta = &new[old.len()..];

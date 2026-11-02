@@ -2,15 +2,34 @@
 
 Daemon is a Zeron fork (`crates/`) with a rebuilt Factory Droid (`droid/`); harness mode brings Droid's features into Daemon's UI. Terms (mission, workstream, Software Factory, automation, Droid's daemon) are fixed in `GLOSSARY.md`.
 
-## Droid is the spec
+## Factory is the spec
 
-Whenever Daemon shows or drives a Droid feature (missions, workstreams, automations, rosters, prompts, statuses, actions), Factory's code in `droid/` is the spec for its behaviour: which states exist, how they group, what an action does and guards against, what it asks to confirm, what text it shows. Daemon supplies the look, from its own components; Droid supplies the behaviour.
+Whenever Daemon shows or drives a Droid feature (missions, workstreams, Software Factory, automations, rosters, prompts, statuses, actions), Factory's code is the spec for its behaviour: which states exist, how they group, what an action does and guards against, what it asks to confirm, what text it shows. Daemon supplies the look; Factory supplies the behaviour.
+
+Two Factory sources, in this order:
+
+1. **The Factory desktop app**, reverse-engineered in `C:\Users\dashi\Documents\Reverse Engineer\factory-re` (start with `notes/01-SYNTHESIS.md`; prettified bundles and English strings in `extracted/pretty/`). Daemon is a desktop app, so where the desktop app and the Droid CLI disagree, the desktop app wins.
+2. **Droid itself** in `droid/`: `src` (the CLI and its terminal UI) and `packages/daemon-core` (the daemon the desktop app talks to).
 
 For each behaviour you write:
 
-1. Find Factory's implementation first: grep `droid/src` for the feature (components, `services/`, hooks, `i18n/locales/en`) and read the code that decides it.
+1. Find Factory's implementation first: grep the desktop app's renderer and strings, then `droid/src` and `droid/packages` (components, `services/`, hooks, `i18n/locales/en`), and read the code that decides it.
 2. Mirror it exactly: same states and groupings, same guards, same confirmations, same wording.
-3. When Droid has no answer, or you want something Droid doesn't do (an extra state, a missing action, a different rule), stop and ask the user, showing the Droid code you read. Build it only on their yes.
-4. Name the Factory source in the code comment or commit message (for example "grouped as `droidState.ts` groups droids").
+3. When Factory has no answer, or you want something Factory doesn't do (an extra state, a missing action, a different rule), stop and ask the user, showing the Factory code you read. Build it only on their yes.
+4. Name the Factory source in the code comment or commit message (for example "grouped as the desktop roster's `rLo` groups agents").
 
-Done when every behaviour choice traces to a line of Droid code or to the user's explicit decision.
+Done when every behaviour choice traces to a line of Factory code or to the user's explicit decision.
+
+Factory is usually right, not always. When you think Daemon should differ, think it through first: read the Factory code that decides it, and work out what its behaviour protects against. If you still want to differ, stop and ask the user before building it, setting Factory's behaviour beside yours.
+
+Every place Daemon differs from Factory gets a row in `references/factory-deviations.md`: what Daemon does, what Factory does (with its source), why, who decided, and its state. Add the row in the same change that introduces the difference.
+
+## Native, not a wrapper
+
+Workstreams, missions, Software Factory and automations must feel like first-class parts of Daemon, the way Codex or Claude Code feel in their own apps, not like a pretty wrapper around Droid.
+
+- Daemon talks to Droid the way the Factory desktop app does: as a client of `droid daemon`, not through file reads or patches to Droid that work around the client surface.
+- Never shrink a feature to keep the diff against Zeron small. Fewer merge conflicts is not a reason to cut behaviour, skip a screen, or bend a Factory feature into a Zeron shape that doesn't fit it.
+- Among ways that deliver the same feature, pick the one that edits the least upstream code, in Zeron (`crates/`) and in Factory's Droid (`droid/`) alike: new files and modules over rewrites, small hooks into upstream code over changing it in place.
+- The Factory desktop app is the reference for how a Droid-native desktop app works. Use Zeron's primitive or Zeron's way only where it fits the Factory feature as well or better. Where it doesn't fit, build a custom piece instead of patching around the misfit.
+- Everything you draw keeps Zeron's design language: its theme tokens, glass, typography, spacing, motion and component patterns. A custom component should look like Zeron built it.

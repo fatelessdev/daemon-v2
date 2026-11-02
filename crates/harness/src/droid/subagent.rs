@@ -47,9 +47,13 @@ impl Subagents {
     }
 
     /// `child_session_available`: tail `child` into the doc of the chip
-    /// `tool_use` announced.
+    /// `tool_use` announced. The wire's id becomes a file name, so only a
+    /// session id (a UUID) is taken (zeronsh/zeron#1131).
     pub fn bind(&mut self, child: &str, tool_use: &str) {
-        if child.is_empty() || tool_use.is_empty() || !self.bound.insert(child.into()) {
+        if uuid::Uuid::parse_str(child).is_err()
+            || tool_use.is_empty()
+            || !self.bound.insert(child.into())
+        {
             return;
         }
         tokio::spawn(tail(
@@ -101,12 +105,23 @@ async fn tail(
     };
     let mut reader: Option<TailReader> = None;
     let mut transcript = Transcript::default();
+    // The transcript is rendered only once its header names this child
+    // (and, when it records one, this spawning call), as zeronsh/zeron#1131
+    // checks; older headers name no call.
+    let mut verified: Option<bool> = None;
     loop {
         let stopping = stop.is_cancelled();
         if reader.is_none() {
             reader = locate(&sessions, &child).map(TailReader::new);
         }
         for entry in reader.as_mut().map(TailReader::read_new).unwrap_or_default() {
+            if verified.is_none() && entry["type"] == "session_start" {
+                let call = entry["callingToolUseId"].as_str();
+                verified = Some(entry["id"] == child.as_str() && call.is_none_or(|c| c == parent));
+            }
+            if verified == Some(false) {
+                return;
+            }
             let (events, outcome) = transcript.entry(&entry);
             for event in events {
                 if !send(event).await {
@@ -149,6 +164,76 @@ pub(super) fn history(sessions: &Path, session: &str) -> Option<Vec<AgentEvent>>
         events.extend(entry_events);
     }
     Some(events)
+}
+
+/// A Task child on Droid's daemon, which the parent's run listens to as the
+/// desktop app's Subagents panel does: its history comes with the load
+/// (`load_session`'s `session.messages`), then its own notifications stream
+/// live, both into the doc of the chip that spawned it.
+pub(super) struct DaemonChild {
+    session: String,
+    pub tool_use: String,
+    norm: super::normalize::Normalizer,
+    history: Transcript,
+    /// Messages already shown, by id: the history and the live stream meet.
+    seen: HashSet<String>,
+}
+
+impl DaemonChild {
+    pub fn new(session: &str, tool_use: &str) -> Self {
+        Self {
+            session: session.into(),
+            tool_use: tool_use.into(),
+            norm: Default::default(),
+            history: Transcript::default(),
+            seen: HashSet::new(),
+        }
+    }
+
+    /// The child's messages so far, from its `load_session` answer.
+    pub fn loaded(&mut self, loaded: &Value) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        for message in loaded["session"]["messages"].as_array().into_iter().flatten() {
+            let id = string(message, "id");
+            if !id.is_empty() && !self.seen.insert(id.into()) {
+                continue;
+            }
+            events.extend(self.history.message(message));
+        }
+        self.tag(events)
+    }
+
+    /// One of the child's notifications; `true` once its turn has ended.
+    pub fn notification(&mut self, n: &Value) -> (Vec<AgentEvent>, bool) {
+        if string(n, "type") == "create_message" {
+            let id = string(&n["message"], "id");
+            if !id.is_empty() && !self.seen.insert(id.into()) {
+                return (vec![], false);
+            }
+        }
+        match super::normalize::child_events(&mut self.norm, n) {
+            Some((mut events, ended)) => {
+                // Its end names the child, as a tailed child's does.
+                for event in &mut events {
+                    if let AgentEvent::Done { session_id, .. } = event {
+                        *session_id = Some(self.session.clone());
+                    }
+                }
+                (self.tag(events), ended)
+            }
+            None => (vec![], false),
+        }
+    }
+
+    fn tag(&self, events: Vec<AgentEvent>) -> Vec<AgentEvent> {
+        events
+            .into_iter()
+            .map(|event| AgentEvent::Subagent {
+                parent_tool_use_id: self.tool_use.clone(),
+                event: Box::new(event),
+            })
+            .collect()
+    }
 }
 
 fn done(status: DoneStatus, error: Option<String>, child: &str) -> AgentEvent {
@@ -300,13 +385,14 @@ mod tests {
             home.path().to_string_lossy().into_owned(),
         )]);
         let mut subagents = Subagents::new(tx, &env);
-        subagents.bind("child", "call_task");
-        subagents.bind("child", "call_task");
+        let child = "6f0c2a8e-4b1d-4c7a-9e35-1d2f3a4b5c6d";
+        subagents.bind(child, "call_task");
+        subagents.bind(child, "call_task");
         // The file appears after the bind, a record at a time.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut file = std::fs::File::create(dir.join("child.jsonl")).unwrap();
+        let mut file = std::fs::File::create(dir.join(format!("{child}.jsonl"))).unwrap();
         for line in [
-            json!({"type":"session_start","id":"child"}),
+            json!({"type":"session_start","id":child,"callingToolUseId":"call_task"}),
             json!({"type":"message","message":{"role":"user","content":[
                 {"type":"text","text":"<system-reminder>skills</system-reminder>"}]}}),
             json!({"type":"message","message":{"role":"user","content":[
@@ -335,7 +421,7 @@ mod tests {
         assert!(matches!(&events[1], AgentEvent::ToolCall { call: ToolCall::ReadFile { path }, .. } if path == "README.md"));
         assert!(matches!(&events[2], AgentEvent::ToolResult { output: Some(o), .. } if o == "# probe"));
         assert!(matches!(&events[3], AgentEvent::TextDelta { text } if text == "# probe"));
-        assert!(matches!(&events[4], AgentEvent::Done { status: DoneStatus::Completed, session_id: Some(id), .. } if id == "child"));
+        assert!(matches!(&events[4], AgentEvent::Done { status: DoneStatus::Completed, session_id: Some(id), .. } if id == child));
         assert_eq!(events.len(), 5, "the second bind started no second tail");
     }
 
@@ -348,9 +434,27 @@ mod tests {
             home.path().to_string_lossy().into_owned(),
         )]);
         let mut subagents = Subagents::new(tx, &env);
-        subagents.bind("gone", "call_task");
+        subagents.bind("0d6c1e2f-3a4b-4c5d-8e9f-a0b1c2d3e4f5", "call_task");
         subagents.stop();
         let (_, event) = untag(rx.recv().await.unwrap().unwrap());
         assert!(matches!(event, AgentEvent::Done { status: DoneStatus::Interrupted, .. }));
+    }
+
+    #[test]
+    fn a_daemon_child_shows_its_history_then_streams_without_repeats() {
+        let mut child = DaemonChild::new("c-1", "spawn-1");
+        let loaded = json!({"session": {"messages": [
+            {"id": "m1", "role": "user", "content": [{"type": "text", "text": "Read README.md"}]},
+        ]}});
+        let history: Vec<_> = child.loaded(&loaded).into_iter().map(untag).collect();
+        assert!(matches!(&history[..], [(tool, AgentEvent::UserMessage { text })] if tool == "spawn-1" && text == "Read README.md"));
+        // The same message arriving live is not shown twice.
+        let again = json!({"type": "create_message", "message": {"id": "m1", "role": "user",
+            "content": [{"type": "text", "text": "Read README.md"}]}});
+        assert!(child.notification(&again).0.is_empty());
+        let (events, ended) = child.notification(&json!({"type": "agent_turn_completed", "reason": "completed"}));
+        assert!(ended);
+        assert!(matches!(&events.into_iter().map(untag).collect::<Vec<_>>()[..],
+            [(_, AgentEvent::Done { status: DoneStatus::Completed, session_id: Some(s), .. })] if s == "c-1"));
     }
 }

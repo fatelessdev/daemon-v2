@@ -1412,20 +1412,95 @@ fn effort_fraction(x: f32, width: f32) -> f32 {
     ((x - THUMB_INSET) / (width - THUMB_INSET * 2.0).max(1.0)).clamp(0.0, 1.0)
 }
 
+/// The Mission slider's motion: the thumb's glide between stops, the press
+/// lift, and the pointer's place while it drags.
+#[derive(Default)]
+pub(super) struct MissionMotion {
+    thumb: Option<ScalarTransition>,
+    press: Option<ScalarTransition>,
+    drag_fraction: Option<f32>,
+}
+
+/// The mission kind whose stop is nearest `fraction` of the rail.
+fn mission_kind_at(fraction: f32) -> super::MissionKind {
+    let kinds = super::MissionKind::ALL;
+    let ix = (fraction.clamp(0.0, 1.0) * (kinds.len() - 1) as f32).round() as usize;
+    kinds[ix.min(kinds.len() - 1)]
+}
+
 /// Slider stops include both endpoints and only advertised reasoning levels.
 impl Pickers {
+    /// The kind the Mission card names: the stop under the thumb while it is
+    /// dragged, else the chosen one.
+    pub(super) fn mission_preview(&self, current: super::MissionKind) -> super::MissionKind {
+        match (self.mission_dragging, self.mission_motion.drag_fraction) {
+            (true, Some(fraction)) => mission_kind_at(fraction),
+            _ => current,
+        }
+    }
+
+    fn mission_drag_to(&mut self, x: gpui::Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.mission_bounds else {
+            return;
+        };
+        self.mission_motion.drag_fraction = Some(effort_fraction(
+            f32::from(x - bounds.left()),
+            f32::from(bounds.size.width),
+        ));
+        cx.notify();
+    }
+
+    /// The drag ends: the kind under the thumb is picked, and the thumb
+    /// glides from where it was let go onto its stop.
+    fn mission_release(&mut self, cx: &mut Context<Self>) {
+        if !self.mission_dragging {
+            return;
+        }
+        self.mission_dragging = false;
+        if let Some(fraction) = self.mission_motion.drag_fraction.take() {
+            self.pick_mission_kind(mission_kind_at(fraction), cx);
+        }
+        cx.notify();
+    }
+
     /// The mode menu's Mission choice drawn as the effort slider: one stop
-    /// per kind (Off, Mission, Workstream) on the same glass rail and fill,
-    /// the thumb on the chosen one. A click on a stop's third picks it.
+    /// per kind (Off, Mission, Workstream) on the same glass rail and fill.
+    /// It drags as the effort slider does: the thumb follows the pointer,
+    /// the card above names the stop under it, and the choice lands on
+    /// release. A press without a drag picks the nearest stop.
     pub(super) fn mission_slider(
         &mut self,
         selected: usize,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let kinds = super::MissionKind::ALL;
-        let count = kinds.len();
-        let fraction = selected as f32 / (count - 1) as f32;
+        let count = super::MissionKind::ALL.len();
+        let target = selected as f32 / (count - 1) as f32;
+        let now = std::time::Instant::now();
+        let reduced = cx.reduce_motion();
+        let (mut fraction, moving) =
+            ScalarTransition::sample(&mut self.mission_motion.thumb, target, now, reduced);
+        if self.mission_dragging {
+            fraction = self.mission_motion.drag_fraction.unwrap_or(target);
+            // Keep the release glide rooted at the pointer, not the old stop.
+            self.mission_motion.thumb = Some(ScalarTransition {
+                from: fraction,
+                to: fraction,
+                started: now,
+            });
+        }
+        let (press, pressing) = ScalarTransition::sample(
+            &mut self.mission_motion.press,
+            if self.mission_dragging { 1.0 } else { 0.0 },
+            now,
+            reduced,
+        );
+        if moving || pressing {
+            window.request_animation_frame();
+        }
+        let entity = cx.entity().downgrade();
+        let drag_entity = entity.clone();
         let thumb = {
             let place = |el: gpui::Div| {
                 el.absolute()
@@ -1440,23 +1515,17 @@ impl Pickers {
                 .left(px(THUMB_INSET))
                 .right(px(THUMB_INSET))
                 .top(px((SLIDER_HEIGHT - THUMB_HEIGHT) / 2.0))
+                .when(press > 0.001, |el| {
+                    el.child(place(div()).shadow(vec![gpui::BoxShadow {
+                        color: gpui::black().opacity(0.12 * press),
+                        offset: gpui::point(px(0.0), px(2.0 * press)),
+                        blur_radius: px(8.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }]))
+                })
                 .child(crate::glass::thumb(place(div()), theme))
         };
-        let stops = div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .children(kinds.into_iter().map(|kind| {
-                div()
-                    .id(kind.id())
-                    .flex_1()
-                    .h_full()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.pick_mission_kind(kind, cx);
-                    }))
-            }));
         div()
             .id("mission-slider")
             .role(gpui::Role::Slider)
@@ -1465,8 +1534,49 @@ impl Pickers {
             .aria_min_numeric_value(0.0)
             .aria_max_numeric_value((count - 1) as f64)
             .aria_numeric_value_step(1.0)
+            .aria_orientation(gpui::Orientation::Horizontal)
+            .aria_description("Use Left and Right to choose Off, Mission or Workstream")
             .relative()
             .h(px(SLIDER_HEIGHT))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.mission_dragging = true;
+                    this.mission_drag_to(event.position.x, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, cx| {
+                        let _ = entity.update(cx, |this, _| this.mission_bounds = Some(bounds));
+                    },
+                    move |_, _, window, _| {
+                        let release = drag_entity.clone();
+                        window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Bubble {
+                                let _ = release.update(cx, |this, cx| this.mission_release(cx));
+                            }
+                        });
+                        let entity = drag_entity.clone();
+                        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Bubble
+                                && event.pressed_button == Some(gpui::MouseButton::Left)
+                            {
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.mission_dragging {
+                                        this.mission_drag_to(event.position.x, cx);
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(crate::glass::light(
                 div()
                     .absolute()
@@ -1489,7 +1599,6 @@ impl Pickers {
                 },
             ))
             .child(thumb)
-            .child(stops)
             .into_any_element()
     }
 }

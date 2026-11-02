@@ -611,8 +611,16 @@ pub fn worker_doc_id(chat_id: &str, worker_session_id: &str) -> String {
 /// Options that belong to the chat, not to a model: no model offers them,
 /// and a model switch keeps them.
 pub fn is_chat_level_option(id: &str) -> bool {
-    id == MISSION_MODE_OPTION || id == WORKSTREAM_AGENT_MODEL_OPTION
+    id == MISSION_MODE_OPTION
+        || id == WORKSTREAM_AGENT_MODEL_OPTION
+        || id == DROID_SESSION_OPTION
 }
+
+/// Extra `initialize_session` fields a Droid chat's session starts with
+/// (an object: `tags`, `sessionSource`, `title`, `blockOnMcpLoad`, ...), as
+/// the Factory desktop app passes them when it opens a session for a
+/// purpose (an automation's run). Only a fresh session takes them.
+pub const DROID_SESSION_OPTION: &str = "droidSession";
 
 /// A workstream lead chat's model for the agents it spawns (Factory's
 /// roster Settings: "agent model"); unset, they run on the chat's model.
@@ -673,6 +681,16 @@ pub struct MissionV2Agent {
     /// Its latest assistant text, for a one-line preview.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_text: Option<String>,
+    /// Questions it has open for the person (Droid's daemon counts them).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_questions: u32,
+    /// Permission requests it has open for the person.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_permissions: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What an agent's transcript says it is doing.
@@ -683,8 +701,15 @@ pub enum MissionV2AgentStatus {
     Working,
     /// Its last turn ended; it waits for a message.
     Idle,
-    /// Its last turn ended in a failure.
+    /// Its last turn ended in a failure (read from disk, while Droid's
+    /// daemon can't be asked; the daemon's roster has no such state).
     Failed,
+    /// It waits on the person: a question or permission request is open,
+    /// or it waits for a tool confirmation (the desktop roster's
+    /// `WaitingOnYou`).
+    WaitingOnYou,
+    /// Archived (the desktop roster's `Archived` group).
+    Archived,
 }
 
 /// A mission on a device's disk, as Droid's `/missions` lists it

@@ -56,6 +56,39 @@ struct Setup {
     /// Variables every Droid this scenario launches gets.
     env: Vec<(String, String)>,
     record: Option<PathBuf>,
+    /// The live scenario's own `droid daemon`, serving its home: the runs go
+    /// through it, as Daemon's and the Factory desktop app's do.
+    daemon: Option<std::process::Child>,
+}
+
+/// Start a `droid daemon` for `home` on a free port; its port once it
+/// answers its health probe.
+fn start_daemon(home: &Path, env: &mut Vec<(String, String)>) -> std::process::Child {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let exe = DroidHarness::new().resolve_executable().unwrap();
+    let child = std::process::Command::new(exe)
+        .args(["daemon", "--port", &port.to_string()])
+        .env("FACTORY_HOME_OVERRIDE", home)
+        .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
+        .current_dir(home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    while std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_err() {
+        assert!(std::time::Instant::now() < deadline, "droid daemon never listened on {port}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    env.push(("ZERON_DROID_TRANSPORT".into(), "daemon".into()));
+    env.push(("ZERON_DROID_DAEMON_PORT".into(), port.to_string()));
+    child
 }
 
 /// A launcher running `script` with Python as `droid` (`.cmd` on Windows).
@@ -131,7 +164,10 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
             }
         }
     };
+    // A real Droid runs as Daemon runs it: on a daemon of its own.
+    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env));
     Setup {
+        daemon,
         backend,
         _dir: dir,
         home,
@@ -146,10 +182,37 @@ impl Drop for Setup {
     /// A recording keeps the sessions Droid wrote: subagent transcripts
     /// replay from them.
     fn drop(&mut self) {
+        if let Some(daemon) = &mut self.daemon {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            // `DROID_KEEP_LOGS=<dir>`: the daemon's logs and sessions outlive
+            // the scenario's home, to read after a failure.
+            if let Some(keep) = std::env::var_os("DROID_KEEP_LOGS") {
+                let into = PathBuf::from(keep).join(self.home.parent().unwrap().file_name().unwrap());
+                let factory = self.home.join(".factory");
+                for (from, to) in [("logs", "logs"), ("sessions", "sessions")] {
+                    let _ = copy_all(&factory.join(from), &into.join(to));
+                }
+            }
+        }
         if let Some(record) = &self.record {
             copy_tree(&self.home.join(".factory").join("sessions"), &record.join("sessions"));
         }
     }
+}
+
+/// Every file under `from`, kept under `to`.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            copy_all(&path, &to.join(entry.file_name()))?;
+        } else {
+            std::fs::copy(&path, to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -751,6 +814,19 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
     // Spawning, then Asker's question, Keeper's answer and Asker's report.
     assert!(turns >= 3, "the lead woke for its agents: {turns} turns");
     s.assert_file("result.txt", |c| c.is_some_and(|c| c.contains("ELKNIWIREP")));
+    // The daemon lists the workstream with both agents, as its roster does.
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .unwrap();
+    let workstreams = zeron_harness::droid::workstreams_on(port).await.unwrap();
+    let lead = workstreams
+        .iter()
+        .find(|w| w.agents.len() >= 2)
+        .unwrap_or_else(|| panic!("the lead and its agents: {workstreams:?}"));
+    assert!(lead.agents.iter().all(|a| a.title.is_some()), "{lead:?}");
     ends(stream, controls).await;
 }
 
@@ -885,6 +961,60 @@ async fn workstream_agents_stream_and_take_steering(backend: Backend) {
 /// The person's Stop and rename on a workstream agent (Factory's roster
 /// actions, through the lead's run): the busy agent's turn ends cancelled,
 /// and its session carries the person's title. Live only.
+/// Automations through Droid's daemon, as the Factory desktop app drives
+/// them: listed, paused and resumed, Run now's spec, history, deleted.
+async fn automations_through_the_daemon(backend: Backend) {
+    use zeron_harness::droid::automations::{self, AutomationAction};
+    let s = setup(backend, "automations");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let dir = s.home.join(".factory").join("automations");
+    std::fs::create_dir_all(dir.join("nightly")).unwrap();
+    std::fs::write(
+        dir.join("nightly").join("HEARTBEAT.md"),
+        "---
+name: Nightly check
+schedule: 0 2 * * *
+---
+
+Say hello.
+",
+    )
+    .unwrap();
+    let find = |listed: Vec<zeron_proto::automation::AutomationListing>| {
+        listed.into_iter().find(|a| a.id == "nightly").expect("listed")
+    };
+    let listed = find(automations::list(&dir, port).await);
+    assert_eq!(listed.name, "Nightly check");
+    assert!(listed.status.is_some(), "the daemon's own entry: {listed:?}");
+    assert!(!listed.paused);
+
+    automations::act("nightly", AutomationAction::Pause, port).await.unwrap();
+    assert!(find(automations::list(&dir, port).await).paused);
+    automations::act("nightly", AutomationAction::Resume, port).await.unwrap();
+    assert!(!find(automations::list(&dir, port).await).paused);
+
+    let spec = automations::prepare_run("nightly", port).await.unwrap();
+    assert_eq!(spec.title, "[Automation] Nightly check");
+    assert!(spec.prompt.trim_end().ends_with("Say hello."), "{}", spec.prompt);
+    assert_eq!(spec.session["tags"][0]["metadata"]["type"], "run");
+
+    let history = automations::history("nightly", 10, 0, port).await.unwrap();
+    assert_eq!(history.total_count as usize, history.runs.len());
+
+    automations::act("nightly", AutomationAction::Delete, port).await.unwrap();
+    assert!(
+        automations::list(&dir, port)
+            .await
+            .iter()
+            .all(|a| a.id != "nightly")
+    );
+}
+
 async fn workstream_agent_actions(backend: Backend) {
     let s = setup(backend, "mission_v2_actions");
     let (run, controls) = answering(PROCEED);
@@ -1001,6 +1131,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_workstream_agents_stream_and_take_steering() {
         super::workstream_agents_stream_and_take_steering(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME"]
+    async fn live_automations_through_the_daemon() {
+        super::automations_through_the_daemon(super::Backend::Live).await;
     }
 
     #[tokio::test]
