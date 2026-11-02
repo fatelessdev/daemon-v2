@@ -130,6 +130,13 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   the exec client never saw the turn and two hosts wrote one transcript.
   Same fix Factory made for background Task completions
   (`registerLocalSessionTurnHost`).
+- **Workstream agents' questions reach an exec client.** A workstream agent's
+  AskUser or permission request is left pending in Factory's daemon core for
+  the agent's own window. With `forwardMissionWorkerNotifications`, a `droid
+  exec` lead now relays its agents' requests to its client (marked
+  `agentSessionId`, `agentTitle`) and sends the answers back
+  (`relayWorkstreamAgentPrompts` in `src/adapters/JsonRpcProtocolAdapter.ts`);
+  without it such an agent waited forever under Daemon.
 - **Local Missions 2.0 under airgap.** The flag layer pins `missions_v2_tui`
   on in airgap (`AIRGAP_PINNED_FLAGS`,
   `packages/runtime/feature-flags/src/service.ts`) and mission discovery
