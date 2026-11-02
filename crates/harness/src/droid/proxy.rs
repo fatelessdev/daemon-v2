@@ -463,7 +463,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// No console window, and not in Zeron's process group: the proxy outlives
 /// Zeron.
-fn detach(cmd: &mut std::process::Command) {
+pub(super) fn detach(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

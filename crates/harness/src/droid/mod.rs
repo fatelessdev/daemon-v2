@@ -21,8 +21,11 @@
 //!   its models and providers, so a BYOK or airgapped build works unchanged.
 //! - Custom models served by a local CLIProxyAPI get it started and signed in
 //!   to on demand ([`proxy`]).
+//! - Droid's background service, which runs automations on schedule, is
+//!   kept running and told what the Automations page asks ([`daemon`]).
 mod automations;
 mod catalog;
+mod daemon;
 mod host;
 mod listing;
 mod mission;
@@ -34,6 +37,7 @@ mod rpc;
 mod session;
 mod subagent;
 
+pub use daemon::{AutomationAction, automation_action, keep_running as keep_daemon_running};
 pub use proxy::prewarm as prewarm_model_proxy;
 
 /// What entering Mission mode in `cwd` shows first on this device.

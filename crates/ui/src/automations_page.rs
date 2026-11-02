@@ -2,8 +2,10 @@
 //! on every device that has projects, read from Droid's automation folders
 //! (`ListAutomations`). Droid's daemon runs them on their cron schedules; a
 //! row shows what each is and how its last run went, and opens its last
-//! run's chat when one holds that session.
-use std::collections::HashMap;
+//! run's chat when one holds that session. Its buttons run it now, pause or
+//! resume it, or delete it (`AutomationAction`), as Droid's `/automations`
+//! does.
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use gpui::{
@@ -61,6 +63,41 @@ pub struct AutomationsPage {
     listings: HashMap<String, Result<Vec<AutomationListing>, String>>,
     loading: bool,
     _load: Option<Task<()>>,
+    /// Automations (device, id) with an action in flight.
+    busy: HashSet<(String, String)>,
+    /// The automation the delete confirmation asks about.
+    delete_confirm: Option<Row>,
+    error: Option<String>,
+    _actions: Vec<Task<()>>,
+}
+
+/// What a row's buttons ask Droid to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Run,
+    Pause,
+    Resume,
+    Delete,
+}
+
+impl Action {
+    fn wire(self) -> &'static str {
+        match self {
+            Action::Run => "run",
+            Action::Pause => "pause",
+            Action::Resume => "resume",
+            Action::Delete => "delete",
+        }
+    }
+
+    fn done(self, name: &str) -> String {
+        match self {
+            Action::Run => format!("Started a run of {name}."),
+            Action::Pause => format!("Paused {name}."),
+            Action::Resume => format!("Resumed {name}."),
+            Action::Delete => format!("Deleted {name}."),
+        }
+    }
 }
 
 impl EventEmitter<AutomationsPageEvent> for AutomationsPage {}
@@ -74,6 +111,10 @@ impl AutomationsPage {
             listings: HashMap::new(),
             loading: false,
             _load: None,
+            busy: HashSet::new(),
+            delete_confirm: None,
+            error: None,
+            _actions: Vec::new(),
         };
         page.refresh(cx);
         page
@@ -124,6 +165,51 @@ impl AutomationsPage {
                 cx.notify();
             })
             .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Ask the row's device to act on the automation, then read again. A run
+    /// starts on Droid's daemon a few seconds later, so that reads twice.
+    fn act(&mut self, row: &Row, action: Action, cx: &mut Context<Self>) {
+        let key = (row.device.clone(), row.listing.id.clone());
+        if self.busy.contains(&key) {
+            return;
+        }
+        let state = self.state.read(cx);
+        let Some(engine) = state.engine().cloned() else {
+            return;
+        };
+        let mut params = serde_json::json!({
+            "id": row.listing.id,
+            "action": action.wire(),
+        });
+        if state.local_device_id.as_deref() != Some(row.device.as_str()) {
+            params["targetDeviceId"] = serde_json::Value::String(row.device.clone());
+        }
+        let name = row.listing.name.clone();
+        self.busy.insert(key.clone());
+        self._actions.retain(|task| !task.is_ready());
+        self._actions.push(cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .call(methods::AUTOMATION_ACTION, params)
+                .await;
+            this.update(cx, |page, cx| {
+                page.busy.remove(&key);
+                match result {
+                    Ok(_) => crate::toast::success(cx, action.done(&name)),
+                    Err(err) => page.error = Some(format!("Couldn't {} {name}: {err}", action.wire())),
+                }
+                page.refresh(cx);
+            })
+            .ok();
+            if action == Action::Run {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                this.update(cx, |page, cx| page.refresh(cx)).ok();
+            }
         }));
         cx.notify();
     }
@@ -224,6 +310,7 @@ fn render_row(
     last: bool,
     theme: &Theme,
     state: &AppState,
+    actions: gpui::AnyElement,
 ) -> gpui::Stateful<gpui::Div> {
     let listing = &row.listing;
     let cell = |text: SharedString, width: f32, color| {
@@ -315,10 +402,155 @@ fn render_row(
             theme.text_muted,
         ))
         .child(cell(last_run.into(), 72.0, theme.text_faint).text_right())
+        .child(actions)
+}
+
+/// A row button; it acts on its own, not as a click on the row.
+fn row_button(id: (&'static str, usize), tooltip: &'static str, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(tooltip)
+        .tab_index(0)
+        .focus_visible(|style| style.border_2().border_color(theme.accent))
+        .h(px(26.0))
+        .min_w(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(crate::typography::ui_rems(12.0))
+        .text_color(theme.text_muted)
+        .hover(|style| style.bg(crate::theme::ink(0.05)).text_color(theme.text))
+        .tooltip(widgets::text_tooltip(tooltip))
+}
+
+impl AutomationsPage {
+    /// Run now, pause or resume, delete: what Droid's `/automations` offers
+    /// for a local automation.
+    fn row_actions(
+        &self,
+        row: &Row,
+        ix: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let busy = self
+            .busy
+            .contains(&(row.device.clone(), row.listing.id.clone()));
+        let pause = if row.listing.paused {
+            Action::Resume
+        } else {
+            Action::Pause
+        };
+        let act = |action: Action, row: Row| {
+            cx.listener(move |page: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                page.act(&row, action, cx);
+            })
+        };
+        let confirm = {
+            let row = row.clone();
+            cx.listener(move |page: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                page.delete_confirm = Some(row.clone());
+                cx.notify();
+            })
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .when(busy, |el| el.opacity(0.4))
+            .child(
+                row_button(("automation-run", ix), "Run now", theme)
+                    .on_click(act(Action::Run, row.clone()))
+                    .child(
+                        crate::icons::icon(crate::icons::ACTION_PLAY)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .child(
+                row_button(
+                    ("automation-pause", ix),
+                    if pause == Action::Resume {
+                        "Resume its schedule"
+                    } else {
+                        "Pause its schedule"
+                    },
+                    theme,
+                )
+                .w(px(60.0))
+                .on_click(act(pause, row.clone()))
+                .child(if pause == Action::Resume { "Resume" } else { "Pause" }),
+            )
+            .child(
+                row_button(("automation-delete", ix), "Delete", theme)
+                    .on_click(confirm)
+                    .child(
+                        crate::icons::icon(crate::icons::TRASH_BIN_MINIMALISTIC)
+                            .size(px(14.0))
+                            .text_color(theme.text_muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Delete is the one action that can't be taken back: asked first, as
+    /// Settings → Archived asks before deleting sessions.
+    fn render_delete_dialog(
+        &self,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let row = self.delete_confirm.clone()?;
+        let theme = Theme::of(cx).for_popup();
+        let card = popover::dialog_card(&theme)
+            .child(popover::dialog_title(&theme, "Delete automation?"))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(
+                &theme,
+                format!(
+                    "{} and its memory and reports are deleted from disk. Its past \
+                     run sessions stay.",
+                    row.listing.name
+                ),
+            )))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        popover::btn_ghost(&theme, "Cancel", "automation-delete-cancel")
+                            .id("automation-delete-cancel")
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.delete_confirm = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        popover::btn_danger(&theme, "Delete")
+                            .id("automation-delete-confirm")
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.delete_confirm = None;
+                                page.act(&row, Action::Delete, cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
+        Some(popover::modal("automation-delete-dialog", viewport, card))
+    }
 }
 
 impl Render for AutomationsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::toast::take_error(&mut self.error, cx);
+        let dialog = self.render_delete_dialog(window.viewport_size(), cx);
         let theme = Theme::of(cx).for_settings_surface();
         let all = self.rows(cx);
         let rows: Vec<Row> = all
@@ -366,6 +598,11 @@ impl Render for AutomationsPage {
                     }))
                     .on_click(cx.listener(move |page, _, _, cx| page.select_tab(tab, cx)))
             }));
+        let actions: Vec<gpui::AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| self.row_actions(row, ix, &theme, cx))
+            .collect();
         let state = self.state.read(cx);
         let body = if rows.is_empty() {
             div()
@@ -386,9 +623,9 @@ impl Render for AutomationsPage {
                 .into_any_element()
         } else {
             widgets::section_card(&theme)
-                .children(rows.iter().enumerate().map(|(ix, row)| {
+                .children(rows.iter().zip(actions).enumerate().map(|(ix, (row, actions))| {
                     let chat = row.chat.clone();
-                    render_row(row, ix, ix == 0, ix + 1 == rows.len(), &theme, state).on_click(
+                    render_row(row, ix, ix == 0, ix + 1 == rows.len(), &theme, state, actions).on_click(
                         cx.listener(move |_, _, _, cx| {
                             if let Some(chat) = &chat {
                                 cx.emit(AutomationsPageEvent::Open(chat.clone()));
@@ -475,6 +712,7 @@ impl Render for AutomationsPage {
                 .fade_overflow_y(&self.scroll.scroll),
             )
             .children(scrollbar)
+            .children(dialog)
     }
 }
 

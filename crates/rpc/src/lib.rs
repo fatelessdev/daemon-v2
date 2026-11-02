@@ -386,6 +386,10 @@ pub mod methods {
     /// `{targetDeviceId?}` → `AutomationListing[]`: the Droid automations on
     /// that device's disk (`<factory home>/automations`), by name.
     pub const LIST_AUTOMATIONS: &str = "ListAutomations";
+    /// `{targetDeviceId?, id, action: "pause" | "resume" | "run" | "delete"}`
+    /// → `{}`: changes one of that device's Droid automations through
+    /// `droid automation <action> <id>`; Droid's daemon follows.
+    pub const AUTOMATION_ACTION: &str = "AutomationAction";
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat resumes the
     /// mission whose orchestrator session is `sessionId` (one `/missions`
     /// found on disk). Routed to the chat's host device.
