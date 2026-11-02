@@ -497,6 +497,20 @@ export const SendWorkerMessageRequestParamsSchema = z.object({
   text: z.string(),
 });
 
+/**
+ * The person stops or renames one of this lead's workstream agents, as the
+ * mission roster does (a Daemon addition: a client driving the lead over
+ * exec has no roster of its own).
+ */
+export const AgentSessionRequestParamsSchema = z.object({
+  agentSessionId: z.string(),
+});
+
+export const RenameAgentSessionRequestParamsSchema =
+  AgentSessionRequestParamsSchema.extend({
+    title: z.string().trim().min(1),
+  });
+
 export const UpdateSessionSettingsRequestParamsSchema = z
   .object({
     modelId: z.string().optional(),
@@ -834,6 +848,17 @@ export const SendWorkerMessageRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DroidServerMethod.SEND_WORKER_MESSAGE),
   params: SendWorkerMessageRequestParamsSchema,
 });
+
+export const StopAgentSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.STOP_AGENT_SESSION),
+  params: AgentSessionRequestParamsSchema,
+});
+
+export const RenameAgentSessionRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DroidServerMethod.RENAME_AGENT_SESSION),
+    params: RenameAgentSessionRequestParamsSchema,
+  });
 
 export const UpdateSessionSettingsRequestSchema =
   JsonRpcBaseRequestSchema.extend({
@@ -1474,6 +1499,8 @@ export const ClientRequestSchema = z.discriminatedUnion('method', [
   KillWorkerSessionRequestSchema,
   InterruptWorkerSessionRequestSchema,
   SendWorkerMessageRequestSchema,
+  StopAgentSessionRequestSchema,
+  RenameAgentSessionRequestSchema,
   AddUserMessageRequestSchema,
   AppendMessagesRequestSchema,
   ResolveQueuedUserMessageRequestSchema,

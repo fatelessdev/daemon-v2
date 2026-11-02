@@ -131,6 +131,7 @@ import { isMcpToolAllowedByConfig } from '@factory/utils/mcp';
 import { tryExtractSessionId } from '@factory/utils/protocol';
 import {
   getMissionV2SessionTagMetadata,
+  getMissionV2SessionTagPointer,
   getSubagentCallingMetadata,
   hasExecSessionTag,
   hasMissionV2SessionTag,
@@ -264,6 +265,7 @@ import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { SessionTurnMessage } from '@/services/daemon/types';
 import { shouldAutoRejectPermissionRequest } from '@/services/delegatedSession/detection';
 import { maybeAutoRejectDelegatedPermission } from '@/services/delegatedSession/permissionGate';
+import { renameDroid, stopDroid } from '@/services/droids-view/droidActions';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { ProcessCleanupTrigger } from '@/services/enums';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
@@ -3303,6 +3305,11 @@ export class JsonRpcStreamingExecRunner {
                 await this.handleSendWorkerMessage(request);
                 break;
 
+              case DroidServerMethod.STOP_AGENT_SESSION:
+              case DroidServerMethod.RENAME_AGENT_SESSION:
+                await this.handleAgentSessionAction(request);
+                break;
+
               case DroidServerMethod.UPDATE_SESSION_SETTINGS:
                 await this.handleUpdateSessionSettings(request);
                 break;
@@ -6046,6 +6053,63 @@ export class JsonRpcStreamingExecRunner {
    * Mission Control's chat: sends a worker a message from the person, as the
    * TUI's session viewer does.
    */
+  /**
+   * The person's Stop or Rename on one of this lead's workstream agents, done
+   * as the mission roster does them (`stopDroid`, `renameDroid` as a mission
+   * session): a rename is the person's, so the lead keeps that name. Refused
+   * for a session that is not one of this lead's agents.
+   */
+  private async handleAgentSessionAction(
+    request: Extract<
+      ClientRequest,
+      {
+        method:
+          | DroidServerMethod.STOP_AGENT_SESSION
+          | DroidServerMethod.RENAME_AGENT_SESSION;
+      }
+    >
+  ): Promise<void> {
+    const { agentSessionId } = request.params;
+    logInfo('[Daemon] JSON-RPC handling workstream agent action', {
+      method: request.method,
+      agentSessionId,
+    });
+    try {
+      const lead = this.sessionController.getSessionId();
+      const pointer = getMissionV2SessionTagPointer(
+        getSessionService().readSavedSessionTagsById(agentSessionId)
+      );
+      if (
+        !lead ||
+        pointer?.kind !== MissionV2SessionKind.Agent ||
+        pointer.missionId !== lead
+      ) {
+        throw new MetaError('That session is not one of this lead’s agents', {
+          agentSessionId,
+          reason: 'not_this_leads_agent',
+        });
+      }
+      const target = { sessionId: agentSessionId, machineId: LOCAL_MACHINE_ID };
+      switch (request.method) {
+        case DroidServerMethod.STOP_AGENT_SESSION:
+          await stopDroid(target);
+          break;
+        case DroidServerMethod.RENAME_AGENT_SESSION:
+          await renameDroid(target, request.params.title, {
+            missionSession: true,
+          });
+          break;
+      }
+      this.protocolAdapter.emitResponse(request.id, {});
+    } catch (error) {
+      logException(error, '[Daemon] JSON-RPC error acting on a workstream agent');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INTERNAL_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private async handleSendWorkerMessage(
     request: Extract<
       ClientRequest,

@@ -75,6 +75,8 @@ export enum DroidServerMethod {
   KILL_WORKER_SESSION = 'droid.kill_worker_session',
   INTERRUPT_WORKER_SESSION = 'droid.interrupt_worker_session',
   SEND_WORKER_MESSAGE = 'droid.send_worker_message',
+  STOP_AGENT_SESSION = 'droid.stop_agent_session',
+  RENAME_AGENT_SESSION = 'droid.rename_agent_session',
   UPDATE_SESSION_SETTINGS = 'droid.update_session_settings',
   CHANGE_WORKING_DIRECTORY = 'droid.change_working_directory',
   // MCP server management

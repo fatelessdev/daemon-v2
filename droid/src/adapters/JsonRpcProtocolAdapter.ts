@@ -1802,14 +1802,26 @@ export class JsonRpcProtocolAdapter {
    * surface (its window in Factory's apps). A client driving the lead over
    * exec is that surface, so the requests of this lead's agents go to it,
    * marked with the agent (`agentSessionId`, `agentTitle`), and its answers go
-   * back to the agent. Without it such an agent waits forever.
+   * back to the agent. Without it such an agent waits forever. The agents'
+   * own session notifications go along too, wrapped as a mission worker's
+   * (`workerSessionId` is the agent), so the client streams each agent's
+   * transcript live as it does a mission worker's.
    */
   private relayWorkstreamAgentPrompts(): void {
     if (this.stopAgentPromptRelay) {
       return;
     }
     const adapter = getTuiDaemonAdapter();
+    // Notifications stream per delta: a session's role is read once.
+    const roles = new Map<string, string | undefined>();
     const agentOf = (sessionId: string): string | undefined => {
+      if (roles.has(sessionId)) return roles.get(sessionId);
+      const title = readAgentTitle(sessionId);
+      // An agent is tagged when it is created, before it says anything.
+      roles.set(sessionId, title);
+      return title;
+    };
+    const readAgentTitle = (sessionId: string): string | undefined => {
       const lead = this.sessionController.getSessionId();
       const pointer = getMissionV2SessionTagPointer(
         getSessionService().readSavedSessionTagsById(sessionId)
@@ -1874,9 +1886,29 @@ export class JsonRpcProtocolAdapter {
         );
       }
     );
+    const offNotifications = adapter.onControllerEvent(
+      DroidEvent.SessionNotification,
+      ({
+        sessionId,
+        notification,
+      }: {
+        sessionId: string;
+        notification: Record<string, unknown>;
+      }) => {
+        if (agentOf(sessionId) === undefined) return;
+        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+          notification: {
+            type: SessionNotificationType.MISSION_WORKER_NOTIFICATION,
+            workerSessionId: sessionId,
+            notification,
+          },
+        });
+      }
+    );
     this.stopAgentPromptRelay = () => {
       offAsk();
       offPermission();
+      offNotifications();
       this.agentPrompts.clear();
     };
   }
