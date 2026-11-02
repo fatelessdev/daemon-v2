@@ -21,6 +21,7 @@
 //!   its models and providers, so a BYOK or airgapped build works unchanged.
 //! - Custom models served by a local CLIProxyAPI get it started and signed in
 //!   to on demand ([`proxy`]).
+mod automations;
 mod catalog;
 mod host;
 mod listing;
@@ -48,6 +49,11 @@ pub fn acknowledge_mission_entry(cwd: &Path) -> std::io::Result<()> {
 /// The missions on this device's disk, newest first (Droid's `/missions`).
 pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
     listing::list_missions(&factory_home(&Default::default()).join("missions"))
+}
+
+/// The automations on this device's disk, by name.
+pub fn list_automations() -> Vec<zeron_proto::automation::AutomationListing> {
+    automations::list_automations(&factory_home(&Default::default()).join("automations"))
 }
 
 /// A mission's state read from its directory (see `listing::read_snapshot`).

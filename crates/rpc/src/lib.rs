@@ -383,6 +383,9 @@ pub mod methods {
     /// `{targetDeviceId?}` → `MissionListing[]`: the Droid missions on that
     /// device's disk, newest first (Droid's `/missions`).
     pub const LIST_MISSIONS: &str = "ListMissions";
+    /// `{targetDeviceId?}` → `AutomationListing[]`: the Droid automations on
+    /// that device's disk (`<factory home>/automations`), by name.
+    pub const LIST_AUTOMATIONS: &str = "ListAutomations";
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat resumes the
     /// mission whose orchestrator session is `sessionId` (one `/missions`
     /// found on disk). Routed to the chat's host device.

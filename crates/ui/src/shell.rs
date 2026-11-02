@@ -76,6 +76,7 @@ mod command_palette;
 mod file_mutations;
 mod files_panel;
 mod harness_updates;
+mod automations_page;
 mod mission_view;
 mod missions_page;
 mod mode_switch;
@@ -313,7 +314,10 @@ fn composer_target_width(panel_width: f32, content_width: f32, docked: bool) -> 
 }
 
 fn titlebar_new_session_alpha(route: &Route, has_selected_chat: bool) -> f32 {
-    if matches!(route, Route::PullRequests | Route::Missions)
+    if matches!(
+        route,
+        Route::PullRequests | Route::Missions | Route::Automations
+    )
         || (matches!(route, Route::Chat) && has_selected_chat)
     {
         1.0
@@ -835,6 +839,8 @@ pub enum Route {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
+    /// Harness mode's Automations page.
+    Automations,
     Settings(SettingsSection),
 }
 
@@ -996,6 +1002,8 @@ pub enum NavEntry {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
+    /// Harness mode's Automations page.
+    Automations,
     /// One pull request's detail view over the board, and the device whose
     /// `gh` reads it (`None` = this device).
     PullRequest {
@@ -2246,6 +2254,11 @@ pub struct Shell {
         Entity<crate::mission_control::page::MissionsPage>,
         gpui::Subscription,
     )>,
+    /// Harness mode's Automations page, made on first visit.
+    automations_page: Option<(
+        Entity<crate::automations_page::AutomationsPage>,
+        gpui::Subscription,
+    )>,
     /// Droid's Mission Control per mission chat, shown as the chat's Mission
     /// tab in the right pane ([`RightSurface::Mission`]).
     mission_tabs: std::collections::HashMap<
@@ -2763,6 +2776,7 @@ impl Shell {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::PullRequests => NavEntry::PullRequests,
             Route::Missions => NavEntry::Missions,
+            Route::Automations => NavEntry::Automations,
             Route::Settings(section) => NavEntry::Settings(section),
         });
         // Parent notifications carry presentation changes (session status,
@@ -2856,6 +2870,7 @@ impl Shell {
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
+            automations_page: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -5975,6 +5990,7 @@ impl Shell {
                 self.dismiss_pull_request_detail(cx);
             }
             NavEntry::Missions => self.enter_missions_route(cx),
+            NavEntry::Automations => self.enter_automations_route(cx),
             NavEntry::PullRequest { url, device } => {
                 self.enter_pull_requests_route(cx);
                 // The detail view needs the window; the next render opens it.
@@ -11686,6 +11702,9 @@ impl Shell {
 
         if matches!(self.route, Route::Missions) {
             return self.render_missions_page(window, cx);
+        }
+        if matches!(self.route, Route::Automations) {
+            return self.render_automations_page(window, cx);
         }
         if let Some(worker) = self.render_mission_worker(cx) {
             return worker;

@@ -114,8 +114,9 @@ impl Shell {
     }
 
     /// Harness mode's pages, listed under the project switcher and drawn
-    /// like it: Missions now, Workstreams and Automations as they land. Each
-    /// page follows the switcher's project.
+    /// like it: Missions and Automations now, Workstreams as it lands.
+    /// Missions follows the switcher's project; automations aren't tied to
+    /// one.
     pub(super) fn render_harness_nav(
         &mut self,
         theme: &Theme,
@@ -124,11 +125,53 @@ impl Shell {
         if !self.state.read(cx).mode.is_harness() {
             return None;
         }
-        let active = matches!(self.route, Route::Missions);
-        let row = div()
-            .id("harness-nav-missions")
+        let missions = Self::harness_nav_row(
+            "harness-nav-missions",
+            "Missions",
+            icons::CHECKLIST,
+            matches!(self.route, Route::Missions),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_focus_pending = false;
+            this.open_missions(cx);
+        }));
+        let automations = Self::harness_nav_row(
+            "harness-nav-automations",
+            "Automations",
+            icons::CLOCK_CIRCLE,
+            matches!(self.route, Route::Automations),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_focus_pending = false;
+            this.open_automations(cx);
+        }));
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .px(px(Theme::SPACE_SM))
+                .pb(px(4.0))
+                .child(missions)
+                .child(automations)
+                .into_any_element(),
+        )
+    }
+
+    /// One harness page's sidebar row.
+    fn harness_nav_row(
+        id: &'static str,
+        label: &'static str,
+        glyph: &'static str,
+        active: bool,
+        theme: &Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
             .role(gpui::Role::Button)
-            .aria_label("Missions")
+            .aria_label(label)
             .tab_index(0)
             .focus_visible(|style| style.border_2().border_color(theme.accent))
             .flex_1()
@@ -144,39 +187,21 @@ impl Shell {
             .text_color(if active {
                 theme.text
             } else {
-                motion::hover_blend("harness-nav-missions", theme.text.opacity(0.8), theme.text)
+                motion::hover_blend(id, theme.text.opacity(0.8), theme.text)
             })
             .bg(if active {
                 theme.glass_hover()
             } else {
-                motion::hover_blend(
-                    "harness-nav-missions",
-                    theme.glass_hover().opacity(0.0),
-                    theme.glass_hover(),
-                )
+                motion::hover_blend(id, theme.glass_hover().opacity(0.0), theme.glass_hover())
             })
-            .on_hover(motion::hover_listener("harness-nav-missions"))
+            .on_hover(motion::hover_listener(id))
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_focus_pending = false;
-                this.open_missions(cx);
-            }))
             .child(popover::picker_icon_slot(
-                icon(icons::CHECKLIST)
+                icon(glyph)
                     .size(px(16.0))
                     .text_color(theme.text_muted)
                     .into_any_element(),
             ))
-            .child("Missions");
-        Some(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .px(px(Theme::SPACE_SM))
-                .pb(px(4.0))
-                .child(row)
-                .into_any_element(),
-        )
+            .child(label)
     }
 }

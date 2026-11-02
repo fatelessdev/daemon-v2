@@ -3177,6 +3177,13 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&missions)
             }
+            methods::LIST_AUTOMATIONS => {
+                let automations =
+                    tokio::task::spawn_blocking(zeron_harness::droid::list_automations)
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&automations)
+            }
             methods::RESUME_MISSION => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
