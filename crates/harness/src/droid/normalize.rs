@@ -81,8 +81,24 @@ impl Normalizer {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
-        let mut events = self.text(id, Kind::Thinking, &joined("thinking", "thinking"));
-        events.extend(self.text(id, Kind::Text, &joined("text", "text")));
+        let (thinking, text) = (joined("thinking", "thinking"), joined("text", "text"));
+        let mut events = Vec::new();
+        // The saved message is the record, which the Factory desktop app puts
+        // in place of what streamed (`CREATE_MESSAGE` → `upsertMessage`):
+        // when what streamed is not the start of it, what streamed comes off
+        // and the saved message shows whole.
+        let rewritten = [(Kind::Thinking, &thinking), (Kind::Text, &text)]
+            .into_iter()
+            .any(|(kind, saved)| {
+                self.emitted
+                    .get(&(id.to_owned(), kind))
+                    .is_some_and(|went| !saved.starts_with(went.text.as_str()))
+            });
+        if rewritten {
+            events.extend(self.retract(id));
+        }
+        events.extend(self.text(id, Kind::Thinking, &thinking));
+        events.extend(self.text(id, Kind::Text, &text));
         for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
             events.extend(self.tool_use(block));
         }
@@ -98,7 +114,7 @@ impl Normalizer {
         }
         let entry = self.emitted.entry((message.into(), kind)).or_default();
         let Some(suffix) = text.strip_prefix(entry.text.as_str()) else {
-            // A rewrite, not a growth: what went out stands.
+            // Not a growth: `message` takes back what went out before this.
             return vec![];
         };
         if suffix.is_empty() {
@@ -510,6 +526,32 @@ mod tests {
             n.message(&json!({"id":"u","role":"user","content":[{"type":"text","text":"hi"}]}))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_saved_message_unlike_its_stream_replaces_it_whole() {
+        let mut n = Normalizer::default();
+        n.delta(&delta("m", 0, "Plan"), true);
+        // A piece of the text never arrived.
+        n.delta(&delta("m", 1, "Hello wld"), false);
+        let saved = n.message(&json!({"id":"m","role":"assistant","content":[
+            {"type":"thinking","thinking":"Plan"},
+            {"type":"text","text":"Hello world"}
+        ]}));
+        assert!(matches!(
+            &saved[0],
+            AgentEvent::AssistantMessageRetracted { assistant_message_id } if assistant_message_id == "m"
+        ));
+        assert_eq!(
+            streamed(&saved[1..]),
+            [piece("m", true, "Plan"), piece("m", false, "Hello world")]
+        );
+        // What streamed matching the saved message takes nothing back.
+        n.delta(&delta("k", 0, "Fine"), false);
+        let saved = n.message(&json!({"id":"k","role":"assistant","content":[
+            {"type":"text","text":"Fine."}
+        ]}));
+        assert_eq!(streamed(&saved), [piece("k", false, ".")]);
     }
 
     #[test]

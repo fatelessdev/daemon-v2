@@ -104,7 +104,7 @@ async fn tail(
         }
     };
     let mut reader: Option<TailReader> = None;
-    let mut transcript = Transcript::default();
+    let mut transcript = Transcript;
     // The transcript is rendered only once its header names this child
     // (and, when it records one, this spawning call), as zeronsh/zeron#1131
     // checks; older headers name no call.
@@ -150,18 +150,10 @@ async fn tail(
 /// reasoning, text and tool calls.
 pub(super) fn history(sessions: &Path, session: &str) -> Option<Vec<AgentEvent>> {
     let mut reader = TailReader::new(locate(sessions, session)?);
-    let mut transcript = Transcript::default();
+    let mut transcript = Transcript;
     let mut events = Vec::new();
     for entry in reader.read_new() {
-        let entry_events = transcript.entry(&entry).0;
-        // A prompt starts a fresh reply: no separator carried over.
-        if entry_events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::UserMessage { .. }))
-        {
-            transcript.wrote_text = false;
-        }
-        events.extend(entry_events);
+        events.extend(transcript.entry(&entry).0);
     }
     Some(events)
 }
@@ -185,7 +177,7 @@ impl DaemonChild {
             session: session.into(),
             tool_use: tool_use.into(),
             norm: Default::default(),
-            history: Transcript::default(),
+            history: Transcript,
             seen: HashSet::new(),
         }
     }
@@ -198,7 +190,7 @@ impl DaemonChild {
             if !id.is_empty() && !self.seen.insert(id.into()) {
                 continue;
             }
-            events.extend(self.history.message(message));
+            events.extend(self.history.message(message, id));
         }
         self.tag(events)
     }
@@ -247,21 +239,22 @@ fn done(status: DoneStatus, error: Option<String>, child: &str) -> AgentEvent {
 
 /// One child transcript's entries as (untagged) transcript events.
 #[derive(Default)]
-struct Transcript {
-    wrote_text: bool,
-}
+struct Transcript;
 
 impl Transcript {
     /// The events for `entry`, and the child's outcome once it ends.
     fn entry(&mut self, entry: &Value) -> (Vec<AgentEvent>, Option<(DoneStatus, Option<String>)>) {
         match string(entry, "type") {
             "agent_turn_outcome" => (vec![], Some(terminal(string(entry, "reason"), None, false))),
-            "message" => (self.message(&entry["message"]), None),
+            "message" => (self.message(&entry["message"], string(entry, "id")), None),
             _ => (vec![], None),
         }
     }
 
-    fn message(&mut self, message: &Value) -> Vec<AgentEvent> {
+    /// A saved message. A reply's reasoning and text are named for its
+    /// `id`, as when it streamed, so each message keeps its own parts, as
+    /// the Factory desktop app keeps each loaded message whole.
+    fn message(&mut self, message: &Value, id: &str) -> Vec<AgentEvent> {
         let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
         let mut events = Vec::new();
         match string(message, "role") {
@@ -294,11 +287,19 @@ impl Transcript {
                 }
             }
             "assistant" => {
+                let mut wrote_text = false;
+                let named = |reasoning: bool| {
+                    (!id.is_empty()).then(|| AgentEvent::AssistantMessageStreaming {
+                        assistant_message_id: id.into(),
+                        reasoning,
+                    })
+                };
                 for block in blocks {
                     match string(block, "type") {
                         "thinking" => {
                             let text = string(block, "thinking").trim();
                             if !text.is_empty() {
+                                events.extend(named(true));
                                 events.push(AgentEvent::ReasoningDelta {
                                     text: format!("{text}\n\n"),
                                 });
@@ -307,8 +308,10 @@ impl Transcript {
                         "text" => {
                             let text = string(block, "text");
                             if !text.trim().is_empty() {
-                                let separator = if self.wrote_text { "\n\n" } else { "" };
-                                self.wrote_text = true;
+                                // Blocks of one message are its paragraphs.
+                                let separator = if wrote_text { "\n\n" } else { "" };
+                                wrote_text = true;
+                                events.extend(named(false));
                                 events.push(AgentEvent::TextDelta {
                                     text: format!("{separator}{text}"),
                                 });
@@ -358,19 +361,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [
             json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"Build it"}]}}),
-            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}}),
+            json!({"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}}),
             json!({"type":"message","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main"}]}}),
-            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}),
+            json!({"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"text","text":"Done"},{"type":"text","text":"Really."}]}}),
         ];
         let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(dir.join("s1.jsonl"), body).unwrap();
         let events = history(home.path(), "s1").unwrap();
+        let named = |event: &AgentEvent, id: &str| {
+            matches!(event, AgentEvent::AssistantMessageStreaming { assistant_message_id, reasoning: false } if assistant_message_id == id)
+        };
         assert!(matches!(&events[0], AgentEvent::UserMessage { text } if text == "Build it"));
-        assert!(matches!(&events[1], AgentEvent::TextDelta { text } if text == "On it"));
-        assert!(matches!(&events[2], AgentEvent::ToolCall { id, .. } if id == "t1"));
-        assert!(matches!(&events[3], AgentEvent::ToolResult { id, .. } if id == "t1"));
-        // The reply continues after its tool, in the same turn.
-        assert!(matches!(&events[4], AgentEvent::TextDelta { text } if text == "\n\nDone"));
+        assert!(named(&events[1], "a1"));
+        assert!(matches!(&events[2], AgentEvent::TextDelta { text } if text == "On it"));
+        assert!(matches!(&events[3], AgentEvent::ToolCall { id, .. } if id == "t1"));
+        assert!(matches!(&events[4], AgentEvent::ToolResult { id, .. } if id == "t1"));
+        // The reply continues after its tool as its own message, whose
+        // blocks are its paragraphs.
+        assert!(named(&events[5], "a2"));
+        assert!(matches!(&events[6], AgentEvent::TextDelta { text } if text == "Done"));
+        assert!(named(&events[7], "a2"));
+        assert!(matches!(&events[8], AgentEvent::TextDelta { text } if text == "\n\nReally."));
         assert!(history(home.path(), "absent").is_none());
     }
 
