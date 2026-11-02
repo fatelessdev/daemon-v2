@@ -540,36 +540,7 @@ impl SessionsEngine {
             return;
         };
         let device_id = self.inner.device_id.clone();
-        let write = |doc_id: String, events: &[AgentEvent]| {
-            let handle = match host.open(&doc_id) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::warn!(doc = %doc_id, error = %err, "mission history open failed");
-                    return None;
-                }
-            };
-            if handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty()) {
-                return Some(handle);
-            }
-            let mut sink = SubagentSink {
-                doc_id,
-                doc: handle.writer(),
-                entry_id: new_id(),
-                started_at: now_ms(),
-                entry_index: None,
-                written: Vec::new(),
-                folded: Vec::new(),
-                dirty: false,
-            };
-            for event in events {
-                match event {
-                    AgentEvent::UserMessage { text } => sink.push_user(&device_id, text),
-                    other => zeron_doc::fold_event_into_parts(&mut sink.folded, other),
-                }
-            }
-            sink.finish(&device_id, MessageStatus::Complete);
-            Some(handle)
-        };
+        let write = |doc_id: String, events: &[AgentEvent]| write_history(&host, &device_id, doc_id, events);
         let chat_doc = write(chat_id.to_owned(), history.as_deref().unwrap_or_default());
         if let (Some(handle), Some(snapshot)) = (chat_doc, snapshot)
             && handle.doc().mission().is_none()
@@ -580,6 +551,29 @@ impl SessionsEngine {
         for (worker, events) in workers {
             write(mission_worker_doc_id(chat_id, &worker), &events);
         }
+    }
+
+    /// A workstream agent opened in its lead's chat: write its transcript so
+    /// far from Droid's files into its worker doc (`mission_worker_doc_id`),
+    /// when the doc has nothing yet (an agent that ran before this chat
+    /// watched it). Live turns append after it.
+    pub async fn hydrate_worker_history(&self, chat_id: &str, worker_session_id: &str) {
+        let Some(host) = self.inner.doc_host() else {
+            return;
+        };
+        let doc_id = mission_worker_doc_id(chat_id, worker_session_id);
+        if let Ok(handle) = host.open(&doc_id)
+            && handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty())
+        {
+            return;
+        }
+        let session = worker_session_id.to_owned();
+        let Ok(Some(history)) =
+            tokio::task::spawn_blocking(move || zeron_harness::droid::session_history(&session)).await
+        else {
+            return;
+        };
+        write_history(&host, &self.inner.device_id, doc_id, &history);
     }
 
     /// The tail of one background process's output; `None` when no live
@@ -5326,6 +5320,44 @@ async fn drive_run(
             }
         });
     }
+}
+
+/// Write `events` (a Droid session's history) into `doc_id` as one finished
+/// entry, unless the doc already has entries. Returns the doc's handle.
+fn write_history(
+    host: &DocHost,
+    device_id: &str,
+    doc_id: String,
+    events: &[AgentEvent],
+) -> Option<std::sync::Arc<ChatDocHandle>> {
+    let handle = match host.open(&doc_id) {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!(doc = %doc_id, error = %err, "history doc open failed");
+            return None;
+        }
+    };
+    if handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty()) {
+        return Some(handle);
+    }
+    let mut sink = SubagentSink {
+        doc_id,
+        doc: handle.writer(),
+        entry_id: new_id(),
+        started_at: now_ms(),
+        entry_index: None,
+        written: Vec::new(),
+        folded: Vec::new(),
+        dirty: false,
+    };
+    for event in events {
+        match event {
+            AgentEvent::UserMessage { text } => sink.push_user(device_id, text),
+            other => zeron_doc::fold_event_into_parts(&mut sink.folded, other),
+        }
+    }
+    sink.finish(device_id, MessageStatus::Complete);
+    Some(handle)
 }
 
 #[cfg(test)]

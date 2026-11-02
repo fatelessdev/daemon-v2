@@ -6309,9 +6309,22 @@ fn slash_error_message(err: &RpcError, skill: bool) -> SharedString {
     }
 }
 
+/// The workstream agent the composer talks to instead of its chat: the one
+/// on show in the conversation column (`Shell::render_mission_v2_agent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentTarget {
+    /// The lead's chat, whose live run carries the message.
+    pub chat_id: String,
+    pub session_id: String,
+    pub title: String,
+}
+
 pub struct Composer {
     pub(crate) state: Entity<AppState>,
     pub(crate) input: Entity<ComposerInput>,
+    /// While a workstream agent is on show, sends go to it (Droid's
+    /// `send_worker_message` through its lead) instead of to the chat.
+    agent_target: Option<AgentTarget>,
     /// Draft displaced while a queued message occupies the composer.
     pub(crate) queue_edit_draft: Option<(String, Vec<StagedAttachment>, Vec<CapturedAppshot>)>,
     /// The displaced draft's chip numbering and undo stash. The queued
@@ -6658,6 +6671,7 @@ impl Composer {
         let mut composer = Self {
             state,
             input,
+            agent_target: None,
             queue_edit_draft: None,
             queue_edit_attachment_draft: None,
             pickers,
@@ -9154,11 +9168,83 @@ impl Composer {
         cx.notify();
     }
 
+    /// Point sends at a workstream agent (`None`: back to the chat). The
+    /// placeholder says who will get the message.
+    pub(crate) fn set_agent_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
+        if self.agent_target == target {
+            return;
+        }
+        let placeholder: SharedString = match &target {
+            Some(target) => format!("Message {}…", target.title).into(),
+            None => "Do anything…".into(),
+        };
+        self.agent_target = target;
+        self.input
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+        cx.notify();
+    }
+
+    /// A message for the workstream agent on show: it joins the agent's
+    /// session the way its lead's messages do, whatever the lead is doing.
+    fn send_to_agent(&mut self, target: AgentTarget, text: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.failure = Some("Engine not connected".into());
+            self.failure_key = None;
+            cx.notify();
+            return;
+        };
+        let params = serde_json::json!({
+            "chatId": target.chat_id,
+            "command": zeron_proto::mission::MissionCommand::MessageWorker {
+                worker_session_id: target.session_id.clone(),
+                text: text.trim().to_owned(),
+            },
+        });
+        self.input.update(cx, |input, cx| input.set_text("", cx));
+        cx.spawn(async move |this, cx| {
+            let sent = engine
+                .client()
+                .call(methods::MISSION_COMMAND, params)
+                .await
+                .ok()
+                .and_then(|value| value["sent"].as_bool())
+                .unwrap_or(false);
+            if !sent {
+                this.update(cx, |composer, cx| {
+                    // Nothing reached the agent: give the words back.
+                    composer.input.update(cx, |input, cx| {
+                        if input.text().is_empty() {
+                            input.set_text(text.clone(), cx);
+                        }
+                    });
+                    composer.failure = Some(
+                        format!(
+                            "{} didn't get it: its lead isn't running here. Send its lead a message first.",
+                            target.title
+                        )
+                        .into(),
+                    );
+                    composer.failure_key = None;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn on_submit(&mut self, cx: &mut Context<Self>) {
         if self
             .input
             .update(cx, |input, cx| input.finish_dictation(true, cx))
         {
+            return;
+        }
+        if let Some(target) = self.agent_target.clone() {
+            let text = self.input.read(cx).text().to_string();
+            if !text.trim().is_empty() {
+                self.send_to_agent(target, text, cx);
+            }
             return;
         }
         if self.commit_queue_edit(cx) {

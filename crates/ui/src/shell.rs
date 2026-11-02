@@ -1652,16 +1652,19 @@ enum SplashPhase {
 const CHAT_RENAME_REVEAL_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Which list draws a chat's inline title editor: the sidebar's session row,
-/// or the side-chat branch in the session card's lanes.
+/// or the side-chat branch in the session card's lanes. A workstream agent's
+/// row in the Workstream tab edits the agent's title the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatRenameSurface {
     Sidebar,
     SessionCard,
+    WorkstreamAgent,
 }
 
 /// A chat title edited in place on its row (double-click, or Rename in the
 /// chat menu). Enter or blur commits, Escape cancels.
 struct ChatRename {
+    /// The chat; on [`ChatRenameSurface::WorkstreamAgent`], the agent's session.
     chat_id: String,
     surface: ChatRenameSurface,
     input: Entity<ComposerInput>,
@@ -6372,6 +6375,7 @@ impl Shell {
                     && parent.as_deref() == Some(self.active_chat.as_str())
                     && self.reveal_session_lane_chat(&chat_id, cx)
             }
+            ChatRenameSurface::WorkstreamAgent => false,
         };
         if !revealed {
             // The sidebar explains its own refusals.
@@ -6380,6 +6384,25 @@ impl Shell {
             }
             cx.notify();
             return;
+        }
+        let reveal_until =
+            std::time::Instant::now() + motion::COLLAPSE.total() + CHAT_RENAME_REVEAL_GRACE;
+        self.start_inline_rename(chat_id, surface, current, Some(reveal_until), cx);
+    }
+
+    /// Open the inline title editor for `id` on `surface`, prefilled with
+    /// `current` and selected. Enter or blur commits, Escape cancels
+    /// ([`Self::finish_rename_chat`]).
+    fn start_inline_rename(
+        &mut self,
+        id: String,
+        surface: ChatRenameSurface,
+        current: String,
+        reveal_until: Option<std::time::Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chat_rename.is_some() {
+            self.finish_rename_chat(true, cx);
         }
         let input = cx.new(|cx| {
             ComposerInput::new("Session title", cx)
@@ -6405,13 +6428,11 @@ impl Shell {
             composer.update(cx, |composer, _| composer.focus_pending = false);
         }
         self.chat_rename = Some(ChatRename {
-            chat_id,
+            chat_id: id,
             surface,
             input,
             focus_pending: true,
-            reveal_until: Some(
-                std::time::Instant::now() + motion::COLLAPSE.total() + CHAT_RENAME_REVEAL_GRACE,
-            ),
+            reveal_until,
             _events: events,
             _blur: None,
         });
@@ -6440,6 +6461,13 @@ impl Shell {
             return;
         };
         let title = rename.input.read(cx).text().trim().to_string();
+        if rename.surface == ChatRenameSurface::WorkstreamAgent {
+            if commit {
+                self.rename_mission_v2_agent(rename.chat_id, title, cx);
+            }
+            cx.notify();
+            return;
+        }
         let unchanged = self
             .state
             .read(cx)

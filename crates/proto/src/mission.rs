@@ -482,6 +482,24 @@ pub struct MissionSnapshot {
     /// viewer's activity line).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_activity: BTreeMap<String, WorkerActivity>,
+    /// Zeron's: what a workstream agent needs from the person, by its
+    /// session: a question or a permission its lead relayed, or a failed
+    /// turn. Absent while it needs nothing (Factory's roster "attention").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_attention: BTreeMap<String, AgentAttention>,
+}
+
+/// Why a workstream agent needs the person (Factory's `waitingOn`, plus a
+/// failed turn, which its roster also sorts first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAttention {
+    /// It asked a question (AskUser) and waits for the answer.
+    Question,
+    /// It waits for a tool approval.
+    Permission,
+    /// Its last turn ended in an error.
+    Failed,
 }
 
 /// A worker's model and reasoning effort, as its session settings name them.
@@ -553,6 +571,18 @@ pub enum MissionCommand {
     /// `missionSettings` on `droid.update_session_settings`: only the fields
     /// set change (Mission Models).
     Settings { settings: MissionModelSettings },
+    /// The person's Stop on one of a workstream lead's agents
+    /// (`droid.stop_agent_session`, Factory's roster Stop): its turn and its
+    /// subagents end; its conversation and file changes stay.
+    #[serde(rename_all = "camelCase")]
+    StopAgent { agent_session_id: String },
+    /// The person's rename of one of a workstream lead's agents
+    /// (`droid.rename_agent_session`); the lead keeps that name.
+    #[serde(rename_all = "camelCase")]
+    RenameAgent {
+        agent_session_id: String,
+        title: String,
+    },
 }
 
 /// The chat-level model option that puts a Droid chat in Mission mode
@@ -658,18 +688,6 @@ pub enum MissionV2AgentStatus {
     Failed,
 }
 
-/// One entry of an agent's transcript, as the Agents panel shows it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MissionV2TranscriptEntry {
-    /// `user`, `assistant` or `tool`.
-    pub role: String,
-    pub text: String,
-    /// Who sent a user message: the lead or another mission session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender: Option<String>,
-}
-
 /// A mission on a device's disk, as Droid's `/missions` lists it
 /// (`readMissionArtifactMetadataForSession`), keyed by its orchestrator
 /// session.
@@ -770,6 +788,12 @@ pub enum MissionUpdate {
         worker_session_id: String,
         activity: WorkerActivity,
     },
+    /// What a workstream agent now needs from the person (`None`: nothing).
+    #[serde(rename_all = "camelCase")]
+    AgentAttention {
+        session_id: String,
+        attention: Option<AgentAttention>,
+    },
     /// The orchestrator's `missionSettings` from its `settings_updated`.
     Settings { settings: MissionModelSettings },
     /// `session_token_usage_changed` for the orchestrator or a known worker.
@@ -792,6 +816,9 @@ impl MissionSnapshot {
                 }
                 if snapshot.worker_activity.is_empty() {
                     snapshot.worker_activity = std::mem::take(&mut self.worker_activity);
+                }
+                if snapshot.agent_attention.is_empty() {
+                    snapshot.agent_attention = std::mem::take(&mut self.agent_attention);
                 }
                 if snapshot.mission_settings.is_none() {
                     snapshot.mission_settings = self.mission_settings.take();
@@ -871,8 +898,25 @@ impl MissionSnapshot {
                 worker_session_id,
                 activity,
             } => {
+                // A failed agent that works again has recovered.
+                if activity.state != "idle"
+                    && self.agent_attention.get(&worker_session_id) == Some(&AgentAttention::Failed)
+                {
+                    self.agent_attention.remove(&worker_session_id);
+                }
                 self.worker_activity.insert(worker_session_id, activity);
             }
+            MissionUpdate::AgentAttention {
+                session_id,
+                attention,
+            } => match attention {
+                Some(attention) => {
+                    self.agent_attention.insert(session_id, attention);
+                }
+                None => {
+                    self.agent_attention.remove(&session_id);
+                }
+            },
         }
     }
 

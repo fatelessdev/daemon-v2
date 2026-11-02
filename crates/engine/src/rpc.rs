@@ -2175,7 +2175,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_AUTOMATIONS
             | methods::AUTOMATION_ACTION
             | methods::LIST_MISSIONS_V2
-            | methods::MISSION_V2_TRANSCRIPT
+            | methods::LOAD_WORKER_HISTORY
             | methods::MISSION_ENTRY
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
@@ -3217,19 +3217,18 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&missions)
             }
-            methods::MISSION_V2_TRANSCRIPT => {
+            methods::LOAD_WORKER_HISTORY => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Params {
-                    session_id: String,
+                    chat_id: String,
+                    worker_session_id: String,
                 }
-                let Params { session_id } = parse_params(params)?;
-                let entries = tokio::task::spawn_blocking(move || {
-                    zeron_harness::droid::mission_v2_transcript(&session_id)
-                })
-                .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&entries)
+                let p: Params = parse_params(params)?;
+                self.sessions
+                    .hydrate_worker_history(&p.chat_id, &p.worker_session_id)
+                    .await;
+                RpcReply::value(&serde_json::json!({}))
             }
             methods::AUTOMATION_ACTION => {
                 #[derive(Deserialize)]

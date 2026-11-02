@@ -1413,6 +1413,87 @@ fn effort_fraction(x: f32, width: f32) -> f32 {
 }
 
 /// Slider stops include both endpoints and only advertised reasoning levels.
+impl Pickers {
+    /// The mode menu's Mission choice drawn as the effort slider: one stop
+    /// per kind (Off, Mission, Workstream) on the same glass rail and fill,
+    /// the thumb on the chosen one. A click on a stop's third picks it.
+    pub(super) fn mission_slider(
+        &mut self,
+        selected: usize,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kinds = super::MissionKind::ALL;
+        let count = kinds.len();
+        let fraction = selected as f32 / (count - 1) as f32;
+        let thumb = {
+            let place = |el: gpui::Div| {
+                el.absolute()
+                    .left(gpui::relative(fraction))
+                    .ml(px(-THUMB_WIDTH / 2.0))
+                    .w(px(THUMB_WIDTH))
+                    .h(px(THUMB_HEIGHT))
+                    .rounded_full()
+            };
+            div()
+                .absolute()
+                .left(px(THUMB_INSET))
+                .right(px(THUMB_INSET))
+                .top(px((SLIDER_HEIGHT - THUMB_HEIGHT) / 2.0))
+                .child(crate::glass::thumb(place(div()), theme))
+        };
+        let stops = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .children(kinds.into_iter().map(|kind| {
+                div()
+                    .id(kind.id())
+                    .flex_1()
+                    .h_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pick_mission_kind(kind, cx);
+                    }))
+            }));
+        div()
+            .id("mission-slider")
+            .role(gpui::Role::Slider)
+            .aria_label("Mission")
+            .aria_numeric_value(selected as f64)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value((count - 1) as f64)
+            .aria_numeric_value_step(1.0)
+            .relative()
+            .h(px(SLIDER_HEIGHT))
+            .child(crate::glass::light(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(RAIL_TOP))
+                    .h(px(RAIL_HEIGHT))
+                    .rounded_full(),
+                theme,
+                1.0,
+            ))
+            .child(effort_fill(
+                theme,
+                fraction,
+                count,
+                Shimmer {
+                    intensity: 0.0,
+                    phase: 0.0,
+                    breath: 0.0,
+                },
+            ))
+            .child(thumb)
+            .child(stops)
+            .into_any_element()
+    }
+}
+
 fn effort_index(x: f32, width: f32, count: usize) -> Option<usize> {
     (count > 0)
         .then(|| (effort_fraction(x, width) * count.saturating_sub(1) as f32).round() as usize)

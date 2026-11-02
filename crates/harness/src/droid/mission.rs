@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use zeron_proto::{
     AgentEvent, DoneStatus,
-    mission::{MissionUpdate, WorkerActivity, WorkerModel},
+    mission::{AgentAttention, MissionUpdate, WorkerActivity, WorkerModel},
 };
 
 use super::normalize::{Normalizer, string};
@@ -208,6 +208,26 @@ impl Mission {
                 vec![]
             }
             "tool_result" => wrap(norm.tool_result(n)),
+            // A workstream agent's turn ends on its own word (a mission worker's
+            // also ends with `mission_worker_completed`; its doc ignores the
+            // second end). A failed turn needs the person.
+            "agent_turn_completed" => {
+                self.workers.remove(worker);
+                let (status, _) = super::normalize::terminal(string(n, "reason"), None, false);
+                let mut events = wrap(vec![AgentEvent::Done {
+                    status,
+                    result: None,
+                    error: None,
+                    session_id: None,
+                }]);
+                if status == DoneStatus::Errored {
+                    events.push(update(MissionUpdate::AgentAttention {
+                        session_id: worker.to_owned(),
+                        attention: Some(AgentAttention::Failed),
+                    }));
+                }
+                events
+            }
             "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {
                 worker_session_id: worker.to_owned(),
                 activity: WorkerActivity {
@@ -292,6 +312,25 @@ mod tests {
             orchestrator_tags(&Value::Null, "s"),
             json!([{"name": TAG, "metadata": {"role": "orchestrator", "missionId": "s"}}])
         );
+    }
+
+    #[test]
+    fn a_workstream_agents_turn_ends_on_its_own_word() {
+        let mut mission = Mission::default();
+        let relayed = |inner: Value| json!({"type": "mission_worker_notification", "workerSessionId": "agent", "notification": inner});
+        let done = mission
+            .notification("lead", &relayed(json!({"type": "agent_turn_completed", "reason": "completed"})))
+            .unwrap();
+        assert!(matches!(&done[..], [AgentEvent::MissionWorker { worker_session_id, event }]
+            if worker_session_id == "agent"
+                && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        let failed = mission
+            .notification("lead", &relayed(json!({"type": "agent_turn_completed", "reason": "model_authentication_failed"})))
+            .unwrap();
+        assert!(matches!(&failed[..], [
+            AgentEvent::MissionWorker { event, .. },
+            AgentEvent::Mission { update: MissionUpdate::AgentAttention { session_id, attention: Some(AgentAttention::Failed) } },
+        ] if session_id == "agent" && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Errored, .. })));
     }
 
     #[test]

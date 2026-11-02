@@ -904,6 +904,11 @@ impl MissionKind {
         }
     }
 
+    /// Its stop on the slider.
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
+
     /// Enter on the row steps through the choices.
     fn next(self) -> Self {
         match self {
@@ -5210,36 +5215,36 @@ impl Pickers {
         let mission = self.mission_offered(cx).then(|| self.effective_mission_kind(cx));
         let mission_ix = modes.len() + usize::from(plan.is_some());
         // One row, one choice: Droid's two mission kinds exclude each other.
+        // The model panel's effort card, for the mission kind: the choice as
+        // the title, what it does under it, then the slider.
         let mission_row = mission.map(|current| {
-            let segments = div()
-                .flex_none()
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(crate::theme::ink(0.05))
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .children(MissionKind::ALL.into_iter().map(|kind| {
-                    let chosen = kind == current;
-                    crate::surface_chrome::tab_frame(kind.id(), chosen, &theme)
-                        .when(chosen, |el| el.shadow(crate::theme::card_selected_shadows()))
-                        .hover(|style| style.bg(crate::theme::wash(0.06)))
-                        .px(px(8.0))
-                        .text_size(crate::typography::ui_rems(12.0))
-                        .text_color(if chosen { theme.text } else { theme.text_muted })
-                        .child(kind.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.pick_mission_kind(kind, cx);
-                        }))
-                }));
-            popover::menu_row_nav(&theme, false, mission_ix == active, "access-row-mission")
+            let slider = self.mission_slider(current.index(), &theme, cx);
+            div()
                 .id("access-row-mission")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pick_mission_kind(current.next(), cx)
-                }))
-                .child(access_row_text("Mission", current.description(), &theme))
-                .child(segments)
+                .mx(px(2.0))
+                .px(px(10.0))
+                .pt(px(8.0))
+                .pb(px(6.0))
+                .rounded(px(8.0))
+                .when(mission_ix == active, |el| el.bg(theme.glass_hover()))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(15.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(current.label()),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_color(theme.text_muted)
+                        .whitespace_normal()
+                        .child(current.description()),
+                )
+                .child(div().mt(px(8.0)).child(slider))
         });
         let plan_row = plan.map(|on| {
             let ix = modes.len();

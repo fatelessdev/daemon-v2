@@ -272,3 +272,38 @@ fn formats_match_droid() {
     assert_eq!(format_token_count(1_250.0), "1.3K");
     assert_eq!(format_token_count(2_000_000.0), "2.0M");
 }
+
+#[test]
+fn agent_attention_is_set_cleared_and_recovered_from() {
+    let mut mission = MissionSnapshot::default();
+    let attention = |session: &str, attention| MissionUpdate::AgentAttention {
+        session_id: session.into(),
+        attention,
+    };
+    let activity = |session: &str, state: &str| MissionUpdate::WorkerActivity {
+        worker_session_id: session.into(),
+        activity: WorkerActivity {
+            state: state.into(),
+            changed_at_ms: 1,
+        },
+    };
+    mission.apply(attention("a", Some(AgentAttention::Question)));
+    mission.apply(attention("b", Some(AgentAttention::Failed)));
+    assert_eq!(mission.agent_attention.get("a"), Some(&AgentAttention::Question));
+    // Working again clears a failure, never a pending question.
+    mission.apply(activity("a", "executing_tool"));
+    mission.apply(activity("b", "streaming_assistant_message"));
+    assert_eq!(mission.agent_attention.get("a"), Some(&AgentAttention::Question));
+    assert_eq!(mission.agent_attention.get("b"), None);
+    // An idle report keeps a failure standing.
+    mission.apply(attention("b", Some(AgentAttention::Failed)));
+    mission.apply(activity("b", "idle"));
+    assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Failed));
+    mission.apply(attention("a", None));
+    assert_eq!(mission.agent_attention.get("a"), None);
+    // A snapshot from Droid carries no Zeron maps: ours are kept.
+    mission.apply(MissionUpdate::Snapshot {
+        snapshot: Box::new(MissionSnapshot::default()),
+    });
+    assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Failed));
+}

@@ -786,6 +786,178 @@ async fn workstream_agent_questions_reach_the_person(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// The first line of a session's transcript (Droid's session summary),
+/// found under the test's Factory home.
+fn session_summary(home: &Path, session: &str) -> serde_json::Value {
+    let sessions = home.join(".factory").join("sessions");
+    for dir in std::fs::read_dir(&sessions).into_iter().flatten().flatten() {
+        let path = dir.path().join(format!("{session}.jsonl"));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return text
+                .lines()
+                .next()
+                .and_then(|line| serde_json::from_str(line).ok())
+                .unwrap_or_default();
+        }
+    }
+    serde_json::Value::Null
+}
+
+/// One workstream agent's events, as the driver hands them to its worker doc.
+fn agent_events<'a>(events: &'a [AgentEvent], agent: &str) -> Vec<&'a AgentEvent> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::MissionWorker {
+                worker_session_id,
+                event,
+            } if worker_session_id == agent => Some(event.as_ref()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A workstream agent's own transcript streams through its lead into the
+/// driver's worker events, and a message from the person (the composer on
+/// the agent's view) reaches that agent, which acts on it. Live only.
+async fn workstream_agents_stream_and_take_steering(backend: Backend) {
+    let s = setup(backend, "mission_v2_steer");
+    let (run, controls) = answering(PROCEED);
+    let mut request = s.request(
+        "Test. Spawn exactly one agent named Echo with this prompt: Use no tools. Reply with \
+         the single word READY and stop. Do not message the lead. After spawning it, end your \
+         turn without waiting.",
+        AccessMode::FullAccess,
+    );
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    let mut events = Vec::new();
+    let mut agent: Option<String> = None;
+    let mut steered = false;
+    loop {
+        let event = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        if let AgentEvent::MissionWorker {
+            worker_session_id,
+            event: inner,
+        } = &event
+        {
+            agent.get_or_insert_with(|| worker_session_id.clone());
+            // Its first turn is over: the person writes to it.
+            if !steered && matches!(inner.as_ref(), AgentEvent::Done { .. }) {
+                steered = true;
+                assert!(controls.turn.send_mission_command(MissionCommand::MessageWorker {
+                    worker_session_id: worker_session_id.clone(),
+                    text: "Use the Create tool to write steer.txt in the current folder \
+                           containing exactly STEERED. Then stop."
+                        .into(),
+                }));
+            }
+        }
+        let worker_done = matches!(&event, AgentEvent::MissionWorker { event, .. }
+            if matches!(event.as_ref(), AgentEvent::Done { .. }));
+        events.push(event);
+        if steered && worker_done && s.work.join("steer.txt").exists() {
+            break;
+        }
+    }
+    let agent = agent.expect("the agent streamed");
+    let own = agent_events(&events, &agent);
+    assert!(
+        own.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("READY"))),
+        "{own:?}"
+    );
+    assert!(own.iter().any(|e| matches!(e, AgentEvent::UserMessage { text } if text.contains("steer.txt"))));
+    assert!(own.iter().any(|e| matches!(e, AgentEvent::ToolCall { .. })));
+    // The agent's words stay out of the lead's own transcript.
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::UserMessage { .. })));
+    s.assert_file("steer.txt", |c| c.is_some_and(|c| c.contains("STEERED")));
+    ends(stream, controls).await;
+}
+
+/// The person's Stop and rename on a workstream agent (Factory's roster
+/// actions, through the lead's run): the busy agent's turn ends cancelled,
+/// and its session carries the person's title. Live only.
+async fn workstream_agent_actions(backend: Backend) {
+    let s = setup(backend, "mission_v2_actions");
+    let (run, controls) = answering(PROCEED);
+    let mut request = s.request(
+        "Test. Spawn exactly one agent named Sleeper with this prompt: Run the shell command \
+         `ping -n 200 127.0.0.1` with the Execute tool and wait for it to finish, then reply \
+         DONE. After spawning it, end your turn without waiting.",
+        AccessMode::FullAccess,
+    );
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    let mut events = Vec::new();
+    let mut agent: Option<String> = None;
+    loop {
+        let event = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        let mut stopped = false;
+        if let AgentEvent::MissionWorker {
+            worker_session_id,
+            event: inner,
+        } = &event
+        {
+            match inner.as_ref() {
+                // Busy with its command: the person renames it and stops it.
+                AgentEvent::ToolCall { .. } if agent.is_none() => {
+                    agent = Some(worker_session_id.clone());
+                    for command in [
+                        MissionCommand::RenameAgent {
+                            agent_session_id: worker_session_id.clone(),
+                            title: "Renamed Sleeper".into(),
+                        },
+                        MissionCommand::StopAgent {
+                            agent_session_id: worker_session_id.clone(),
+                        },
+                    ] {
+                        assert!(controls.turn.send_mission_command(command));
+                    }
+                }
+                AgentEvent::Done { .. } if agent.as_ref() == Some(worker_session_id) => stopped = true,
+                _ => {}
+            }
+        }
+        events.push(event);
+        if stopped {
+            break;
+        }
+    }
+    let agent = agent.expect("the agent ran a tool");
+    let own = agent_events(&events, &agent);
+    assert!(
+        matches!(own.last(), Some(AgentEvent::Done { status: DoneStatus::Interrupted, .. })),
+        "{:?}",
+        own.last()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { message } if message.starts_with("Workstream:"))),
+        "{events:?}"
+    );
+    let summary = session_summary(&s.home, &agent);
+    assert_eq!(summary["title"], "Renamed Sleeper", "{summary}");
+    assert_eq!(summary["isSessionTitleManuallySet"], true);
+    ends(stream, controls).await;
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -823,5 +995,17 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_workstream_agent_questions_reach_the_person() {
         super::workstream_agent_questions_reach_the_person(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_workstream_agents_stream_and_take_steering() {
+        super::workstream_agents_stream_and_take_steering(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_workstream_agent_actions() {
+        super::workstream_agent_actions(super::Backend::Live).await;
     }
 }

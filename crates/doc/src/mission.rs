@@ -86,6 +86,7 @@ impl SessionDoc {
             worker_models: core.worker_models,
             mission_settings: core.mission_settings,
             worker_activity: self.mission_json("activity"),
+            agent_attention: self.mission_json("attention"),
         })
     }
 
@@ -140,6 +141,10 @@ impl SessionDoc {
         changed |= put(
             "activity",
             serde_json::to_string(&snapshot.worker_activity)?,
+        )?;
+        changed |= put(
+            "attention",
+            serde_json::to_string(&snapshot.agent_attention)?,
         )?;
 
         let features = map.ensure_mergeable_map("features")?;
@@ -199,7 +204,7 @@ impl SessionDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeron_proto::mission::{MissionState, MissionUpdate, WorkerActivity};
+    use zeron_proto::mission::{AgentAttention, MissionState, MissionUpdate, WorkerActivity};
 
     fn snapshot() -> MissionSnapshot {
         serde_json::from_str(include_str!(
@@ -237,6 +242,11 @@ mod tests {
                 state: "executing_tool".into(),
                 changed_at_ms: 5,
             },
+        });
+        // A workstream agent's attention is stored too.
+        mission.apply(MissionUpdate::AgentAttention {
+            session_id: "agent".into(),
+            attention: Some(AgentAttention::Question),
         });
         let mut log = mission.progress_log.clone();
         log.push(ProgressLogEntry::MissionPaused {

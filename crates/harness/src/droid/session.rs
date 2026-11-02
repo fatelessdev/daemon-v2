@@ -45,7 +45,7 @@ use tokio::{
 use zeron_proto::{
     AccessMode, AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
     UserInputQuestion,
-    mission::MissionCommand,
+    mission::{AgentAttention, MissionCommand, MissionUpdate},
 };
 
 pub(super) type Input =
@@ -119,6 +119,31 @@ pub(super) struct Runner {
     /// message that follows it goes out, or Droid's interrupt drops it.
     mission_commands: std::collections::VecDeque<(&'static str, Value)>,
     mission_inflight: bool,
+}
+
+/// A workstream agent waiting on the person for a relayed prompt.
+struct AgentWaiting {
+    tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
+    agent: String,
+    attention: AgentAttention,
+}
+
+impl AgentWaiting {
+    async fn set(&self) {
+        self.send(Some(self.attention)).await;
+    }
+
+    async fn clear(self) {
+        self.send(None).await;
+    }
+
+    async fn send(&self, attention: Option<AgentAttention>) {
+        let update = MissionUpdate::AgentAttention {
+            session_id: self.agent.clone(),
+            attention,
+        };
+        let _ = self.tx.send(Ok(AgentEvent::Mission { update })).await;
+    }
 }
 
 impl Runner {
@@ -616,6 +641,17 @@ impl Runner {
                 "droid.update_session_settings",
                 json!({"missionSettings": settings}),
             ),
+            MissionCommand::StopAgent { agent_session_id } => (
+                "droid.stop_agent_session",
+                json!({"agentSessionId": agent_session_id}),
+            ),
+            MissionCommand::RenameAgent {
+                agent_session_id,
+                title,
+            } => (
+                "droid.rename_agent_session",
+                json!({"agentSessionId": agent_session_id, "title": title}),
+            ),
         };
         self.mission_commands.push_back((method, params));
         self.next_mission_command()
@@ -719,8 +755,13 @@ impl Runner {
             (Pending::Mission(method), result) => {
                 if let Err(failure) = result {
                     tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
+                    let surface = if method.ends_with("_agent_session") {
+                        "Workstream"
+                    } else {
+                        "Mission Control"
+                    };
                     self.emit(AgentEvent::Error {
-                        message: format!("Mission Control: {method} failed: {}", failure.message),
+                        message: format!("{surface}: {method} failed: {}", failure.message),
                     })
                     .await?;
                 }
@@ -937,6 +978,17 @@ impl Runner {
         Ok(())
     }
 
+    /// A workstream agent's prompt its lead relayed (`agentSessionId`): the
+    /// roster shows the agent waiting on the person while the card is up.
+    fn agent_waiting(&self, params: &Value, attention: AgentAttention) -> Option<AgentWaiting> {
+        let agent = params["agentSessionId"].as_str().filter(|s| !s.is_empty())?;
+        Some(AgentWaiting {
+            tx: self.tx.clone(),
+            agent: agent.to_owned(),
+            attention,
+        })
+    }
+
     /// Answer one of Droid's requests, asking the person when it must.
     fn request(&mut self, id: String, method: &str, params: &Value) -> Result<(), HarnessError> {
         let input = self.input.clone().filter(|_| !self.title);
@@ -1000,7 +1052,11 @@ impl Runner {
                         let answers = (input)(vec![question.clone()]);
                         let client = self.client.clone();
                         let reply_to = id.clone();
+                        let waiting = self.agent_waiting(params, AgentAttention::Permission);
                         let task = self.dialogs.spawn(async move {
+                            if let Some(waiting) = &waiting {
+                                waiting.set().await;
+                            }
                             let answers = answers.await.unwrap_or_default();
                             let answer = if crate::approval::approved(&question, &answers) {
                                 yes
@@ -1008,6 +1064,9 @@ impl Runner {
                                 no
                             };
                             let _ = client.reply(&reply_to, answer);
+                            if let Some(waiting) = waiting {
+                                waiting.clear().await;
+                            }
                         });
                         self.asking.insert(id, task);
                         Ok(())
@@ -1023,9 +1082,16 @@ impl Runner {
                 let answers = (input)(questions.clone());
                 let client = self.client.clone();
                 let reply_to = id.clone();
+                let waiting = self.agent_waiting(params, AgentAttention::Question);
                 let task = self.dialogs.spawn(async move {
+                    if let Some(waiting) = &waiting {
+                        waiting.set().await;
+                    }
                     let answers = answers.await.unwrap_or_default();
                     let _ = client.reply(&reply_to, permission::ask_user_result(&questions, &answers));
+                    if let Some(waiting) = waiting {
+                        waiting.clear().await;
+                    }
                 });
                 self.asking.insert(id, task);
                 Ok(())

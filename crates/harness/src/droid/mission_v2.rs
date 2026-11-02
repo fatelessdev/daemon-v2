@@ -12,9 +12,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use zeron_proto::mission::{
-    MissionV2Agent, MissionV2AgentStatus, MissionV2Listing, MissionV2TranscriptEntry,
-};
+use zeron_proto::mission::{MissionV2Agent, MissionV2AgentStatus, MissionV2Listing};
 
 /// Droid's tag on every Missions 2.0 session (`MISSION_V2_SESSION_TAG`).
 pub(super) const TAG: &str = "mission-v2";
@@ -228,54 +226,6 @@ pub fn list(sessions_dir: &Path) -> Vec<MissionV2Listing> {
     listings
 }
 
-/// One mission session's transcript as the Agents panel shows it: the
-/// messages' text and each tool call's name, oldest first.
-pub fn transcript(sessions_dir: &Path, session_id: &str) -> Vec<MissionV2TranscriptEntry> {
-    let Some(path) = tagged_sessions(sessions_dir)
-        .into_iter()
-        .find(|s| s.id == session_id)
-        .map(|s| s.transcript)
-    else {
-        return Vec::new();
-    };
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if record["type"] != "message" {
-            continue;
-        }
-        let message = &record["message"];
-        let role = message["role"].as_str().unwrap_or_default();
-        if let Some(text) = text_of(message) {
-            entries.push(MissionV2TranscriptEntry {
-                role: role.to_owned(),
-                text,
-                sender: message["sender"]["title"]
-                    .as_str()
-                    .or_else(|| message["sender"]["kind"].as_str())
-                    .map(str::to_owned),
-            });
-        }
-        for block in message["content"].as_array().into_iter().flatten() {
-            if block["type"] == "tool_use"
-                && let Some(name) = block["name"].as_str()
-            {
-                entries.push(MissionV2TranscriptEntry {
-                    role: "tool".into(),
-                    text: name.to_owned(),
-                    sender: None,
-                });
-            }
-        }
-    }
-    entries
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_leads_with_their_agents_and_reads_transcripts() {
+    fn lists_leads_with_their_agents() {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("-C-project");
         let start = |id: &str, title: &str| {
@@ -334,13 +284,5 @@ mod tests {
         let agent = &listed[0].agents[0];
         assert_eq!((agent.title.as_deref(), agent.status), (Some("Asker"), MissionV2AgentStatus::Idle));
         assert_eq!(agent.last_text.as_deref(), Some("waiting"));
-
-        let lead = transcript(home.path(), "lead");
-        assert_eq!(lead[0].sender.as_deref(), Some("Asker"));
-        let asker = transcript(home.path(), "a1");
-        assert_eq!(
-            asker.iter().map(|e| (e.role.as_str(), e.text.as_str())).collect::<Vec<_>>(),
-            [("assistant", "waiting"), ("tool", "SendMessage")]
-        );
     }
 }

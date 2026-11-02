@@ -62,11 +62,6 @@ pub fn list_missions_v2() -> Vec<zeron_proto::mission::MissionV2Listing> {
     mission_v2::list(&factory_home(&Default::default()).join("sessions"))
 }
 
-/// A Missions 2.0 session's transcript (lead or agent), oldest first.
-pub fn mission_v2_transcript(session: &str) -> Vec<zeron_proto::mission::MissionV2TranscriptEntry> {
-    mission_v2::transcript(&factory_home(&Default::default()).join("sessions"), session)
-}
-
 /// The automations on this device's disk, by name.
 pub fn list_automations() -> Vec<zeron_proto::automation::AutomationListing> {
     automations::list_automations(&factory_home(&Default::default()).join("automations"))

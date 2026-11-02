@@ -1,31 +1,173 @@
-//! Harness mode's workstream (Missions 2.0) workspace: the lead is an
-//! ordinary chat in the sessions list, and its team lives in the right
-//! pane's Workstream tab (Factory's roster: the lead, then its agents
-//! grouped needs attention / working / ready). Picking an agent shows its
-//! transcript in the conversation column. Agents are sessions of their own
-//! that only the lead talks to, so a transcript is read from Droid's files,
-//! read-only (`MissionV2Transcript`); opening one as a chat would load a
-//! second copy of a live session.
+//! Harness mode's workstream (Missions 2.0) workspace. The lead is an
+//! ordinary chat in the sessions list; its team lives in the right pane's
+//! Workstream tab, Factory's roster: the lead, then its agents grouped as
+//! needing you, working or ready, with the agents' model under Settings.
+//!
+//! - Live state: our Droid relays each agent's session notifications through
+//!   its lead (`relayWorkstreamAgentPrompts`), and the driver folds them into
+//!   the lead chat's mission state like a mission worker's: activity per
+//!   agent, plus what an agent needs from you (`agent_attention`). The roster
+//!   watches that state (`WatchMission`).
+//! - The team as Droid's files list it (titles, last words) is read when the
+//!   chat opens, when an agent the files don't list yet shows up live, and
+//!   every half minute (`ListMissionsV2`).
+//! - Picking an agent shows its transcript in the conversation column with
+//!   Zeron's own transcript view over its worker doc, which the relay streams
+//!   into live; what it said before the chat watched it is written there first
+//!   (`LoadWorkerHistory`). While it is on show, the composer talks to it.
+//! - Stop and rename an agent as Factory's roster does: Stop (with its
+//!   confirmation) on the agent on show, rename by double-clicking its row or
+//!   Rename on the agent on show. Both go through the lead's live run.
 use super::*;
+use crate::composer::AgentTarget;
 use zeron_proto::mission::{
-    MissionV2AgentStatus, MissionV2Listing, MissionV2TranscriptEntry,
+    AgentAttention, MissionSnapshot, MissionV2Agent, MissionV2AgentStatus, MissionV2Listing,
 };
 
-/// How often an open mission's roster and agent transcript are read again.
-const POLL: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often the team is read from Droid's files besides the live triggers.
+const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// After a rename, when the files are read again for the new title.
+const RENAME_REREAD: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a rename's title stands in for the files' before they have it.
+const RENAME_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct MissionV2View {
     chat_id: String,
+    /// The lead chat's mission state, live.
+    snapshot: Option<MissionSnapshot>,
+    /// The team as Droid's files list it.
     listing: Option<MissionV2Listing>,
+    /// A read of the files in flight.
+    reading: bool,
     /// The agent the conversation column shows instead of the lead.
-    agent: Option<String>,
-    transcript: Vec<MissionV2TranscriptEntry>,
+    agent: Option<AgentView>,
     /// Droid's models, for the agents' model choice.
     models: Vec<zeron_proto::Model>,
     /// The agents' model list is open.
     picking_model: bool,
-    _poll: Task<()>,
+    /// Titles the person just gave agents, shown until the files have them
+    /// (or [`RENAME_HOLD`] passes, so a rename Droid refused falls back).
+    renamed: std::collections::HashMap<String, (String, std::time::Instant)>,
+    _watch: Task<()>,
+    _refresh: Task<()>,
     _models: Task<()>,
+    _listing: Option<Task<()>>,
+}
+
+/// An agent on show: its worker doc and the transcript drawn over it.
+struct AgentView {
+    session: String,
+    doc_id: String,
+    transcript: Entity<Transcript>,
+    /// Factory's Stop confirmation is up.
+    confirm_stop: bool,
+}
+
+impl MissionV2View {
+    /// The roster's members, with titles the person just gave them.
+    fn team(&self) -> Vec<Member> {
+        let mut team = members(self.snapshot.as_ref(), self.listing.as_ref());
+        for member in &mut team {
+            if let Some((title, _)) = self.renamed.get(&member.session) {
+                member.title = title.clone();
+            }
+        }
+        team
+    }
+}
+
+/// Where an agent stands, from the live state when there is any, else from
+/// its files (an agent of a lead that no longer runs here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    NeedsYou(AgentAttention),
+    Working,
+    Ready,
+}
+
+impl Standing {
+    fn label(self) -> &'static str {
+        match self {
+            Standing::NeedsYou(AgentAttention::Question) => "Asked you a question",
+            Standing::NeedsYou(AgentAttention::Permission) => "Waits for your approval",
+            Standing::NeedsYou(AgentAttention::Failed) => "Its last turn failed",
+            Standing::Working => "Working",
+            Standing::Ready => "Ready",
+        }
+    }
+}
+
+/// One roster row.
+#[derive(Debug, Clone)]
+struct Member {
+    session: String,
+    title: String,
+    preview: Option<String>,
+    updated_at: Option<String>,
+    standing: Standing,
+}
+
+/// The team: every agent the files list or the live state names.
+fn members(snapshot: Option<&MissionSnapshot>, listing: Option<&MissionV2Listing>) -> Vec<Member> {
+    let listed: Vec<MissionV2Agent> = listing.map(|l| l.agents.clone()).unwrap_or_default();
+    let mut members: Vec<Member> = listed
+        .iter()
+        .map(|agent| Member {
+            session: agent.session_id.clone(),
+            title: agent.title.clone().unwrap_or_else(|| short_title(&agent.session_id)),
+            preview: agent.last_text.clone(),
+            updated_at: agent.updated_at.clone(),
+            standing: standing(snapshot, &agent.session_id, Some(agent.status)),
+        })
+        .collect();
+    if let Some(snapshot) = snapshot {
+        let live = snapshot
+            .worker_activity
+            .keys()
+            .chain(snapshot.agent_attention.keys());
+        for session in live {
+            if members.iter().any(|m| &m.session == session) {
+                continue;
+            }
+            members.push(Member {
+                session: session.clone(),
+                title: short_title(session),
+                preview: None,
+                updated_at: None,
+                standing: standing(Some(snapshot), session, None),
+            });
+        }
+    }
+    members
+}
+
+fn short_title(session: &str) -> String {
+    format!("Agent {}", session.chars().take(8).collect::<String>())
+}
+
+fn standing(
+    snapshot: Option<&MissionSnapshot>,
+    session: &str,
+    files: Option<MissionV2AgentStatus>,
+) -> Standing {
+    if let Some(snapshot) = snapshot {
+        if let Some(attention) = snapshot.agent_attention.get(session) {
+            return Standing::NeedsYou(*attention);
+        }
+        if let Some(activity) = snapshot.worker_activity.get(session) {
+            return if activity.state == "idle" {
+                Standing::Ready
+            } else {
+                Standing::Working
+            };
+        }
+    }
+    // No live word: the agent does not run here now. Its files can still
+    // tell a failed last turn.
+    match files {
+        Some(MissionV2AgentStatus::Failed) => Standing::NeedsYou(AgentAttention::Failed),
+        _ => Standing::Ready,
+    }
 }
 
 impl Shell {
@@ -39,73 +181,192 @@ impl Shell {
         crate::harness_mode::is_mission_v2(chat).then(|| chat.id.clone())
     }
 
-    /// Read the lead's mission (and the picked agent's transcript) now and
-    /// every [`POLL`] while its chat is open.
+    /// The chat's device when it is not this one.
+    fn mission_v2_target(&self, chat_id: &str, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        let chat = state.chats.iter().find(|c| c.id == chat_id)?;
+        (state.local_device_id.as_deref() != Some(chat.device_id.as_str())).then(|| chat.device_id.clone())
+    }
+
+    /// Start watching the lead chat's team (no-op when it is the one watched).
     fn ensure_mission_v2(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         if self.mission_v2.as_ref().is_some_and(|view| view.chat_id == chat_id) {
             return;
         }
+        if let Some(old) = self.mission_v2.take()
+            && let Some(agent) = old.agent
+        {
+            self.state
+                .update(cx, |state, _| state.unwatch_subagent_doc(&agent.doc_id));
+        }
+        let state = self.state.clone();
         let chat = chat_id.to_owned();
-        let poll = cx.spawn(async move |this, cx| {
+        let watch = cx.spawn(async move |this, cx| {
+            const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
             loop {
-                let request = this
-                    .update(cx, |shell, cx| shell.mission_v2_request(&chat, cx))
-                    .ok()
-                    .flatten();
-                let Some((engine, target, lead, agent)) = request else {
-                    break;
+                let Some(engine) = state.read_with(cx, |state, _| state.engine().cloned()) else {
+                    return;
                 };
-                let mut params = serde_json::json!({});
-                if let Some(target) = &target {
-                    params["targetDeviceId"] = serde_json::Value::String(target.clone());
-                }
-                let listing: Option<MissionV2Listing> = engine
+                let params = serde_json::json!({ "chatId": chat });
+                if let Ok(mut rx) = engine
                     .client()
-                    .call(methods::LIST_MISSIONS_V2, params.clone())
+                    .subscribe_checked(methods::WATCH_MISSION, params)
                     .await
-                    .ok()
-                    .and_then(|v| serde_json::from_value::<Vec<MissionV2Listing>>(v).ok())
-                    .and_then(|all| all.into_iter().find(|m| Some(&m.session_id) == lead.as_ref()));
-                let transcript = match &agent {
-                    Some(agent) => {
-                        params["sessionId"] = serde_json::Value::String(agent.clone());
-                        engine
-                            .client()
-                            .call(methods::MISSION_V2_TRANSCRIPT, params)
-                            .await
-                            .ok()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default()
-                    }
-                    None => Vec::new(),
-                };
-                let alive = this
-                    .update(cx, |shell, cx| {
-                        let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat)
-                        else {
-                            return false;
+                {
+                    while let Some(value) = rx.recv().await {
+                        let Ok(snapshot) = serde_json::from_value::<Option<MissionSnapshot>>(value) else {
+                            continue;
                         };
-                        view.listing = listing;
-                        if view.agent == agent {
-                            view.transcript = transcript;
+                        let alive = this
+                            .update(cx, |shell, cx| shell.set_mission_v2_snapshot(&chat, snapshot, cx))
+                            .unwrap_or(false);
+                        if !alive {
+                            return;
                         }
-                        cx.notify();
-                        true
-                    })
+                    }
+                }
+                let alive = this
+                    .update(cx, |shell, _| shell.mission_v2.as_ref().is_some_and(|v| v.chat_id == chat))
                     .unwrap_or(false);
                 if !alive {
-                    break;
+                    return;
                 }
-                cx.background_executor().timer(POLL).await;
+                cx.background_executor().timer(RETRY_DELAY).await;
             }
         });
         let chat = chat_id.to_owned();
-        let models = cx.spawn(async move |this, cx| {
-            let Some((engine, target, _, _)) = this
-                .update(cx, |shell, cx| shell.mission_v2_request(&chat, cx))
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        let watched = shell.mission_v2.as_ref().is_some_and(|v| v.chat_id == chat);
+                        if watched {
+                            shell.read_mission_v2_listing(cx);
+                        }
+                        watched
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+                cx.background_executor().timer(LISTING_REFRESH).await;
+            }
+        });
+        let models = self.load_mission_v2_models(chat_id, cx);
+        self.mission_v2 = Some(MissionV2View {
+            chat_id: chat_id.to_owned(),
+            snapshot: None,
+            listing: None,
+            reading: false,
+            agent: None,
+            models: Vec::new(),
+            picking_model: false,
+            renamed: Default::default(),
+            _watch: watch,
+            _refresh: refresh,
+            _models: models,
+            _listing: None,
+        });
+    }
+
+    /// A new mission state for `chat_id`; false once that chat is no longer
+    /// watched. An agent the files don't list yet sends for a read of them.
+    fn set_mission_v2_snapshot(
+        &mut self,
+        chat_id: &str,
+        snapshot: Option<MissionSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.mission_v2.as_mut().filter(|v| v.chat_id == chat_id) else {
+            return false;
+        };
+        let unknown = snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .worker_activity
+                .keys()
+                .chain(snapshot.agent_attention.keys())
+                .any(|session| {
+                    !view
+                        .listing
+                        .as_ref()
+                        .is_some_and(|l| l.agents.iter().any(|a| &a.session_id == session))
+                })
+        });
+        view.snapshot = snapshot;
+        if unknown {
+            self.read_mission_v2_listing(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Read the team from Droid's files (one read at a time).
+    fn read_mission_v2_listing(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.as_ref() else {
+            return;
+        };
+        if view.reading {
+            return;
+        }
+        let chat_id = view.chat_id.clone();
+        let (engine, lead) = {
+            let state = self.state.read(cx);
+            let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else {
+                return;
+            };
+            (
+                state.engine().cloned(),
+                chat.harness_session_id.clone().filter(|s| !s.is_empty()),
+            )
+        };
+        let (Some(engine), Some(lead)) = (engine, lead) else {
+            return;
+        };
+        let mut params = serde_json::json!({});
+        if let Some(target) = self.mission_v2_target(&chat_id, cx) {
+            params["targetDeviceId"] = serde_json::Value::String(target);
+        }
+        let task = cx.spawn(async move |this, cx| {
+            let listing = engine
+                .client()
+                .call(methods::LIST_MISSIONS_V2, params)
+                .await
                 .ok()
-                .flatten()
-            else {
+                .and_then(|v| serde_json::from_value::<Vec<MissionV2Listing>>(v).ok())
+                .and_then(|all| all.into_iter().find(|m| m.session_id == lead));
+            this.update(cx, |shell, cx| {
+                if let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat_id) {
+                    view.reading = false;
+                    if listing.is_some() {
+                        view.listing = listing;
+                    }
+                    let listed = view.listing.as_ref();
+                    view.renamed.retain(|session, (title, at)| {
+                        let landed = listed.is_some_and(|l| {
+                            l.agents
+                                .iter()
+                                .any(|a| &a.session_id == session && a.title.as_ref() == Some(title))
+                        });
+                        !landed && at.elapsed() < RENAME_HOLD
+                    });
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        if let Some(view) = self.mission_v2.as_mut() {
+            view.reading = true;
+            view._listing = Some(task);
+        }
+    }
+
+    /// Droid's models on the chat's device, for the agents' model choice.
+    fn load_mission_v2_models(&self, chat_id: &str, cx: &mut Context<Self>) -> Task<()> {
+        let engine = self.state.read(cx).engine().cloned();
+        let target = self.mission_v2_target(chat_id, cx);
+        let chat = chat_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let Some(engine) = engine else {
                 return;
             };
             let mut params =
@@ -127,57 +388,50 @@ impl Shell {
                 }
             })
             .ok();
-        });
-        self.mission_v2 = Some(MissionV2View {
-            chat_id: chat_id.to_owned(),
-            listing: None,
-            agent: None,
-            transcript: Vec::new(),
-            models: Vec::new(),
-            picking_model: false,
-            _poll: poll,
-            _models: models,
-        });
+        })
     }
 
-    /// What one poll reads: the engine, the chat's device when it is not
-    /// this one, its lead session and the picked agent. None once the chat
-    /// is no longer the open mission.
-    #[allow(clippy::type_complexity)]
-    fn mission_v2_request(
-        &self,
-        chat_id: &str,
-        cx: &App,
-    ) -> Option<(
-        crate::state::EngineHandle,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> {
-        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
-        let state = self.state.read(cx);
-        let chat = state.chats.iter().find(|c| c.id == chat_id)?;
-        let target = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
-            .then(|| chat.device_id.clone());
-        Some((
-            state.engine().cloned()?,
-            target,
-            chat.harness_session_id.clone().filter(|s| !s.is_empty()),
-            view.agent.clone(),
-        ))
-    }
-
-    /// Show `agent` (None: the lead). The poll restarts so its transcript
-    /// comes at once; the roster already read stays.
+    /// Show `agent` in the conversation column (`None`: the lead's chat).
     fn show_mission_v2_agent(&mut self, agent: Option<String>, cx: &mut Context<Self>) {
-        let Some(view) = self.mission_v2.take() else {
+        let Some(view) = self.mission_v2.as_mut() else {
             return;
         };
-        self.ensure_mission_v2(&view.chat_id, cx);
-        if let Some(fresh) = self.mission_v2.as_mut() {
-            fresh.agent = agent;
-            fresh.listing = view.listing;
-            fresh.models = view.models;
+        if view.agent.as_ref().map(|a| &a.session) == agent.as_ref() {
+            return;
+        }
+        let chat_id = view.chat_id.clone();
+        if let Some(old) = view.agent.take() {
+            self.state
+                .update(cx, |state, _| state.unwatch_subagent_doc(&old.doc_id));
+        }
+        if let Some(session) = agent {
+            let doc_id = zeron_proto::mission::worker_doc_id(&chat_id, &session);
+            let transcript =
+                cx.new(|cx| Transcript::for_doc(self.state.clone(), doc_id.clone(), true, cx));
+            self.state
+                .update(cx, |state, cx| state.watch_subagent_doc(doc_id.clone(), cx));
+            // What it said before this chat watched it, written once.
+            if let Some(engine) = self.state.read(cx).engine().cloned() {
+                let mut params = serde_json::json!({ "chatId": chat_id, "workerSessionId": session });
+                if let Some(target) = self.mission_v2_target(&chat_id, cx) {
+                    params["targetDeviceId"] = serde_json::Value::String(target);
+                }
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(err) = engine.client().call(methods::LOAD_WORKER_HISTORY, params).await {
+                            tracing::warn!(error = %err, "agent history load failed");
+                        }
+                    })
+                    .detach();
+            }
+            if let Some(view) = self.mission_v2.as_mut() {
+                view.agent = Some(AgentView {
+                    session,
+                    doc_id,
+                    transcript,
+                    confirm_stop: false,
+                });
+            }
         }
         cx.notify();
     }
@@ -192,17 +446,34 @@ impl Shell {
         }
     }
 
-    /// Each render while a lead chat is open: keep its team read, and on its
-    /// first open in this run put the Workstream tab on show (as a mission's
-    /// first open shows Mission Control).
+    /// Each render of the main column: keep the lead chat's team watched, put
+    /// the Workstream tab on show on its first open in this run (as a
+    /// mission's first open shows Mission Control), and point the composer at
+    /// the agent on show, or back at the chat.
     pub(super) fn prepare_mission_v2(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.mission_v2_chat(cx) else {
-            return;
-        };
-        self.ensure_mission_v2(&chat_id, cx);
-        if self.active_chat == chat_id && self.missions_opened.insert(chat_id) {
-            self.open_workstream_roster(cx);
+        let chat_id = self.mission_v2_chat(cx);
+        if let Some(chat_id) = &chat_id {
+            self.ensure_mission_v2(chat_id, cx);
+            if self.active_chat == *chat_id && self.missions_opened.insert(chat_id.clone()) {
+                self.open_workstream_roster(cx);
+            }
         }
+        let target = chat_id.and_then(|chat_id| {
+            let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+            let agent = view.agent.as_ref()?;
+            let title = view.team()
+                .into_iter()
+                .find(|m| m.session == agent.session)
+                .map(|m| m.title)
+                .unwrap_or_else(|| short_title(&agent.session));
+            Some(AgentTarget {
+                chat_id,
+                session_id: agent.session.clone(),
+                title,
+            })
+        });
+        self.composer
+            .update(cx, |composer, cx| composer.set_agent_target(target, cx));
     }
 
     /// Show the lead chat's Workstream tab in the right pane (Ctrl+T).
@@ -217,16 +488,107 @@ impl Shell {
         cx.notify();
     }
 
+    /// Ask the lead's live run to act on one of its agents.
+    fn command_mission_v2_agent(&self, command: zeron_proto::mission::MissionCommand, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.as_ref() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let params = serde_json::json!({ "chatId": view.chat_id, "command": command });
+        cx.spawn(async move |_, cx| {
+            let sent = engine
+                .client()
+                .call(methods::MISSION_COMMAND, params)
+                .await
+                .ok()
+                .and_then(|value| value["sent"].as_bool())
+                .unwrap_or(false);
+            if !sent {
+                cx.update(|cx| {
+                    crate::toast::error(cx, "The lead isn't running here: send it a message first.")
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Edit `session`'s title in place on its roster row, showing the tab.
+    fn open_rename_agent(&mut self, session: String, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.as_ref() else {
+            return;
+        };
+        let current = view
+            .team()
+            .into_iter()
+            .find(|m| m.session == session)
+            .map_or_else(|| short_title(&session), |m| m.title);
+        self.open_workstream_roster(cx);
+        self.start_inline_rename(session, ChatRenameSurface::WorkstreamAgent, current, None, cx);
+    }
+
+    /// Save an agent's new title (the inline editor's commit): an empty or
+    /// unchanged one is dropped, as Factory's roster drops it.
+    pub(super) fn rename_mission_v2_agent(&mut self, session: String, title: String, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.as_mut() else {
+            return;
+        };
+        let current = view.team().into_iter().find(|m| m.session == session).map(|m| m.title);
+        if title.is_empty() || current.as_deref() == Some(title.as_str()) {
+            return;
+        }
+        view.renamed
+            .insert(session.clone(), (title.clone(), std::time::Instant::now()));
+        let chat = view.chat_id.clone();
+        self.command_mission_v2_agent(
+            zeron_proto::mission::MissionCommand::RenameAgent {
+                agent_session_id: session,
+                title,
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RENAME_REREAD).await;
+            this.update(cx, |shell, cx| {
+                if shell.mission_v2.as_ref().is_some_and(|v| v.chat_id == chat) {
+                    shell.read_mission_v2_listing(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show or put away the Stop confirmation for the agent on show.
+    fn confirm_stop_mission_v2_agent(&mut self, open: bool, cx: &mut Context<Self>) {
+        if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
+            agent.confirm_stop = open;
+        }
+        cx.notify();
+    }
+
+    /// The confirmed Stop: the agent's turn and its subagents end.
+    fn stop_mission_v2_agent(&mut self, session: String, cx: &mut Context<Self>) {
+        self.confirm_stop_mission_v2_agent(false, cx);
+        self.command_mission_v2_agent(
+            zeron_proto::mission::MissionCommand::StopAgent {
+                agent_session_id: session,
+            },
+            cx,
+        );
+    }
+
     /// The Workstream tab: the lead, then its agents grouped as Factory's
-    /// roster groups them (needs attention, working, ready). Picking one
-    /// shows it in the conversation column.
+    /// roster groups them. Picking one shows it in the conversation column.
     pub(super) fn render_workstream_roster(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
         let theme = Theme::of(cx).clone();
-        let selected = view.agent.clone();
-        let listing = view.listing.clone();
-        let agents = listing.as_ref().map(|l| l.agents.clone()).unwrap_or_default();
+        let selected = view.agent.as_ref().map(|a| a.session.clone());
+        let lead_updated = view.listing.as_ref().and_then(|l| l.updated_at.clone());
+        let team = view.team();
         let age = |at: Option<&str>| {
             at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|at| {
@@ -261,10 +623,10 @@ impl Shell {
                 .text_color(theme.text_muted)
                 .child(text)
         };
-        let summary = match agents.len() {
+        let summary = match team.len() {
             0 => "No agents yet: the lead spawns them as it goes.".to_string(),
-            1 => "1 agent · only the lead talks to it".to_string(),
-            n => format!("{n} agents · only the lead talks to them"),
+            1 => "1 agent".to_string(),
+            n => format!("{n} agents"),
         };
         let mut list = div()
             .id("workstream-roster")
@@ -306,74 +668,94 @@ impl Shell {
                                     .flex_none()
                                     .text_size(crate::typography::ui_rems(11.5))
                                     .text_color(theme.text_faint)
-                                    .child(age(listing.as_ref().and_then(|l| l.updated_at.as_deref()))),
+                                    .child(age(lead_updated.as_deref())),
                             ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
             );
-        let groups = [
-            ("Needs attention", MissionV2AgentStatus::Failed, theme.warning),
-            ("Working", MissionV2AgentStatus::Working, theme.accent),
-            ("Ready", MissionV2AgentStatus::Idle, theme.text_faint),
+        let groups: [(&str, fn(Standing) -> bool, gpui::Hsla); 3] = [
+            ("Needs you", |s| matches!(s, Standing::NeedsYou(_)), theme.warning),
+            ("Working", |s| s == Standing::Working, theme.accent),
+            ("Ready", |s| s == Standing::Ready, theme.text_faint),
         ];
-        for (label, status, dot) in groups {
-            let members: Vec<_> = agents.iter().filter(|a| a.status == status).cloned().collect();
-            if members.is_empty() {
+        for (label, admits, dot) in groups {
+            let group: Vec<&Member> = team.iter().filter(|m| admits(m.standing)).collect();
+            if group.is_empty() {
                 continue;
             }
-            list = list.child(heading(format!("{label} · {}", members.len())));
-            for agent in members {
-                let active = selected.as_deref() == Some(agent.session_id.as_str());
-                let session = agent.session_id.clone();
-                let preview = agent
-                    .last_text
-                    .as_deref()
-                    .and_then(|text| text.lines().next())
-                    .map(str::to_owned);
+            list = list.child(heading(format!("{label} · {}", group.len())));
+            for member in group {
+                let active = selected.as_deref() == Some(member.session.as_str());
+                let session = member.session.clone();
+                let editor = self.rename_input_for(&member.session, ChatRenameSurface::WorkstreamAgent);
+                let needs_you = matches!(member.standing, Standing::NeedsYou(_));
+                let detail = if needs_you {
+                    Some(member.standing.label().to_owned())
+                } else {
+                    member
+                        .preview
+                        .as_deref()
+                        .and_then(|text| text.lines().find(|l| !l.trim().is_empty()))
+                        .map(str::to_owned)
+                };
                 list = list.child(
-                    row(format!("workstream-roster-{}", agent.session_id).into(), active)
+                    row(format!("workstream-roster-{}", member.session).into(), active)
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
-                                .child(
-                                    div()
+                                .child(match editor {
+                                    Some(input) => div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(chat_title_editor(
+                                            format!("workstream-agent-title-editor-{}", member.session).into(),
+                                            input,
+                                            &theme,
+                                        ))
+                                        .into_any_element(),
+                                    None => div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .text_size(crate::typography::ui_rems(13.0))
                                         .text_color(theme.text)
-                                        .child(SharedString::from(
-                                            agent.title.clone().unwrap_or_else(|| "Agent".into()),
-                                        )),
-                                )
+                                        .child(SharedString::from(member.title.clone()))
+                                        .into_any_element(),
+                                })
                                 .child(
                                     div()
                                         .flex_none()
                                         .text_size(crate::typography::ui_rems(11.5))
                                         .text_color(theme.text_faint)
-                                        .child(age(agent.updated_at.as_deref())),
+                                        .child(age(member.updated_at.as_deref())),
                                 ),
                         )
-                        .when_some(preview, |el, text| {
+                        .when_some(detail, |el, text| {
                             el.child(
                                 div()
                                     .pl(px(14.0))
                                     .truncate()
                                     .text_size(crate::typography::ui_rems(12.0))
-                                    .text_color(theme.text_muted)
+                                    .text_color(if needs_you { theme.warning } else { theme.text_muted })
                                     .child(SharedString::from(text)),
                             )
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.show_mission_v2_agent(Some(session.clone()), cx)
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            this.show_mission_v2_agent(Some(session.clone()), cx);
+                            // A double-click edits the title in place, as on a chat's row.
+                            if event.click_count() >= 2 {
+                                this.open_rename_agent(session.clone(), cx);
+                            }
                         })),
                 );
             }
         }
-        list = list.child(heading("Settings".into())).children(self.render_agent_model(&theme, cx));
+        list = list
+            .child(heading("Settings".into()))
+            .children(self.render_agent_model(&theme, cx));
         Some(div().size_full().flex().flex_col().child(list).into_any_element())
     }
 
@@ -473,9 +855,7 @@ impl Shell {
                         .text_color(if selected { theme.text } else { theme.text_muted })
                         .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label)))
                         .when(selected, |el| {
-                            el.child(
-                                icon(icons::CHECK).size(px(14.0)).text_color(theme.text_muted),
-                            )
+                            el.child(icon(icons::CHECK).size(px(14.0)).text_color(theme.text_muted))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let model = id.clone();
@@ -497,69 +877,91 @@ impl Shell {
     }
 
     /// The conversation column while an agent is picked: its transcript,
-    /// read-only, and where it stands.
+    /// live, and where it stands; the composer below talks to it.
     pub(super) fn render_mission_v2_agent(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
-        let agent_id = view.agent.clone()?;
+        let agent = view.agent.as_ref()?;
         let theme = Theme::of(cx).clone();
-        let agent = view
-            .listing
+        let member = view.team()
+            .into_iter()
+            .find(|m| m.session == agent.session);
+        let standing = member.as_ref().map_or(Standing::Ready, |m| m.standing);
+        let title = member
             .as_ref()
-            .and_then(|l| l.agents.iter().find(|a| a.session_id == agent_id))
-            .cloned();
-        let title = agent
-            .as_ref()
-            .and_then(|a| a.title.clone())
-            .unwrap_or_else(|| "Agent".into());
-        let status = match agent.as_ref().map(|a| a.status) {
-            Some(MissionV2AgentStatus::Working) => "Working",
-            Some(MissionV2AgentStatus::Failed) => "Its last turn failed",
-            Some(MissionV2AgentStatus::Idle) => "Waiting for the lead",
-            None => "",
-        };
-        let entries = view.transcript.iter().enumerate().map(|(ix, entry)| {
-            let (label, color) = match entry.role.as_str() {
-                "user" => (
-                    entry.sender.clone().unwrap_or_else(|| "Lead".into()),
-                    theme.text_muted,
-                ),
-                "assistant" => (title.clone(), theme.accent),
-                _ => (String::new(), theme.text_faint),
-            };
-            if entry.role == "tool" {
-                return div()
-                    .id(("mission-v2-entry", ix))
-                    .pl(px(12.0))
-                    .text_size(crate::typography::ui_rems(12.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from(format!("· {}", entry.text)))
-                    .into_any_element();
+            .map_or_else(|| short_title(&agent.session), |m| m.title.clone());
+        let transcript = agent.transcript.clone();
+        let session = agent.session.clone();
+        let confirm_stop = agent.confirm_stop;
+        let note = match standing {
+            _ if confirm_stop => format!(
+                "Stop \u{2018}{title}\u{2019}? This cancels its current run and queued messages. Its conversation and file changes stay."
+            ),
+            Standing::NeedsYou(AgentAttention::Question) => {
+                format!("{title} asked you a question: answer it in the card in the lead's chat.")
             }
-            div()
-                .id(("mission-v2-entry", ix))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(crate::theme::ink(if entry.role == "user" { 0.04 } else { 0.0 }))
-                .child(
-                    div()
-                        .text_size(crate::typography::ui_rems(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(color)
-                        .child(SharedString::from(label)),
+            Standing::NeedsYou(AgentAttention::Permission) => {
+                format!("{title} waits for your approval in the lead's chat.")
+            }
+            Standing::NeedsYou(AgentAttention::Failed) => {
+                format!("{title}'s last turn failed. Message it below to try again.")
+            }
+            Standing::Working => format!("{title} is working. Its progress streams here."),
+            Standing::Ready => format!("{title} is ready. Message it below, or go back to the lead."),
+        };
+        let footer = div()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface_raised)
+            .px(px(14.0))
+            .py(px(10.0))
+            .text_size(crate::typography::ui_rems(13.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(note)),
+            )
+            .when(confirm_stop, |el| {
+                let session = session.clone();
+                el.child(
+                    popover::btn_ghost(&theme, "Cancel", "workstream-agent-stop-cancel")
+                        .id("workstream-agent-stop-cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_mission_v2_agent(false, cx))),
                 )
                 .child(
-                    div()
-                        .text_size(crate::typography::ui_rems(13.5))
-                        .text_color(theme.text)
-                        .whitespace_normal()
-                        .child(SharedString::from(entry.text.clone())),
+                    popover::btn_danger(&theme, "Stop")
+                        .id("workstream-agent-stop-confirm")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_mission_v2_agent(session.clone(), cx)
+                        })),
                 )
-                .into_any_element()
-        });
+            })
+            .when(!confirm_stop, |el| {
+                let rename = session.clone();
+                el.when(standing != Standing::Ready, |el| {
+                    el.child(
+                        popover::btn_ghost(&theme, "Stop", "workstream-agent-stop")
+                            .id("workstream-agent-stop")
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_mission_v2_agent(true, cx))),
+                    )
+                })
+                .child(
+                    popover::btn_ghost(&theme, "Rename", "workstream-agent-rename")
+                        .id("workstream-agent-rename")
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_rename_agent(rename.clone(), cx))),
+                )
+                .child(
+                    popover::btn_primary(&theme, "Back to the lead")
+                        .id("workstream-agent-back")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
+                )
+            });
         Some(
             div()
                 .flex_1()
@@ -567,53 +969,61 @@ impl Shell {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .flex_none()
-                        .px(px(24.0))
-                        .pt(px(56.0))
-                        .pb(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(crate::typography::ui_rems(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(SharedString::from(title.clone())),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::typography::ui_rems(12.0))
-                                .text_color(theme.text_muted)
-                                .child(SharedString::from(format!(
-                                    "{status} · read-only: only the lead talks to its agents"
-                                ))),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("mission-v2-transcript")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px(px(24.0))
-                        .pb(px(24.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .children(entries)
-                        .when(view.transcript.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(crate::typography::ui_rems(13.0))
-                                    .text_color(theme.text_muted)
-                                    .child("Reading the agent's transcript…"),
-                            )
-                        }),
-                )
+                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .child(div().flex_1().min_h_0().child(transcript))
+                .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeron_proto::mission::WorkerActivity;
+
+    fn listed(session: &str, status: MissionV2AgentStatus) -> MissionV2Agent {
+        MissionV2Agent {
+            session_id: session.into(),
+            title: Some(session.to_uppercase()),
+            status,
+            updated_at: None,
+            last_text: None,
+        }
+    }
+
+    #[test]
+    fn the_roster_reads_live_state_first_and_files_after() {
+        let listing = MissionV2Listing {
+            session_id: "lead".into(),
+            title: None,
+            cwd: None,
+            updated_at: None,
+            agents: vec![
+                listed("asker", MissionV2AgentStatus::Working),
+                listed("keeper", MissionV2AgentStatus::Failed),
+                listed("idle", MissionV2AgentStatus::Working),
+            ],
+        };
+        let mut snapshot = MissionSnapshot::default();
+        snapshot
+            .agent_attention
+            .insert("asker".into(), AgentAttention::Question);
+        snapshot.worker_activity.insert(
+            "fresh".into(),
+            WorkerActivity {
+                state: "executing_tool".into(),
+                changed_at_ms: 1,
+            },
+        );
+        let team = members(Some(&snapshot), Some(&listing));
+        let of = |session: &str| team.iter().find(|m| m.session == session).unwrap().standing;
+        assert_eq!(of("asker"), Standing::NeedsYou(AgentAttention::Question));
+        // No live word: the files' failure stands, "working" in a file does not.
+        assert_eq!(of("keeper"), Standing::NeedsYou(AgentAttention::Failed));
+        assert_eq!(of("idle"), Standing::Ready);
+        // Live before the files list it.
+        assert_eq!(of("fresh"), Standing::Working);
+        assert_eq!(team.iter().find(|m| m.session == "fresh").unwrap().title, "Agent fresh");
     }
 }

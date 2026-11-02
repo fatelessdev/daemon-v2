@@ -389,9 +389,10 @@ pub mod methods {
     /// `{targetDeviceId?}` → `MissionV2Listing[]`: the Missions 2.0 missions
     /// on that device's disk (leads and their agents), most recent first.
     pub const LIST_MISSIONS_V2: &str = "ListMissionsV2";
-    /// `{targetDeviceId?, sessionId}` → `MissionV2TranscriptEntry[]`: a
-    /// Missions 2.0 session's transcript, read from that device's disk.
-    pub const MISSION_V2_TRANSCRIPT: &str = "MissionV2Transcript";
+    /// `{targetDeviceId?, chatId, workerSessionId}` → `{}`: write a Droid
+    /// worker's or workstream agent's transcript so far into its worker doc
+    /// when the doc is still empty (it ran before the chat watched it).
+    pub const LOAD_WORKER_HISTORY: &str = "LoadWorkerHistory";
     /// `{targetDeviceId?, id, action: "pause" | "resume" | "run" | "delete"}`
     /// → `{}`: changes one of that device's Droid automations through
     /// `droid automation <action> <id>`; Droid's daemon follows.
