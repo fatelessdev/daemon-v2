@@ -336,10 +336,14 @@ export class DaemonServer {
           this.core?.getResumeSettleRemainingMs() ?? 0,
         probeForDarkWake: () =>
           this.core?.probeForDarkWake() ?? Promise.resolve(false),
-        dispatchFn: async (automationId: string) =>
+        dispatchFn: async (
+          automationId: string,
+          triggerSource?: 'scheduled' | 'manual'
+        ) =>
           this.requireConnectionHandler().dispatchAutomationRun(
             automationId,
-            config.homeDir
+            config.homeDir,
+            triggerSource
           ),
         recordDispatchFailure: async (automationId, reason, errorMessage) =>
           this.requireConnectionHandler().recordAutomationDispatchFailure(

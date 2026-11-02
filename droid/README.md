@@ -113,6 +113,14 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   verdicts, events, catch-up) is skipped or vetoed
   (`packages/daemon-core/src/automations/`). Local automations are
   schedule-only, as in Factory; remote ones fail on the airgap veto.
+- **`droid automation pause|resume|run|delete <id>`** (`src/entrypoints/automation/`),
+  for Daemon's Automations page. Pause and resume write `HEARTBEAT.md`;
+  the daemon now follows the file both ways (Factory's only took a pause
+  from it), keeping only a pause whose own write failed
+  (`skeleton-state.ts`). Run leaves `memory/run-requested`, which the
+  daemon's poller takes at once (a folder watch brings the check forward)
+  and dispatches as a manual run (`run-request.ts`, `poller.ts`). Delete
+  removes the folder.
 - **Local Missions 2.0 under airgap.** The flag layer pins `missions_v2_tui`
   on in airgap (`AIRGAP_PINNED_FLAGS`,
   `packages/runtime/feature-flags/src/service.ts`) and mission discovery

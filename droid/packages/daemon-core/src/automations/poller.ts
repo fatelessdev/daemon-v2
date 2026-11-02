@@ -15,6 +15,7 @@
  */
 
 import * as fs from 'fs';
+import * as path from 'path';
 
 import {
   AutomationDegradedReason,
@@ -23,6 +24,7 @@ import {
   AutomationSkippedReason,
   AutomationStatus,
 } from '@factory/common/api/v0/automations';
+import { getAutomationsPath } from '@factory/droid-core/automations';
 import { DroidClientError, TimeoutError } from '@factory/droid-sdk';
 import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import {
@@ -37,10 +39,12 @@ import {
   Metrics,
 } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { getFactoryHome } from '@factory/runtime/cli';
 import {
   buildAutomationRunLabels,
   getAutomationRunFailureDetail,
 } from '@factory/utils/automations';
+import { getFactoryDirName } from '@factory/utils/environment';
 import { isErrnoException, isHostResourceErrno } from '@factory/utils/errors';
 
 import { readAutomationState, writeAutomationState } from './automation-state';
@@ -51,6 +55,10 @@ import {
   processRetry,
   runAutomationForScheduler,
 } from './control-plane';
+import {
+  AUTOMATION_RUN_REQUEST_FILE,
+  takeAutomationRunRequest,
+} from './run-request';
 import { computeNextRun, scheduleMatchesNow } from './schedule';
 import { AutomationRunInProgressError } from '../server/handlers/errors';
 
@@ -349,7 +357,8 @@ export class DueRunPoller {
   private readonly onCheckComplete?: (result: PollerCheckResult) => void;
 
   private readonly dispatchFn?: (
-    automationId: string
+    automationId: string,
+    triggerSource?: 'scheduled' | 'manual'
   ) => Promise<{ sessionId: string } | null>;
 
   private readonly recordDispatchFailure?: PollerOptions['recordDispatchFailure'];
@@ -365,6 +374,8 @@ export class DueRunPoller {
   ) => Promise<void>;
 
   private intervalId: ReturnType<typeof setInterval> | null = null;
+
+  private runRequestWatcher: fs.FSWatcher | null = null;
 
   private running = false;
 
@@ -439,6 +450,38 @@ export class DueRunPoller {
     this.intervalId = setInterval(() => {
       this.requestImmediateCheck();
     }, this.pollIntervalMs);
+    this.watchRunRequests();
+  }
+
+  /**
+   * A run request (run-request.ts) brings the next check forward instead of
+   * waiting out the interval. Without a watchable folder the interval still
+   * finds it.
+   */
+  private watchRunRequests(): void {
+    const automationsDir = getAutomationsPath(
+      getFactoryHome(),
+      getFactoryDirName()
+    );
+    try {
+      fs.mkdirSync(automationsDir, { recursive: true });
+      this.runRequestWatcher = fs.watch(
+        automationsDir,
+        { recursive: true },
+        (_event, file) => {
+          if (file && path.basename(file) === AUTOMATION_RUN_REQUEST_FILE) {
+            this.requestImmediateCheck();
+          }
+        }
+      );
+      this.runRequestWatcher.on('error', (cause) => {
+        logWarn('[Automation] Run request watch failed', { cause });
+        this.runRequestWatcher?.close();
+        this.runRequestWatcher = null;
+      });
+    } catch (cause) {
+      logWarn('[Automation] Could not watch for run requests', { cause });
+    }
   }
 
   /**
@@ -455,6 +498,8 @@ export class DueRunPoller {
         clearInterval(this.intervalId);
         this.intervalId = null;
       }
+      this.runRequestWatcher?.close();
+      this.runRequestWatcher = null;
 
       logInfo('[Automation] Stopped due-run poller');
     }
@@ -931,6 +976,23 @@ export class DueRunPoller {
   ): Promise<PollerDispatchResult | null> {
     const { id, status, config, isRunning, path: automationPath } = automation;
 
+    // A run requested from outside the daemon (run-request.ts) starts now,
+    // like the dispatch RPC's manual run: paused or not, due or not, but not
+    // beside a run already going, where the RPC refuses it too.
+    if (await takeAutomationRunRequest(automationPath)) {
+      if (activeAutomationIds?.has(id) || isRunning) {
+        logInfo('[Automation] Poller dropping run request, already running', {
+          automationId: id,
+        });
+        return null;
+      }
+      cycle.dispatchedCount++;
+      return this.dispatchAutomation(id, now, {
+        requireRunning,
+        triggerSource: 'manual',
+      });
+    }
+
     // Skip if paused
     if (status === AutomationStatus.Paused) {
       logInfo('[Automation] Poller skipping paused automation', {
@@ -1199,7 +1261,14 @@ export class DueRunPoller {
   private async dispatchAutomation(
     automationId: string,
     now: Date,
-    { requireRunning = false }: { requireRunning?: boolean } = {}
+    {
+      requireRunning = false,
+      triggerSource = 'scheduled',
+    }: {
+      requireRunning?: boolean;
+      /** `manual` for a run request (run-request.ts). */
+      triggerSource?: 'scheduled' | 'manual';
+    } = {}
   ): Promise<PollerDispatchResult | null> {
     if (requireRunning && !this.running) {
       return {
@@ -1214,7 +1283,7 @@ export class DueRunPoller {
     logInfo('[Automation] Poller dispatching automation', { automationId });
     const scheduledRunLabels = buildAutomationRunLabels({
       executionLocation: 'local',
-      triggerSource: 'scheduled',
+      triggerSource,
     });
     // An "attempt" means a run actually ran (it reached success or a terminal
     // failure), so attempted stays a clean denominator: attempted = succeeded +
@@ -1282,7 +1351,7 @@ export class DueRunPoller {
             eventType: AutomationEventType.Skipped,
             reason: AutomationSkippedReason.DispatchSkipped,
             executionLocation: 'local',
-            triggerSource: 'scheduled',
+            triggerSource,
           });
         } catch (eventError) {
           logWarn('[Automation] Poller failed to persist skip event', {
@@ -1302,7 +1371,10 @@ export class DueRunPoller {
     try {
       if (this.dispatchFn) {
         // Use the provided dispatch function (spawns a real droid session)
-        const dispatchResult = await this.dispatchFn(automationId);
+        const dispatchResult = await this.dispatchFn(
+          automationId,
+          triggerSource
+        );
 
         if (dispatchResult) {
           // Only track dispatch time on success to allow retry on next poll
