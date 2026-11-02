@@ -303,6 +303,7 @@ import {
   upsertMissionSessionTag,
 } from '@/services/mission/sessionTags';
 import { readMissionAgentModelSettings } from '@/services/mission-v2/agents';
+import { registerLocalMissionRecipient } from '@/services/mission-v2/localRecipients';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { processTracker } from '@/services/ProcessTracker';
 import {
@@ -1956,14 +1957,32 @@ export class JsonRpcStreamingExecRunner {
       return;
     }
     this.unregisterSessionTurnHost();
+    const unregisterTurnHost = registerLocalSessionTurnHost(sessionId, {
+      deliverTurn: (turn) =>
+        this.admitBackgroundCompletionTurn(sessionId, turn).promise,
+      cancelTurn: (messageId) => this.cancelBackgroundCompletionTurn(messageId),
+    });
+    // The same trap for Missions 2.0 messages: an agent this process's daemon
+    // core hosts that messages a lead this exec runs would otherwise reach a
+    // copy of the lead the core loads from disk. Only a process-owned exec:
+    // an in-process host (the TUI's lead, an in-process agent) is in the
+    // core's registry already.
+    const unregisterMissionRecipient = this.ownsProcess
+      ? registerLocalMissionRecipient(sessionId, async ({ text, sender }) => {
+          this.enqueueRequest({
+            ...this.oneShotEnvelope(),
+            id: `mission-message-${generateUUID()}`,
+            method: DroidServerMethod.ADD_USER_MESSAGE,
+            params: { sessionId, messageId: generateUUID(), text, sender },
+          });
+        })
+      : undefined;
     this.sessionTurnHostRegistration = {
       sessionId,
-      unregister: registerLocalSessionTurnHost(sessionId, {
-        deliverTurn: (turn) =>
-          this.admitBackgroundCompletionTurn(sessionId, turn).promise,
-        cancelTurn: (messageId) =>
-          this.cancelBackgroundCompletionTurn(messageId),
-      }),
+      unregister: () => {
+        unregisterTurnHost();
+        unregisterMissionRecipient?.();
+      },
     };
   }
 

@@ -22,6 +22,7 @@ import {
   readDaemonMissionV2Session,
   resolveMissionAgentTarget,
 } from '@/services/mission-v2/agents';
+import { getLocalMissionRecipient } from '@/services/mission-v2/localRecipients';
 import { getMissionDelegationTarget } from '@/services/mission-v2/machines';
 import { getSessionService } from '@/services/SessionService';
 import { isFailedTurnCompletionReason } from '@/utils/agentTurnCompletion';
@@ -145,6 +146,14 @@ export async function deliverMissionMessage({
   /** Unarchive an archived recipient, which the daemon won't load, first. */
   restoreArchived?: boolean;
 }): Promise<{ restored: boolean }> {
+  // The recipient runs in this process (an exec-hosted lead): hand it the
+  // message there, not to a copy the daemon core would load from disk.
+  const local = getLocalMissionRecipient(recipientSessionId);
+  if (local) {
+    if (signal?.aborted) throw new ToolAbortError();
+    await local({ text, sender });
+    return { restored: false };
+  }
   const target = await getMissionDelegationTarget(computerId);
   let restored = false;
   for (let attempt = 1; ; attempt++) {

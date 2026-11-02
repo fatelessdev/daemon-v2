@@ -121,6 +121,15 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
   daemon's poller takes at once (a folder watch brings the check forward)
   and dispatches as a manual run (`run-request.ts`, `poller.ts`). Delete
   removes the folder.
+- **Missions 2.0 messages reach an exec-hosted lead.** A `droid exec` that
+  owns its process (how Daemon drives Droid) registers its live session as a
+  local mission recipient (`src/services/mission-v2/localRecipients.ts`), so
+  an agent's SendMessage to its lead is queued there as an ordinary
+  `droid.add_user_message` with its sender. Factory delivered it through the
+  process's daemon core, which loaded a second copy of the lead from disk:
+  the exec client never saw the turn and two hosts wrote one transcript.
+  Same fix Factory made for background Task completions
+  (`registerLocalSessionTurnHost`).
 - **Local Missions 2.0 under airgap.** The flag layer pins `missions_v2_tui`
   on in airgap (`AIRGAP_PINNED_FLAGS`,
   `packages/runtime/feature-flags/src/service.ts`) and mission discovery
