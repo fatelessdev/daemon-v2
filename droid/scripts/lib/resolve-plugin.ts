@@ -3,7 +3,10 @@
  * Used by scripts/build.ts and, through bunfig.toml's preload, by source runs.
  *
  * - `./x.sql?raw`: a Vite-style raw import (the session-index migrations).
- *   The query is dropped; `with { type: 'text' }` already loads it as text.
+ *   The query is dropped and the file loads as text. A path from onResolve
+ *   loses the import's `with { type: 'text' }`, so `Bun.build` gave it the
+ *   file loader: the compiled exe ran the embedded file's path
+ *   (`B:\~BUN\root\…`) as SQL and the session index never opened.
  * - `../node_modules/<pkg>/...` from inside a package: Factory's ink patch
  *   imports its own nested string-width this way so a hoisted root copy
  *   cannot stand in for it. Bun's isolated install gives every package only
@@ -21,6 +24,10 @@ export const resolvePlugin: BunPlugin = {
   setup(build) {
     build.onResolve({ filter: /\?raw$/ }, (args) => ({
       path: resolve(dirname(args.importer), args.path.slice(0, -'?raw'.length)),
+    }));
+    build.onLoad({ filter: /\.sql$/ }, async (args) => ({
+      contents: await Bun.file(args.path).text(),
+      loader: 'text',
     }));
 
     build.onResolve({ filter: /^\.\.?\/.*node_modules\// }, (args) => {
