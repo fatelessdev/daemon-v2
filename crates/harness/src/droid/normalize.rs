@@ -29,17 +29,11 @@ enum Kind {
 struct Emitted {
     text: String,
     last_block: Option<u64>,
-    /// Exactly what went out for it, paragraph breaks included.
-    sent: String,
 }
 
 #[derive(Default)]
 pub(super) struct Normalizer {
     emitted: HashMap<(String, Kind), Emitted>,
-    /// The message whose text went out last: a different one starts a new
-    /// paragraph. Likewise for reasoning.
-    last_text: Option<String>,
-    last_reasoning: Option<String>,
     /// Each tool call's name and latest input, by id.
     inputs: HashMap<String, (String, Value)>,
     announced: HashSet<String>,
@@ -95,6 +89,9 @@ impl Normalizer {
         events
     }
 
+    /// Text past what already went out of `message`, named for the message
+    /// as each of Droid's deltas carries its `messageId`, so its part is the
+    /// message's own.
     fn text(&mut self, message: &str, kind: Kind, text: &str) -> Vec<AgentEvent> {
         if message.is_empty() || text.is_empty() {
             return vec![];
@@ -107,42 +104,30 @@ impl Normalizer {
         if suffix.is_empty() {
             return vec![];
         }
-        let first = entry.text.is_empty();
-        let mut suffix = suffix.to_owned();
+        let suffix = suffix.to_owned();
         entry.text = text.into();
-        let last = match kind {
-            Kind::Text => &mut self.last_text,
-            Kind::Thinking => &mut self.last_reasoning,
-        };
-        if first && last.as_deref().is_some_and(|last| last != message) {
-            suffix.insert_str(0, "\n\n");
-        }
-        *last = Some(message.into());
-        if let Some(entry) = self.emitted.get_mut(&(message.to_owned(), kind)) {
-            entry.sent.push_str(&suffix);
-        }
-        vec![match kind {
-            Kind::Text => AgentEvent::TextDelta { text: suffix },
-            Kind::Thinking => AgentEvent::ReasoningDelta { text: suffix },
-        }]
+        vec![
+            AgentEvent::AssistantMessageStreaming {
+                assistant_message_id: message.into(),
+                reasoning: kind == Kind::Thinking,
+            },
+            match kind {
+                Kind::Text => AgentEvent::TextDelta { text: suffix },
+                Kind::Thinking => AgentEvent::ReasoningDelta { text: suffix },
+            },
+        ]
     }
 
-    /// `assistant_message_retracted`: what went out of `message` comes back
-    /// off the transcript, and a later message starts as if it never was.
+    /// `assistant_message_retracted`: the message comes off the transcript
+    /// whole, as the Factory desktop app removes it from its store
+    /// (`ASSISTANT_MESSAGE_RETRACTED` → `store.removeMessage`), and only when
+    /// something of it was shown, as Factory redraws only then.
     pub fn retract(&mut self, message: &str) -> Option<AgentEvent> {
-        let mut take = |kind: Kind| self.emitted.remove(&(message.to_owned(), kind)).map(|e| e.sent);
-        let text = take(Kind::Text).unwrap_or_default();
-        let reasoning = take(Kind::Thinking).unwrap_or_default();
-        for (last, sent) in [(&mut self.last_text, &text), (&mut self.last_reasoning, &reasoning)] {
-            // With no break before it, it was the first: nothing precedes the next.
-            if last.as_deref() == Some(message) && !sent.starts_with("
-
-") {
-                *last = None;
-            }
-        }
-        (!text.is_empty() || !reasoning.is_empty())
-            .then_some(AgentEvent::AssistantTextRetracted { text, reasoning })
+        let text = self.emitted.remove(&(message.to_owned(), Kind::Text));
+        let thinking = self.emitted.remove(&(message.to_owned(), Kind::Thinking));
+        (text.is_some() || thinking.is_some()).then(|| AgentEvent::AssistantMessageRetracted {
+            assistant_message_id: message.into(),
+        })
     }
 
     fn tool_use(&mut self, block: &Value) -> Vec<AgentEvent> {
@@ -483,21 +468,43 @@ mod tests {
         json!({"messageId": message, "blockIndex": block, "textDelta": text})
     }
 
+    /// Each streamed piece as (its message, reasoning?, text), checking it
+    /// went out named for its message.
+    fn streamed(events: &[AgentEvent]) -> Vec<(String, bool, String)> {
+        events
+            .chunks(2)
+            .map(|pair| match pair {
+                [
+                    AgentEvent::AssistantMessageStreaming {
+                        assistant_message_id,
+                        reasoning,
+                    },
+                    AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text },
+                ] => (assistant_message_id.clone(), *reasoning, text.clone()),
+                other => panic!("not a named delta: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn piece(message: &str, reasoning: bool, text: &str) -> (String, bool, String) {
+        (message.into(), reasoning, text.into())
+    }
+
     #[test]
     fn text_streams_once_across_deltas_and_the_whole_message() {
         let mut n = Normalizer::default();
         let a = n.delta(&delta("m", 0, "Hel"), false);
-        assert!(matches!(&a[..], [AgentEvent::TextDelta { text }] if text == "Hel"));
+        assert_eq!(streamed(&a), [piece("m", false, "Hel")]);
         n.delta(&delta("m", 0, "lo"), false);
         let whole = n.message(&json!({"id":"m","role":"assistant","content":[
             {"type":"text","text":"Hello!"}
         ]}));
-        assert!(matches!(&whole[..], [AgentEvent::TextDelta { text }] if text == "!"));
-        // A second message is its own paragraph, also when never streamed.
+        assert_eq!(streamed(&whole), [piece("m", false, "!")]);
+        // A second message is its own, also when never streamed.
         let next = n.message(&json!({"id":"m2","role":"assistant","content":[
             {"type":"text","text":"Next"}
         ]}));
-        assert!(matches!(&next[..], [AgentEvent::TextDelta { text }] if text == "\n\nNext"));
+        assert_eq!(streamed(&next), [piece("m2", false, "Next")]);
         // User and system messages are not the reply.
         assert!(
             n.message(&json!({"id":"u","role":"user","content":[{"type":"text","text":"hi"}]}))
@@ -510,8 +517,8 @@ mod tests {
         let mut n = Normalizer::default();
         let a = n.delta(&delta("m", 0, "Plan"), true);
         let b = n.delta(&delta("m", 1, "Then"), true);
-        assert!(matches!(&a[..], [AgentEvent::ReasoningDelta { text }] if text == "Plan"));
-        assert!(matches!(&b[..], [AgentEvent::ReasoningDelta { text }] if text == "\n\nThen"));
+        assert_eq!(streamed(&a), [piece("m", true, "Plan")]);
+        assert_eq!(streamed(&b), [piece("m", true, "\n\nThen")]);
         // The whole message adds nothing new; an empty (encrypted-only)
         // block is not text.
         let whole = n.message(&json!({"id":"m","role":"assistant","content":[
@@ -611,13 +618,19 @@ mod tests {
     }
 
     #[test]
-    fn a_retracted_message_gives_back_exactly_what_it_streamed() {
+    fn a_retraction_takes_back_the_message_by_its_id() {
         let mut norm = Normalizer::default();
         norm.delta(&json!({"messageId":"a","textDelta":"Hello"}), false);
         norm.delta(&json!({"messageId":"b","textDelta":"Half"}), false);
-        assert!(matches!(norm.retract("b"), Some(AgentEvent::AssistantTextRetracted { text, .. }) if text == "
-
-Half"));
+        assert!(matches!(
+            norm.retract("b"),
+            Some(AgentEvent::AssistantMessageRetracted { assistant_message_id }) if assistant_message_id == "b"
+        ));
+        // Gone, so a second retraction, or one of a message never shown, is nothing.
         assert!(norm.retract("b").is_none());
+        assert!(norm.retract("c").is_none());
+        // A retried attempt under the same id streams from the start again.
+        let again = norm.delta(&json!({"messageId":"b","textDelta":"Whole"}), false);
+        assert_eq!(streamed(&again), [piece("b", false, "Whole")]);
     }
 }

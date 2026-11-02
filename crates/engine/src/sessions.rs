@@ -4768,6 +4768,14 @@ async fn drive_run(
                     &event,
                     AgentEvent::TextDelta { text } if !text.is_empty()
                 ) || matches!(
+                    // Names the text delta right behind it: it resumes too,
+                    // so the delta lands in its message's part.
+                    &event,
+                    AgentEvent::AssistantMessageStreaming {
+                        reasoning: false,
+                        ..
+                    }
+                ) || matches!(
                     &event,
                     AgentEvent::ToolCall { id, .. }
                         if id == zeron_proto::LIVE_PLAN_TOOL_ID || !seen_tools.contains(id)

@@ -1316,10 +1316,12 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
 /// the doc and writes only the delta:
 /// - trailing text growth → `LoroText` append (RLE-merged),
 /// - new parts → pushed,
-/// - tool call refresh / resolution / input resolution → in-place map updates.
+/// - tool call refresh / resolution / input resolution → in-place map updates,
+/// - parts a retracted agent message took out of the fold → deleted.
 ///
-/// Invariant relied upon: the fold only ever APPENDS parts or grows the trailing text; earlier
-/// text never mutates. Tool/input parts may update fields in place.
+/// Invariant relied upon: the fold only ever APPENDS parts, grows the trailing text, or takes a
+/// retracted message's parts out whole; earlier text never mutates. Tool/input parts may update
+/// fields in place.
 pub struct SegmentWriter<'a> {
     doc: &'a SessionDoc,
     /// Index of this entry in the `messages` list.
@@ -1427,6 +1429,25 @@ impl<'a> SegmentWriter<'a> {
         let parts = self.parts_list()?;
         let mut dirty = false;
 
+        // A retracted agent message's parts left the fold: they leave the doc.
+        if self.written.len() > folded.len()
+            || self
+                .written
+                .iter()
+                .zip(folded)
+                .any(|(w, f)| w.id() != f.id())
+        {
+            let kept: std::collections::HashSet<&str> =
+                folded.iter().map(MessagePart::id).collect();
+            for i in (0..self.written.len()).rev() {
+                if !kept.contains(self.written[i].id()) {
+                    parts.delete(i, 1)?;
+                    self.written.remove(i);
+                    dirty = true;
+                }
+            }
+        }
+
         for (i, part) in folded.iter().enumerate() {
             match self.written.get(i) {
                 None => {
@@ -1449,38 +1470,6 @@ impl<'a> SegmentWriter<'a> {
                         ) if new.starts_with(old.as_str()) => Some(("reasoning", old, new)),
                         _ => None,
                     };
-                    // A retraction shortens a text-bodied part from its end.
-                    let shrunk = match (prev, part) {
-                        (
-                            MessagePart::Text { text: old, .. },
-                            MessagePart::Text { text: new, .. },
-                        ) if old.starts_with(new.as_str()) => Some(("text", old, new)),
-                        (
-                            MessagePart::Reasoning { text: old, .. },
-                            MessagePart::Reasoning { text: new, .. },
-                        ) if old.starts_with(new.as_str()) => Some(("reasoning", old, new)),
-                        _ => None,
-                    };
-                    if grown.is_none()
-                        && let Some((field, old, new)) = shrunk
-                    {
-                        let part_map = part_map_at(&parts, i)?;
-                        match part_map.get(field) {
-                            Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => {
-                                let keep = new.chars().count();
-                                let cut = old.chars().count() - keep;
-                                t.delete(keep, cut)?;
-                            }
-                            _ => {
-                                return Err(DocError::Schema(format!(
-                                    "{field} part missing LoroText"
-                                )));
-                            }
-                        }
-                        self.written[i] = part.clone();
-                        dirty = true;
-                        continue;
-                    }
                     match grown {
                         Some((field, old, new)) => {
                             let delta = &new[old.len()..];
@@ -2254,6 +2243,62 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// A retracted agent message's parts come out of the doc whole, wherever
+    /// they sit, and what streams after them lands in place.
+    #[test]
+    fn segment_writer_deletes_a_retracted_messages_parts() {
+        let doc = SessionDoc::init("chat-x").unwrap();
+        let mut writer = SegmentWriter::begin(&doc, "a1", "dev-a", 5).unwrap();
+        let streaming = |message: &str, reasoning: bool| AgentEvent::AssistantMessageStreaming {
+            assistant_message_id: message.into(),
+            reasoning,
+        };
+        let mut folded = Vec::new();
+        for event in [
+            streaming("a", false),
+            AgentEvent::TextDelta {
+                text: "Kept".into(),
+            },
+            streaming("b", true),
+            AgentEvent::ReasoningDelta { text: "hmm".into() },
+            AgentEvent::Error {
+                message: "slow".into(),
+            },
+            streaming("b", false),
+            AgentEvent::TextDelta {
+                text: "Half".into(),
+            },
+        ] {
+            fold_event_into_parts(&mut folded, &event);
+            writer.sync(&folded).unwrap();
+        }
+        assert_eq!(doc.read_entries().unwrap()[0].parts.len(), 4);
+        for event in [
+            AgentEvent::AssistantMessageRetracted {
+                assistant_message_id: "b".into(),
+            },
+            streaming("c", false),
+            AgentEvent::TextDelta {
+                text: "Whole".into(),
+            },
+        ] {
+            fold_event_into_parts(&mut folded, &event);
+            writer.sync(&folded).unwrap();
+        }
+        writer.finish(&folded, MessageStatus::Complete).unwrap();
+
+        let parts = &doc.read_entries().unwrap()[0].parts;
+        let shown: Vec<_> = parts
+            .iter()
+            .map(|p| match p {
+                MessagePart::Text { text, .. } => text.as_str(),
+                MessagePart::Error { message, .. } => message.as_str(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(shown, ["Kept", "slow", "Whole"]);
     }
 
     /// Reasoning streams like text: LoroText appends into the `reasoning`

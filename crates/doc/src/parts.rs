@@ -314,6 +314,27 @@ impl MessagePart {
     }
 }
 
+/// A new part's id: `prefix` and its position, or the next free number once
+/// a retracted message took parts out ahead of it, so no id repeats.
+fn fresh_id(out: &[MessagePart], prefix: &str) -> String {
+    (out.len()..)
+        .map(|n| format!("{prefix}{n}"))
+        .find(|id| {
+            !out.iter()
+                .any(|p| p.id().split('@').next() == Some(id.as_str()))
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a part is one of agent message `message`'s
+/// ([`AgentEvent::AssistantMessageStreaming`] names it `<id>@<message>`).
+fn of_message(id: &str, message: &str) -> bool {
+    !message.is_empty()
+        && id
+            .strip_suffix(message)
+            .is_some_and(|rest| rest.ends_with('@'))
+}
+
 /// Fold one agent event into a parts accumulator, in place.
 ///
 /// In place because the fold runs once per streamed event: rebuilding the
@@ -333,31 +354,45 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         AgentEvent::SessionStarted { .. } | AgentEvent::Steered { .. } => {
             out.clear();
         }
-        AgentEvent::AssistantTextRetracted { text, reasoning } => {
-            // The last part that ends with it gives it back; an emptied part
-            // stays (empty), so the segment's part ids keep their places.
-            if !text.is_empty()
-                && let Some(MessagePart::Text { text: tail, .. }) = out
-                    .iter_mut()
-                    .rev()
-                    .find(|p| matches!(p, MessagePart::Text { text: t, .. } if t.ends_with(text.as_str())))
-            {
-                tail.truncate(tail.len() - text.len());
+        AgentEvent::AssistantMessageStreaming {
+            assistant_message_id: message,
+            reasoning,
+        } => {
+            // Its deltas append to the trailing part: unless that is already
+            // this message's part of this kind, open one named for it.
+            let open = match out.last() {
+                Some(MessagePart::Text { id, .. }) if !reasoning => of_message(id, message),
+                Some(MessagePart::Reasoning { id, .. }) if *reasoning => of_message(id, message),
+                _ => false,
+            };
+            if !open {
+                let id = format!(
+                    "{}@{message}",
+                    fresh_id(out, if *reasoning { "r" } else { "t" })
+                );
+                out.push(if *reasoning {
+                    MessagePart::Reasoning {
+                        id,
+                        text: String::new(),
+                    }
+                } else {
+                    MessagePart::Text {
+                        id,
+                        text: String::new(),
+                    }
+                });
             }
-            if !reasoning.is_empty()
-                && let Some(MessagePart::Reasoning { text: tail, .. }) = out
-                    .iter_mut()
-                    .rev()
-                    .find(|p| matches!(p, MessagePart::Reasoning { text: t, .. } if t.ends_with(reasoning.as_str())))
-            {
-                tail.truncate(tail.len() - reasoning.len());
-            }
+        }
+        AgentEvent::AssistantMessageRetracted {
+            assistant_message_id: message,
+        } => {
+            out.retain(|p| !of_message(p.id(), message));
         }
         AgentEvent::TextDelta { text } => {
             if let Some(MessagePart::Text { text: tail, .. }) = out.last_mut() {
                 tail.push_str(text);
             } else {
-                let id = format!("t{}", out.len());
+                let id = fresh_id(out, "t");
                 out.push(MessagePart::Text {
                     id,
                     text: text.clone(),
@@ -403,7 +438,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             if let Some(MessagePart::Reasoning { text: tail, .. }) = out.last_mut() {
                 tail.push_str(text);
             } else {
-                let id = format!("r{}", out.len());
+                let id = fresh_id(out, "r");
                 out.push(MessagePart::Reasoning {
                     id,
                     text: text.clone(),
@@ -510,7 +545,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }
         }
         AgentEvent::Error { message } => {
-            let id = format!("e{}", out.len());
+            let id = fresh_id(out, "e");
             out.push(MessagePart::Error {
                 id,
                 message: message.clone(),
@@ -518,7 +553,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         }
         AgentEvent::Done { error, .. } => {
             if let Some(message) = error {
-                let id = format!("e{}", out.len());
+                let id = fresh_id(out, "e");
                 out.push(MessagePart::Error {
                     id,
                     message: message.clone(),
@@ -1039,25 +1074,54 @@ mod tests {
     }
 
     #[test]
-    fn a_retraction_takes_its_text_back_off_the_end() {
+    fn a_retracted_message_leaves_with_every_part_and_nothing_else() {
+        let streaming = |message: &str, reasoning: bool| AgentEvent::AssistantMessageStreaming {
+            assistant_message_id: message.into(),
+            reasoning,
+        };
         let mut parts = Vec::new();
         for event in [
-            AgentEvent::TextDelta { text: "Hello".into() },
-            AgentEvent::ReasoningDelta { text: "think".into() },
-            AgentEvent::TextDelta { text: "
-
-Half".into() },
-            AgentEvent::AssistantTextRetracted { text: "
-
-Half".into(), reasoning: "think".into() },
+            streaming("a", false),
+            AgentEvent::TextDelta {
+                text: "Hello".into(),
+            },
+            streaming("a", false),
+            AgentEvent::TextDelta {
+                text: " there".into(),
+            },
+            streaming("b", true),
+            AgentEvent::ReasoningDelta {
+                text: "think".into(),
+            },
+            // Something else lands mid-message: b's text still opens b's own part.
+            AgentEvent::Error {
+                message: "slow".into(),
+            },
+            streaming("b", false),
+            AgentEvent::TextDelta {
+                text: "Half".into(),
+            },
+            AgentEvent::AssistantMessageRetracted {
+                assistant_message_id: "b".into(),
+            },
+            AgentEvent::Error {
+                message: "again".into(),
+            },
         ] {
             fold_event_into_parts(&mut parts, &event);
         }
-        let texts: Vec<_> = parts.iter().filter_map(|p| match p {
-            MessagePart::Text { text, .. } | MessagePart::Reasoning { text, .. } => Some(text.as_str()),
-            _ => None,
-        }).collect();
-        assert_eq!(texts, ["Hello", "", ""]);
+        let shown: Vec<_> = parts
+            .iter()
+            .map(|p| match p {
+                MessagePart::Text { text, .. } => text.clone(),
+                MessagePart::Error { message, .. } => message.clone(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(shown, ["Hello there", "slow", "again"]);
+        // Ids stay unique after parts came out ahead of a new one.
+        let ids: std::collections::HashSet<_> = parts.iter().map(MessagePart::id).collect();
+        assert_eq!(ids.len(), parts.len());
     }
 
     #[test]

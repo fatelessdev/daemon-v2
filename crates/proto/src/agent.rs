@@ -816,17 +816,24 @@ pub enum AgentEvent {
     TextDelta {
         text: String,
     },
-    /// The agent took back a reply it was streaming (a failed or degenerate
-    /// attempt it retries, a model it fell back from): `text` and
-    /// `reasoning` are exactly what it had streamed of that reply, which
-    /// comes off the end of the transcript, as the Factory desktop app
-    /// removes a retracted message.
+    /// The text (or, with `reasoning`, reasoning) deltas that follow belong to
+    /// the agent's message `assistant_message_id`, as Droid streams each
+    /// reply under its message id: they fill a part of that message, so the
+    /// message can be taken back whole.
     #[serde(rename_all = "camelCase")]
-    AssistantTextRetracted {
+    AssistantMessageStreaming {
+        assistant_message_id: String,
         #[serde(default)]
-        text: String,
-        #[serde(default)]
-        reasoning: String,
+        reasoning: bool,
+    },
+    /// The agent took back message `assistant_message_id` while streaming it
+    /// (a failed or degenerate attempt it retries, a model it fell back
+    /// from): every part of it comes off the transcript, as the Factory
+    /// desktop app removes a retracted message by its id
+    /// (`ASSISTANT_MESSAGE_RETRACTED` → `store.removeMessage`).
+    #[serde(rename_all = "camelCase")]
+    AssistantMessageRetracted {
+        assistant_message_id: String,
     },
     /// A raster image in the reply: one a harness generated (the engine
     /// materializes this path before publication) or one an agent showed with

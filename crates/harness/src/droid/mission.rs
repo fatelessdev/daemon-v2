@@ -309,8 +309,13 @@ mod tests {
             .notification("o", &relayed(json!({"type": "assistant_text_delta", "messageId": "m", "blockIndex": 0, "textDelta": "hi"})))
             .unwrap();
         assert!(
-            matches!(&events[..], [AgentEvent::MissionWorker { worker_session_id, event }]
-            if worker_session_id == "w" && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "hi"))
+            matches!(&events[..], [
+                AgentEvent::MissionWorker { worker_session_id: named, event: opened },
+                AgentEvent::MissionWorker { worker_session_id, event },
+            ]
+            if named == "w" && worker_session_id == "w"
+                && matches!(opened.as_ref(), AgentEvent::AssistantMessageStreaming { assistant_message_id, .. } if assistant_message_id == "m")
+                && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "hi"))
         );
         let events = mission
             .notification(
