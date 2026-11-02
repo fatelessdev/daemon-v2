@@ -20,7 +20,12 @@ pub(super) struct MissionV2View {
     /// The agent the conversation column shows instead of the lead.
     agent: Option<String>,
     transcript: Vec<MissionV2TranscriptEntry>,
+    /// Droid's models, for the agents' model choice.
+    models: Vec<zeron_proto::Model>,
+    /// The agents' model list is open.
+    picking_model: bool,
     _poll: Task<()>,
+    _models: Task<()>,
 }
 
 impl Shell {
@@ -94,12 +99,44 @@ impl Shell {
                 cx.background_executor().timer(POLL).await;
             }
         });
+        let chat = chat_id.to_owned();
+        let models = cx.spawn(async move |this, cx| {
+            let Some((engine, target, _, _)) = this
+                .update(cx, |shell, cx| shell.mission_v2_request(&chat, cx))
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let mut params =
+                serde_json::json!({ "harness": zeron_proto::HarnessId::Droid, "force": false });
+            if let Some(target) = target {
+                params["targetDeviceId"] = serde_json::Value::String(target);
+            }
+            let models: Vec<zeron_proto::Model> = engine
+                .client()
+                .call(methods::LIST_MODELS, params)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            this.update(cx, |shell, cx| {
+                if let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat) {
+                    view.models = models;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
         self.mission_v2 = Some(MissionV2View {
             chat_id: chat_id.to_owned(),
             listing: None,
             agent: None,
             transcript: Vec::new(),
+            models: Vec::new(),
+            picking_model: false,
             _poll: poll,
+            _models: models,
         });
     }
 
@@ -140,6 +177,7 @@ impl Shell {
         if let Some(fresh) = self.mission_v2.as_mut() {
             fresh.agent = agent;
             fresh.listing = view.listing;
+            fresh.models = view.models;
         }
         cx.notify();
     }
@@ -335,7 +373,127 @@ impl Shell {
                 );
             }
         }
+        list = list.child(heading("Settings".into())).children(self.render_agent_model(&theme, cx));
         Some(div().size_full().flex().flex_col().child(list).into_any_element())
+    }
+
+    /// Factory's roster Settings: the model the lead's agents spawn on. It
+    /// reaches the agents spawned after the pick.
+    fn render_agent_model(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(view) = self.mission_v2.as_ref() else {
+            return Vec::new();
+        };
+        let (chosen, own) = {
+            let state = self.state.read(cx);
+            let config = state
+                .chats
+                .iter()
+                .find(|c| c.id == view.chat_id)
+                .and_then(|c| c.config.as_ref());
+            (
+                config.and_then(|c| {
+                    zeron_proto::mission::workstream_agent_model(&c.model_options).map(str::to_owned)
+                }),
+                config.and_then(|c| c.model.clone()),
+            )
+        };
+        let label_of = |id: &str| {
+            view.models
+                .iter()
+                .find(|m| m.id == id)
+                .map_or_else(|| id.to_owned(), |m| m.label.clone())
+        };
+        let current = match (&chosen, &own) {
+            (Some(id), _) => label_of(id),
+            (None, Some(id)) => format!("{} (the lead's)", label_of(id)),
+            (None, None) => "The lead's model".to_owned(),
+        };
+        let mut rows = vec![div()
+            .id("workstream-agent-model")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.glass_hover()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .text_color(theme.text)
+                    .child("Agents' model"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .text_size(crate::typography::ui_rems(12.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(current)),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(view) = this.mission_v2.as_mut() {
+                    view.picking_model = !view.picking_model;
+                }
+                cx.notify();
+            }))
+            .into_any_element()];
+        if view.picking_model {
+            rows.push(
+                div()
+                    .px(px(10.0))
+                    .pb(px(4.0))
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_faint)
+                    .child("For agents the lead spawns from now on.")
+                    .into_any_element(),
+            );
+            let choices = std::iter::once((None, "The lead's model".to_owned())).chain(
+                view.models.iter().map(|m| (Some(m.id.clone()), m.label.clone())),
+            );
+            for (ix, (id, label)) in choices.enumerate() {
+                let selected = id == chosen;
+                rows.push(
+                    div()
+                        .id(("workstream-agent-model-choice", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pl(px(20.0))
+                        .pr(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(if selected { theme.text } else { theme.text_muted })
+                        .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label)))
+                        .when(selected, |el| {
+                            el.child(
+                                icon(icons::CHECK).size(px(14.0)).text_color(theme.text_muted),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let model = id.clone();
+                            this.composer.update(cx, |composer, cx| {
+                                composer.pickers().update(cx, |pickers, cx| {
+                                    pickers.set_workstream_agent_model(model, cx)
+                                })
+                            });
+                            if let Some(view) = this.mission_v2.as_mut() {
+                                view.picking_model = false;
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        rows
     }
 
     /// The conversation column while an agent is picked: its transcript,

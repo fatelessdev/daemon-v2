@@ -582,7 +582,19 @@ pub fn worker_doc_id(chat_id: &str, worker_session_id: &str) -> String {
 /// Options that belong to the chat, not to a model: no model offers them,
 /// and a model switch keeps them.
 pub fn is_chat_level_option(id: &str) -> bool {
-    id == MISSION_MODE_OPTION
+    id == MISSION_MODE_OPTION || id == WORKSTREAM_AGENT_MODEL_OPTION
+}
+
+/// A workstream lead chat's model for the agents it spawns (Factory's
+/// roster Settings: "agent model"); unset, they run on the chat's model.
+pub const WORKSTREAM_AGENT_MODEL_OPTION: &str = "workstreamAgentModel";
+
+/// The chat's pick for its workstream agents' model, if any.
+pub fn workstream_agent_model(options: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    options
+        .get(WORKSTREAM_AGENT_MODEL_OPTION)
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
 }
 
 /// Whether a chat's options put it in Mission mode.

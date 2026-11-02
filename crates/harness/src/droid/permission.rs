@@ -250,6 +250,22 @@ pub(super) fn mission_choice<'a>(
 }
 
 /// `droid.ask_user`'s questions; each keeps its 1-based index as its id.
+/// A workstream agent's question or permission, relayed by its lead
+/// (`agentTitle`, a Daemon addition to our Droid): its card names the agent,
+/// since only the lead's chat shows it.
+pub(super) fn label_agent(params: &Value, questions: &mut [UserInputQuestion]) {
+    let Some(agent) = params["agentTitle"].as_str().filter(|t| !t.is_empty()) else {
+        return;
+    };
+    for question in questions {
+        question.header = if question.header.is_empty() {
+            agent.to_owned()
+        } else {
+            format!("{agent} · {}", question.header)
+        };
+    }
+}
+
 pub(super) fn ask_user_questions(params: &Value) -> Vec<UserInputQuestion> {
     params["questions"]
         .as_array()
@@ -350,6 +366,20 @@ pub(super) fn pick_result(rows: &[(String, String)], answers: &[UserInputAnswer]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_agent_question_names_the_agent() {
+        let params = json!({
+            "agentTitle": "Picker",
+            "questions": [{"index": 1, "topic": "Colour", "question": "Red or blue?", "options": ["Red", "Blue"]}],
+        });
+        let mut questions = ask_user_questions(&params);
+        label_agent(&params, &mut questions);
+        assert_eq!(questions[0].header, "Picker · Colour");
+        let mut own = ask_user_questions(&json!({"questions": [{"index": 1, "topic": "Colour"}]}));
+        label_agent(&json!({}), &mut own);
+        assert_eq!(own[0].header, "Colour");
+    }
 
     fn options(values: &[&str]) -> Value {
         json!(values.iter().map(|v| json!({"label": v, "value": v})).collect::<Vec<_>>())

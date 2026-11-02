@@ -265,6 +265,13 @@ impl Runner {
         !self.title && zeron_proto::mission::mission_mode(&self.request.model_options)
     }
 
+    /// The model a workstream lead's agents spawn on: the chat's pick, else
+    /// its own model.
+    fn agent_model(&self) -> Option<&str> {
+        zeron_proto::mission::workstream_agent_model(&self.request.model_options)
+            .or_else(|| self.model_id())
+    }
+
     /// The chat is a Missions 2.0 lead (a title never is).
     fn mission_v2(&self) -> bool {
         !self.title && zeron_proto::mission::mission_v2(&self.request.model_options)
@@ -299,9 +306,12 @@ impl Runner {
         }
         // Missions 2.0: the session becomes (or stops being) the lead of its
         // own mission; its agents run on the chat's model.
-        if !self.session.is_empty() && self.mission_v2() != mission_v2::is_lead(&self.tags) {
+        let agents = self.agent_model().map(str::to_owned);
+        let retag = self.mission_v2() != mission_v2::is_lead(&self.tags)
+            || (self.mission_v2() && mission_v2::agent_model(&self.tags) != agents.as_deref());
+        if !self.session.is_empty() && retag {
             self.tags = if self.mission_v2() {
-                mission_v2::lead_tags(&self.tags, &self.session, self.model_id())
+                mission_v2::lead_tags(&self.tags, &self.session, agents.as_deref())
             } else {
                 mission_v2::without_tag(&self.tags)
             };
@@ -380,7 +390,7 @@ impl Runner {
         // here, as Droid's new-mission form does.
         if self.mission_v2() {
             let id = uuid::Uuid::new_v4().to_string();
-            params["tags"] = mission_v2::lead_tags(&json!([]), &id, self.model_id());
+            params["tags"] = mission_v2::lead_tags(&json!([]), &id, self.agent_model());
             params["sessionId"] = json!(id);
         }
         params["machineId"] = json!("local");
@@ -982,7 +992,8 @@ impl Runner {
             "droid.request_permission" => {
                 match permission::decide(params, self.access(), self.title) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),
-                    Decision::Ask { question, yes, no } => {
+                    Decision::Ask { mut question, yes, no } => {
+                        permission::label_agent(params, std::slice::from_mut(&mut question));
                         let Some(input) = input else {
                             return self.client.reply(&id, no);
                         };
@@ -1004,7 +1015,8 @@ impl Runner {
                 }
             }
             "droid.ask_user" => {
-                let questions = permission::ask_user_questions(params);
+                let mut questions = permission::ask_user_questions(params);
+                permission::label_agent(params, &mut questions);
                 let Some(input) = input.filter(|_| !questions.is_empty()) else {
                     return self.client.reply(&id, permission::ask_user_result(&questions, &[]));
                 };

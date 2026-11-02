@@ -754,6 +754,38 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A workstream agent that asks the person something: our Droid relays the
+/// question through its lead, and the card names the agent. Before the
+/// relay the agent waited forever. Live only, as above.
+async fn workstream_agent_questions_reach_the_person(backend: Backend) {
+    let s = setup(backend, "mission_v2_ask");
+    let (run, mut controls) = answering("Blue");
+    let mut request = s.request(
+        "Test. Spawn exactly one agent named Picker with this prompt: Use the AskUser tool          to ask the user one question: which colour do they prefer, red or blue (options Red          and Blue). After the answer, use Create to write colour.txt in the current folder          containing the answer, then tell the lead with SendMessage. Use no other tools.          Then wait, and when Picker reports, tell me in one line.",
+        AccessMode::FullAccess,
+    );
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    loop {
+        let event = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        if matches!(event, AgentEvent::Done { .. }) && s.work.join("colour.txt").exists() {
+            break;
+        }
+    }
+    let asked = controls.asked.try_recv().expect("the agent's question reached the person");
+    assert!(asked[0].header.starts_with("Picker"), "{:?}", asked[0].header);
+    s.assert_file("colour.txt", |c| c.is_some_and(|c| c.contains("Blue")));
+    ends(stream, controls).await;
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -785,5 +817,11 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_missions_v2_lead_relays_between_agents() {
         super::missions_v2_lead_relays_between_agents(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_workstream_agent_questions_reach_the_person() {
+        super::workstream_agent_questions_reach_the_person(super::Backend::Live).await;
     }
 }

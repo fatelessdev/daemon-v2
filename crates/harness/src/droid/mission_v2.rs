@@ -45,6 +45,15 @@ pub(super) fn without_tag(tags: &Value) -> Value {
     )
 }
 
+/// The model the lead's tags give its agents, if any.
+pub(super) fn agent_model(tags: &Value) -> Option<&str> {
+    tags.as_array()
+        .into_iter()
+        .flatten()
+        .find(|tag| tag["name"] == TAG && tag["metadata"]["kind"] == "orchestrator")
+        .and_then(|tag| tag["metadata"]["agentModel"].as_str())
+}
+
 /// Whether the tags make the session a Missions 2.0 lead.
 pub(super) fn is_lead(tags: &Value) -> bool {
     tags.as_array()

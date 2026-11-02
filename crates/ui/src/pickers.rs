@@ -1850,6 +1850,25 @@ impl Pickers {
         }
     }
 
+    /// The Workstream tab's agent model for the open lead chat (`None`: the
+    /// chat's own model).
+    pub(crate) fn set_workstream_agent_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.update_chat_config(cx, move |config| match model {
+            Some(model) => {
+                config.model_options.insert(
+                    zeron_proto::mission::WORKSTREAM_AGENT_MODEL_OPTION.into(),
+                    serde_json::Value::String(model),
+                );
+            }
+            None => {
+                config
+                    .model_options
+                    .remove(zeron_proto::mission::WORKSTREAM_AGENT_MODEL_OPTION);
+            }
+        });
+        cx.notify();
+    }
+
     /// The Workstreams page's "New workstream": the draft becomes one.
     pub(crate) fn start_workstream(&mut self, cx: &mut Context<Self>) {
         self.pick_mission_kind(MissionKind::Workstream, cx);
