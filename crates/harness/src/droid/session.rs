@@ -24,6 +24,7 @@ use super::{
     catalog,
     host::{Host, failed},
     mission::{self, Mission},
+    mission_v2,
     normalize::{Normalizer, string, terminal},
     permission::{self, Decision},
     rpc::{Client, Failure, Inbound},
@@ -234,7 +235,7 @@ impl Runner {
                 AccessMode::AutoAcceptEdits => "low",
                 AccessMode::FullAccess => "high",
             };
-            let mode = if self.mission_mode() {
+            let mode = if self.mission_mode() || self.mission_v2() {
                 "mission"
             } else if self.request.plan {
                 "spec"
@@ -264,6 +265,11 @@ impl Runner {
         !self.title && zeron_proto::mission::mission_mode(&self.request.model_options)
     }
 
+    /// The chat is a Missions 2.0 lead (a title never is).
+    fn mission_v2(&self) -> bool {
+        !self.title && zeron_proto::mission::mission_v2(&self.request.model_options)
+    }
+
     /// The chat's Script mode choice; a title keeps the model's default.
     fn tool_execution_mode(&self) -> Option<&'static str> {
         (!self.title)
@@ -289,6 +295,16 @@ impl Runner {
                 mission::without_tag(&self.tags)
             };
             self.orchestrator = self.mission_mode();
+            settings["tags"] = self.tags.clone();
+        }
+        // Missions 2.0: the session becomes (or stops being) the lead of its
+        // own mission; its agents run on the chat's model.
+        if !self.session.is_empty() && self.mission_v2() != mission_v2::is_lead(&self.tags) {
+            self.tags = if self.mission_v2() {
+                mission_v2::lead_tags(&self.tags, &self.session, self.model_id())
+            } else {
+                mission_v2::without_tag(&self.tags)
+            };
             settings["tags"] = self.tags.clone();
         }
         settings
@@ -359,6 +375,13 @@ impl Runner {
             params["decompSessionType"] = json!("orchestrator");
             self.orchestrator = true;
             self.mission.enter();
+        }
+        // A Missions 2.0 lead names its own mission, so its id is chosen
+        // here, as Droid's new-mission form does.
+        if self.mission_v2() {
+            let id = uuid::Uuid::new_v4().to_string();
+            params["tags"] = mission_v2::lead_tags(&json!([]), &id, self.model_id());
+            params["sessionId"] = json!(id);
         }
         params["machineId"] = json!("local");
         params["cwd"] = json!(self.request.cwd);

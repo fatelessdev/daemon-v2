@@ -110,6 +110,9 @@ pub struct DraftConfig {
     /// Droid's Mission mode for the new chat (a chat-level model option,
     /// [`zeron_proto::mission::MISSION_MODE_OPTION`]).
     pub mission: bool,
+    /// The new chat is a Missions 2.0 lead (the same option, set to
+    /// [`zeron_proto::mission::MISSION_V2`]).
+    pub mission_v2: bool,
 }
 
 /// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
@@ -1662,6 +1665,11 @@ impl Pickers {
                 zeron_proto::mission::MISSION_MODE_OPTION.into(),
                 serde_json::Value::String("on".into()),
             );
+        } else if self.config.mission_v2 && self.mission_offered(cx) {
+            options.insert(
+                zeron_proto::mission::MISSION_MODE_OPTION.into(),
+                serde_json::Value::String(zeron_proto::mission::MISSION_V2.into()),
+            );
         }
         options
     }
@@ -1780,6 +1788,7 @@ impl Pickers {
             self.config.mission = on;
             if on {
                 self.config.plan = false;
+                self.config.mission_v2 = false;
             }
         }
         cx.notify();
@@ -1792,6 +1801,48 @@ impl Pickers {
             self.animate_close(cx);
             cx.emit(MissionRequested);
         }
+    }
+
+    /// The chat is a Missions 2.0 lead, else the draft will be.
+    fn effective_mission_v2(&self, cx: &App) -> bool {
+        let wanted = match self.state.read(cx).selected_chat_row() {
+            Some(chat) => chat
+                .config
+                .as_ref()
+                .is_some_and(|c| zeron_proto::mission::mission_v2(&c.model_options)),
+            None => self.config.mission_v2,
+        };
+        wanted && self.mission_offered(cx)
+    }
+
+    /// Missions 2.0 on or off: exclusive with Plan and with Missions 1.0
+    /// (one option holds either). Droid's new-mission form has no readiness
+    /// gate, so it goes straight in.
+    fn toggle_mission_v2(&mut self, cx: &mut Context<Self>) {
+        let on = !self.effective_mission_v2(cx);
+        if self.state.read(cx).selected_chat.is_some() {
+            self.update_chat_config(cx, move |config| {
+                if on {
+                    config.model_options.insert(
+                        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+                        serde_json::Value::String(zeron_proto::mission::MISSION_V2.into()),
+                    );
+                    config.plan = false;
+                } else {
+                    config
+                        .model_options
+                        .remove(zeron_proto::mission::MISSION_MODE_OPTION);
+                }
+            });
+        } else {
+            self.config.mission_v2 = on;
+            if on {
+                self.config.plan = false;
+                self.config.mission = false;
+            }
+        }
+        self.animate_close(cx);
+        cx.notify();
     }
 
     /// The chat's mode, else the draft's pick, else the remembered one —
@@ -1847,6 +1898,7 @@ impl Pickers {
             self.config.plan = plan;
             if plan {
                 self.config.mission = false;
+                self.config.mission_v2 = false;
             }
         }
         cx.notify();
@@ -3891,7 +3943,7 @@ impl Pickers {
                     Some(PickerKind::Access) => {
                         self.offered_access(cx).len()
                             + usize::from(self.plan_offered(cx))
-                            + usize::from(self.mission_offered(cx))
+                            + 2 * usize::from(self.mission_offered(cx))
                     }
                     // Continue from model rows into the pinned settings triggers.
                     Some(PickerKind::HarnessModel) => {
@@ -3936,7 +3988,8 @@ impl Pickers {
                     match self.offered_access(cx).get(self.active).copied() {
                         Some(mode) => self.pick_access(mode, cx),
                         None if self.active < modes + plan => self.toggle_plan(cx),
-                        None => self.toggle_mission(cx),
+                        None if self.active == modes + plan => self.toggle_mission(cx),
+                        None => self.toggle_mission_v2(cx),
                     }
                 } else {
                     self.on_search_submit(cx);
@@ -5064,6 +5117,22 @@ impl Pickers {
                     "access-mission-switch",
                 ))
         });
+        let mission_v2_row = self.mission_offered(cx).then(|| {
+            let on = self.effective_mission_v2(cx);
+            popover::menu_row_nav(&theme, false, mission_ix + 1 == active, "access-row-mission-v2")
+                .id("access-row-mission-v2")
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_mission_v2(cx)))
+                .child(access_row_text(
+                    "Mission 2.0",
+                    "Lead a mission whose agents run as their own sessions.",
+                    &theme,
+                ))
+                .child(crate::settings::widgets::toggle_switch(
+                    &theme,
+                    on,
+                    "access-mission-v2-switch",
+                ))
+        });
         let plan_row = plan.map(|on| {
             let ix = modes.len();
             popover::menu_row_nav(&theme, false, ix == active, "access-row-plan")
@@ -5105,6 +5174,7 @@ impl Pickers {
             })
             .when_some(plan_row, |menu, row| menu.child(row))
             .when_some(mission_row, |menu, row| menu.child(row))
+            .when_some(mission_v2_row, |menu, row| menu.child(row))
             .into_any_element()
     }
 
@@ -5123,6 +5193,8 @@ impl Pickers {
         let mode = self.effective_access(cx);
         let plan = if self.effective_mission(cx) {
             Some((SharedString::from("Mission"), Some(theme.accent)))
+        } else if self.effective_mission_v2(cx) {
+            Some((SharedString::from("Mission 2.0"), Some(theme.accent)))
         } else {
             self.effective_plan(cx)
                 .then(|| (SharedString::from("Plan"), Some(theme.accent)))

@@ -77,6 +77,7 @@ mod file_mutations;
 mod files_panel;
 mod harness_updates;
 mod automations_page;
+mod mission_v2_view;
 mod mission_view;
 mod missions_page;
 mod mode_switch;
@@ -2272,6 +2273,8 @@ pub struct Shell {
     /// The worker whose transcript the conversation column shows in place
     /// of its mission's orchestrator (`mission_view`).
     mission_worker: Option<mission_view::MissionWorkerView>,
+    /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
+    mission_v2: Option<mission_v2_view::MissionV2View>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2867,6 +2870,7 @@ impl Shell {
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
             mission_worker: None,
+            mission_v2: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
@@ -10343,7 +10347,10 @@ impl Shell {
         let github_star_banner = self.render_github_star_banner(update_strip.is_some(), theme, cx);
 
         // A mission chat's sidebar lists the mission's sessions instead.
-        let mission_sidebar = self.render_mission_sidebar(theme, cx);
+        let mission_sidebar = match self.render_mission_sidebar(theme, cx) {
+            Some(sidebar) => Some(sidebar),
+            None => self.render_mission_v2_sidebar(theme, cx),
+        };
         let harness_nav = self.render_harness_nav(theme, cx);
         div()
             .w(px(self.sidebar_content_width()))
@@ -11709,6 +11716,9 @@ impl Shell {
         if let Some(worker) = self.render_mission_worker(cx) {
             return worker;
         }
+        if let Some(agent) = self.render_mission_v2_agent(cx) {
+            return agent;
+        }
         if matches!(self.route, Route::PullRequests) {
             if self.pull_requests_page.is_none() {
                 self.pull_requests_page =
@@ -12304,7 +12314,12 @@ impl Shell {
         let mut model_options = serde_json::Map::new();
         model_options.insert(
             zeron_proto::mission::MISSION_MODE_OPTION.into(),
-            serde_json::Value::String("on".into()),
+            // A Missions 2.0 lead comes back as one.
+            serde_json::Value::String(if listing.v2_agents.is_some() {
+                zeron_proto::mission::MISSION_V2.into()
+            } else {
+                "on".into()
+            }),
         );
         let config = zeron_proto::ChatConfig {
             harness: zeron_proto::HarnessId::Droid,

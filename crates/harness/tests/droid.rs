@@ -711,6 +711,49 @@ async fn missions_run_with_live_workers(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// Missions 2.0 through the driver: a lead whose agents talk only to it.
+/// Its first turn spawns them and ends; each agent's message wakes it into a
+/// turn of its own, which streams like any other (our Droid delivers it to
+/// the exec-hosted lead, not to a copy). Live only: the agents run beside
+/// the lead in Droid's daemon core, which no recording replays.
+async fn missions_v2_lead_relays_between_agents(backend: Backend) {
+    let s = setup(backend, "mission_v2");
+    let (run, controls) = answering(PROCEED);
+    let mut request = s.request(
+        "Test of mission messaging through you, the lead. Keep everything minimal and fast.          1. Spawn agent Keeper with this prompt: You know the secret word PERIWINKLE. Use no          tools except SendMessage. Wait for the lead to ask you for the word, then reply to the          lead with SendMessage giving the word spelled backwards. Then stop.          2. Spawn agent Asker with this prompt: Use no tools except SendMessage and Create. Use          SendMessage to ask the lead for the secret word. When the answer arrives, use Create to          write result.txt in the current folder containing exactly the answer, then tell the          lead with SendMessage that you are done. Then stop.          3. When Asker asks you, ask Keeper. When Keeper answers, forward the answer to Asker.          When Asker says it is done, tell me in one line what happened.",
+        AccessMode::FullAccess,
+    );
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    let mut turns = 0;
+    let mut said = String::new();
+    loop {
+        let event = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        match event {
+            AgentEvent::TextDelta { text } => said.push_str(&text),
+            AgentEvent::Done { .. } => {
+                turns += 1;
+                if s.work.join("result.txt").exists() && said.contains("ELKNIWIREP") {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Spawning, then Asker's question, Keeper's answer and Asker's report.
+    assert!(turns >= 3, "the lead woke for its agents: {turns} turns");
+    s.assert_file("result.txt", |c| c.is_some_and(|c| c.contains("ELKNIWIREP")));
+    ends(stream, controls).await;
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -736,5 +779,11 @@ mod run {
         plan_mode_asks_before_implementing => live_plan_mode_asks_before_implementing,
         titles_come_from_a_session_without_tools => live_titles_come_from_a_session_without_tools,
         missions_run_with_live_workers => live_missions_run_with_live_workers,
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_missions_v2_lead_relays_between_agents() {
+        super::missions_v2_lead_relays_between_agents(super::Backend::Live).await;
     }
 }

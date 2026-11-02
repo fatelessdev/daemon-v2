@@ -29,6 +29,7 @@ mod daemon;
 mod host;
 mod listing;
 mod mission;
+mod mission_v2;
 pub mod readiness;
 mod normalize;
 mod permission;
@@ -53,6 +54,17 @@ pub fn acknowledge_mission_entry(cwd: &Path) -> std::io::Result<()> {
 /// The missions on this device's disk, newest first (Droid's `/missions`).
 pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
     listing::list_missions(&factory_home(&Default::default()).join("missions"))
+}
+
+/// The Missions 2.0 missions on this device's disk, most recently active
+/// first.
+pub fn list_missions_v2() -> Vec<zeron_proto::mission::MissionV2Listing> {
+    mission_v2::list(&factory_home(&Default::default()).join("sessions"))
+}
+
+/// A Missions 2.0 session's transcript (lead or agent), oldest first.
+pub fn mission_v2_transcript(session: &str) -> Vec<zeron_proto::mission::MissionV2TranscriptEntry> {
+    mission_v2::transcript(&factory_home(&Default::default()).join("sessions"), session)
 }
 
 /// The automations on this device's disk, by name.

@@ -62,12 +62,25 @@ impl Mode {
     }
 }
 
-/// A Droid chat in Mission mode: a mission's orchestrator. Harness mode lists
+/// A Droid chat that leads a mission, of either kind. Harness mode lists
 /// these on the Missions page, not with the sessions.
 pub fn is_mission(chat: &Chat) -> bool {
+    is_mission_v1(chat) || is_mission_v2(chat)
+}
+
+/// A Droid chat in Mission mode: a Missions 1.0 orchestrator.
+pub fn is_mission_v1(chat: &Chat) -> bool {
     chat.config.as_ref().is_some_and(|config| {
         config.harness == HarnessId::Droid
             && zeron_proto::mission::mission_mode(&config.model_options)
+    })
+}
+
+/// A Droid chat that is a Missions 2.0 lead.
+pub fn is_mission_v2(chat: &Chat) -> bool {
+    chat.config.as_ref().is_some_and(|config| {
+        config.harness == HarnessId::Droid
+            && zeron_proto::mission::mission_v2(&config.model_options)
     })
 }
 

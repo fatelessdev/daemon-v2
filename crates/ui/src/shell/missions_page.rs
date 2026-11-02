@@ -31,7 +31,7 @@ impl Shell {
             let Some(session) = chat.harness_session_id.clone().filter(|s| !s.is_empty()) else {
                 return;
             };
-            if !crate::harness_mode::is_mission(chat) {
+            if !crate::harness_mode::is_mission_v1(chat) {
                 return;
             }
             let mut bind = serde_json::json!({

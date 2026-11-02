@@ -32,7 +32,7 @@ impl Shell {
             return None;
         }
         let chat = state.selected_chat_row()?;
-        crate::harness_mode::is_mission(chat).then(|| chat.id.clone())
+        crate::harness_mode::is_mission_v1(chat).then(|| chat.id.clone())
     }
 
     /// The chat's Mission Control, made on first use (it watches the
@@ -575,7 +575,7 @@ impl Shell {
 }
 
 /// `5 hours ago` → `5h`, `just now` → `now` (the sidebar's ages).
-fn compact_age(age: &str) -> String {
+pub(super) fn compact_age(age: &str) -> String {
     let mut parts = age.split_whitespace();
     match (parts.next(), parts.next()) {
         (Some(n), Some(unit)) if n.chars().all(|c| c.is_ascii_digit()) => {

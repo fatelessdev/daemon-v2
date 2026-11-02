@@ -102,6 +102,7 @@ fn read_mission(dir: &Path, session: &str) -> Option<MissionListing> {
         elapsed_ms,
         completed_features,
         total_features,
+        v2_agents: None,
     })
 }
 

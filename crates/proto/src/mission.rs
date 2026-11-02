@@ -590,6 +590,74 @@ pub fn mission_mode(options: &serde_json::Map<String, serde_json::Value>) -> boo
     options.get(MISSION_MODE_OPTION).and_then(|v| v.as_str()) == Some("on")
 }
 
+/// [`MISSION_MODE_OPTION`]'s value for a Missions 2.0 lead.
+pub const MISSION_V2: &str = "v2";
+
+/// Whether a chat's options make it a Missions 2.0 lead: Droid's
+/// `mission-v2` orchestrator, whose agents are sessions of their own (Droid
+/// 1.0's missions are [`mission_mode`]).
+pub fn mission_v2(options: &serde_json::Map<String, serde_json::Value>) -> bool {
+    options.get(MISSION_MODE_OPTION).and_then(|v| v.as_str()) == Some(MISSION_V2)
+}
+
+/// A Missions 2.0 mission on a device's disk: its lead session and the
+/// agents it spawned, read from Droid's session files (each tagged
+/// `mission-v2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionV2Listing {
+    /// The lead's session, which is the mission's id.
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// When the lead's transcript last changed (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<MissionV2Agent>,
+}
+
+/// One agent of a Missions 2.0 mission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionV2Agent {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub status: MissionV2AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Its latest assistant text, for a one-line preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_text: Option<String>,
+}
+
+/// What an agent's transcript says it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionV2AgentStatus {
+    /// Its last turn has not ended.
+    Working,
+    /// Its last turn ended; it waits for a message.
+    Idle,
+    /// Its last turn ended in a failure.
+    Failed,
+}
+
+/// One entry of an agent's transcript, as the Agents panel shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionV2TranscriptEntry {
+    /// `user`, `assistant` or `tool`.
+    pub role: String,
+    pub text: String,
+    /// Who sent a user message: the lead or another mission session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+}
+
 /// A mission on a device's disk, as Droid's `/missions` lists it
 /// (`readMissionArtifactMetadataForSession`), keyed by its orchestrator
 /// session.
@@ -612,6 +680,37 @@ pub struct MissionListing {
     pub completed_features: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_features: Option<usize>,
+    /// A Missions 2.0 mission ([`MissionV2Listing`]) listed beside 1.0 ones:
+    /// how many agents it has. None for a 1.0 mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_agents: Option<usize>,
+}
+
+impl MissionV2Listing {
+    /// This mission as a row of the Missions page: running while an agent
+    /// works, else waiting on the lead's next message.
+    pub fn as_listing(&self) -> MissionListing {
+        let working = self
+            .agents
+            .iter()
+            .any(|agent| agent.status == MissionV2AgentStatus::Working);
+        MissionListing {
+            session_id: self.session_id.clone(),
+            state: if working {
+                MissionState::Running
+            } else {
+                MissionState::AwaitingInput
+            },
+            title: self.title.clone(),
+            working_directory: self.cwd.clone(),
+            created_at: None,
+            updated_at: self.updated_at.clone(),
+            elapsed_ms: None,
+            completed_features: None,
+            total_features: None,
+            v2_agents: Some(self.agents.len()),
+        }
+    }
 }
 
 /// One change to a mission, as Droid's notifications carry it.

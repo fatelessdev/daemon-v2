@@ -1,0 +1,410 @@
+//! Harness mode's Missions 2.0 workspace, laid out like the 1.0 one
+//! (`mission_view`): with a lead chat open, the sidebar lists the lead and
+//! its agents, and the conversation column shows the one picked — the lead's
+//! chat, or an agent's transcript. Agents are sessions of their own that
+//! Droid runs beside the lead and only the lead talks to, so an agent's
+//! transcript is read from Droid's files, read-only (`MissionV2Transcript`);
+//! opening it as a chat would load a second copy of a live session.
+use super::*;
+use zeron_proto::mission::{
+    MissionV2AgentStatus, MissionV2Listing, MissionV2TranscriptEntry,
+};
+
+/// How often an open mission's roster and agent transcript are read again.
+const POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(super) struct MissionV2View {
+    chat_id: String,
+    listing: Option<MissionV2Listing>,
+    /// The agent the conversation column shows instead of the lead.
+    agent: Option<String>,
+    transcript: Vec<MissionV2TranscriptEntry>,
+    _poll: Task<()>,
+}
+
+impl Shell {
+    /// The selected chat when it is a Missions 2.0 lead in harness mode.
+    fn mission_v2_chat(&self, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        if !state.mode.is_harness() || !matches!(self.route, Route::Chat) {
+            return None;
+        }
+        let chat = state.selected_chat_row()?;
+        crate::harness_mode::is_mission_v2(chat).then(|| chat.id.clone())
+    }
+
+    /// Read the lead's mission (and the picked agent's transcript) now and
+    /// every [`POLL`] while its chat is open.
+    fn ensure_mission_v2(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if self.mission_v2.as_ref().is_some_and(|view| view.chat_id == chat_id) {
+            return;
+        }
+        let chat = chat_id.to_owned();
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                let request = this
+                    .update(cx, |shell, cx| shell.mission_v2_request(&chat, cx))
+                    .ok()
+                    .flatten();
+                let Some((engine, target, lead, agent)) = request else {
+                    break;
+                };
+                let mut params = serde_json::json!({});
+                if let Some(target) = &target {
+                    params["targetDeviceId"] = serde_json::Value::String(target.clone());
+                }
+                let listing: Option<MissionV2Listing> = engine
+                    .client()
+                    .call(methods::LIST_MISSIONS_V2, params.clone())
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Vec<MissionV2Listing>>(v).ok())
+                    .and_then(|all| all.into_iter().find(|m| Some(&m.session_id) == lead.as_ref()));
+                let transcript = match &agent {
+                    Some(agent) => {
+                        params["sessionId"] = serde_json::Value::String(agent.clone());
+                        engine
+                            .client()
+                            .call(methods::MISSION_V2_TRANSCRIPT, params)
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .unwrap_or_default()
+                    }
+                    None => Vec::new(),
+                };
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat)
+                        else {
+                            return false;
+                        };
+                        view.listing = listing;
+                        if view.agent == agent {
+                            view.transcript = transcript;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                cx.background_executor().timer(POLL).await;
+            }
+        });
+        self.mission_v2 = Some(MissionV2View {
+            chat_id: chat_id.to_owned(),
+            listing: None,
+            agent: None,
+            transcript: Vec::new(),
+            _poll: poll,
+        });
+    }
+
+    /// What one poll reads: the engine, the chat's device when it is not
+    /// this one, its lead session and the picked agent. None once the chat
+    /// is no longer the open mission.
+    #[allow(clippy::type_complexity)]
+    fn mission_v2_request(
+        &self,
+        chat_id: &str,
+        cx: &App,
+    ) -> Option<(
+        crate::state::EngineHandle,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+        let state = self.state.read(cx);
+        let chat = state.chats.iter().find(|c| c.id == chat_id)?;
+        let target = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
+            .then(|| chat.device_id.clone());
+        Some((
+            state.engine().cloned()?,
+            target,
+            chat.harness_session_id.clone().filter(|s| !s.is_empty()),
+            view.agent.clone(),
+        ))
+    }
+
+    /// Show `agent` (None: the lead). The poll restarts so its transcript
+    /// comes at once; the roster already read stays.
+    fn show_mission_v2_agent(&mut self, agent: Option<String>, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.take() else {
+            return;
+        };
+        self.ensure_mission_v2(&view.chat_id, cx);
+        if let Some(fresh) = self.mission_v2.as_mut() {
+            fresh.agent = agent;
+            fresh.listing = view.listing;
+        }
+        cx.notify();
+    }
+
+    /// The sidebar while a Missions 2.0 lead chat is open: back to Missions,
+    /// the lead, then its agents.
+    pub(super) fn render_mission_v2_sidebar(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let chat_id = self.mission_v2_chat(cx)?;
+        self.ensure_mission_v2(&chat_id, cx);
+        let view = self.mission_v2.as_ref()?;
+        let selected = view.agent.clone();
+        let agents = view
+            .listing
+            .as_ref()
+            .map(|listing| listing.agents.clone())
+            .unwrap_or_default();
+        let row = |id: SharedString, active: bool| {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .gap(px(Theme::SPACE_SM))
+                .px(px(Theme::SPACE_SM))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .text_size(crate::typography::ui_rems(13.0))
+                .when(active, |el| el.bg(theme.glass_hover()))
+                .hover(|style| style.bg(theme.glass_hover()))
+        };
+        let age = |at: Option<&str>| {
+            at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|at| {
+                    mission_view::compact_age(&crate::pull_requests::relative_time(
+                        at.to_utc(),
+                        Utc::now(),
+                    ))
+                })
+                .unwrap_or_default()
+        };
+        let mut list = div()
+            .id("mission-v2-sidebar-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(Theme::SPACE_SM))
+            .pb(px(Theme::SPACE_SM))
+            .child(
+                row("mission-v2-back".into(), false)
+                    .text_color(theme.text_muted)
+                    .child(icon(icons::ARROW_LEFT).size(px(14.0)).text_color(theme.text_muted))
+                    .child("Back to Missions")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_mission_v2_agent(None, cx);
+                        this.open_missions(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .mt(px(10.0))
+                    .px(px(Theme::SPACE_SM))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Sessions"),
+            )
+            .child(
+                row("mission-v2-lead".into(), selected.is_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Lead"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .text_color(theme.text_faint)
+                            .child(age(view.listing.as_ref().and_then(|l| l.updated_at.as_deref()))),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
+            );
+        for agent in agents {
+            let active = selected.as_deref() == Some(agent.session_id.as_str());
+            let dot = match agent.status {
+                MissionV2AgentStatus::Working => Some(theme.accent),
+                MissionV2AgentStatus::Failed => Some(theme.warning),
+                MissionV2AgentStatus::Idle => None,
+            };
+            let session = agent.session_id.clone();
+            list = list.child(
+                row(format!("mission-v2-agent-{}", agent.session_id).into(), active)
+                    .pl(px(Theme::SPACE_SM + 12.0))
+                    .relative()
+                    .children(dot.map(|color| {
+                        div()
+                            .absolute()
+                            .left(px(Theme::SPACE_SM))
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(color)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if active { theme.text } else { theme.text.opacity(0.85) })
+                            .child(SharedString::from(
+                                agent.title.clone().unwrap_or_else(|| "Agent".into()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .text_color(theme.text_faint)
+                            .child(age(agent.updated_at.as_deref())),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_mission_v2_agent(Some(session.clone()), cx)
+                    })),
+            );
+        }
+        Some(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pt(px(8.0))
+                .child(list)
+                .into_any_element(),
+        )
+    }
+
+    /// The conversation column while an agent is picked: its transcript,
+    /// read-only, and where it stands.
+    pub(super) fn render_mission_v2_agent(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat_id = self.mission_v2_chat(cx)?;
+        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+        let agent_id = view.agent.clone()?;
+        let theme = Theme::of(cx).clone();
+        let agent = view
+            .listing
+            .as_ref()
+            .and_then(|l| l.agents.iter().find(|a| a.session_id == agent_id))
+            .cloned();
+        let title = agent
+            .as_ref()
+            .and_then(|a| a.title.clone())
+            .unwrap_or_else(|| "Agent".into());
+        let status = match agent.as_ref().map(|a| a.status) {
+            Some(MissionV2AgentStatus::Working) => "Working",
+            Some(MissionV2AgentStatus::Failed) => "Its last turn failed",
+            Some(MissionV2AgentStatus::Idle) => "Waiting for the lead",
+            None => "",
+        };
+        let entries = view.transcript.iter().enumerate().map(|(ix, entry)| {
+            let (label, color) = match entry.role.as_str() {
+                "user" => (
+                    entry.sender.clone().unwrap_or_else(|| "Lead".into()),
+                    theme.text_muted,
+                ),
+                "assistant" => (title.clone(), theme.accent),
+                _ => (String::new(), theme.text_faint),
+            };
+            if entry.role == "tool" {
+                return div()
+                    .id(("mission-v2-entry", ix))
+                    .pl(px(12.0))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(format!("· {}", entry.text)))
+                    .into_any_element();
+            }
+            div()
+                .id(("mission-v2-entry", ix))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(crate::theme::ink(if entry.role == "user" { 0.04 } else { 0.0 }))
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(color)
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .text_size(crate::typography::ui_rems(13.5))
+                        .text_color(theme.text)
+                        .whitespace_normal()
+                        .child(SharedString::from(entry.text.clone())),
+                )
+                .into_any_element()
+        });
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(24.0))
+                        .pt(px(56.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(crate::typography::ui_rems(16.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(SharedString::from(title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(format!(
+                                    "{status} · read-only: only the lead talks to its agents"
+                                ))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("mission-v2-transcript")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(24.0))
+                        .pb(px(24.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(entries)
+                        .when(view.transcript.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(crate::typography::ui_rems(13.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Reading the agent's transcript…"),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}
