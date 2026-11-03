@@ -492,6 +492,11 @@ pub struct MissionSnapshot {
     /// questions for you").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_attention_summary: BTreeMap<String, String>,
+    /// Since when each agent in `agent_attention` has waited, in Unix
+    /// milliseconds (the request's `timestamp`, Factory's `sinceMs`): the
+    /// lead's attention card shows the longest-waiting agent first (`xYd`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_attention_since: BTreeMap<String, i64>,
 }
 
 /// Why a workstream agent needs the person: Factory's
@@ -624,6 +629,7 @@ pub fn worker_doc_id(chat_id: &str, worker_session_id: &str) -> String {
 pub fn is_chat_level_option(id: &str) -> bool {
     id == MISSION_MODE_OPTION
         || id == WORKSTREAM_AGENT_MODEL_OPTION
+        || id == WORKSTREAM_AGENT_REASONING_OPTION
         || id == DROID_SESSION_OPTION
 }
 
@@ -643,6 +649,19 @@ pub fn workstream_agent_model(options: &serde_json::Map<String, serde_json::Valu
         .get(WORKSTREAM_AGENT_MODEL_OPTION)
         .and_then(|v| v.as_str())
         .filter(|m| !m.is_empty())
+}
+
+/// A workstream lead chat's reasoning effort for its agents, as Droid names
+/// efforts (Factory's workstream settings "Agent reasoning"); unset, they
+/// inherit.
+pub const WORKSTREAM_AGENT_REASONING_OPTION: &str = "workstreamAgentReasoning";
+
+/// The chat's pick for its workstream agents' reasoning effort, if any.
+pub fn workstream_agent_reasoning(options: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    options
+        .get(WORKSTREAM_AGENT_REASONING_OPTION)
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.is_empty())
 }
 
 /// Whether a chat's options put it in Mission mode.
@@ -677,6 +696,27 @@ pub struct MissionV2Listing {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub agents: Vec<MissionV2Agent>,
+    /// Every pull request the lead and its agents opened, changed, closed
+    /// or merged (their session `artifacts`), one per URL as the desktop
+    /// app's PRs tab merges them (`jke`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<WorkstreamPullRequest>,
+}
+
+/// A pull request a workstream's sessions recorded (a `pull_request`
+/// session artifact).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkstreamPullRequest {
+    pub url: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The weightiest thing a session did to it: `create`, `update`,
+    /// `close` or `merge` (merge outranks close outranks the rest).
+    pub last_action: String,
+    /// When it was last recorded, in Unix milliseconds.
+    pub recorded_at_ms: i64,
 }
 
 /// One agent of a Missions 2.0 mission.
@@ -831,6 +871,9 @@ pub enum MissionUpdate {
         /// Its attention line ([`MissionSnapshot::agent_attention_summary`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// When the prompt arrived ([`MissionSnapshot::agent_attention_since`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<i64>,
     },
     /// The orchestrator's `missionSettings` from its `settings_updated`.
     Settings { settings: MissionModelSettings },
@@ -857,6 +900,8 @@ impl MissionSnapshot {
                 }
                 if snapshot.agent_attention.is_empty() {
                     snapshot.agent_attention = std::mem::take(&mut self.agent_attention);
+                    snapshot.agent_attention_summary = std::mem::take(&mut self.agent_attention_summary);
+                    snapshot.agent_attention_since = std::mem::take(&mut self.agent_attention_since);
                 }
                 if snapshot.mission_settings.is_none() {
                     snapshot.mission_settings = self.mission_settings.take();
@@ -943,16 +988,22 @@ impl MissionSnapshot {
                 session_id,
                 attention,
                 summary,
+                since_ms,
             } => match attention {
                 Some(attention) => {
                     match summary {
                         Some(summary) => self.agent_attention_summary.insert(session_id.clone(), summary),
                         None => self.agent_attention_summary.remove(&session_id),
                     };
+                    match since_ms {
+                        Some(since) => self.agent_attention_since.insert(session_id.clone(), since),
+                        None => self.agent_attention_since.remove(&session_id),
+                    };
                     self.agent_attention.insert(session_id, attention);
                 }
                 None => {
                     self.agent_attention_summary.remove(&session_id);
+                    self.agent_attention_since.remove(&session_id);
                     self.agent_attention.remove(&session_id);
                 }
             },

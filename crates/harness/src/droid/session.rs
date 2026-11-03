@@ -151,22 +151,26 @@ struct AgentWaiting {
     attention: AgentAttention,
     /// The roster's attention line ([`permission::attention_summary`]).
     summary: String,
+    /// When the prompt arrived, in Unix milliseconds (Factory's `sinceMs`).
+    since_ms: i64,
 }
 
 impl AgentWaiting {
     async fn set(&self) {
-        self.send(Some(self.attention), Some(self.summary.clone())).await;
+        self.send(Some(self.attention), Some(self.summary.clone()), Some(self.since_ms))
+            .await;
     }
 
     async fn clear(self) {
-        self.send(None, None).await;
+        self.send(None, None, None).await;
     }
 
-    async fn send(&self, attention: Option<AgentAttention>, summary: Option<String>) {
+    async fn send(&self, attention: Option<AgentAttention>, summary: Option<String>, since_ms: Option<i64>) {
         let update = MissionUpdate::AgentAttention {
             session_id: self.agent.clone(),
             attention,
             summary,
+            since_ms,
         };
         let _ = self.tx.send(Ok(AgentEvent::Mission { update })).await;
     }
@@ -353,6 +357,16 @@ impl Runner {
             .or_else(|| self.model_id())
     }
 
+    /// What a workstream lead's agents run on: the chat's model and
+    /// reasoning picks for them (Factory's workstream settings).
+    fn agent_settings(&self) -> mission_v2::AgentSettings {
+        mission_v2::AgentSettings {
+            model: self.agent_model().map(str::to_owned),
+            reasoning: zeron_proto::mission::workstream_agent_reasoning(&self.request.model_options)
+                .map(str::to_owned),
+        }
+    }
+
     /// The chat is a Missions 2.0 lead (a title never is).
     fn mission_v2(&self) -> bool {
         !self.title && zeron_proto::mission::mission_v2(&self.request.model_options)
@@ -387,12 +401,12 @@ impl Runner {
         }
         // Missions 2.0: the session becomes (or stops being) the lead of its
         // own mission; its agents run on the chat's model.
-        let agents = self.agent_model().map(str::to_owned);
+        let agents = self.agent_settings();
         let retag = self.mission_v2() != mission_v2::is_lead(&self.tags)
-            || (self.mission_v2() && mission_v2::agent_model(&self.tags) != agents.as_deref());
+            || (self.mission_v2() && mission_v2::agent_settings(&self.tags) != agents);
         if !self.session.is_empty() && retag {
             self.tags = if self.mission_v2() {
-                mission_v2::lead_tags(&self.tags, &self.session, agents.as_deref())
+                mission_v2::lead_tags(&self.tags, &self.session, &agents)
             } else {
                 mission_v2::without_tag(&self.tags)
             };
@@ -468,7 +482,7 @@ impl Runner {
         // here, as Droid's new-mission form does.
         if self.mission_v2() {
             let id = uuid::Uuid::new_v4().to_string();
-            params["tags"] = mission_v2::lead_tags(&json!([]), &id, self.agent_model());
+            params["tags"] = mission_v2::lead_tags(&json!([]), &id, &self.agent_settings());
             params["sessionId"] = json!(id);
         }
         // A session opened for a purpose (an automation's run) starts with
@@ -1261,6 +1275,7 @@ impl Runner {
             agent: agent.to_owned(),
             attention,
             summary: permission::attention_summary(params, attention),
+            since_ms: chrono::Utc::now().timestamp_millis(),
         })
     }
 

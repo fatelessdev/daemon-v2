@@ -1867,25 +1867,6 @@ impl Pickers {
         }
     }
 
-    /// The Workstream tab's agent model for the open lead chat (`None`: the
-    /// chat's own model).
-    pub(crate) fn set_workstream_agent_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
-        self.update_chat_config(cx, move |config| match model {
-            Some(model) => {
-                config.model_options.insert(
-                    zeron_proto::mission::WORKSTREAM_AGENT_MODEL_OPTION.into(),
-                    serde_json::Value::String(model),
-                );
-            }
-            None => {
-                config
-                    .model_options
-                    .remove(zeron_proto::mission::WORKSTREAM_AGENT_MODEL_OPTION);
-            }
-        });
-        cx.notify();
-    }
-
     /// The Workstreams page's "New workstream": the draft becomes one.
     pub(crate) fn start_workstream(&mut self, cx: &mut Context<Self>) {
         self.pick_mission_kind(MissionKind::Workstream, cx);
@@ -2907,7 +2888,7 @@ impl Pickers {
     /// (LWW workspace write — restarts and other devices see it). The written
     /// row always carries the CONCRETE resolved model/reasoning, with the
     /// reasoning re-clamped to the (possibly just-changed) model's ladder.
-    fn update_chat_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ChatConfig)) {
+    pub(crate) fn update_chat_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ChatConfig)) {
         let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
             return;
         };

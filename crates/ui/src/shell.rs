@@ -81,6 +81,12 @@ mod harness_updates;
 mod automations_page;
 mod workstreams_page;
 mod mission_v2_view;
+mod composer_banners;
+mod droid_loops;
+mod workstream_banners;
+mod workstream_settings;
+mod workstream_prs;
+mod droid_search;
 mod mission_view;
 mod missions_page;
 mod mode_switch;
@@ -1673,6 +1679,8 @@ enum ChatRenameSurface {
     Sidebar,
     SessionCard,
     WorkstreamAgent,
+    /// The Name field of a workstream's settings dialog (the lead chat).
+    WorkstreamSettings,
 }
 
 /// A chat title edited in place on its row (double-click, or Rename in the
@@ -6421,7 +6429,7 @@ impl Shell {
                     && parent.as_deref() == Some(self.active_chat.as_str())
                     && self.reveal_session_lane_chat(&chat_id, cx)
             }
-            ChatRenameSurface::WorkstreamAgent => false,
+            ChatRenameSurface::WorkstreamAgent | ChatRenameSurface::WorkstreamSettings => false,
         };
         if !revealed {
             // The sidebar explains its own refusals.
@@ -6510,6 +6518,13 @@ impl Shell {
         if rename.surface == ChatRenameSurface::WorkstreamAgent {
             if commit {
                 self.rename_mission_v2_agent(rename.chat_id, title, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if rename.surface == ChatRenameSurface::WorkstreamSettings {
+            if commit {
+                self.rename_workstream(rename.chat_id, title, cx);
             }
             cx.notify();
             return;
@@ -12297,6 +12312,9 @@ impl Shell {
                         .inset_0(),
                     )
                     .children(self.render_voice_composer_orb(composer_width, cx))
+                    .children(self.composer_banners(composer_width, cx).map(|banners| {
+                        div().relative().left(px(-session_reserve / 2.0)).child(banners)
+                    }))
                     .child(status)
                     .when(has_spaces || no_project || has_appshots, |el| {
                         let composer_opacity = self.composer_dock.borrow().opacity();
@@ -12331,6 +12349,7 @@ impl Shell {
             .child(Self::mention_drop_overlay(theme))
             .children(self.mission_onboarding_overlay(window.viewport_size()))
             .children(self.droid_trust_overlay(window.viewport_size(), cx))
+            .children(self.workstream_settings_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
 

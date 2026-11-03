@@ -2256,6 +2256,8 @@ fn forwardable(method: &str) -> bool {
             | methods::DROID_SESSION_ACTION
             | methods::DROID_DEFAULTS
             | methods::UPDATE_DROID_DEFAULTS
+            | methods::SEARCH_DROID_SESSIONS
+            | methods::DROID_SESSION_CWD
             | methods::BIND_DROID_SESSION
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
@@ -3466,6 +3468,8 @@ impl RpcService for EngineRpc {
             }
             methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
+            methods::SEARCH_DROID_SESSIONS => RpcReply::value(&crate::droid_session::search(params).await?),
+            methods::DROID_SESSION_CWD => RpcReply::value(&crate::droid_session::cwd(params).await?),
             methods::DROID_FOLDER_TRUST => {
                 #[derive(Deserialize)]
                 struct Params {

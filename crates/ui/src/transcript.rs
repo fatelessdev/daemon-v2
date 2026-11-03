@@ -431,6 +431,30 @@ fn tool_group_collapses(tools: &[ToolItem]) -> bool {
     tools.iter().any(|t| !is_agent_tool(t))
 }
 
+/// Harness mode: a workstream lead's agent tool, which gathers into a run of
+/// its own ([`crate::harness::agent_group`]).
+fn lead_agent_tool(item: &ToolItem) -> Option<crate::harness::agent_group::AgentTool> {
+    (item.kind == ToolItemKind::Call)
+        .then(|| crate::harness::agent_group::tool(&item.call))
+        .flatten()
+}
+
+fn lead_agent_calls(tools: &[ToolItem]) -> Vec<crate::harness::agent_group::Call> {
+    tools
+        .iter()
+        .map(|t| crate::harness::agent_group::Call {
+            tool: lead_agent_tool(t),
+            is_error: t.is_error,
+            resolved: t.resolved,
+        })
+        .collect()
+}
+
+/// The folded line of a lead's agent-tool run, in Factory's words.
+fn lead_agent_summary(tools: &[ToolItem], lead_working: bool) -> Option<String> {
+    crate::harness::agent_group::summary(&lead_agent_calls(tools), lead_working)
+}
+
 /// Column budget for soft-wrapping thought text into detail lines. The
 /// detail body is preformatted (no element wrapping), so the wrap happens
 /// here — conservative enough to fit the card at typical transcript widths.
@@ -1513,7 +1537,9 @@ pub fn rows_for_entry(
                 version: tool_fingerprint(&tools, auto_open),
                 turn_start: false,
                 kind: RowKind::ToolGroup {
-                    summary: tool_group_summary(&tools).into(),
+                    summary: lead_agent_summary(&tools, streaming)
+                        .unwrap_or_else(|| tool_group_summary(&tools))
+                        .into(),
                     tools: Arc::new(tools),
                     auto_open,
                     worked_secs: None,
@@ -1601,10 +1627,10 @@ pub fn rows_for_entry(
                     // agent chips fold in with everything else, so the genus
                     // split below never runs.
                     compact_group_pos.get_or_insert(rows.len());
-                } else if pending_group
-                    .first()
-                    .is_some_and(|head| is_agent_tool(head) != is_agent_tool(&item))
-                {
+                } else if pending_group.first().is_some_and(|head| {
+                    is_agent_tool(head) != is_agent_tool(&item)
+                        || lead_agent_tool(head) != lead_agent_tool(&item)
+                }) {
                     // Agent chips don't share a fold with ordinary tools:
                     // flush whenever the genus flips so each group is uniform.
                     flush_group(
@@ -1634,7 +1660,10 @@ pub fn rows_for_entry(
                 let item = thought_item(part_id, &tree, live);
                 if compact {
                     compact_group_pos.get_or_insert(rows.len());
-                } else if pending_group.first().is_some_and(is_agent_tool) {
+                } else if pending_group
+                    .first()
+                    .is_some_and(|head| is_agent_tool(head) || lead_agent_tool(head).is_some())
+                {
                     // Thoughts join ordinary tool groups; agent (spawn-link)
                     // groups stay pure, exactly like the tool genus rule.
                     flush_group(
@@ -8724,7 +8753,10 @@ impl Transcript {
         // Compact mode never auto-opens — not for the streaming tail, and not
         // to show chips arriving mid-reveal. Collapsed-by-default is the mode.
         let effective_auto_open = auto_open || (arrival_pending && !self.compact_mode);
-        let open = !collapses || fold.open.unwrap_or(effective_auto_open);
+        // A lead's folded agent-tool run starts open, as Factory's does.
+        let default_open =
+            effective_auto_open || crate::harness::agent_group::folds(&lead_agent_calls(tools));
+        let open = !collapses || fold.open.unwrap_or(default_open);
         // Compact shells only change `open` through `toggle_fold`, which
         // already seeds `from` with the body's measured height — the
         // rendered-height reset below must not clobber it with the shell's

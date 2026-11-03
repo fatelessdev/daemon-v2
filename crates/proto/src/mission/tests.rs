@@ -280,6 +280,7 @@ fn agent_attention_is_set_cleared_and_recovered_from() {
         session_id: session.into(),
         attention,
         summary: None,
+        since_ms: None,
     };
     let activity = |session: &str, state: &str| MissionUpdate::WorkerActivity {
         worker_session_id: session.into(),

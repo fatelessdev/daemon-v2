@@ -544,6 +544,7 @@ mod tests {
 
     fn listing(statuses: &[MissionV2AgentStatus]) -> MissionV2Listing {
         MissionV2Listing {
+            pull_requests: Vec::new(),
             session_id: "lead".into(),
             title: Some("Ship it".into()),
             cwd: Some(r"C:\work\app".into()),

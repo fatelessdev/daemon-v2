@@ -6,17 +6,21 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use zeron_proto::mission::{MissionV2Agent, MissionV2AgentStatus, MissionV2Listing};
+use zeron_proto::mission::{MissionV2Agent, MissionV2AgentStatus, MissionV2Listing, WorkstreamPullRequest};
 
 /// Droid's tag on every Missions 2.0 session (`MISSION_V2_SESSION_TAG`).
 pub(super) const TAG: &str = "mission-v2";
 
 /// The session's tags with it made the lead of its own Missions 2.0 mission
-/// (Droid's `getMissionLeadTags`); its agents run on `agent_model` when set.
-pub(super) fn lead_tags(tags: &Value, session: &str, agent_model: Option<&str>) -> Value {
+/// (Droid's `getMissionLeadTags`); its agents run on `agents.model` and
+/// `agents.reasoning` when set (the desktop app's `W7r`).
+pub(super) fn lead_tags(tags: &Value, session: &str, agents: &AgentSettings) -> Value {
     let mut metadata = serde_json::json!({"kind": "orchestrator", "missionId": session});
-    if let Some(model) = agent_model {
-        metadata["agentModel"] = Value::String(model.to_owned());
+    if let Some(model) = &agents.model {
+        metadata["agentModel"] = Value::String(model.clone());
+    }
+    if let Some(effort) = &agents.reasoning {
+        metadata["agentReasoningEffort"] = Value::String(effort.clone());
     }
     let mut tags = without_tag(tags);
     if let Value::Array(list) = &mut tags {
@@ -37,13 +41,25 @@ pub(super) fn without_tag(tags: &Value) -> Value {
     )
 }
 
-/// The model the lead's tags give its agents, if any.
-pub(super) fn agent_model(tags: &Value) -> Option<&str> {
-    tags.as_array()
+/// What a lead's agents run on (unset: they inherit).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AgentSettings {
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+/// What the lead's tags give its agents.
+pub(super) fn agent_settings(tags: &Value) -> AgentSettings {
+    let metadata = tags
+        .as_array()
         .into_iter()
         .flatten()
         .find(|tag| tag["name"] == TAG && tag["metadata"]["kind"] == "orchestrator")
-        .and_then(|tag| tag["metadata"]["agentModel"].as_str())
+        .map(|tag| &tag["metadata"]);
+    AgentSettings {
+        model: metadata.and_then(|m| m["agentModel"].as_str()).map(str::to_owned),
+        reasoning: metadata.and_then(|m| m["agentReasoningEffort"].as_str()).map(str::to_owned),
+    }
 }
 
 /// Whether the tags make the session a Missions 2.0 lead.
@@ -119,12 +135,78 @@ fn epoch(seconds: &Value) -> Option<String> {
     DateTime::<Utc>::from_timestamp(seconds as i64, 0).map(|t| t.to_rfc3339())
 }
 
+/// A `pull_request` artifact as the desktop app reads one (`hbl`): created,
+/// updated, closed or merged (a `view` is not one), with a number its URL
+/// names (GitHub's `/pull/N`, GitLab's `/-/merge_requests/N`).
+fn pull_request(artifact: &Value) -> Option<WorkstreamPullRequest> {
+    if artifact["kind"] != "pull_request" {
+        return None;
+    }
+    let action = artifact["action"].as_str().unwrap_or("create");
+    if !["create", "update", "close", "merge"].contains(&action) {
+        return None;
+    }
+    let url = artifact["url"].as_str()?;
+    let path: Vec<&str> = url.split('?').next()?.split('/').filter(|p| !p.is_empty()).collect();
+    let at = path.iter().rposition(|p| *p == "pull" || *p == "merge_requests")?;
+    let number = path.get(at + 1)?.parse().ok()?;
+    let recorded_at_ms = artifact["createdAt"]
+        .as_str()
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map_or(0, |t| t.timestamp_millis());
+    Some(WorkstreamPullRequest {
+        url: url.to_owned(),
+        number,
+        title: artifact["title"].as_str().map(str::to_owned),
+        last_action: action.to_owned(),
+        recorded_at_ms,
+    })
+}
+
+/// How much an action says about a pull request's state (`FQn`).
+fn weight(action: &str) -> u8 {
+    match action {
+        "merge" => 2,
+        "close" => 1,
+        _ => 0,
+    }
+}
+
+/// The pull requests of several sessions' artifacts, one per URL (`jke`):
+/// the newest record's title, the weightiest action, the latest time.
+fn pull_requests<'a>(artifacts: impl IntoIterator<Item = &'a Value>) -> Vec<WorkstreamPullRequest> {
+    let mut merged: Vec<WorkstreamPullRequest> = Vec::new();
+    for pr in artifacts
+        .into_iter()
+        .flat_map(|a| a.as_array().into_iter().flatten())
+        .filter_map(pull_request)
+    {
+        let Some(seen) = merged.iter_mut().find(|m| m.url == pr.url) else {
+            merged.push(pr);
+            continue;
+        };
+        let title = if pr.recorded_at_ms >= seen.recorded_at_ms {
+            pr.title.or(seen.title.take())
+        } else {
+            seen.title.take().or(pr.title)
+        };
+        seen.title = title;
+        if weight(&pr.last_action) > weight(&seen.last_action) {
+            seen.last_action = pr.last_action;
+        }
+        seen.recorded_at_ms = seen.recorded_at_ms.max(pr.recorded_at_ms);
+    }
+    merged
+}
+
 fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -> Vec<MissionV2Listing> {
     let mut agents: HashMap<&str, Vec<(f64, MissionV2Agent)>> = HashMap::new();
+    let mut artifacts: HashMap<&str, Vec<&Value>> = HashMap::new();
     for session in sessions {
         let Some(("agent", mission)) = role(session) else {
             continue;
         };
+        artifacts.entry(mission).or_default().push(&session["artifacts"]);
         let Some(id) = session["sessionId"].as_str() else {
             continue;
         };
@@ -174,6 +256,10 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
                     cwd: session["cwd"].as_str().map(str::to_owned),
                     updated_at: epoch(&serde_json::json!(updated)),
                     agents: team.into_iter().map(|(_, a)| a).collect(),
+                    pull_requests: pull_requests(
+                        std::iter::once(&session["artifacts"])
+                            .chain(artifacts.get(id).into_iter().flatten().copied()),
+                    ),
                 },
             ))
         })
@@ -218,5 +304,26 @@ mod tests {
             ]
         );
         assert_eq!(lead.agents[1].pending_questions, 1);
+    }
+
+    #[test]
+    fn pull_requests_merge_by_url_as_the_prs_tab_does() {
+        let pr = |url: &str, action: &str, at: &str, title: Option<&str>| {
+            serde_json::json!({"kind": "pull_request", "action": action, "url": url, "createdAt": at, "title": title})
+        };
+        let lead = serde_json::json!([
+            pr("https://github.com/o/r/pull/7", "create", "2026-11-01T00:00:00Z", Some("Old title")),
+            {"kind": "link", "action": "view", "url": "https://example.com"},
+        ]);
+        let agent = serde_json::json!([
+            pr("https://github.com/o/r/pull/7", "merge", "2026-11-02T00:00:00Z", Some("New title")),
+            pr("https://gitlab.com/g/p/-/merge_requests/3", "view", "2026-11-02T00:00:00Z", None),
+            pr("https://github.com/o/r/pull/9", "close", "2026-11-03T00:00:00Z", None),
+        ]);
+        let prs = pull_requests([&lead, &agent]);
+        assert_eq!(prs.len(), 2, "a view is not a pull request the workstream made");
+        assert_eq!((prs[0].number, prs[0].last_action.as_str()), (7, "merge"));
+        assert_eq!(prs[0].title.as_deref(), Some("New title"));
+        assert_eq!((prs[1].number, prs[1].last_action.as_str()), (9, "close"));
     }
 }

@@ -49,6 +49,12 @@ pub struct Agent {
     pub attention: Option<String>,
     /// What kind of prompt it waits on, from the live state.
     pub waiting_on: Option<AgentAttention>,
+    /// Since when it has waited on that prompt, in Unix milliseconds
+    /// (`attention.sinceMs`).
+    pub attention_since_ms: Option<i64>,
+    /// Its status comes from the live state, not the last listing
+    /// (`statusSource === Live`).
+    pub live: bool,
     /// When its status last changed, in Unix milliseconds.
     pub changed_at_ms: i64,
     /// Its place in the lead's spawn order.
@@ -139,6 +145,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             status,
             attention: attention.filter(|_| status == Status::WaitingOnYou),
             waiting_on,
+            attention_since_ms: snapshot.and_then(|s| s.agent_attention_since.get(session).copied()),
+            live: live.is_some() || waiting_on.is_some(),
             changed_at_ms,
             spawn_index: agents.len(),
             unread: updated_ms.is_some_and(|updated| updated > seen),
@@ -177,6 +185,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                         .unwrap_or_else(|| "Needs your approval".into())
                 }),
                 waiting_on,
+                attention_since_ms: snapshot.agent_attention_since.get(session).copied(),
+                live: true,
                 changed_at_ms: activity.map(|a| a.changed_at_ms).unwrap_or_default(),
                 spawn_index: agents.len(),
                 unread: false,
@@ -315,6 +325,8 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
                 status: Status::Working,
                 attention: None,
                 waiting_on: None,
+                attention_since_ms: None,
+                live: false,
                 changed_at_ms: entry.created_at,
                 spawn_index: agents.len() + rows.len(),
                 unread: false,
@@ -404,6 +416,7 @@ mod tests {
     #[test]
     fn grouped_and_sorted_as_the_desktop_roster() {
         let listing = MissionV2Listing {
+            pull_requests: Vec::new(),
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -486,6 +499,7 @@ mod tests {
     #[test]
     fn live_state_wins_over_the_listing() {
         let listing = MissionV2Listing {
+            pull_requests: Vec::new(),
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -534,6 +548,7 @@ mod tests {
     #[test]
     fn a_spawn_shows_as_a_new_agent_until_its_agent_is_listed() {
         let listing = MissionV2Listing {
+            pull_requests: Vec::new(),
             session_id: "lead".into(),
             title: None,
             cwd: None,

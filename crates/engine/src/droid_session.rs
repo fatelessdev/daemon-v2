@@ -56,7 +56,41 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
             zeron_harness::droid::compact_session(&session_id, instructions.as_deref(), handoff).await
         }
         DroidSessionAction::ContextBreakdown => zeron_harness::droid::context_breakdown(&session_id).await,
+        DroidSessionAction::PauseLoop { cron_id } => loop_done(
+            zeron_harness::droid::update_session_loop(&session_id, &cron_id, Some("paused")).await,
+        ),
+        DroidSessionAction::ResumeLoop { cron_id } => loop_done(
+            zeron_harness::droid::update_session_loop(&session_id, &cron_id, Some("active")).await,
+        ),
+        DroidSessionAction::StopLoop { cron_id } => {
+            loop_done(zeron_harness::droid::update_session_loop(&session_id, &cron_id, None).await)
+        }
     };
     done.map_err(|e| RpcError::Failed(e.to_string()))
 }
 
+fn loop_done(done: Result<(), zeron_harness::HarnessError>) -> Result<serde_json::Value, zeron_harness::HarnessError> {
+    done.map(|()| serde_json::json!({}))
+}
+
+/// `SearchDroidSessions`: Droid's search over its sessions.
+pub(crate) async fn search(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    struct Params {
+        query: String,
+    }
+    let Params { query } = zeron_rpc::parse_params(params)?;
+    let hits = zeron_harness::droid::search_sessions(&query)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    serde_json::to_value(hits).map_err(|e| RpcError::Failed(e.to_string()))
+}
+
+/// `DroidSessionCwd`: where a Droid session works.
+pub(crate) async fn cwd(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    let SessionParams { session_id } = zeron_rpc::parse_params(params)?;
+    let cwd = zeron_harness::droid::session_cwd(&session_id)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(serde_json::json!({ "cwd": cwd }))
+}

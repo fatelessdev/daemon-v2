@@ -51,6 +51,8 @@ pub(super) struct CommandPalette {
     files_ready: Option<WorkspaceTarget>,
     /// Content matches in the focused chat's workspace.
     content: WorkspaceQuery<Vec<WorkspaceContentMatch>>,
+    /// Harness mode: Droid's sessions that match ([`super::droid_search`]).
+    pub(super) droid: super::droid_search::DroidSearch,
     _search_events: Subscription,
 }
 
@@ -231,6 +233,7 @@ enum Section {
     Commands,
     Files,
     InFiles,
+    DroidSessions,
 }
 
 impl Section {
@@ -243,6 +246,7 @@ impl Section {
             Self::Commands => "Commands",
             Self::Files => "Files",
             Self::InFiles => "In Files",
+            Self::DroidSessions => super::droid_search::SECTION,
         }
     }
 }
@@ -291,6 +295,8 @@ enum RowKind {
     },
     /// A line of a file in the focused chat's workspace.
     Content(WorkspaceContentMatch),
+    /// A Droid session whose content matches (harness mode).
+    DroidSession(zeron_proto::droid_session::SessionSearchHit),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -316,6 +322,7 @@ impl PaletteRow {
             RowKind::Content(found) => {
                 format!("content:{}:{}:{}", found.path, found.line, found.column)
             }
+            RowKind::DroidSession(hit) => format!("droid:{}", hit.session_id),
         };
         RowKey(self.section, id)
     }
@@ -480,6 +487,7 @@ impl Shell {
             files: WorkspaceQuery::default(),
             files_ready: None,
             content: WorkspaceQuery::default(),
+            droid: Default::default(),
             _search_events: events,
         });
         // Load the default Files list (recently changed files) right away.
@@ -511,6 +519,9 @@ impl Shell {
     /// Look the query up in the focused workspace: file names at once,
     /// contents once typing pauses.
     fn search_palette_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(query) = self.command_palette.as_ref().map(|p| p.search.read(cx).text().trim().to_owned()) {
+            self.search_droid_sessions(query, cx);
+        }
         let workspace = palette_workspace(self, cx);
         let Some(palette) = self.command_palette.as_mut() else {
             return;
@@ -718,6 +729,12 @@ impl Shell {
             )
             .with_status(palette.content.status())
         };
+        let droid_sessions = |limit| {
+            PaletteSection::new(
+                Section::DroidSessions,
+                palette.droid.hits.iter().take(limit).cloned().map(RowKind::DroidSession),
+            )
+        };
         let sections = match (palette.tab, query.is_empty()) {
             (Tab::All, true) => vec![
                 recent_files(ALL_TAB_LIMIT),
@@ -726,12 +743,13 @@ impl Shell {
             ],
             (Tab::All, false) => vec![
                 threads(ALL_TAB_LIMIT),
+                droid_sessions(ALL_TAB_LIMIT),
                 commands(Section::Commands),
                 files(ALL_TAB_LIMIT),
                 in_files(ALL_TAB_LIMIT),
             ],
             (Tab::Threads, true) => vec![recent_threads(THREADS_TAB_LIMIT)],
-            (Tab::Threads, false) => vec![threads(THREADS_TAB_LIMIT)],
+            (Tab::Threads, false) => vec![threads(THREADS_TAB_LIMIT), droid_sessions(THREADS_TAB_LIMIT)],
             (Tab::Commands, true) => vec![commands(Section::QuickActions)],
             (Tab::Commands, false) => vec![commands(Section::Commands)],
             (Tab::Files, true) => vec![recent_files(FILES_TAB_LIMIT)],
@@ -887,6 +905,7 @@ impl Shell {
                 let column = Some(FileColumn::Byte(found.column));
                 self.open_palette_path(found.path, false, Some((line, column)), window, cx)
             }
+            RowKind::DroidSession(hit) => self.open_droid_search_hit(hit, cx),
         }
     }
 
@@ -1020,6 +1039,37 @@ impl Shell {
                                 )
                             }),
                     )
+                    .into_any_element()
+            }
+            RowKind::DroidSession(hit) => {
+                let target = row.clone();
+                let title = hit.title.clone().unwrap_or_else(|| "Untitled session".to_owned());
+                popover::menu_row(theme, active, format!("command-droid-{ix}"))
+                    .id(("command-droid", ix))
+                    .rounded(px(popover::PALETTE_ITEM_RADIUS))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(title.clone()))
+                    .min_h(px(30.0))
+                    .py(px(4.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_palette_row(target.clone(), window, cx)
+                    }))
+                    .child(icon(icons::DROID_MARK).size(px(16.0)).flex_none().text_color(theme.text_muted))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .child(SharedString::from(title)),
+                    )
+                    .children(hit.snippet.clone().map(|snippet| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_muted)
+                            .child(popover::search_highlight(SharedString::from(snippet), Some(query), theme))
+                    }))
                     .into_any_element()
             }
             RowKind::Content(found) => {

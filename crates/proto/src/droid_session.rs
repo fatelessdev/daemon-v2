@@ -47,6 +47,35 @@ pub struct DroidSessionState {
     pub queued_messages: Vec<QueuedMessage>,
     #[serde(default)]
     pub settings: DroidSessionSettings,
+    /// The session's scheduled loops (`daemon.list_crons`, its own
+    /// `session_prompt` crons that are not cancelled or expired), as the
+    /// desktop app's loop indicator lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loops: Vec<SessionLoop>,
+    /// The last read of the loops failed; what shows is older
+    /// (`isStale`, "Couldn't refresh").
+    #[serde(default)]
+    pub loops_stale: bool,
+}
+
+/// One scheduled loop of a session (a `session_prompt` cron).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLoop {
+    pub id: String,
+    /// `active`, `paused`, `running` or `error` (Droid's `held` shows as
+    /// `paused`, as the desktop app maps it).
+    pub status: String,
+    /// The cron expression, in UTC.
+    pub expression: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub fire_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// The prompt it sends the session.
+    pub prompt: String,
 }
 
 fn idle() -> String {
@@ -297,6 +326,53 @@ pub enum DroidSessionAction {
     },
     /// `/context`: the context window's breakdown (`get_context_breakdown`).
     ContextBreakdown,
+    /// Pause a scheduled loop (`update_cron`, `status: "paused"`).
+    #[serde(rename_all = "camelCase")]
+    PauseLoop { cron_id: String },
+    /// Resume a paused loop (`update_cron`, `status: "active"`).
+    #[serde(rename_all = "camelCase")]
+    ResumeLoop { cron_id: String },
+    /// Stop a loop for good (`delete_cron`).
+    #[serde(rename_all = "camelCase")]
+    StopLoop { cron_id: String },
+}
+
+/// One session Droid's search found (`daemon.search_sessions`), with the
+/// first snippet of its best hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+impl SessionSearchHit {
+    /// The sessions of a `search_sessions` answer, in its order.
+    pub fn from_result(result: &Value) -> Vec<Self> {
+        result["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|session| {
+                Some(Self {
+                    session_id: session["sessionId"].as_str()?.to_owned(),
+                    title: session["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned),
+                    updated_at: session["updatedAt"].as_f64().map(|t| t as i64),
+                    snippet: session["hits"]
+                        .as_array()
+                        .and_then(|hits| hits.first())
+                        .and_then(|hit| hit["snippets"].as_array()?.first()?.as_str())
+                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")),
+                })
+            })
+            .collect()
+    }
 }
 
 /// The session's own settings (`settings_updated`).

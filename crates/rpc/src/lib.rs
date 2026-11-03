@@ -484,6 +484,12 @@ pub mod methods {
     /// `{targetDeviceId?, patch}` → `{}`: change some of them
     /// (`daemon.update_session_defaults`).
     pub const UPDATE_DROID_DEFAULTS: &str = "UpdateDroidDefaults";
+    /// `{targetDeviceId?, query}` → `[SessionSearchHit]`: Droid's search over
+    /// that device's sessions (`daemon.search_sessions`).
+    pub const SEARCH_DROID_SESSIONS: &str = "SearchDroidSessions";
+    /// `{targetDeviceId?, sessionId}` → `{cwd}`: a Droid session's working
+    /// directory, from Droid's listing.
+    pub const DROID_SESSION_CWD: &str = "DroidSessionCwd";
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";

@@ -26,13 +26,17 @@ pub(super) struct DroidSessionWatch {
     _detail_poll: Option<Task<()>>,
     /// `/context`'s card: `Some(None)` while it loads.
     context: Option<Option<serde_json::Value>>,
+    /// The scheduled loops list is open ([`crate::harness::loops`]).
+    pub(super) loops_open: bool,
+    /// Loops with a pause, resume or stop on its way (`pendingLoopIds`).
+    pub(super) pending_loops: Vec<String>,
     _watch: Task<()>,
 }
 
 impl Shell {
     /// The selected chat's Droid session, in harness mode, with the device
     /// that hosts it when that isn't this one.
-    fn droid_session_target(&self, cx: &App) -> Option<(String, String, Option<String>)> {
+    pub(super) fn droid_session_target(&self, cx: &App) -> Option<(String, String, Option<String>)> {
         let state = self.state.read(cx);
         if !state.mode.is_harness() {
             return None;
@@ -129,6 +133,8 @@ impl Shell {
             detail: None,
             _detail_poll: None,
             context: None,
+            loops_open: false,
+            pending_loops: Vec::new(),
             _watch: watch,
         });
     }

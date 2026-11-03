@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio::sync::watch as tokio_watch;
 use zeron_proto::droid_session::{
     BackgroundProcess, CutoffAnchor, DroidSessionSettings, DroidSessionState, HookExecution,
-    LlmRetry, QueuedMessage, ToolActivity, ToolStep,
+    LlmRetry, QueuedMessage, SessionLoop, ToolActivity, ToolStep,
 };
 
 use super::normalize::{OUTPUT_CAP, cap, string};
@@ -428,6 +428,34 @@ fn optional(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// The session's own loops in a `list_crons` answer, as the desktop app's
+/// loop hook keeps them (`Btu`): `session_prompt` crons scoped to it that are
+/// not cancelled or expired (`Dyl`), a held one shown as paused (`Rtu`).
+fn session_loops(result: &Value, session: &str) -> Vec<SessionLoop> {
+    result["crons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|cron| cron["kind"] == "session_prompt" && cron["scope"]["sessionId"] == session)
+        .filter_map(|cron| {
+            let status = match cron["status"].as_str()? {
+                "cancelled" | "expired" => return None,
+                "held" => "paused",
+                status => status,
+            };
+            Some(SessionLoop {
+                id: cron["id"].as_str()?.to_owned(),
+                status: status.to_owned(),
+                expression: string(&cron["schedule"], "expression").to_owned(),
+                next_run_at: optional(&cron["schedule"], "nextRunAt"),
+                fire_count: count(&cron["stats"]["fireCount"]),
+                last_error: optional(&cron["stats"], "lastError"),
+                prompt: string(&cron["payload"], "prompt").to_owned(),
+            })
+        })
+        .collect()
+}
+
 fn count(v: &Value) -> u32 {
     v.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32
 }
@@ -470,21 +498,55 @@ pub async fn watch(
         entry.tx.subscribe()
     };
     let loaded = connection.load_session(session).await?;
+    {
+        let registry = registry();
+        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = watched.get_mut(&key) {
+            match loaded {
+                Ok(result) => entry.store.loaded(&result),
+                Err(failure) => {
+                    return Err(HarnessError::Protocol(format!(
+                        "Factory daemon: {}",
+                        failure.message
+                    )));
+                }
+            }
+            entry.tx.send_replace(entry.store.state().clone());
+        }
+    }
+    refresh_loops(port, session).await;
+    Ok(rx)
+}
+
+/// Read `session`'s loops again (`daemon.list_crons`), as the desktop app
+/// does on showing it and on every `daemon.cron.state_changed`. A daemon
+/// without crons has none; a failed read keeps what showed, marked stale.
+pub async fn refresh_loops(port: u16, session: &str) {
+    let answer = match super::daemon_client::Connection::shared(port).await {
+        Ok(connection) => connection
+            .call("daemon.list_crons", serde_json::json!({"sessionId": session}))
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+    let loops = match answer {
+        Some(Ok(result)) => Some(session_loops(&result, session)),
+        Some(Err(failure)) if failure.code == super::rpc::METHOD_NOT_FOUND => Some(Vec::new()),
+        _ => None,
+    };
     let registry = registry();
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = watched.get_mut(&key) {
-        match loaded {
-            Ok(result) => entry.store.loaded(&result),
-            Err(failure) => {
-                return Err(HarnessError::Protocol(format!(
-                    "Factory daemon: {}",
-                    failure.message
-                )));
+    if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
+        let state = &mut entry.store.state;
+        match loops {
+            Some(loops) => {
+                state.loops = loops;
+                state.loops_stale = false;
             }
+            None => state.loops_stale = true,
         }
         entry.tx.send_replace(entry.store.state().clone());
     }
-    Ok(rx)
 }
 
 /// End one of `session`'s background processes on the daemon on `port`.
@@ -533,6 +595,18 @@ fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
     tokio::spawn(async move {
         loop {
             match events.recv().await {
+                Ok(frame) if frame["method"] == "daemon.cron.state_changed" => {
+                    let sessions: Vec<String> = registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keys()
+                        .filter(|(p, _)| *p == port)
+                        .map(|(_, session)| session.clone())
+                        .collect();
+                    for session in sessions {
+                        tokio::spawn(async move { refresh_loops(port, &session).await });
+                    }
+                }
                 Ok(frame) => apply(&registry, port, &frame),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!(target: "zeron_harness::droid", missed, "session store fell behind the daemon");

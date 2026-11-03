@@ -225,6 +225,54 @@ pub async fn kill_background_process(session: &str, process: &str) -> Result<(),
     store::kill(daemon_client::port(&Default::default()), session, process).await
 }
 
+/// Droid's search over its sessions' content (`daemon.search_sessions`,
+/// the query alone, as the desktop app's search asks), each session with
+/// its best snippet.
+pub async fn search_sessions(query: &str) -> Result<Vec<zeron_proto::droid_session::SessionSearchHit>, HarnessError> {
+    let result = store::call(
+        daemon_client::port(&Default::default()),
+        "daemon.search_sessions",
+        json!({"query": query}),
+    )
+    .await?;
+    Ok(zeron_proto::droid_session::SessionSearchHit::from_result(&result))
+}
+
+/// A session's working directory, as Droid's listing of its sessions has it
+/// (newest first, archived ones too).
+pub async fn session_cwd(session: &str) -> Result<Option<String>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let mut end_before: Option<serde_json::Value> = None;
+    loop {
+        let mut params = json!({"limit": 100, "includeArchived": true});
+        if let Some(cursor) = end_before.take() {
+            params["endBefore"] = cursor;
+        }
+        let page = store::call(port, "daemon.list_available_sessions", params).await?;
+        let sessions = page["sessions"].as_array().cloned().unwrap_or_default();
+        if let Some(found) = sessions.iter().find(|s| s["sessionId"] == session) {
+            return Ok(found["cwd"].as_str().map(str::to_owned));
+        }
+        match (page["hasMore"].as_bool(), page.get("nextCursor")) {
+            (Some(true), Some(cursor)) if !cursor.is_null() => end_before = Some(cursor.clone()),
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// Pause, resume (`update_cron` with the new `status`) or stop
+/// (`delete_cron`) one of a session's scheduled loops, as the desktop app's
+/// loop indicator does, then read its loops again.
+pub async fn update_session_loop(session: &str, cron: &str, status: Option<&str>) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let done = match status {
+        Some(status) => store::call(port, "daemon.update_cron", json!({"cronId": cron, "status": status})).await,
+        None => store::call(port, "daemon.delete_cron", json!({"cronId": cron, "sessionId": session})).await,
+    };
+    store::refresh_loops(port, session).await;
+    done.map(drop)
+}
+
 /// Droid's defaults for new sessions, as the desktop app's Session defaults
 /// page reads them (`daemon.get_default_settings`): the defaults, and the
 /// models they can name (`availableModels`).

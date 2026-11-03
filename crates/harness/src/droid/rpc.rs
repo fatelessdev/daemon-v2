@@ -29,7 +29,7 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 const SESSION_NOTIFICATION: &str = "droid.session_notification";
 /// JSON-RPC `ENTITY_NOT_FOUND`: the session to load does not exist.
 const ENTITY_NOT_FOUND: i64 = -32004;
-const METHOD_NOT_FOUND: i64 = -32601;
+pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 
 fn envelope(kind: &str) -> Value {
     json!({
