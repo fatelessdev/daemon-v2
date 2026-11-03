@@ -125,6 +125,9 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
         HarnessId::Muse => &[".agents/skills", ".codex/skills", ".claude/skills"],
         HarnessId::Mock => &[],
         HarnessId::Droid => &[".factory/skills", ".agents/skills"],
+        // The cross-agent convention: what a registry agent loads of its own
+        // isn't known to Zeron.
+        HarnessId::Registry(_) => &[".agents/skills"],
     }
 }
 

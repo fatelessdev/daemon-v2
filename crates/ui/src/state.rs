@@ -402,9 +402,8 @@ impl EngineHandle {
         ipc_port: u16,
         data_dir: &std::path::Path,
     ) -> bool {
-        let ours = zeron_engine::build_identity();
         let info = handle.engine_info();
-        if ours.is_none() || info.build == ours {
+        if info.build.as_deref() == Some(zeron_engine::build_id()) {
             return false;
         }
         let device = info.device_id.clone();
@@ -431,10 +430,10 @@ impl EngineHandle {
             _ => true,
         };
         if busy {
-            tracing::info!(theirs = ?info.build, ?ours, "engine is from another build but busy; keeping it");
+            tracing::info!(theirs = ?info.build, ours = zeron_engine::build_id(), "engine is from another build but busy; keeping it");
             return false;
         }
-        tracing::info!(theirs = ?info.build, ?ours, "replacing an engine from another build");
+        tracing::info!(theirs = ?info.build, ours = zeron_engine::build_id(), "replacing an engine from another build");
         if let Err(err) = handle
             .client()
             .call(methods::STOP_ENGINE, serde_json::json!({}))
@@ -5551,8 +5550,18 @@ mod tests {
                 .expect("embedded lifecycle")
                 .borrow()
                 .clone(),
-            DeferredEngineState::Waiting
+            // A saved session with no organization: the account's setup
+            // isn't finished (the engine waits on it as it waits to assemble).
+            DeferredEngineState::Onboarding
         ));
+        // The app's onboarding wait sees it as still waiting, not failed.
+        let mut deferred = handle.deferred_state().expect("embedded lifecycle");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), wait_for_deferred_engine(&mut deferred))
+                .await
+                .is_err(),
+            "onboarding is a wait, never an error"
+        );
 
         let info: EngineInfo = handle
             .client()
@@ -5570,6 +5579,32 @@ mod tests {
             .await
             .is_err(),
             "cloud data waits for organization onboarding"
+        );
+        // What this app asks during onboarding waits, never errors: its
+        // watch streams and data calls. Only plugin and template calls (which
+        // this app never makes) answer `setup_incomplete` at once.
+        for method in [methods::WATCH_CHATS, methods::WATCH_DEVICES, methods::WATCH_SPACES, methods::WATCH_SESSIONS] {
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    handle.client().call(method, serde_json::json!({})),
+                )
+                .await
+                .is_err(),
+                "{method} waits for organization onboarding"
+            );
+        }
+        let auth = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle.client().subscribe(methods::AUTH_STATUS, serde_json::json!({})),
+        )
+        .await
+        .expect("AuthStatus answers during onboarding");
+        assert!(auth.is_ok(), "{:?}", auth.err());
+        let plugins = handle.client().call(methods::LIST_PLUGINS, serde_json::json!({})).await;
+        assert!(
+            matches!(&plugins, Err(RpcError::Capability(code)) if code == "setup_incomplete"),
+            "{plugins:?}"
         );
         assert!(!dir.path().join("orgs").exists());
         handle.shutdown().await;
@@ -5675,6 +5710,7 @@ mod tests {
             checkout_id: None,
             repository_id: None,
             github_repo: None,
+            icon: None,
             created_at: base + TimeDelta::minutes(created_min),
         }
     }
@@ -7219,9 +7255,9 @@ mod tests {
     fn project_filter_and_projects_span_a_repository_across_devices() {
         let mut state = AppState::new();
         state.local_device_id = Some("laptop".into());
-        let mut remote = space("remote", "metal", "/w/anara", 1);
+        let mut remote = space("remote", "metal", "/w/marigold", 1);
         remote.repository_id = Some("commit:abc".into());
-        let mut local = space("local", "laptop", "/h/anara", 2);
+        let mut local = space("local", "laptop", "/h/marigold", 2);
         local.repository_id = Some("commit:abc".into());
         let other = space("other", "laptop", "/h/notes", 3);
         state.apply_spaces(vec![remote, local, other]);
@@ -7263,8 +7299,8 @@ mod tests {
 
         // A two-device project tags both hosts; a one-device one keeps the
         // plain host tag.
-        let anara = state.projects().into_iter().next().unwrap();
-        let (tag, _) = state.project_device_tag(&anara, Utc::now());
+        let marigold = state.projects().into_iter().next().unwrap();
+        let (tag, _) = state.project_device_tag(&marigold, Utc::now());
         assert!(tag.starts_with("@ ") && tag.contains(" · "), "{tag}");
         let notes = state.projects().into_iter().nth(1).unwrap();
         assert_eq!(
@@ -8193,14 +8229,14 @@ mod tests {
 
     #[test]
     fn chat_location_joins_project_and_branch() {
-        let mut c = chat_with_cwd("x", 1, Some("/home/w/dev/soccertcg"));
+        let mut c = chat_with_cwd("x", 1, Some("/home/w/dev/marigold"));
         c.branch = Some("zeron/rebalance".into());
         assert_eq!(
             chat_location(&c).as_deref(),
-            Some("soccertcg · zeron/rebalance")
+            Some("marigold · zeron/rebalance")
         );
         c.branch = None;
-        assert_eq!(chat_location(&c).as_deref(), Some("soccertcg"));
+        assert_eq!(chat_location(&c).as_deref(), Some("marigold"));
         c.cwd = None;
         c.branch = Some("main".into());
         assert_eq!(chat_location(&c).as_deref(), Some("main"));

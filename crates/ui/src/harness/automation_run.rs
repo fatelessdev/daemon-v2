@@ -86,6 +86,7 @@ fn run_command(spec: &AutomationRunSpec, config: &ChatConfig) -> Value {
     let command = zeron_doc::SessionCommandPayload::Run {
         request: RunRequest {
             mcp: None,
+            extra_mcp: Vec::new(),
             prompt: spec.prompt.clone(),
             harness: Some(HarnessId::Droid),
             model: config.model.clone(),

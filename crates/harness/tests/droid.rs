@@ -253,6 +253,7 @@ impl Setup {
             attachments: vec![],
             worktree: None,
             mcp: None,
+            extra_mcp: Vec::new(),
             env: self.env.iter().cloned().collect(),
         }
     }

@@ -107,6 +107,7 @@ fn agent_name(harness: HarnessId) -> &'static str {
         HarnessId::Muse => "Muse Code",
         HarnessId::Mock => "Mock",
         HarnessId::Droid => "Droid",
+        HarnessId::Registry(agent) => agent.registry_id(),
     }
 }
 

@@ -243,6 +243,7 @@ pub fn account() -> Option<AgentAccount> {
         auth_kind: None,
         switchable: false,
         saved_at: None,
+        codex_reset_credits: None,
         provider: None,
     })
 }
