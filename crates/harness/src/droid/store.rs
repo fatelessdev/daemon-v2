@@ -487,6 +487,19 @@ pub async fn watch(
     Ok(rx)
 }
 
+/// End one of `session`'s background processes on the daemon on `port`.
+pub async fn kill(port: u16, session: &str, process: &str) -> Result<(), HarnessError> {
+    let connection = super::daemon_client::Connection::shared(port).await?;
+    connection
+        .call(
+            "daemon.kill_background_process",
+            serde_json::json!({"sessionId": session, "processId": process}),
+        )
+        .await?
+        .map(drop)
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
+}
+
 /// A message the person sent `session` while it worked, queued in Droid.
 pub fn note_queued(port: u16, session: &str, request_id: &str, text: &str) {
     let registry = registry();

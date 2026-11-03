@@ -976,6 +976,85 @@ async fn workstream_agents_stream_and_take_steering(backend: Backend) {
 /// The person's Stop and rename on a workstream agent (Factory's roster
 /// actions, through the lead's run): the busy agent's turn ends cancelled,
 /// and its session carries the person's title. Live only.
+/// The session store follows a session on Droid's daemon while a run drives
+/// it, as the Factory desktop app's store follows the session it shows: the
+/// session works, an Execute's output streams into its tool, a background
+/// process is listed and killed. Live only (the store reads the daemon).
+async fn session_store_follows_the_daemon(backend: Backend) {
+    use zeron_harness::droid::store;
+    let s = setup(backend, "session_store");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Test. First run `ping -n 4 127.0.0.1` with the Execute tool and wait for it. \
+                 Then start `ping -n 300 127.0.0.1` with the Execute tool as a background \
+                 process (do not wait for it). Then reply with the single word READY.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    let session = loop {
+        if let AgentEvent::SessionStarted { session_id, .. } = next(&mut stream).await {
+            break session_id;
+        }
+    };
+    let mut watch = store::watch(port, &session).await.unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let collector = tokio::spawn({
+        let seen = seen.clone();
+        let mut watch = watch.clone();
+        async move {
+            seen.lock().unwrap().push(watch.borrow_and_update().clone());
+            while watch.changed().await.is_ok() {
+                seen.lock().unwrap().push(watch.borrow_and_update().clone());
+            }
+        }
+    });
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed, "{:?}", done(&events).1);
+    // The background process outlives the turn: wait for the daemon's list.
+    let process = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(p) = watch.borrow_and_update().background_processes.first().cloned() {
+                return p;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the background ping is listed");
+    assert!(process.command.contains("ping"), "{process:?}");
+    store::kill(port, &session, &process.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !watch.borrow_and_update().background_processes.is_empty() {
+            watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the killed process leaves the list");
+    collector.abort();
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|state| state.loaded), "the watch loaded the session");
+    assert!(seen.iter().any(|state| state.working()), "the session was seen working");
+    assert!(
+        seen.iter().flat_map(|state| &state.tools).any(|tool| tool.name == "Execute"
+            && tool.output.as_deref().is_some_and(|o| o.contains("127.0.0.1"))),
+        "an Execute's output streamed into the store"
+    );
+    assert!(seen.last().is_some_and(|state| state.settings.model_id.is_some()));
+    ends(stream, controls).await;
+}
+
 /// Automations through Droid's daemon, as the Factory desktop app drives
 /// them: listed, paused and resumed, Run now's spec, history, deleted.
 async fn automations_through_the_daemon(backend: Backend) {
@@ -1147,6 +1226,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_workstream_agents_stream_and_take_steering() {
         super::workstream_agents_stream_and_take_steering(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_session_store_follows_the_daemon() {
+        super::session_store_follows_the_daemon(super::Backend::Live).await;
     }
 
     #[tokio::test]

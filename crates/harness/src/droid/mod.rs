@@ -138,21 +138,7 @@ pub async fn watch_session(
 /// End one of a Droid session's background processes, as the TUI's
 /// background tasks panel does (`kill_background_process`).
 pub async fn kill_background_process(session: &str, process: &str) -> Result<(), HarnessError> {
-    session_call(
-        "daemon.kill_background_process",
-        json!({"sessionId": session, "processId": process}),
-    )
-    .await
-    .map(drop)
-}
-
-/// A daemon call about one session, answered or refused.
-async fn session_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
-    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
-    connection
-        .call(method, params)
-        .await?
-        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
+    store::kill(daemon_client::port(&Default::default()), session, process).await
 }
 
 /// What happened to a Droid chat that its session should follow.
