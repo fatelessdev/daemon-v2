@@ -5176,7 +5176,11 @@ impl Transcript {
             let state = state.read(cx);
             let entries = match &self.doc_override {
                 Some(doc_id) => state.sub_transcript(doc_id),
-                None => state.transcript.as_slice(),
+                None => crate::harness::cutoff::visible(
+                    state.transcript.as_slice(),
+                    self.chat_id.as_deref(),
+                    state.droid_cutoff.as_ref(),
+                ),
             };
             let prepared = self
                 .chat_id

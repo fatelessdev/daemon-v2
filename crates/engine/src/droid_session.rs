@@ -1,0 +1,48 @@
+//! A Droid session's live state and actions, served from this device's Droid
+//! daemon ([`zeron_harness::droid::store`]). The chat doc plays no part: as
+//! in the Factory desktop app, the daemon is the only source.
+use futures::{StreamExt, stream::BoxStream};
+use serde::Deserialize;
+use zeron_proto::droid_session::DroidSessionAction;
+use zeron_rpc::RpcError;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionParams {
+    session_id: String,
+}
+
+/// `WatchDroidSession`: the session's state now, then each change.
+pub(crate) async fn watch(params: serde_json::Value) -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
+    let SessionParams { session_id } = zeron_rpc::parse_params(params)?;
+    let rx = zeron_harness::droid::watch_session(&session_id)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(futures::stream::unfold((rx, true), |(mut rx, first)| async move {
+        if !first {
+            rx.changed().await.ok()?;
+        }
+        let value = serde_json::to_value(&*rx.borrow_and_update()).ok()?;
+        Some((value, (rx, false)))
+    })
+    .boxed())
+}
+
+/// `DroidSessionAction`: one of the session's own actions.
+pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        session_id: String,
+        action: DroidSessionAction,
+    }
+    let Params { session_id, action } = zeron_rpc::parse_params(params)?;
+    let done = match action {
+        DroidSessionAction::KillBackgroundProcess { process_id } => {
+            zeron_harness::droid::kill_background_process(&session_id, &process_id).await
+        }
+    };
+    done.map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(serde_json::json!({}))
+}
+

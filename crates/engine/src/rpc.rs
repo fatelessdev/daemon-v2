@@ -2252,6 +2252,8 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MISSIONS_V2
             | methods::LOAD_WORKER_HISTORY
             | methods::MISSION_ENTRY
+            | methods::WATCH_DROID_SESSION
+            | methods::DROID_SESSION_ACTION
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -2389,6 +2391,7 @@ fn is_stream_method(method: &str) -> bool {
         method,
         methods::WATCH_DOC_MESSAGES
             | methods::WATCH_MISSION
+            | methods::WATCH_DROID_SESSION
             | methods::WATCH_QUEUE
             | methods::SUBSCRIBE_TERMINAL
             | methods::WATCH_CHECKOUT_DIFFS
@@ -3455,6 +3458,10 @@ impl RpcService for EngineRpc {
                     .await;
                 RpcReply::value(&serde_json::json!({}))
             }
+            methods::WATCH_DROID_SESSION => {
+                Ok(RpcReply::Stream(crate::droid_session::watch(params).await?))
+            }
+            methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
             methods::AUTOMATION_ACTION => {
                 #[derive(Deserialize)]
                 struct Params {

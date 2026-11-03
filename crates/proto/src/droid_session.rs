@@ -1,0 +1,215 @@
+//! A Droid session's live state as Droid's daemon reports it: what the Factory
+//! desktop app's per-session store keeps beside the messages (renderer
+//! `renderer-index.js:98600-98800`). It never passes through the chat doc:
+//! the daemon is its only source, and a fresh watch reads it again.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Everything a Droid chat shows of its session beside the transcript.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroidSessionState {
+    pub session_id: String,
+    /// The daemon answered the watch's load (until then the rest is empty).
+    #[serde(default)]
+    pub loaded: bool,
+    /// Droid's `DroidWorkingState` (`idle`, `thinking`, `executing_tool`,
+    /// `waiting_for_tool_confirmation`, `streaming_assistant_message`,
+    /// `compacting_conversation`, `authenticating`).
+    #[serde(default = "idle")]
+    pub working_state: String,
+    /// Background work an idle session still waits on (commands, Script
+    /// runs, subagent results), any of which wakes it.
+    #[serde(default)]
+    pub background_work: u32,
+    /// A model call Droid is backing off and retrying (`llm_retry`), until
+    /// the session shows progress again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<LlmRetry>,
+    /// The first message still shown after a compaction
+    /// (`session_compacted.visibleBoundaryMessageId`); earlier ones are hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_cutoff: Option<String>,
+    /// Where the cutoff falls in what the transcript shows, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_anchor: Option<CutoffAnchor>,
+    /// Tools the session is calling or running, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolActivity>,
+    /// Hooks that ran, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookExecution>,
+    /// Background processes the session started that are still running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_processes: Vec<BackgroundProcess>,
+    /// Messages sent while the session worked, still waiting for their turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_messages: Vec<QueuedMessage>,
+    #[serde(default)]
+    pub settings: DroidSessionSettings,
+}
+
+fn idle() -> String {
+    "idle".into()
+}
+
+impl DroidSessionState {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            working_state: idle(),
+            ..Default::default()
+        }
+    }
+
+    /// Droid is doing something now (not idle).
+    pub fn working(&self) -> bool {
+        self.working_state != "idle"
+    }
+
+    pub fn tool(&self, tool_use_id: &str) -> Option<&ToolActivity> {
+        self.tools.iter().find(|t| t.tool_use_id == tool_use_id)
+    }
+}
+
+/// The compaction cutoff as the transcript can find it: the first visible
+/// assistant message with text (a transcript part names it `<part>@<id>`),
+/// and whether the prompt before it is visible too (the boundary is a user
+/// message).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutoffAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_message_id: Option<String>,
+    #[serde(default)]
+    pub from_prompt: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmRetry {
+    pub attempt: u32,
+    /// Droid's `LlmRetryReason` (`rate_limited`, `overloaded`, `timeout`,
+    /// `network`, `empty_response`, ...).
+    pub reason: String,
+}
+
+/// A tool call the session is making: its input while it streams, then its
+/// live progress while it runs. Dropped once its result is saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolActivity {
+    pub tool_use_id: String,
+    pub name: String,
+    /// Droid's `ToolExecutionLifecyclePhase` (`streaming_input`,
+    /// `executing`, ...).
+    pub phase: String,
+    /// The call's input as streamed so far.
+    #[serde(default)]
+    pub input: Value,
+    /// Not yet in a saved message: the transcript has no card for it yet.
+    #[serde(default)]
+    pub unsaved: bool,
+    /// An Execute's output so far (its `fullOutput`, capped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    /// A subagent's steps, newest last (capped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ToolStep>,
+}
+
+/// One step a running tool reported (a subagent's tool call, message,
+/// status or error).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStep {
+    /// `tool_call`, `tool_result`, `error`, `status` or `message`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub text: String,
+}
+
+/// One run of a hook (`hook_execution_started` / `_completed`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookExecution {
+    pub hook_id: String,
+    /// `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, ...
+    pub event_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// The commands it runs, as configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// The tool call it ran around, for tool hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// The message it ran after or before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// `executing`, `completed` or `error`.
+    pub status: String,
+    /// It blocked what it ran around.
+    #[serde(default)]
+    pub prevented_action: bool,
+    /// What each command said, as Droid reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundProcess {
+    /// Droid's id for it: the tool call that started it, when known.
+    pub id: String,
+    pub pid: u64,
+    pub command: String,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<String>,
+}
+
+/// A message waiting in Droid's queue (`load_session`'s `queuedMessages`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub request_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<String>,
+}
+
+/// Something the person does to a Droid session directly on Droid's daemon,
+/// outside a turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DroidSessionAction {
+    /// End a background process (`kill_background_process`).
+    #[serde(rename_all = "camelCase")]
+    KillBackgroundProcess { process_id: String },
+}
+
+/// The session's own settings (`settings_updated`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroidSessionSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// `auto`, `spec` or `mission`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_mode: Option<String>,
+    /// `off`, `low`, `medium` or `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_mode_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_mode_reasoning_effort: Option<String>,
+}

@@ -204,6 +204,17 @@ impl Connection {
             .map_err(|_| HarnessError::Protocol("Factory daemon disconnected".into()))
     }
 
+    /// Load `session` on this connection, as the desktop app loads a session
+    /// it shows: the daemon answers with its state now and sends its
+    /// notifications here from then on (to [`Connection::events`]).
+    pub async fn load_session(&self, session: &str) -> Result<Result<Value, Failure>, HarnessError> {
+        self.call(
+            "daemon.load_session",
+            json!({"sessionId": session, "token": AIRGAPPED_TOKEN}),
+        )
+        .await
+    }
+
     /// Everything the daemon sends that a [`Scope`] does not consume:
     /// daemon-wide notifications (working state and titles of every
     /// session, archive changes, automation and cron changes).

@@ -470,6 +470,14 @@ pub mod methods {
     /// the folder's readiness warning). `acknowledge: true` records that the
     /// person went ahead.
     pub const MISSION_ENTRY: &str = "MissionEntry";
+    /// `{targetDeviceId?, sessionId}` → stream of `DroidSessionState`: a
+    /// Droid session's live state from that device's Droid daemon (working
+    /// state, retry, compaction cutoff, tools, hooks, background processes,
+    /// queue, settings), the current one first, then each change.
+    pub const WATCH_DROID_SESSION: &str = "WatchDroidSession";
+    /// `{targetDeviceId?, sessionId, action: DroidSessionAction}` → `{}`:
+    /// one of the session's own actions on that device's Droid daemon.
+    pub const DROID_SESSION_ACTION: &str = "DroidSessionAction";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.

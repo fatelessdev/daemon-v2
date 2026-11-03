@@ -75,6 +75,7 @@ mod chat_rename_tests;
 mod command_palette;
 mod file_mutations;
 mod files_panel;
+mod droid_session;
 mod harness_archive;
 mod harness_updates;
 mod automations_page;
@@ -2289,6 +2290,7 @@ pub struct Shell {
     mission_worker: Option<mission_view::MissionWorkerView>,
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
+    droid_session: Option<droid_session::DroidSessionWatch>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2888,6 +2890,7 @@ impl Shell {
             mission_tabs: std::collections::HashMap::new(),
             mission_worker: None,
             mission_v2: None,
+            droid_session: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
@@ -11845,6 +11848,7 @@ impl Shell {
             return worker;
         }
         self.prepare_mission_v2(cx);
+        self.prepare_droid_session(cx);
         if let Some(agent) = self.render_mission_v2_agent(cx) {
             return agent;
         }
@@ -12856,6 +12860,9 @@ impl Shell {
         // Unused here since the Working loader moved into the transcript
         // (its trailer computes its own elapsed).
         let _ = elapsed_secs;
+        if let Some(line) = self.droid_status_line(&theme, cx) {
+            return strip.child(line).into_any_element();
+        }
         match indicator {
             // The working loader lives in the TRANSCRIPT now, under the
             // streaming reply (user request) — the strip stays empty (its

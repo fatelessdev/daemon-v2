@@ -1,4 +1,6 @@
 //! Harness mode's own pieces: the Factory desktop app's features rebuilt
 //! for Daemon (`docs/adr/0003-harness-mode-rebuilds-the-factory-app.md`).
 pub mod automation_run;
+pub mod cutoff;
 pub mod roster;
+pub mod status_line;

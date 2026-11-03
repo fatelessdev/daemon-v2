@@ -97,8 +97,6 @@ pub(super) struct Runner {
     /// The first prompt was sent and its turn has not ended.
     first: bool,
     stopping: bool,
-    /// This turn already said Droid is retrying the model.
-    retry_noticed: bool,
     /// What Droid reported going wrong during the turn.
     pub error: Option<String>,
     pending: HashMap<String, Pending>,
@@ -195,7 +193,6 @@ impl Runner {
             active: false,
             first: false,
             stopping: false,
-            retry_noticed: false,
             error: None,
             pending: HashMap::new(),
             deliveries: HashSet::new(),
@@ -780,7 +777,6 @@ impl Runner {
     fn begin(&mut self) {
         self.active = true;
         self.stopping = false;
-        self.retry_noticed = false;
         self.error = None;
         self.opener = None;
         self.norm.reset();
@@ -1138,34 +1134,16 @@ impl Runner {
                     }
                 }
             }
-            // Droid backing off a failed model call has nothing on the wire:
-            // keep the turn visibly alive, and once retries add up, say why
-            // it is slow — once (the Claude driver's api_retry treatment).
+            // Droid backing off a failed model call: the turn stays visibly
+            // alive, and the session store shows Factory's passing "Retrying
+            // the model request" line ([`super::store`]) until it moves again.
             "llm_retry" if self.active => {
                 let attempt = n["attempt"].as_u64().unwrap_or(1);
-                let reason = string(n, "reason");
-                tracing::info!(target: "zeron_harness::droid", attempt, reason, "model retry");
+                tracing::info!(target: "zeron_harness::droid", attempt, reason = string(n, "reason"), "model retry");
                 self.emit(AgentEvent::ReasoningDelta {
                     text: String::new(),
                 })
                 .await?;
-                if attempt >= 3 && !self.retry_noticed {
-                    self.retry_noticed = true;
-                    let why = match reason {
-                        "rate_limited" => "is rate limiting requests",
-                        "overloaded" => "is overloaded",
-                        "timeout" => "is timing out",
-                        "network" => "could not be reached",
-                        "empty_response" => "returned empty replies",
-                        _ => "returned an error",
-                    };
-                    self.emit(AgentEvent::Error {
-                        message: format!(
-                            "The model provider {why} — still retrying (attempt {attempt})."
-                        ),
-                    })
-                    .await?;
-                }
             }
             // Droid's model-written title; its first-message stand-in and a
             // manual rename are not titles to adopt.

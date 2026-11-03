@@ -1068,6 +1068,8 @@ pub struct AppState {
     deep_link_notice: Option<String>,
     /// Joined transcript of the selected chat (continuations folded engine-side).
     pub transcript: Vec<SessionMessageEntry>,
+    /// Harness mode: where a compacted Droid chat's transcript starts drawing.
+    pub droid_cutoff: Option<crate::harness::cutoff::DroidCutoff>,
     /// The selected chat's pending-message queue — what was typed while the
     /// agent was busy, in the order it will be sent. Device-agnostic: the
     /// chat's doc holds them (every device sees the same queue).
@@ -1250,6 +1252,7 @@ impl AppState {
             selected_chat: None,
             mode: Default::default(),
             transcript: Vec::new(),
+            droid_cutoff: None,
             queue: Vec::new(),
             context_usage: None,
             transcript_replayed: false,

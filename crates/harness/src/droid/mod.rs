@@ -39,6 +39,7 @@ mod permission;
 mod proxy;
 mod rpc;
 mod session;
+pub mod store;
 mod subagent;
 
 pub use automations::AutomationAction;
@@ -124,6 +125,34 @@ pub async fn fork_session(session: &str) -> Result<String, HarnessError> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| HarnessError::Protocol("Factory daemon forked no session".into()))
+}
+
+/// Follow a Droid session's live state ([`store`]) on this device's daemon.
+pub async fn watch_session(
+    session: &str,
+) -> Result<tokio::sync::watch::Receiver<zeron_proto::droid_session::DroidSessionState>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    store::watch(port, session).await
+}
+
+/// End one of a Droid session's background processes, as the TUI's
+/// background tasks panel does (`kill_background_process`).
+pub async fn kill_background_process(session: &str, process: &str) -> Result<(), HarnessError> {
+    session_call(
+        "daemon.kill_background_process",
+        json!({"sessionId": session, "processId": process}),
+    )
+    .await
+    .map(drop)
+}
+
+/// A daemon call about one session, answered or refused.
+async fn session_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    connection
+        .call(method, params)
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
 }
 
 /// What happened to a Droid chat that its session should follow.
