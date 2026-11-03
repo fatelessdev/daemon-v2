@@ -5684,6 +5684,8 @@ impl Render for ComposerInput {
 #[derive(Debug, Clone)]
 pub enum ComposerEvent {
     WorkspaceCommand(WorkspaceCommand),
+    /// Harness mode: one of Factory's app commands in a Droid chat.
+    DroidCommand(crate::harness::commands::DroidCommand),
     /// The annotation numbers the draft holds changed.
     AnnotationsChanged(Vec<u32>),
     /// The pointer is on this annotation's chip (`None`: on none).
@@ -6089,6 +6091,31 @@ fn with_workspace_commands(
         });
     }
     rows
+}
+
+impl Composer {
+    /// The `/` popup's app commands: Zeron's, and in a Droid chat Factory's
+    /// ([`crate::harness::commands`]), which take over the names they share.
+    fn command_rows(&self, rows: Vec<InvocationCandidate>, cx: &App) -> Vec<InvocationCandidate> {
+        let mut rows = with_workspace_commands(rows, self.state.read(cx).selected_chat.is_some());
+        if self.pickers.read(cx).droid_controls(cx) {
+            let factory = crate::harness::commands::ROWS;
+            rows.retain(|row| {
+                row.workspace_command.is_none() || !factory.iter().any(|f| f.name == row.name)
+            });
+            for command in factory {
+                rows.retain(|row| row.name != command.name);
+                rows.push(InvocationCandidate {
+                    invocation: zeron_proto::invocation::Invocation::Command { name: command.name.into() },
+                    name: command.name.into(),
+                    description: command.description.into(),
+                    input_hint: command.argument.map(Into::into),
+                    workspace_command: None,
+                });
+            }
+        }
+        rows
+    }
 }
 
 fn workspace_command_for_text(
@@ -8492,7 +8519,7 @@ impl Composer {
         if harness.is_none() && !skill && commands_allowed {
             self.slash_cache.insert(
                 context.clone(),
-                with_workspace_commands(vec![], self.state.read(cx).selected_chat.is_some()),
+                self.command_rows(vec![], cx),
             );
         }
         if harness.is_none()
@@ -8506,7 +8533,7 @@ impl Composer {
             if !skill && commands_allowed {
                 self.slash_cache.insert(
                     context,
-                    with_workspace_commands(vec![], self.state.read(cx).selected_chat.is_some()),
+                    self.command_rows(vec![], cx),
                 );
                 self.slash.error = Some("Agent command discovery requires a connection".into());
                 self.refilter_slash(cx);
@@ -8565,10 +8592,7 @@ impl Composer {
                 match decoded {
                     Ok(candidates) => {
                         let candidates = if !skill && commands_allowed {
-                            with_workspace_commands(
-                                candidates,
-                                composer.state.read(cx).selected_chat.is_some(),
-                            )
+                            composer.command_rows(candidates, cx)
                         } else {
                             candidates
                         };
@@ -8578,13 +8602,8 @@ impl Composer {
                         composer.slash_cache.remove(&context);
                         composer.slash.error = Some(slash_error_message(&err, skill));
                         if !skill && commands_allowed {
-                            composer.slash_cache.insert(
-                                context,
-                                with_workspace_commands(
-                                    vec![],
-                                    composer.state.read(cx).selected_chat.is_some(),
-                                ),
-                            );
+                            let rows = composer.command_rows(vec![], cx);
+                            composer.slash_cache.insert(context, rows);
                         }
                     }
                 }
@@ -9266,6 +9285,16 @@ impl Composer {
         // Leading indentation distinguishes literal Markdown from native commands
         // and skill invocations. Only the empty-content check may trim the draft.
         let text = self.input.read(cx).text().to_string();
+        // Harness mode: Factory's own commands run in the app, not in Droid.
+        if let Some(command) = crate::harness::commands::parse(&text)
+            .filter(|_| self.pickers.read(cx).droid_controls(cx))
+        {
+            self.input.update(cx, |input, cx| input.set_text("", cx));
+            self.reset_slash(None, cx);
+            cx.emit(ComposerEvent::DroidCommand(command));
+            cx.notify();
+            return;
+        }
         if let Some(action) = self
             .slash_cache
             .get(&self.slash.context)

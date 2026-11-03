@@ -16,7 +16,7 @@ use crate::{popover, theme::Theme};
 
 impl Pickers {
     /// The access chip and menu are Droid's autonomy controls.
-    pub(super) fn droid_controls(&self, cx: &App) -> bool {
+    pub(crate) fn droid_controls(&self, cx: &App) -> bool {
         self.title.is_none()
             && self.state.read(cx).mode.is_harness()
             && self.effective_harness(cx) == Some(HarnessId::Droid)

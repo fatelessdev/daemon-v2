@@ -285,6 +285,18 @@ pub enum DroidSessionAction {
     /// End a background process (`kill_background_process`).
     #[serde(rename_all = "camelCase")]
     KillBackgroundProcess { process_id: String },
+    /// `/compress`: compact the session in place, or `/handoff`: summarize it
+    /// into a new session (`compact_session`, `mode: "handoff"`). Answers
+    /// `{newSessionId, removedCount}`.
+    #[serde(rename_all = "camelCase")]
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+        #[serde(default)]
+        handoff: bool,
+    },
+    /// `/context`: the context window's breakdown (`get_context_breakdown`).
+    ContextBreakdown,
 }
 
 /// The session's own settings (`settings_updated`).

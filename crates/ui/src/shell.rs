@@ -2376,6 +2376,8 @@ pub struct Shell {
     /// Per chat, the files opened in editor tabs, most recent first.
     recent_files: std::collections::HashMap<String, std::collections::VecDeque<String>>,
     pending_workspace_command: Option<crate::composer::WorkspaceCommand>,
+    /// Harness mode: a Factory app command typed in a Droid chat.
+    pending_droid_command: Option<crate::harness::commands::DroidCommand>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
     /// Hover/drag + scroll-linger state of the dropdown's floating rail.
@@ -2684,6 +2686,10 @@ impl Shell {
                     this.pending_workspace_command = Some(*command);
                     cx.notify();
                 }
+                ComposerEvent::DroidCommand(command) => {
+                    this.pending_droid_command = Some(command.clone());
+                    cx.notify();
+                }
                 ComposerEvent::AnnotationsChanged(numbers) => {
                     let key = this.panel_key(cx);
                     for surface in this.right_tabs.get(&key).into_iter().flatten() {
@@ -2953,6 +2959,7 @@ impl Shell {
             search_warm: None,
             recent_files: std::collections::HashMap::new(),
             pending_workspace_command: None,
+            pending_droid_command: None,
             spaces_menu: popover::Popup::default(),
             spaces_menu_bar: popover::MenuScrollbarState::default(),
             sidebar_view_menu: popover::Popup::default(),
@@ -12888,7 +12895,8 @@ impl Shell {
         let _ = elapsed_secs;
         // Harness mode: a Droid session's background processes sit at the
         // strip's right; its status line replaces the strip's own word.
-        let strip = strip.relative().children(self.droid_background_tasks(&theme, cx).map(|tasks| {
+        let context = self.droid_context_card(&theme, cx);
+        let strip = strip.relative().children(context).children(self.droid_background_tasks(&theme, cx).map(|tasks| {
             div().absolute().right(px(Theme::SPACE_LG + 8.0)).top_0().bottom_0().flex().items_center().child(tasks)
         }));
         if let Some(line) = self.droid_status_line(&theme, cx) {
@@ -14293,6 +14301,9 @@ impl Render for Shell {
         self.navigation_focus
             .remember(&self.shortcut_focus, window, cx);
         self.ensure_mission_requests(window, cx);
+        if let Some(command) = self.pending_droid_command.take() {
+            self.run_droid_command(command, window, cx);
+        }
         if let Some(command) = self.pending_workspace_command.take() {
             use crate::composer::WorkspaceCommand;
             match command {

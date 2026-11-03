@@ -484,6 +484,9 @@ pub mod methods {
     /// `{targetDeviceId?, patch}` → `{}`: change some of them
     /// (`daemon.update_session_defaults`).
     pub const UPDATE_DROID_DEFAULTS: &str = "UpdateDroidDefaults";
+    /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
+    /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
+    pub const BIND_DROID_SESSION: &str = "BindDroidSession";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.

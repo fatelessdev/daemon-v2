@@ -489,14 +489,21 @@ pub async fn watch(
 
 /// End one of `session`'s background processes on the daemon on `port`.
 pub async fn kill(port: u16, session: &str, process: &str) -> Result<(), HarnessError> {
+    call(
+        port,
+        "daemon.kill_background_process",
+        serde_json::json!({"sessionId": session, "processId": process}),
+    )
+    .await
+    .map(drop)
+}
+
+/// A daemon call about one session on `port`, answered or refused.
+pub async fn call(port: u16, method: &str, params: Value) -> Result<Value, HarnessError> {
     let connection = super::daemon_client::Connection::shared(port).await?;
     connection
-        .call(
-            "daemon.kill_background_process",
-            serde_json::json!({"sessionId": session, "processId": process}),
-        )
+        .call(method, params)
         .await?
-        .map(drop)
         .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
 }
 

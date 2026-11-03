@@ -10,7 +10,7 @@ use zeron_rpc::methods;
 
 use super::Shell;
 use crate::{
-    harness::{background_tasks, live::DroidLive, status_line::StatusLine},
+    harness::{background_tasks, commands::DroidCommand, live::DroidLive, status_line::StatusLine},
     popover,
     theme::Theme,
 };
@@ -24,6 +24,8 @@ pub(super) struct DroidSessionWatch {
     /// The process whose latest output shows, with what was last read.
     detail: Option<(String, Vec<String>)>,
     _detail_poll: Option<Task<()>>,
+    /// `/context`'s card: `Some(None)` while it loads.
+    context: Option<Option<serde_json::Value>>,
     _watch: Task<()>,
 }
 
@@ -126,6 +128,7 @@ impl Shell {
             tasks_open: false,
             detail: None,
             _detail_poll: None,
+            context: None,
             _watch: watch,
         });
     }
@@ -403,5 +406,279 @@ impl Shell {
             watch._detail_poll = poll;
         }
         cx.notify();
+    }
+}
+
+impl Shell {
+    /// Run one of Factory's app commands in the selected Droid chat
+    /// ([`crate::harness::commands`]).
+    pub(super) fn run_droid_command(
+        &mut self,
+        command: DroidCommand,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = self.state.read(cx).selected_chat_row().cloned();
+        match command {
+            DroidCommand::Compress(instructions) => self.droid_session_act(
+                DroidSessionAction::Compact { instructions, handoff: false },
+                None,
+                cx,
+            ),
+            DroidCommand::Handoff => {
+                if let Some(chat) = chat {
+                    self.droid_handoff(chat, cx);
+                }
+            }
+            DroidCommand::Fork => {
+                if let Some(chat) = chat {
+                    let parent = chat.parent_chat_id.clone().unwrap_or_else(|| chat.id.clone());
+                    self.fork_chat(chat, parent, cx);
+                }
+            }
+            DroidCommand::Rename(Some(title)) => {
+                if let Some(chat) = chat {
+                    self.mutate(
+                        serde_json::json!({ "op": "renameChat", "chatId": chat.id, "title": title }),
+                        cx,
+                    );
+                }
+            }
+            DroidCommand::Rename(None) => {
+                if let Some(chat) = chat {
+                    self.open_rename_chat(chat.id, cx);
+                }
+            }
+            DroidCommand::New => self.open_new_session(None, cx),
+            DroidCommand::Model => self.composer.update(cx, |c, cx| c.open_model_menu(window, cx)),
+            DroidCommand::Settings => self.open_last_settings(cx),
+            DroidCommand::Help => self.open_settings(super::SettingsSection::Shortcuts, cx),
+            DroidCommand::Copy => {
+                let text = last_reply_text(&self.state.read(cx).transcript);
+                match text {
+                    Some(text) => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        crate::toast::success(cx, "Copied the last message");
+                    }
+                    None => crate::toast::error(cx, "No assistant message to copy"),
+                }
+            }
+            DroidCommand::Context => self.open_droid_context(cx),
+        }
+    }
+
+    /// `/handoff`: Droid summarizes the session into a new one
+    /// (`compact_session`, `mode: "handoff"`), and a new chat opens on it.
+    fn droid_handoff(&mut self, chat: zeron_proto::Chat, cx: &mut Context<Self>) {
+        let Some(session) = chat.harness_session_id.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let local = self.state.read(cx).local_device_id.clone();
+        let target = (local.as_deref() != Some(chat.device_id.as_str())).then(|| chat.device_id.clone());
+        cx.spawn(async move |this, cx| {
+            let target_device = |mut params: serde_json::Value| {
+                if let Some(device) = &target {
+                    params["targetDeviceId"] = serde_json::json!(device);
+                }
+                params
+            };
+            let compacted = engine
+                .client()
+                .call(
+                    methods::DROID_SESSION_ACTION,
+                    target_device(serde_json::json!({
+                        "sessionId": session,
+                        "action": DroidSessionAction::Compact { instructions: None, handoff: true },
+                    })),
+                )
+                .await;
+            let new_session = match compacted {
+                Ok(result) => result["newSessionId"].as_str().unwrap_or_default().to_owned(),
+                Err(error) => {
+                    cx.update(|cx| crate::toast::error(cx, format!("Droid: {error}")));
+                    return;
+                }
+            };
+            let chat_id = uuid::Uuid::new_v4().to_string();
+            let cwd = chat.cwd.clone().unwrap_or_default();
+            let mut create = serde_json::json!({
+                "op": "createChat",
+                "chatId": chat_id,
+                "cwd": cwd,
+                "config": chat.config,
+            });
+            match &chat.space_id {
+                Some(space) => create["spaceId"] = serde_json::json!(space),
+                None => create["deviceId"] = serde_json::json!(chat.device_id),
+            }
+            let bind = target_device(serde_json::json!({
+                "chatId": chat_id,
+                "sessionId": new_session,
+                "cwd": cwd,
+            }));
+            let made = async {
+                engine.client().call(methods::MUTATE, create).await?;
+                engine.client().call(methods::BIND_DROID_SESSION, bind).await
+            }
+            .await;
+            match made {
+                Ok(_) => {
+                    this.update(cx, |shell, cx| shell.open_chat(chat_id, cx)).ok();
+                }
+                Err(error) => {
+                    cx.update(|cx| crate::toast::error(cx, format!("Couldn't open the handoff: {error}")));
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// `/context`: read the session's context breakdown and show it.
+    fn open_droid_context(&mut self, cx: &mut Context<Self>) {
+        let Some((_, session, device)) = self.droid_session_target(cx) else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        if let Some(watch) = self.droid_session.as_mut() {
+            watch.context = Some(None);
+        }
+        let mut params = serde_json::json!({ "sessionId": session, "action": DroidSessionAction::ContextBreakdown });
+        if let Some(device) = device {
+            params["targetDeviceId"] = serde_json::json!(device);
+        }
+        cx.spawn(async move |this, cx| {
+            let result = engine.client().call(methods::DROID_SESSION_ACTION, params).await;
+            this.update(cx, |shell, cx| {
+                let Some(watch) = shell.droid_session.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(breakdown) => watch.context = Some(Some(breakdown)),
+                    Err(error) => {
+                        watch.context = None;
+                        // Factory's words (`contextWindowModal.failedToLoadContextBreakdown`).
+                        crate::toast::error(cx, format!("Failed to load context breakdown. ({error})"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The `/context` card, as Factory's context window modal words it
+    /// (`contextWindowModal`), above the status strip.
+    pub(super) fn droid_context_card(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = self.droid_session.as_ref()?.context.clone()?;
+        let body: AnyElement = match shown {
+            None => div()
+                .text_color(theme.text_muted)
+                .child(SharedString::from("Loading context breakdown..."))
+                .into_any_element(),
+            Some(breakdown) => {
+                let used = breakdown["usedTokens"].as_f64().unwrap_or(0.0);
+                let budget = breakdown["contextBudget"].as_f64().unwrap_or(0.0);
+                let free = breakdown["freeTokens"].as_f64().unwrap_or((budget - used).max(0.0));
+                let percent = |n: f64| if budget > 0.0 { format!("{:.0}%", n / budget * 100.0) } else { "—".into() };
+                let tokens = |n: f64| format_tokens(n);
+                let mut rows: Vec<(String, f64)> = breakdown["categories"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| Some((c["name"].as_str()?.to_owned(), c["tokens"].as_f64()?)))
+                    .collect();
+                rows.push(("Free Space".into(), free));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(breakdown["modelDisplayName"].as_str().unwrap_or_default().to_owned())),
+                    )
+                    .child(SharedString::from(format!(
+                        "{}/{} tokens ({})",
+                        tokens(used),
+                        tokens(budget),
+                        percent(used)
+                    )))
+                    .children(rows.into_iter().map(|(name, n)| {
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(div().text_color(theme.text_muted).child(SharedString::from(name)))
+                            .child(SharedString::from(format!("{} tokens ({})", tokens(n), percent(n))))
+                    }))
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .text_size(crate::typography::ui_rems(11.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(
+                                "Token counts reflect raw LLM tokens and not Factory Standard Credits.",
+                            )),
+                    )
+                    .into_any_element()
+            }
+        };
+        let card = popover::popover_card(theme)
+            .id("droid-context-card")
+            .w(px(360.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(SharedString::from("Context Usage")),
+            )
+            .child(body)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if let Some(watch) = this.droid_session.as_mut() {
+                    watch.context = None;
+                }
+                cx.notify();
+            }));
+        Some(
+            div()
+                .relative()
+                .child(popover::anchored_menu_above("droid-context-menu", card.into_any_element(), None))
+                .into_any_element(),
+        )
+    }
+}
+
+/// The text of the transcript's last assistant message.
+fn last_reply_text(entries: &[zeron_doc::SessionMessageEntry]) -> Option<String> {
+    let entry = entries
+        .iter()
+        .rev()
+        .find(|e| e.role == zeron_doc::MessageRole::Assistant)?;
+    let text: Vec<&str> = entry
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            zeron_doc::MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let text = text.join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn format_tokens(n: f64) -> String {
+    if n >= 1000.0 {
+        format!("{:.1}k", n / 1000.0)
+    } else {
+        format!("{n:.0}")
     }
 }

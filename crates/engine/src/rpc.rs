@@ -2256,6 +2256,7 @@ fn forwardable(method: &str) -> bool {
             | methods::DROID_SESSION_ACTION
             | methods::DROID_DEFAULTS
             | methods::UPDATE_DROID_DEFAULTS
+            | methods::BIND_DROID_SESSION
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -3465,6 +3466,19 @@ impl RpcService for EngineRpc {
             }
             methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
+            methods::BIND_DROID_SESSION => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                    session_id: String,
+                    cwd: String,
+                }
+                let p: Params = parse_params(params)?;
+                self.workspace
+                    .set_chat_harness_session(&p.chat_id, &p.session_id, &p.cwd, Some(HarnessId::Droid));
+                RpcReply::value(&serde_json::json!({}))
+            }
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();
                 RpcReply::value(&crate::droid_session::defaults(Some(patch)).await?)

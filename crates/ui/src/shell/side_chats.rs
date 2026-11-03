@@ -330,6 +330,10 @@ impl Shell {
                             this.pending_workspace_command = Some(*command);
                             cx.notify();
                         }
+                        ComposerEvent::DroidCommand(command) => {
+                            this.pending_droid_command = Some(command.clone());
+                            cx.notify();
+                        }
                         // A side chat is already selected before its composer
                         // mounts, and it inherits its parent's checkout, so it
                         // never runs worktree setup of its own.

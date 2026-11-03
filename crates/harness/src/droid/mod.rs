@@ -135,6 +135,33 @@ pub async fn watch_session(
     store::watch(port, session).await
 }
 
+/// `/compress` (or, `handoff`, `/handoff`): compact the session through the
+/// daemon, as the desktop app's commands do (`compact_session`).
+pub async fn compact_session(
+    session: &str,
+    instructions: Option<&str>,
+    handoff: bool,
+) -> Result<serde_json::Value, HarnessError> {
+    let mut params = json!({"sessionId": session});
+    if let Some(instructions) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
+        params["customInstructions"] = json!(instructions);
+    }
+    if handoff {
+        params["mode"] = json!("handoff");
+    }
+    store::call(daemon_client::port(&Default::default()), "daemon.compact_session", params).await
+}
+
+/// `/context`: the session's context window, by what fills it.
+pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, HarnessError> {
+    store::call(
+        daemon_client::port(&Default::default()),
+        "daemon.get_context_breakdown",
+        json!({"sessionId": session}),
+    )
+    .await
+}
+
 /// End one of a Droid session's background processes, as the TUI's
 /// background tasks panel does (`kill_background_process`).
 pub async fn kill_background_process(session: &str, process: &str) -> Result<(), HarnessError> {

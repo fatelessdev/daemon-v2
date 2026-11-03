@@ -48,10 +48,15 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
     let Params { session_id, action } = zeron_rpc::parse_params(params)?;
     let done = match action {
         DroidSessionAction::KillBackgroundProcess { process_id } => {
-            zeron_harness::droid::kill_background_process(&session_id, &process_id).await
+            zeron_harness::droid::kill_background_process(&session_id, &process_id)
+                .await
+                .map(|()| serde_json::json!({}))
         }
+        DroidSessionAction::Compact { instructions, handoff } => {
+            zeron_harness::droid::compact_session(&session_id, instructions.as_deref(), handoff).await
+        }
+        DroidSessionAction::ContextBreakdown => zeron_harness::droid::context_breakdown(&session_id).await,
     };
-    done.map_err(|e| RpcError::Failed(e.to_string()))?;
-    Ok(serde_json::json!({}))
+    done.map_err(|e| RpcError::Failed(e.to_string()))
 }
 
