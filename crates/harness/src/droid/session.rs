@@ -43,8 +43,9 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use zeron_proto::{
-    AccessMode, AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
+    AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
     UserInputQuestion,
+    droid_session::Autonomy,
     mission::{AgentAttention, MissionCommand, MissionUpdate},
 };
 
@@ -287,25 +288,19 @@ impl Runner {
             .filter(|m| !m.is_empty() && *m != "default")
     }
 
-    fn access(&self) -> AccessMode {
-        if self.request.auto_approve {
-            AccessMode::FullAccess
-        } else {
-            self.request.access
-        }
-    }
-
     /// The session settings this run asks for. A title run is spec mode with
     /// no autonomy (and, at open, no tools).
     fn settings(&self) -> Value {
         let (mode, autonomy) = if self.title {
             ("spec", "off")
         } else {
-            let autonomy = match self.access() {
-                AccessMode::Supervised => "off",
-                AccessMode::AutoAcceptEdits => "low",
-                AccessMode::FullAccess => "high",
-            };
+            // The chat's own level (Medium included), else its access mode's.
+            let autonomy = if self.request.auto_approve {
+                Autonomy::High
+            } else {
+                Autonomy::of(&self.request.model_options, self.request.access)
+            }
+            .wire();
             let mode = if self.mission_mode() || self.mission_v2() {
                 "mission"
             } else if self.request.plan {
@@ -321,6 +316,21 @@ impl Runner {
         }
         if let Some(effort) = catalog::effort(self.request.reasoning) {
             settings["reasoningEffort"] = json!(effort);
+        }
+        // The model Spec mode plans with, as the desktop app's spec model
+        // picker sets it (`setSpecModeModelId`).
+        if !self.title
+            && let Some(model) = zeron_proto::droid_session::spec_model(&self.request.model_options)
+        {
+            settings["specModeModelId"] = json!(model);
+            if let Some(effort) = self
+                .request
+                .model_options
+                .get(zeron_proto::droid_session::SPEC_REASONING_OPTION)
+                .and_then(Value::as_str)
+            {
+                settings["specModeReasoningEffort"] = json!(effort);
+            }
         }
         if self.request.mcp.as_ref().is_some_and(|m| m.side_chats_only()) {
             settings["disabledToolIds"] = json!(SUBAGENT_TOOLS);
@@ -676,6 +686,7 @@ impl Runner {
                 || zeron_proto::mission::mission_mode(&next.model_options)
                     != zeron_proto::mission::mission_mode(&self.request.model_options)
                 || next.access != self.request.access
+                || droid_options(&next.model_options) != droid_options(&self.request.model_options)
                 || next.auto_approve != self.request.auto_approve
                 || next.plan != self.request.plan;
             self.request.model = next.model;
@@ -1386,6 +1397,13 @@ impl Runner {
             other => self.client.reply_unknown(&id, other),
         }
     }
+}
+
+/// The chat options that are Droid session settings: its autonomy level and
+/// Spec mode model.
+fn droid_options(options: &serde_json::Map<String, Value>) -> [Option<&Value>; 3] {
+    use zeron_proto::droid_session::{AUTONOMY_OPTION, SPEC_MODEL_OPTION, SPEC_REASONING_OPTION};
+    [AUTONOMY_OPTION, SPEC_MODEL_OPTION, SPEC_REASONING_OPTION].map(|key| options.get(key))
 }
 
 /// Whether two spellings name one directory (Droid canonicalizes its cwd).

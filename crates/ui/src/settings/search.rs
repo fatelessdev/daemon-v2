@@ -381,6 +381,7 @@ fn page_terms(section: SettingsSection) -> &'static str {
         SettingsSection::Files => "editor autosave wrap hidden",
         SettingsSection::Appshots => "screenshots capture permissions",
         SettingsSection::Archived => "archive unarchive restore delete sessions threads",
+        SettingsSection::Droid => "droid session defaults model reasoning autonomy spec mode compaction orchestrator mission",
     }
 }
 

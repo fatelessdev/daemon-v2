@@ -478,6 +478,12 @@ pub mod methods {
     /// `{targetDeviceId?, sessionId, action: DroidSessionAction}` → `{}`:
     /// one of the session's own actions on that device's Droid daemon.
     pub const DROID_SESSION_ACTION: &str = "DroidSessionAction";
+    /// `{targetDeviceId?}` → Droid's session defaults on that device
+    /// (`daemon.get_default_settings`).
+    pub const DROID_DEFAULTS: &str = "DroidDefaults";
+    /// `{targetDeviceId?, patch}` → `{}`: change some of them
+    /// (`daemon.update_session_defaults`).
+    pub const UPDATE_DROID_DEFAULTS: &str = "UpdateDroidDefaults";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.

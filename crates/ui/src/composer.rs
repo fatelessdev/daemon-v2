@@ -11663,6 +11663,15 @@ impl Render for Composer {
                 ))
             },
         );
+        // Harness mode: Ctrl+L cycles a Droid chat's autonomy level, as the
+        // Factory desktop app's composer does.
+        let container = container.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if crate::pickers::cycles_autonomy(&event.keystroke)
+                && this.pickers.update(cx, |pickers, cx| pickers.cycle_autonomy(cx))
+            {
+                cx.stop_propagation();
+            }
+        }));
         // Escape backs out of a queue-row edit (the row keeps its old text).
         // Bound here rather than in the input: the input's own Escape belongs
         // to the mention/slash popups, which outrank this while they're open.

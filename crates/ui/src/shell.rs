@@ -666,11 +666,13 @@ pub enum SettingsSection {
     General,
     Appshots,
     Archived,
+    /// Harness mode: Droid's session defaults (`harness::defaults_page`).
+    Droid,
 }
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -683,6 +685,7 @@ impl SettingsSection {
         SettingsSection::Files,
         SettingsSection::Appshots,
         SettingsSection::Archived,
+        SettingsSection::Droid,
     ];
 
     /// The former Accounts page is folded into Providers. Keep its route alias
@@ -703,6 +706,11 @@ impl SettingsSection {
     /// and Billing only when the account is offered Cloud.
     fn shown_in_nav(self, cloud_offered: bool) -> bool {
         self.visible_in_nav() && (!self.needs_account() || cloud_offered)
+    }
+
+    /// [`Self::shown_in_nav`] in a mode: Droid's page is harness mode's alone.
+    fn shown_in_mode(self, cloud_offered: bool, harness: bool) -> bool {
+        self.shown_in_nav(cloud_offered) && (self != Self::Droid || harness)
     }
 
     /// Pages about the signed-in account (they open General when signed out).
@@ -738,6 +746,7 @@ impl SettingsSection {
             SettingsSection::General => "general",
             SettingsSection::Appshots => "appshots",
             SettingsSection::Archived => "archived",
+            SettingsSection::Droid => "droid",
         }
     }
 
@@ -757,6 +766,7 @@ impl SettingsSection {
             "general" | "conversations" => SettingsSection::General,
             "appshots" => SettingsSection::Appshots,
             "archived" => SettingsSection::Archived,
+            "droid" => SettingsSection::Droid,
             _ => return None,
         })
     }
@@ -784,6 +794,7 @@ impl SettingsSection {
             SettingsSection::General => "General",
             SettingsSection::Appshots => "Appshots",
             SettingsSection::Archived => "Archived sessions",
+            SettingsSection::Droid => "Droid",
         }
     }
 
@@ -803,6 +814,7 @@ impl SettingsSection {
             SettingsSection::General => icons::SETTINGS,
             SettingsSection::Appshots => icons::MONITOR,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
+            SettingsSection::Droid => icons::DROID_MARK,
         }
     }
 }
@@ -2291,6 +2303,7 @@ pub struct Shell {
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
     droid_session: Option<droid_session::DroidSessionWatch>,
+    droid_defaults_page: Option<Entity<crate::harness::defaults_page::DroidDefaultsPage>>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2891,6 +2904,7 @@ impl Shell {
             mission_worker: None,
             mission_v2: None,
             droid_session: None,
+            droid_defaults_page: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
@@ -6309,6 +6323,17 @@ impl Shell {
                     None => Empty.into_any_element(),
                 }
             }
+            SettingsSection::Droid => {
+                if self.droid_defaults_page.is_none() {
+                    let state = self.state.clone();
+                    self.droid_defaults_page =
+                        Some(cx.new(|cx| crate::harness::defaults_page::DroidDefaultsPage::new(state, cx)));
+                }
+                match &self.droid_defaults_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
             SettingsSection::Archived => {
                 if self.archived_page.is_none() {
                     let state = self.state.clone();
@@ -8874,6 +8899,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cloud_offered = self.state.read(cx).cloud_offered();
+        let harness = self.state.read(cx).mode.is_harness();
         settings::widgets::scroll_faded(
             "settings-nav-scroll",
             div()
@@ -8897,7 +8923,7 @@ impl Shell {
                         .children(
                             SettingsSection::ALL
                                 .into_iter()
-                                .filter(|item| item.shown_in_nav(cloud_offered))
+                                .filter(|item| item.shown_in_mode(cloud_offered, harness))
                                 .map(|item| {
                                     let index = SettingsSection::ALL
                                         .iter()
@@ -8937,7 +8963,7 @@ impl Shell {
                                         move |this, event: &gpui::KeyDownEvent, window, cx| {
                                             let items: Vec<_> = SettingsSection::ALL
                                                 .into_iter()
-                                                .filter(|s| s.shown_in_nav(cloud_offered))
+                                                .filter(|s| s.shown_in_mode(cloud_offered, harness))
                                                 .collect();
                                             let current =
                                                 items.iter().position(|s| *s == item).unwrap_or(0);

@@ -188,6 +188,95 @@ pub struct QueuedMessage {
     pub image_paths: Vec<String>,
 }
 
+/// A Droid chat's autonomy level, kept in its config's model options: Zeron's
+/// three access modes can't say Medium.
+pub const AUTONOMY_OPTION: &str = "droidAutonomy";
+/// The model a Droid chat plans with in Spec mode (`specModeModelId`), and
+/// its reasoning effort.
+pub const SPEC_MODEL_OPTION: &str = "droidSpecModel";
+pub const SPEC_REASONING_OPTION: &str = "droidSpecReasoning";
+
+/// Droid's autonomy levels (`AutonomyLevel`), with the Factory desktop app's
+/// words for them (`chat.chatComposerAutonomyMenuV3.levels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Autonomy {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl Autonomy {
+    pub const ALL: [Autonomy; 4] = [Autonomy::Off, Autonomy::Low, Autonomy::Medium, Autonomy::High];
+
+    /// Droid's wire value.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Autonomy::Off => "off",
+            Autonomy::Low => "low",
+            Autonomy::Medium => "medium",
+            Autonomy::High => "high",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|level| level.wire() == value)
+    }
+
+    /// The menu row's and the chip's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Autonomy::Off => "Autonomy off",
+            Autonomy::Low => "Low Autonomy",
+            Autonomy::Medium => "Medium Autonomy",
+            Autonomy::High => "High Autonomy",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Autonomy::Off => "Always ask before editing files or running commands",
+            Autonomy::Low => "Edit files freely, ask before running commands",
+            Autonomy::Medium => "Only ask for commands that can't be undone",
+            Autonomy::High => "Run most commands without asking",
+        }
+    }
+
+    /// The next level, as Ctrl+L cycles them.
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|level| *level == self).unwrap_or(0);
+        Self::ALL[(at + 1) % Self::ALL.len()]
+    }
+
+    /// The level a chat runs at: its own, else the one its access mode maps
+    /// to (supervised `off`, auto-accept edits `low`, full access `high`).
+    pub fn of(options: &serde_json::Map<String, Value>, access: crate::AccessMode) -> Self {
+        options
+            .get(AUTONOMY_OPTION)
+            .and_then(Value::as_str)
+            .and_then(Self::from_wire)
+            .unwrap_or(match access {
+                crate::AccessMode::Supervised => Autonomy::Off,
+                crate::AccessMode::AutoAcceptEdits => Autonomy::Low,
+                crate::AccessMode::FullAccess => Autonomy::High,
+            })
+    }
+
+    /// The access mode closest to this level, which the rest of Zeron reads.
+    pub fn access(self) -> crate::AccessMode {
+        match self {
+            Autonomy::Off => crate::AccessMode::Supervised,
+            Autonomy::Low | Autonomy::Medium => crate::AccessMode::AutoAcceptEdits,
+            Autonomy::High => crate::AccessMode::FullAccess,
+        }
+    }
+}
+
+/// A Droid chat's Spec mode model, if it picked one.
+pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
+    options.get(SPEC_MODEL_OPTION).and_then(Value::as_str).filter(|m| !m.is_empty())
+}
+
 /// Something the person does to a Droid session directly on Droid's daemon,
 /// outside a turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

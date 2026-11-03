@@ -2254,6 +2254,8 @@ fn forwardable(method: &str) -> bool {
             | methods::MISSION_ENTRY
             | methods::WATCH_DROID_SESSION
             | methods::DROID_SESSION_ACTION
+            | methods::DROID_DEFAULTS
+            | methods::UPDATE_DROID_DEFAULTS
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -3462,6 +3464,11 @@ impl RpcService for EngineRpc {
                 Ok(RpcReply::Stream(crate::droid_session::watch(params).await?))
             }
             methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
+            methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
+            methods::UPDATE_DROID_DEFAULTS => {
+                let patch = params.get("patch").cloned().unwrap_or_default();
+                RpcReply::value(&crate::droid_session::defaults(Some(patch)).await?)
+            }
             methods::AUTOMATION_ACTION => {
                 #[derive(Deserialize)]
                 struct Params {

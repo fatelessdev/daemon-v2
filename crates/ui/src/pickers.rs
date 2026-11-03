@@ -11,6 +11,8 @@
 //! in free functions with unit tests; RPC results land in [`Loadable`] slots
 //! rendered as skeletons / inline errors with Retry.
 
+mod autonomy;
+pub use autonomy::cycles_autonomy;
 mod compact;
 
 use crate::roll_text::{roll_text, rolling};
@@ -113,6 +115,10 @@ pub struct DraftConfig {
     /// The new chat is a Missions 2.0 lead (the same option, set to
     /// [`zeron_proto::mission::MISSION_V2`]).
     pub mission_v2: bool,
+    /// Harness mode: the new Droid chat's autonomy level
+    /// ([`zeron_proto::droid_session::AUTONOMY_OPTION`]); `None` = its access
+    /// mode's.
+    pub autonomy: Option<zeron_proto::droid_session::Autonomy>,
 }
 
 /// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
@@ -1723,6 +1729,12 @@ impl Pickers {
                 serde_json::Value::String(zeron_proto::mission::MISSION_V2.into()),
             );
         }
+        if let Some(level) = self.config.autonomy.filter(|_| self.droid_controls(cx)) {
+            options.insert(
+                zeron_proto::droid_session::AUTONOMY_OPTION.into(),
+                serde_json::Value::String(level.wire().into()),
+            );
+        }
         options
     }
 
@@ -2162,6 +2174,13 @@ impl Pickers {
                 .iter()
                 .position(|(kind, _, _)| *kind == self.config.checkout)
                 .unwrap_or(0),
+            PickerKind::Access if self.droid_controls(cx) => {
+                let current = self.effective_autonomy(cx);
+                zeron_proto::droid_session::Autonomy::ALL
+                    .iter()
+                    .position(|level| *level == current)
+                    .unwrap_or(0)
+            }
             PickerKind::Access => {
                 let current = self.effective_access(cx);
                 self.offered_access(cx)
@@ -4015,7 +4034,7 @@ impl Pickers {
         if self.open_kind() == Some(PickerKind::Access)
             && matches!(event.keystroke.key.as_str(), "left" | "right")
             && self.mission_offered(cx)
-            && self.active == self.offered_access(cx).len() + usize::from(self.plan_offered(cx))
+            && self.active == self.access_row_count(cx) + usize::from(self.plan_offered(cx))
         {
             let current = self.effective_mission_kind(cx).index();
             let last = MissionKind::ALL.len() - 1;
@@ -4072,7 +4091,7 @@ impl Pickers {
                     Some(PickerKind::Branch) => self.filtered_ref_rows(cx).len().min(MAX_REF_ROWS),
                     Some(PickerKind::Checkout) => self.checkout_options(cx).len(),
                     Some(PickerKind::Access) => {
-                        self.offered_access(cx).len()
+                        self.access_row_count(cx)
                             + usize::from(self.plan_offered(cx))
                             + usize::from(self.mission_offered(cx))
                     }
@@ -4114,9 +4133,16 @@ impl Pickers {
                         .map_or(CheckoutKind::Local, |(kind, _, _)| *kind);
                     self.pick_checkout(kind, cx);
                 } else if self.open_kind() == Some(PickerKind::Access) {
-                    let modes = self.offered_access(cx).len();
+                    let modes = self.access_row_count(cx);
                     let plan = usize::from(self.plan_offered(cx));
-                    match self.offered_access(cx).get(self.active).copied() {
+                    let droid = self.droid_controls(cx);
+                    if droid && self.active < modes {
+                        self.pick_autonomy(zeron_proto::droid_session::Autonomy::ALL[self.active], cx);
+                        self.animate_close(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    match self.offered_access(cx).get(self.active).copied().filter(|_| !droid) {
                         Some(mode) => self.pick_access(mode, cx),
                         None if self.active < modes + plan => self.toggle_plan(cx),
                         None => {
@@ -5234,7 +5260,10 @@ impl Pickers {
             });
         let active = self.active;
         let mission = self.mission_offered(cx).then(|| self.effective_mission_kind(cx));
-        let mission_ix = modes.len() + usize::from(plan.is_some());
+        // Harness mode: a Droid chat's rows are Factory's autonomy levels.
+        let droid = self.droid_controls(cx).then(|| self.render_autonomy_rows(&theme, cx));
+        let mode_rows = self.access_row_count(cx);
+        let mission_ix = mode_rows + usize::from(plan.is_some());
         // One row, one choice: Droid's two mission kinds exclude each other.
         // The model panel's effort card, for the mission kind: the choice as
         // the title, what it does under it, then the slider.
@@ -5269,26 +5298,30 @@ impl Pickers {
                 )
                 .child(div().mt(px(8.0)).child(slider))
         });
+        let (plan_label, plan_description) = if droid.is_some() {
+            // Factory's `chatComposerAutonomySelector.modes.spec`.
+            ("Spec Mode", "Research and create a plan before making changes.")
+        } else {
+            ("Plan mode", "Explore and propose a plan before changing anything.")
+        };
         let plan_row = plan.map(|on| {
-            let ix = modes.len();
+            let ix = mode_rows;
             popover::menu_row_nav(&theme, false, ix == active, "access-row-plan")
                 .id("access-row-plan")
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_plan(cx)))
-                .child(access_row_text(
-                    "Plan mode",
-                    "Explore and propose a plan before changing anything.",
-                    &theme,
-                ))
+                .child(access_row_text(plan_label, plan_description, &theme))
                 .child(crate::settings::widgets::toggle_switch(
                     &theme,
                     on,
                     "access-plan-switch",
                 ))
         });
+        let modes = if droid.is_some() { Vec::new() } else { modes };
         div()
             .flex()
             .flex_col()
             .gap(px(2.0))
+            .children(droid)
             .children(modes.into_iter().enumerate().map(|(ix, mode)| {
                 let selected = mode == current;
                 popover::menu_row_nav(&theme, selected, ix == active, format!("access-row-{ix}"))
@@ -5326,18 +5359,26 @@ impl Pickers {
             return None;
         }
         let mode = self.effective_access(cx);
+        let droid = self.droid_controls(cx);
         let plan = if self.effective_mission(cx) {
             Some((SharedString::from("Mission"), Some(theme.accent)))
         } else if self.effective_mission_v2(cx) {
             Some((SharedString::from("Workstream"), Some(theme.accent)))
         } else {
+            let word = if droid { "Spec" } else { "Plan" };
             self.effective_plan(cx)
-                .then(|| (SharedString::from("Plan"), Some(theme.accent)))
+                .then(|| (SharedString::from(word), Some(theme.accent)))
+        };
+        let (label, restricted) = if droid {
+            let level = self.effective_autonomy(cx);
+            (autonomy::chip_label(level), level != zeron_proto::droid_session::Autonomy::High)
+        } else {
+            (mode.label().into(), !mode.is_full_access())
         };
         Some(self.trigger_chip(
             PickerKind::Access,
-            mode.label().into(),
-            !mode.is_full_access(),
+            label,
+            restricted,
             None,
             false,
             false,

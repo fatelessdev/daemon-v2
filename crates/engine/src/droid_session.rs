@@ -28,6 +28,15 @@ pub(crate) async fn watch(params: serde_json::Value) -> Result<BoxStream<'static
     .boxed())
 }
 
+/// `DroidDefaults` (`patch` none) and `UpdateDroidDefaults`.
+pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_json::Value, RpcError> {
+    match patch {
+        None => zeron_harness::droid::session_defaults().await,
+        Some(patch) => zeron_harness::droid::update_session_defaults(patch).await,
+    }
+    .map_err(|e| RpcError::Failed(e.to_string()))
+}
+
 /// `DroidSessionAction`: one of the session's own actions.
 pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
     #[derive(Deserialize)]

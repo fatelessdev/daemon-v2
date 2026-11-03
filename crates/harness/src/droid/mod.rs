@@ -141,6 +141,27 @@ pub async fn kill_background_process(session: &str, process: &str) -> Result<(),
     store::kill(daemon_client::port(&Default::default()), session, process).await
 }
 
+/// Droid's defaults for new sessions, as the desktop app's Session defaults
+/// page reads them (`daemon.get_default_settings`): the defaults, and the
+/// models they can name (`availableModels`).
+pub async fn session_defaults() -> Result<serde_json::Value, HarnessError> {
+    defaults_call("daemon.get_default_settings", json!({})).await
+}
+
+/// Change some of Droid's defaults for new sessions
+/// (`daemon.update_session_defaults`, the fields Factory's page sends).
+pub async fn update_session_defaults(patch: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    defaults_call("daemon.update_session_defaults", patch).await
+}
+
+async fn defaults_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    connection
+        .call(method, params)
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
+}
+
 /// What happened to a Droid chat that its session should follow.
 #[derive(Debug, Clone)]
 pub enum ChatChange {
