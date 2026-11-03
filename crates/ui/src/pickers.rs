@@ -12,7 +12,7 @@
 //! rendered as skeletons / inline errors with Retry.
 
 mod autonomy;
-pub use autonomy::cycles_autonomy;
+pub use autonomy::{cycles_autonomy, toggles_spec};
 mod compact;
 
 use crate::roll_text::{roll_text, rolling};
@@ -1986,7 +1986,7 @@ impl Pickers {
         cx.notify();
     }
 
-    fn toggle_plan(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_plan(&mut self, cx: &mut Context<Self>) {
         let plan = !self.effective_plan(cx);
         if self.state.read(cx).selected_chat.is_some() {
             self.update_chat_config(cx, move |config| {

@@ -2,7 +2,7 @@
 //! Factory desktop app's loop indicator shows them (`Kyl`/`qyl`; decided in
 //! [`crate::harness::loops`]): a pill at the right, opening the list.
 use gpui::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnimationExt, AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use zeron_proto::droid_session::{DroidSessionAction, SessionLoop};
@@ -18,6 +18,21 @@ use crate::{
 
 /// A list row's height (`Jdo`).
 const ROW_HEIGHT: f32 = 44.0;
+
+/// The loop dot (`Xdo`): 6 px, its tone's colour, pulsing while a loop
+/// runs (`Qyl`: opacity 1 → 0.3 → 1 every 1.4 s; still under reduced motion).
+fn loop_dot(id: SharedString, color: Hsla, pulsing: bool, reduced_motion: bool) -> AnyElement {
+    let dot = div().flex_none().size(px(6.0)).rounded_full().bg(color);
+    if !pulsing || reduced_motion {
+        return dot.into_any_element();
+    }
+    dot.with_animation(
+        id,
+        gpui::Animation::new(std::time::Duration::from_millis(1400)).repeat(),
+        |el, t| el.opacity(0.3 + 0.7 * (std::f32::consts::TAU * t).cos().mul_add(0.5, 0.5)),
+    )
+    .into_any_element()
+}
 
 fn dot(theme: &Theme, tone: Tone) -> Hsla {
     match tone {
@@ -55,13 +70,7 @@ impl Shell {
             .bg(theme.surface_raised)
             .cursor_pointer()
             .hover(|style| style.bg(theme.glass_hover()))
-            .child(
-                div()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(dot(theme, tone))
-                    .when(pulsing, |el| el.opacity(0.7)),
-            )
+            .child(loop_dot("loop-indicator-dot".into(), dot(theme, tone), pulsing, self.reduced_motion))
             .child(
                 div()
                     .text_size(crate::typography::ui_rems(12.0))
@@ -189,14 +198,12 @@ impl Shell {
             .px(px(8.0))
             .rounded(px(8.0))
             .hover(|style| style.bg(theme.glass_hover()))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(dot(theme, loops::tone(&l)))
-                    .when(l.status == "running", |el| el.opacity(0.7)),
-            )
+            .child(loop_dot(
+                SharedString::from(format!("loop-dot-{}", l.id)),
+                dot(theme, loops::tone(&l)),
+                l.status == "running",
+                self.reduced_motion,
+            ))
             .child(
                 div()
                     .flex_1()

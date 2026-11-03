@@ -57,7 +57,10 @@ impl Shell {
     /// Watch the selected chat's Droid session (once per session); called
     /// each frame the chat column draws.
     pub(super) fn prepare_droid_session(&mut self, cx: &mut Context<Self>) {
-        let Some((chat_id, session, device)) = self.droid_session_target(cx) else {
+        let target = self.droid_session_target(cx);
+        let rewind = target.is_some();
+        self.transcript.update(cx, |t, cx| t.set_droid_rewind(rewind, cx));
+        let Some((chat_id, session, device)) = target else {
             self.droid_session = None;
             return;
         };
@@ -459,6 +462,29 @@ impl Shell {
                 }
             }
             DroidCommand::Rewind => self.open_droid_rewind(cx),
+            DroidCommand::Pin => {
+                if let Some(chat) = chat {
+                    let pinned = self.raw_sidebar_pins(cx).contains(&chat.id);
+                    self.set_chat_pinned(chat.id, !pinned, cx);
+                }
+            }
+            DroidCommand::Btw(question) => {
+                // Factory opens the side chat panel and asks there; Zeron's
+                // side chat forks the conversation, so the question waits in
+                // its composer.
+                self.create_side_chat(cx);
+                if let Some(question) = question {
+                    let key = self.panel_key(cx);
+                    let tab = match self.panels.get(&key).right_active {
+                        super::RightSurface::SideChat(id) => Some(id),
+                        _ => None,
+                    };
+                    if let Some(tab) = tab.and_then(|id| self.side_chats.get(&id)) {
+                        let input = tab.composer.read(cx).input.clone();
+                        input.update(cx, |input, cx| input.set_text(question, cx));
+                    }
+                }
+            }
             DroidCommand::New => self.open_new_session(None, cx),
             DroidCommand::Model => self.composer.update(cx, |c, cx| c.open_model_menu(window, cx)),
             DroidCommand::Settings => self.open_last_settings(cx),

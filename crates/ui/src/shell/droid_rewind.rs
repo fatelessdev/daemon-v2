@@ -27,6 +27,12 @@ pub(super) enum RewindModal {
 
 impl Shell {
     pub(super) fn open_droid_rewind(&mut self, cx: &mut Context<Self>) {
+        self.open_droid_rewind_at(None, cx);
+    }
+
+    /// The modal, at its confirm step for the message reading `text` when
+    /// given (a message's own rewind, `initialMessageId`), else at the list.
+    pub(super) fn open_droid_rewind_at(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         if self.droid_session_state().is_some_and(|s| s.working()) {
             crate::toast::error(cx, ONLY_IDLE);
             return;
@@ -53,7 +59,15 @@ impl Shell {
                     return;
                 };
                 match points.map(|v| serde_json::from_value::<Vec<RewindPoint>>(v).unwrap_or_default()) {
-                    Ok(points) => watch.rewind = Some(RewindModal::Select(points)),
+                    Ok(points) => {
+                        let picked = text
+                            .as_deref()
+                            .and_then(|text| points.iter().find(|p| p.text.trim() == text.trim()).cloned());
+                        watch.rewind = Some(match picked {
+                            Some(picked) => RewindModal::Confirm { points, picked, working: false },
+                            None => RewindModal::Select(points),
+                        });
+                    }
                     Err(error) => {
                         watch.rewind = None;
                         crate::toast::error(cx, format!("{FAILED}: {error}"));
@@ -120,6 +134,7 @@ impl Shell {
             None => create["deviceId"] = serde_json::json!(chat.device_id),
         }
         let old = chat.id.clone();
+        let pinned = self.raw_sidebar_pins(cx).contains(&old);
         cx.spawn(async move |this, cx| {
             let made = async {
                 let forked = engine.client().call(methods::DROID_SESSION_ACTION, rewind).await?;
@@ -145,6 +160,11 @@ impl Shell {
                 match made {
                     Ok(_) => {
                         shell.close_droid_rewind(cx);
+                        // A pinned session's rewind stays pinned (`LZd`).
+                        if pinned {
+                            shell.set_chat_pinned(old.clone(), false, cx);
+                            shell.set_chat_pinned(chat_id.clone(), true, cx);
+                        }
                         shell.set_chat_archived(old, true, cx);
                         shell.open_chat(chat_id, cx);
                         let input = shell.composer.read(cx).input.clone();

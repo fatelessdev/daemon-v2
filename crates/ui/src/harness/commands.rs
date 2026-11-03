@@ -32,6 +32,10 @@ pub enum DroidCommand {
     Help,
     /// `/rewind-conversation`: back to before one of the person's messages.
     Rewind,
+    /// `/pin` (alias `/favorite`): the session's pin on or off.
+    Pin,
+    /// `/btw [question]`: a side chat, asked without interrupting.
+    Btw(Option<String>),
 }
 
 /// A row of the `/` popup: its name, Factory's description, and a hint for
@@ -73,7 +77,26 @@ pub const ROWS: &[CommandRow] = &[
     CommandRow { name: "model", description: "Open model selector", argument: None },
     CommandRow { name: "settings", description: "Navigate to settings page", argument: None },
     CommandRow { name: "help", description: "Open help modal with keyboard shortcuts and tips", argument: None },
+    CommandRow { name: "pin", description: "Toggle pin on the current session (alias: favorite)", argument: None },
+    CommandRow { name: "favorite", description: "Alias for /pin", argument: None },
+    CommandRow { name: "btw", description: "Ask a question without interrupting", argument: Some("question") },
+    // Droid runs these itself: the draft goes to it as Factory sends it (`HOo`).
+    CommandRow {
+        name: "readiness-report",
+        description: "Evaluate the current repository for agent readiness and generate a report",
+        argument: None,
+    },
+    CommandRow {
+        name: "readiness-fix",
+        description: "Fix failing agent readiness signals from the latest report",
+        argument: None,
+    },
 ];
+
+/// Rows Droid runs itself: offered in the popup, sent to Droid as typed.
+pub fn sent_to_droid(name: &str) -> bool {
+    matches!(name, "readiness-report" | "readiness-fix")
+}
 
 /// The command a whole draft runs, if it is one: `/name` then, for the ones
 /// that take it, the rest of the draft as the argument.
@@ -98,6 +121,8 @@ pub fn parse(text: &str) -> Option<DroidCommand> {
         "context" => bare(DroidCommand::Context),
         "help" => bare(DroidCommand::Help),
         "rewind-conversation" => bare(DroidCommand::Rewind),
+        "pin" | "favorite" => bare(DroidCommand::Pin),
+        "btw" => Some(DroidCommand::Btw(argument)),
         _ => None,
     }
 }
@@ -122,7 +147,7 @@ mod tests {
 
     #[test]
     fn every_row_parses() {
-        for row in ROWS {
+        for row in ROWS.iter().filter(|row| !sent_to_droid(row.name)) {
             assert!(parse(&format!("/{}", row.name)).is_some(), "{}", row.name);
         }
     }

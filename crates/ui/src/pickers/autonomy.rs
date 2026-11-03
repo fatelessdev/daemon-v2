@@ -71,6 +71,16 @@ impl Pickers {
         true
     }
 
+    /// Shift+Tab: Spec mode on or off, as Factory's composer toggles it
+    /// (`toggleSpecModeShiftTab`).
+    pub fn toggle_spec(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.droid_controls(cx) {
+            return false;
+        }
+        self.toggle_plan(cx);
+        true
+    }
+
     /// The menu's four levels, Factory's heading over them.
     pub(super) fn render_autonomy_rows(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let current = self.effective_autonomy(cx);
@@ -114,6 +124,12 @@ impl Pickers {
 pub fn cycles_autonomy(keystroke: &gpui::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     keystroke.key == "l" && m.control && !m.shift && !m.alt && !m.platform
+}
+
+/// Shift+Tab, Factory's "Toggle Spec mode" (`toggleSpecModeShiftTab`).
+pub fn toggles_spec(keystroke: &gpui::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    keystroke.key == "tab" && m.shift && !m.control && !m.alt && !m.platform
 }
 
 /// The chip's label for a level (Factory's `triggerLabel`: the level).

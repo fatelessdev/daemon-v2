@@ -90,6 +90,30 @@ pub fn summary(calls: &[Call], lead_working: bool) -> Option<String> {
     })
 }
 
+/// One call's own line in a lead's transcript (`missionToolRowV2`): what
+/// it does in Factory's words, pending, done or failed, and the agent it
+/// names (`LFe`: a spawn's title, else `Agent {id}` as `f$a` falls back).
+pub fn row_label(call: &ToolCall, resolved: bool, is_error: bool) -> Option<(&'static str, String)> {
+    let kind = tool(call)?;
+    let ToolCall::Unknown { input, .. } = call else {
+        return None;
+    };
+    let input = input.as_ref();
+    let field = |key: &str| input.and_then(|i| i[key].as_str()).unwrap_or_default().trim().to_owned();
+    let agent = || {
+        let id = field("sessionId");
+        format!("Agent {}", id.chars().take(8).collect::<String>())
+    };
+    let pick = |pending, done, failed| if is_error { failed } else if resolved { done } else { pending };
+    Some(match kind {
+        AgentTool::Spawn => (pick("Starting up", "New agent", "Failed to start"), field("title")),
+        AgentTool::SendMessage => (pick("Messaging", "Messaged", "Failed to message"), agent()),
+        AgentTool::Interrupt => (pick("Interrupting", "Interrupted", "Failed to interrupt"), agent()),
+        AgentTool::Rename => (pick("Renaming to", "Renamed to", "Failed to rename"), field("title")),
+        AgentTool::Archive => (pick("Archiving", "Archived", "Failed to archive"), agent()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +149,17 @@ mod tests {
         assert!(!folds(&run(AgentTool::SendMessage, &[(false, true)])), "one message doesn't");
         assert!(folds(&run(AgentTool::SendMessage, &[(false, true), (false, true)])));
         assert!(!folds(&[Call { tool: None, is_error: false, resolved: true }]));
+    }
+
+    #[test]
+    fn each_call_reads_as_factorys_row() {
+        let message = call("SendMessage", serde_json::json!({"sessionId": "abcdef123456", "message": "go"}));
+        assert_eq!(row_label(&message, false, false), Some(("Messaging", "Agent abcdef12".into())));
+        assert_eq!(row_label(&message, true, false), Some(("Messaged", "Agent abcdef12".into())));
+        assert_eq!(row_label(&message, true, true), Some(("Failed to message", "Agent abcdef12".into())));
+        let spawn = call("SpawnAgent", serde_json::json!({"title": "Scout"}));
+        assert_eq!(row_label(&spawn, true, false), Some(("New agent", "Scout".into())));
+        assert_eq!(row_label(&ToolCall::Exec { command: "ls".into() }, true, false), None);
     }
 
     #[test]

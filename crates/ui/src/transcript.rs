@@ -3419,6 +3419,8 @@ pub struct Transcript {
     /// boundary invalidates only the live tail per commit.
     render_cache: Rc<RefCell<RenderCache>>,
     workspace_link: Option<render::LinkUi>,
+    /// Harness mode: user messages offer Droid's rewind.
+    droid_rewind: bool,
     /// File-link roots per linking chat, valid for one
     /// `AppState::link_roots_revision`: every rendered row asks for them.
     file_link_roots: (
@@ -3630,11 +3632,23 @@ pub enum TranscriptEvent {
     },
     /// An agent message's sender caption: open the chat that sent it.
     OpenChat { chat_id: String },
+    /// Harness mode: a user message's "Rewind conversation to this message"
+    /// (Factory's `droidMessageV3`), naming the message by its text.
+    Rewind { text: String },
 }
 
 impl gpui::EventEmitter<TranscriptEvent> for Transcript {}
 
 impl Transcript {
+    /// Whether user messages offer Droid's rewind (a Droid chat in harness
+    /// mode).
+    pub(crate) fn set_droid_rewind(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.droid_rewind != on {
+            self.droid_rewind = on;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_workspace_link_handler(&mut self, handler: render::LinkUi) {
         self.workspace_link = Some(handler);
     }
@@ -3842,6 +3856,7 @@ impl Transcript {
             veil_attach_pending: true,
             render_cache: Rc::new(RefCell::new(RenderCache::default())),
             workspace_link: None,
+            droid_rewind: false,
             file_link_roots: Default::default(),
             inline_code_links: Default::default(),
             rendered_rows: HashSet::new(),
@@ -8426,7 +8441,29 @@ impl Transcript {
                 .flex_row()
                 .items_center()
                 .gap(px(Theme::SPACE_SM));
-            let metadata = metadata.child(timestamp).children(copy);
+            // Harness mode: Factory's rewind on the person's own messages.
+            let rewind = (is_user_row && self.droid_rewind)
+                .then(|| row.copy_text.clone())
+                .flatten()
+                .map(|text| {
+                    let fade_key = format!("rewind-message-hover-{}", row.entry_id);
+                    div()
+                        .id(SharedString::from(format!("rewind-message-{}", row.entry_id)))
+                        .size(px(Theme::SPACE_MD * 2.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(Theme::CONTROL_RADIUS))
+                        .cursor_pointer()
+                        .bg(motion::hover_blend(&fade_key, gpui::transparent_black(), crate::theme::ink(0.08)))
+                        .on_hover(motion::hover_listener(fade_key))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(TranscriptEvent::Rewind { text: text.to_string() })
+                        }))
+                        .tooltip(crate::settings::widgets::text_tooltip("Rewind conversation to this message"))
+                        .child(crate::icons::icon(crate::icons::RESTART).size(px(14.0)).text_color(theme.text_muted))
+                });
+            let metadata = metadata.child(timestamp).children(copy).children(rewind);
             div()
                 .h(px(Theme::SPACE_SM + Theme::SPACE_MD * 2.0))
                 .pt(px(Theme::SPACE_SM))
@@ -10636,7 +10673,8 @@ fn chip_header_row(
     let (label, detail) = match tool.kind {
         ToolItemKind::Thought => ("Thought process", String::new()),
         ToolItemKind::Note => ("Wrote", note_chip_detail(tool)),
-        ToolItemKind::Call => tool_chip_content(&tool.call),
+        ToolItemKind::Call => crate::harness::agent_group::row_label(&tool.call, tool.resolved, tool.is_error)
+            .unwrap_or_else(|| tool_chip_content(&tool.call)),
     };
     let activity = !is_agent_tool(tool);
     let file_path = match &tool.call {

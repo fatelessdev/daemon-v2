@@ -4756,6 +4756,7 @@ impl Shell {
             }
             TranscriptEvent::SignIn { chat_id } => self.sign_in_for_chat(chat_id, cx),
             TranscriptEvent::OpenChat { chat_id } => self.open_chat(chat_id.clone(), cx),
+            TranscriptEvent::Rewind { text } => self.open_droid_rewind_at(Some(text.clone()), cx),
         }
     }
 
