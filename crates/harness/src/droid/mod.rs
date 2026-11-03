@@ -440,17 +440,25 @@ impl DroidHarness {
         })
     }
 
-    /// `droid.list_models` from a short-lived process.
+    /// The models Droid's daemon offers (`daemon.list_models`), as the
+    /// desktop app lists them; with a Factory home of its own (the replay
+    /// tests), the models of that home, from a short-lived process.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         proxy::ensure_running(factory_home(&Default::default())).await?;
-        let cwd = std::env::current_dir()?;
-        let mut host = ExecHost::spawn(&exe, &cwd, &Default::default())?;
-        let grace = self.kill_grace;
+        let env = Default::default();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
-            host.call("droid.list_models", json!({}), &mut Vec::new())
-                .await?
-                .map_err(|failure| host::failed("list_models", &failure))
+            if std::env::var_os("FACTORY_HOME_OVERRIDE").is_some() {
+                let mut host = ExecHost::spawn(&exe, &std::env::current_dir()?, &env)?;
+                let models = host
+                    .call("droid.list_models", json!({}), &mut Vec::new())
+                    .await?
+                    .map_err(|failure| host::failed("list_models", &failure));
+                host.shutdown(self.kill_grace).await;
+                return models;
+            }
+            drop(daemon_host(&exe, &env).await?);
+            store::call(daemon_client::port(&env), "daemon.list_models", json!({})).await
         })
         .await
         .unwrap_or_else(|_| {
@@ -458,7 +466,6 @@ impl DroidHarness {
                 "Droid model discovery timed out".into(),
             ))
         });
-        host.shutdown(grace).await;
         let models = catalog::models(&result?);
         if models.is_empty() {
             return Err(HarnessError::Protocol(
@@ -556,12 +563,12 @@ async fn daemon_host(
 
 /// Whether a run's session lives on Droid's daemon, as the Factory desktop
 /// app runs every session (factory-re `notes/10-daemon-plumbing.md`).
-/// A thread title stays a short-lived `droid exec` of its own, and so does a
-/// run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`): the daemon
-/// serves one home. `ZERON_DROID_TRANSPORT`, in the run's env or Zeron's,
-/// overrides: `exec` keeps every run on exec, `daemon` puts every one but
-/// titles on the daemon (a test's own daemon serving the test's home, on
-/// `ZERON_DROID_DAEMON_PORT`).
+/// A thread title stays a short-lived `droid exec` of its own (Droid as
+/// Zeron's title model for other chats; Droid chats take Droid's own title),
+/// and so does a run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`,
+/// the replay tests): the daemon serves one home. `ZERON_DROID_TRANSPORT=
+/// daemon` puts such a run on a test's own daemon serving the test's home
+/// (`ZERON_DROID_DAEMON_PORT`).
 fn on_daemon(request: &RunRequest, title: bool) -> bool {
     if title {
         return false;
@@ -571,14 +578,9 @@ fn on_daemon(request: &RunRequest, title: bool) -> bool {
         .get("ZERON_DROID_TRANSPORT")
         .cloned()
         .or_else(|| std::env::var("ZERON_DROID_TRANSPORT").ok());
-    match transport.as_deref() {
-        Some("exec") => false,
-        Some("daemon") => true,
-        _ => {
-            !request.env.contains_key("FACTORY_HOME_OVERRIDE")
-                && std::env::var_os("FACTORY_HOME_OVERRIDE").is_none()
-        }
-    }
+    transport.as_deref() == Some("daemon")
+        || (!request.env.contains_key("FACTORY_HOME_OVERRIDE")
+            && std::env::var_os("FACTORY_HOME_OVERRIDE").is_none())
 }
 
 #[async_trait]
