@@ -5174,19 +5174,24 @@ impl Transcript {
         let (entries_empty, tail_streaming) = {
             let state = self.state.clone();
             let state = state.read(cx);
+            // Harness mode: the Droid session store's part of the transcript.
+            let live = state
+                .droid_live
+                .as_ref()
+                .filter(|l| self.doc_override.is_none() && self.chat_id.as_deref() == Some(l.chat_id.as_str()));
             let entries = match &self.doc_override {
                 Some(doc_id) => state.sub_transcript(doc_id),
-                None => crate::harness::cutoff::visible(
-                    state.transcript.as_slice(),
-                    self.chat_id.as_deref(),
-                    state.droid_cutoff.as_ref(),
-                ),
+                None => live.map_or(state.transcript.as_slice(), |l| l.visible(&state.transcript)),
             };
             let prepared = self
                 .chat_id
                 .as_ref()
                 .and_then(|id| state.prepared_transcripts.get(id));
-            for entry in entries {
+            for (ix, entry) in entries.iter().enumerate() {
+                if let Some(drawn) = live.and_then(|l| l.patch(entry, ix + 1 == entries.len())) {
+                    new_rows.extend(self.rows_for(&drawn, false));
+                    continue;
+                }
                 if !self.compact_mode
                     && let Some(rows) = prepared.and_then(|p| p.rows.get(&entry.id))
                 {
@@ -5198,6 +5203,9 @@ impl Transcript {
             if self.doc_override.is_none() {
                 for echo in state.pending_echoes() {
                     new_rows.extend(self.rows_for(echo, true));
+                }
+                if let Some(pending) = live.and_then(|l| l.pending_entry(entries)) {
+                    new_rows.extend(self.rows_for(&pending, false));
                 }
             }
             (

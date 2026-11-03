@@ -3,6 +3,7 @@
 pub mod automation_run;
 pub mod background_tasks;
 pub mod cutoff;
+pub mod live;
 pub mod queue;
 pub mod roster;
 pub mod status_line;

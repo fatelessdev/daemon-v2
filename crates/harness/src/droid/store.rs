@@ -180,6 +180,7 @@ impl Store {
                 if !id.is_empty() {
                     let activity = activity(state, id, string(tool, "name"));
                     activity.input = tool["input"].clone();
+                    activity.call = super::normalize::card(&activity.name, &activity.input);
                     if activity.phase.is_empty() {
                         activity.phase = "streaming_input".into();
                     }
@@ -314,6 +315,7 @@ fn activity<'a>(state: &'a mut DroidSessionState, id: &str, name: &str) -> &'a m
                 name: String::new(),
                 phase: String::new(),
                 input: Value::Null,
+                call: None,
                 unsaved: true,
                 output: None,
                 exit_code: None,

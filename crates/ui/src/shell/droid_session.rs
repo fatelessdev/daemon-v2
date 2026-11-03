@@ -10,7 +10,7 @@ use zeron_rpc::methods;
 
 use super::Shell;
 use crate::{
-    harness::{background_tasks, cutoff::DroidCutoff, status_line::StatusLine},
+    harness::{background_tasks, live::DroidLive, status_line::StatusLine},
     popover,
     theme::Theme,
 };
@@ -87,15 +87,12 @@ impl Shell {
                                     else {
                                         return false;
                                     };
-                                    let cutoff = next.cutoff_anchor.clone().map(|anchor| DroidCutoff {
-                                        chat_id: chat_id.clone(),
-                                        anchor,
-                                    });
+                                    let live = DroidLive::of(&chat_id, &next);
                                     watch.state = Some(next);
                                     shell.state.update(cx, |state, cx| {
-                                        let stale = state.droid_cutoff.as_ref().is_some_and(|c| c.chat_id == chat_id);
-                                        if (cutoff.is_some() || stale) && state.droid_cutoff != cutoff {
-                                            state.droid_cutoff = cutoff;
+                                        let stale = state.droid_live.as_ref().is_some_and(|l| l.chat_id == chat_id);
+                                        if (live.is_some() || stale) && state.droid_live != live {
+                                            state.droid_live = live;
                                             cx.notify();
                                         }
                                     });

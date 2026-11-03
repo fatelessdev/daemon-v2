@@ -5,25 +5,6 @@
 use zeron_doc::{MessagePart, MessageRole, SessionMessageEntry};
 use zeron_proto::droid_session::CutoffAnchor;
 
-/// The cutoff a chat's transcript follows, set from its Droid session.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DroidCutoff {
-    pub chat_id: String,
-    pub anchor: CutoffAnchor,
-}
-
-/// The entries `chat_id`'s transcript draws.
-pub fn visible<'a>(
-    entries: &'a [SessionMessageEntry],
-    chat_id: Option<&str>,
-    cutoff: Option<&DroidCutoff>,
-) -> &'a [SessionMessageEntry] {
-    match cutoff.filter(|c| chat_id == Some(c.chat_id.as_str())) {
-        Some(cutoff) => &entries[first_shown(entries, &cutoff.anchor)..],
-        None => entries,
-    }
-}
-
 /// Where the drawn transcript starts. A boundary it can't find fails open
 /// (everything shows), as Droid's does.
 pub fn first_shown(entries: &[SessionMessageEntry], anchor: &CutoffAnchor) -> usize {
@@ -91,11 +72,5 @@ mod tests {
         assert_eq!(at(Some("a3"), false), 3);
         assert_eq!(at(Some("missing"), true), 0, "fails open");
         assert_eq!(at(None, true), 2, "only the newest prompt");
-        let cutoff = DroidCutoff {
-            chat_id: "c".into(),
-            anchor: CutoffAnchor { assistant_message_id: Some("a3".into()), from_prompt: true },
-        };
-        assert_eq!(visible(&entries, Some("other"), Some(&cutoff)).len(), 4, "another chat's cutoff");
-        assert_eq!(visible(&entries, Some("c"), Some(&cutoff)).len(), 2);
     }
 }

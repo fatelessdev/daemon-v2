@@ -208,6 +208,12 @@ impl Normalizer {
     }
 }
 
+/// The card a streamed call shows, as its saved message will announce it
+/// (none for tools whose own exchange carries the work).
+pub(super) fn card(name: &str, input: &Value) -> Option<zeron_proto::ToolCall> {
+    (!name.is_empty() && !SHADOWED_TOOLS.contains(&name)).then(|| tool_call(name, input))
+}
+
 /// How an `agent_turn_completed` reason reads: `(status, error)`. `error` is
 /// what Droid reported while the turn ran; `stopping` means Zeron asked for
 /// the stop.

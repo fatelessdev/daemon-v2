@@ -107,6 +107,10 @@ pub struct ToolActivity {
     /// The call's input as streamed so far.
     #[serde(default)]
     pub input: Value,
+    /// The call as a transcript card shows it (absent for tools that have
+    /// no card, like `AskUser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<crate::ToolCall>,
     /// Not yet in a saved message: the transcript has no card for it yet.
     #[serde(default)]
     pub unsaved: bool,
