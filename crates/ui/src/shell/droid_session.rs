@@ -1,13 +1,17 @@
 //! The selected Droid chat's live session state (`WatchDroidSession`), as
 //! the Factory desktop app keeps a store per session it shows. Harness
 //! mode's pieces read it here; the chat doc is not involved.
-use gpui::{AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, Task, div, prelude::FluentBuilder, px};
+use gpui::{
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Task, div, prelude::FluentBuilder, px,
+};
 use zeron_proto::droid_session::{DroidSessionAction, DroidSessionState};
 use zeron_rpc::methods;
 
 use super::Shell;
 use crate::{
-    harness::{cutoff::DroidCutoff, status_line::StatusLine},
+    harness::{background_tasks, cutoff::DroidCutoff, status_line::StatusLine},
+    popover,
     theme::Theme,
 };
 
@@ -15,6 +19,11 @@ use crate::{
 pub(super) struct DroidSessionWatch {
     pub session_id: String,
     pub state: Option<DroidSessionState>,
+    /// The background tasks list is open above the status strip.
+    tasks_open: bool,
+    /// The process whose latest output shows, with what was last read.
+    detail: Option<(String, Vec<String>)>,
+    _detail_poll: Option<Task<()>>,
     _watch: Task<()>,
 }
 
@@ -117,6 +126,9 @@ impl Shell {
         self.droid_session = Some(DroidSessionWatch {
             session_id: session,
             state: None,
+            tasks_open: false,
+            detail: None,
+            _detail_poll: None,
             _watch: watch,
         });
     }
@@ -154,8 +166,14 @@ impl Shell {
         )
     }
 
-    /// Run one of the selected session's own actions on its daemon.
-    pub(super) fn droid_session_act(&mut self, action: DroidSessionAction, cx: &mut Context<Self>) {
+    /// Run one of the selected session's own actions on its daemon; `done`
+    /// is said once it went through.
+    pub(super) fn droid_session_act(
+        &mut self,
+        action: DroidSessionAction,
+        done: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some((_, session, device)) = self.droid_session_target(cx) else {
             return;
         };
@@ -167,10 +185,226 @@ impl Shell {
             params["targetDeviceId"] = serde_json::json!(device);
         }
         cx.spawn(async move |_, cx| {
-            if let Err(error) = engine.client().call(methods::DROID_SESSION_ACTION, params).await {
-                cx.update(|cx| crate::toast::error(cx, format!("Droid: {error}")));
+            match engine.client().call(methods::DROID_SESSION_ACTION, params).await {
+                Ok(_) => {
+                    if let Some(done) = done {
+                        cx.update(|cx| crate::toast::success(cx, done));
+                    }
+                }
+                Err(error) => {
+                    cx.update(|cx| crate::toast::error(cx, format!("Droid: {error}")));
+                }
             }
         })
         .detach();
+    }
+}
+
+impl Shell {
+    /// The selected session's background processes, as the TUI's panel
+    /// shows them ([`crate::harness::background_tasks`]): the collapsed line
+    /// at the strip's right, opening the list above it.
+    pub(super) fn droid_background_tasks(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mono = crate::typography::code_effective_family_name(cx);
+        let watch = self.droid_session.as_mut()?;
+        let processes = watch
+            .state
+            .as_ref()
+            .map(|s| s.background_processes.clone())
+            .unwrap_or_default();
+        if processes.is_empty() {
+            watch.tasks_open = false;
+            watch.detail = None;
+            watch._detail_poll = None;
+            return None;
+        }
+        let open = watch.tasks_open;
+        let detail = watch.detail.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let trigger = div()
+            .id("droid-background-tasks")
+            .cursor_pointer()
+            .text_color(if open { theme.text } else { theme.text_muted })
+            .hover(|style| style.text_color(theme.text))
+            .child(SharedString::from(background_tasks::collapsed(processes.len())))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(watch) = this.droid_session.as_mut() {
+                    watch.tasks_open = !watch.tasks_open;
+                    if !watch.tasks_open {
+                        watch.detail = None;
+                        watch._detail_poll = None;
+                    }
+                }
+                cx.notify();
+            }));
+        let mut root = div().relative().child(trigger);
+        if open {
+            let rows: Vec<_> = processes
+                .into_iter()
+                .map(|process| {
+                    let id = process.id.clone();
+                    let shown = detail.as_ref().filter(|(p, _)| *p == id).map(|(_, lines)| lines.clone());
+                    let kill = process.clone();
+                    let summary = format!(
+                        "{} · {}",
+                        background_tasks::pid_label(process.pid),
+                        background_tasks::started_ago(process.started_at_ms, now),
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("droid-bg-{id}")))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_size(crate::typography::ui_rems(12.0))
+                                                .child(SharedString::from(process.command.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(crate::typography::ui_rems(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from(summary)),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_droid_task_detail(&process, cx)
+                                        })),
+                                )
+                                .child(
+                                    popover::btn_danger(theme, "Kill")
+                                        .id(SharedString::from(format!("droid-bg-kill-{id}")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let done = background_tasks::stopped(&kill);
+                                            this.droid_session_act(
+                                                DroidSessionAction::KillBackgroundProcess {
+                                                    process_id: kill.id.clone(),
+                                                },
+                                                Some(done),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .when_some(shown, |el, lines| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.glass_hover())
+                                    .font_family(mono.clone())
+                                    .text_size(crate::typography::ui_rems(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from("--- Latest output ---"))
+                                    .children(
+                                        lines
+                                            .into_iter()
+                                            .map(|line| div().truncate().child(SharedString::from(line))),
+                                    ),
+                            )
+                        })
+                })
+                .collect();
+            let card = popover::popover_card(theme)
+                .id("droid-background-tasks-card")
+                .w(px(380.0))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if let Some(watch) = this.droid_session.as_mut() {
+                        watch.tasks_open = false;
+                        watch.detail = None;
+                        watch._detail_poll = None;
+                    }
+                    cx.notify();
+                }));
+            root = root.child(popover::anchored_menu_above(
+                "droid-background-tasks-menu",
+                card.into_any_element(),
+                None,
+            ));
+        }
+        Some(root.into_any_element())
+    }
+
+    /// Show or hide one process's latest output, read from its output file
+    /// every 2 s while shown, as the TUI's detail view polls it.
+    fn toggle_droid_task_detail(
+        &mut self,
+        process: &zeron_proto::droid_session::BackgroundProcess,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(watch) = self.droid_session.as_mut() else {
+            return;
+        };
+        if watch.detail.as_ref().is_some_and(|(id, _)| *id == process.id) {
+            watch.detail = None;
+            watch._detail_poll = None;
+            cx.notify();
+            return;
+        }
+        watch.detail = Some((process.id.clone(), Vec::new()));
+        let id = process.id.clone();
+        let file = process.output_file.clone();
+        let poll = file.map(|file| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let path = file.clone();
+                    let lines = cx
+                        .background_executor()
+                        .spawn(async move { background_tasks::latest_output(&path) })
+                        .await;
+                    let alive = this
+                        .update(cx, |shell, cx| {
+                            let Some((shown, kept)) =
+                                shell.droid_session.as_mut().and_then(|w| w.detail.as_mut())
+                            else {
+                                return false;
+                            };
+                            if *shown != id {
+                                return false;
+                            }
+                            if *kept != lines {
+                                *kept = lines;
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                }
+            })
+        });
+        if let Some(watch) = self.droid_session.as_mut() {
+            watch._detail_poll = poll;
+        }
+        cx.notify();
     }
 }

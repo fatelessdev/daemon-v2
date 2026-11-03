@@ -6322,6 +6322,9 @@ pub(crate) struct AgentTarget {
 pub struct Composer {
     pub(crate) state: Entity<AppState>,
     pub(crate) input: Entity<ComposerInput>,
+    /// Harness mode: this send came with Ctrl/Cmd+Enter
+    /// ([`crate::harness::queue`]).
+    modified_send: bool,
     /// While a workstream agent is on show, sends go to it (Droid's
     /// `send_worker_message` through its lead) instead of to the chat.
     agent_target: Option<AgentTarget>,
@@ -6671,6 +6674,7 @@ impl Composer {
         let mut composer = Self {
             state,
             input,
+            modified_send: false,
             agent_target: None,
             queue_edit_draft: None,
             queue_edit_attachment_draft: None,
@@ -9315,7 +9319,11 @@ impl Composer {
             self.staged_comments(cx).len(),
         );
         match modified_submit_target(has_content) {
-            ModifiedSubmitTarget::SubmitContent => self.on_submit(cx),
+            ModifiedSubmitTarget::SubmitContent => {
+                self.modified_send = true;
+                self.on_submit(cx);
+                self.modified_send = false;
+            }
             ModifiedSubmitTarget::ActivateLatestQueued => self.activate_latest_queued(cx),
         }
     }
@@ -9340,6 +9348,14 @@ impl Composer {
         let (chat_id, is_new) = match self.state.read(cx).selected_chat.clone() {
             Some(id) => (id, false),
             None => (uuid::Uuid::new_v4().to_string(), true),
+        };
+        let hold_for_turn_end = {
+            let state = self.state.read(cx);
+            crate::harness::queue::hold_for_turn_end(
+                state.selected_chat_row(),
+                state.mode.is_harness(),
+                self.modified_send,
+            )
         };
         // Where the new session runs (Current checkout / reuse an existing
         // worktree / fresh worktree off the picked base) — resolved NOW so
@@ -9991,7 +10007,7 @@ impl Composer {
                         "chatId": chat_id,
                         "text": queue_text,
                         "attachments": attachment_paths,
-                        "holdForTurnEnd": true,
+                        "holdForTurnEnd": hold_for_turn_end,
                     });
                     let reply = engine
                         .client()

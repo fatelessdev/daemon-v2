@@ -12860,6 +12860,11 @@ impl Shell {
         // Unused here since the Working loader moved into the transcript
         // (its trailer computes its own elapsed).
         let _ = elapsed_secs;
+        // Harness mode: a Droid session's background processes sit at the
+        // strip's right; its status line replaces the strip's own word.
+        let strip = strip.relative().children(self.droid_background_tasks(&theme, cx).map(|tasks| {
+            div().absolute().right(px(Theme::SPACE_LG + 8.0)).top_0().bottom_0().flex().items_center().child(tasks)
+        }));
         if let Some(line) = self.droid_status_line(&theme, cx) {
             return strip.child(line).into_any_element();
         }
