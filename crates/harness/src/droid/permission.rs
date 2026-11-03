@@ -62,6 +62,13 @@ pub(super) fn decide(params: &Value, read_only: bool) -> Decision {
         .flatten()
         .filter_map(|o| {
             let value = o["value"].as_str()?;
+            // Editing the spec first answers with the edited spec
+            // (`editedSpecContent`, which Factory requires with it); that
+            // is the spec review screen's (ranking 40), so it isn't offered
+            // until then.
+            if value == "proceed_edit" {
+                return None;
+            }
             let label = o["label"]
                 .as_str()
                 .map(str::trim)
