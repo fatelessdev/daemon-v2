@@ -30,7 +30,6 @@ mod daemon;
 mod daemon_client;
 mod daemon_process;
 mod host;
-mod listing;
 mod mission;
 mod mission_v2;
 pub mod readiness;
@@ -58,9 +57,56 @@ pub async fn acknowledge_mission_entry(cwd: &Path) -> Result<(), HarnessError> {
     readiness::acknowledge_mission_entry_at(&factory_home(&Default::default()), cwd, port).await
 }
 
-/// The missions on this device's disk, newest first (Droid's `/missions`).
-pub fn list_missions() -> Vec<zeron_proto::mission::MissionListing> {
-    listing::list_missions(&factory_home(&Default::default()).join("missions"))
+/// This device's missions, most recently changed first, as Droid's daemon
+/// lists them (`list_available_sessions` over Missions 1.0 sessions: each
+/// carries its mission's state, title, folder and progress), as the Factory
+/// desktop app lists sessions.
+pub async fn list_missions() -> Result<Vec<zeron_proto::mission::MissionListing>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let mut missions = Vec::new();
+    let mut cursor: Option<serde_json::Value> = None;
+    loop {
+        let mut params = json!({
+            "limit": 100,
+            "filter": {"missionSessions": true, "missionVersion": "v1"},
+        });
+        if let Some(cursor) = cursor.take() {
+            params["endBefore"] = cursor;
+        }
+        let page = store::call(port, "daemon.list_available_sessions", params).await?;
+        missions.extend(
+            page["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["archivedAt"].is_null())
+                .filter_map(mission_listing),
+        );
+        if page["hasMore"] != true || page["nextCursor"].is_null() {
+            break;
+        }
+        cursor = Some(page["nextCursor"].clone());
+    }
+    missions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Ok(missions)
+}
+
+/// A listed session's mission, as the listing reports it.
+fn mission_listing(session: &serde_json::Value) -> Option<zeron_proto::mission::MissionListing> {
+    let mission = session.get("mission").filter(|m| m.is_object())?;
+    let text = |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    Some(zeron_proto::mission::MissionListing {
+        session_id: session["sessionId"].as_str()?.to_owned(),
+        state: serde_json::from_value(mission["state"].clone()).ok()?,
+        title: text(&mission["title"]).or_else(|| text(&session["title"])),
+        working_directory: text(&mission["workingDirectory"]).or_else(|| text(&session["cwd"])),
+        created_at: text(&mission["createdAt"]),
+        updated_at: text(&mission["updatedAt"]),
+        elapsed_ms: mission["elapsedMs"].as_i64(),
+        completed_features: mission["completedFeatures"].as_u64().map(|n| n as usize),
+        total_features: mission["totalFeatures"].as_u64().map(|n| n as usize),
+        v2_agents: None,
+    })
 }
 
 /// The workstreams Droid's daemon on `port` reports, live.
@@ -232,15 +278,36 @@ pub async fn automation_history(
     automations::history(id, limit, offset, daemon_client::port(&Default::default())).await
 }
 
-/// A mission's state read from its directory (see `listing::read_snapshot`).
-pub fn mission_snapshot(session: &str) -> Option<zeron_proto::mission::MissionSnapshot> {
-    let dir = factory_home(&Default::default()).join("missions").join(session);
-    listing::read_snapshot(&dir, session)
+/// A mission's state, from its orchestrator session on Droid's daemon
+/// (`load_session`, as the desktop app loads a session it shows).
+pub async fn mission_snapshot(session: &str) -> Option<zeron_proto::mission::MissionSnapshot> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default()))
+        .await
+        .ok()?;
+    let loaded = connection.load_session(session).await.ok()?.ok()?;
+    mission::snapshot(&loaded)
 }
 
-/// A Droid session's transcript as events, from its session file.
-pub fn session_history(session: &str) -> Option<Vec<AgentEvent>> {
-    subagent::history(&factory_home(&Default::default()).join("sessions"), session)
+/// A Droid session's transcript as events, from Droid's daemon
+/// (`get_session_messages`, newest first, a page at a time).
+pub async fn session_history(session: &str) -> Option<Vec<AgentEvent>> {
+    let port = daemon_client::port(&Default::default());
+    let mut messages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = json!({"sessionId": session, "limit": 100});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let page = store::call(port, "daemon.get_session_messages", params).await.ok()?;
+        messages.extend(page["messages"].as_array().into_iter().flatten().cloned());
+        match page["nextCursor"].as_str().filter(|_| page["hasMore"] == true) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    messages.reverse();
+    Some(subagent::transcript_events(&messages))
 }
 
 use std::path::{Path, PathBuf};

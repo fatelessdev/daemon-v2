@@ -3431,7 +3431,7 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&entry)
             }
             methods::LIST_MISSIONS => {
-                let missions = tokio::task::spawn_blocking(zeron_harness::droid::list_missions)
+                let missions = zeron_harness::droid::list_missions()
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&missions)

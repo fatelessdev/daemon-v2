@@ -68,6 +68,11 @@ fn update(update: MissionUpdate) -> AgentEvent {
     AgentEvent::Mission { update }
 }
 
+/// The mission a `load_session` answer carries.
+pub(super) fn snapshot(loaded: &Value) -> Option<zeron_proto::mission::MissionSnapshot> {
+    parse(loaded.get("mission").filter(|m| m.is_object())?)
+}
+
 fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
     match serde_json::from_value(value.clone()) {
         Ok(parsed) => Some(parsed),

@@ -516,7 +516,7 @@ impl SessionsEngine {
 
     /// A chat just bound to a Droid mission started elsewhere: write the
     /// orchestrator's history, the mission's state and each worker's
-    /// transcript from Droid's files, so the chat and Mission Control show
+    /// transcript from Droid's daemon, so the chat and Mission Control show
     /// the mission before Droid runs it here. A chat with entries is left
     /// alone.
     pub async fn hydrate_droid_mission(&self, chat_id: &str, session_id: &str) {
@@ -530,23 +530,14 @@ impl SessionsEngine {
         {
             return;
         }
-        let session = session_id.to_owned();
-        let Ok((history, snapshot, workers)) = tokio::task::spawn_blocking(move || {
-            let snapshot = zeron_harness::droid::mission_snapshot(&session);
-            let workers: Vec<(String, Vec<AgentEvent>)> = snapshot
-                .iter()
-                .flat_map(|s| s.worker_session_ids.clone())
-                .filter_map(|worker| {
-                    let history = zeron_harness::droid::session_history(&worker)?;
-                    Some((worker, history))
-                })
-                .collect();
-            (zeron_harness::droid::session_history(&session), snapshot, workers)
-        })
-        .await
-        else {
-            return;
-        };
+        let snapshot = zeron_harness::droid::mission_snapshot(session_id).await;
+        let mut workers: Vec<(String, Vec<AgentEvent>)> = Vec::new();
+        for worker in snapshot.iter().flat_map(|s| s.worker_session_ids.clone()) {
+            if let Some(history) = zeron_harness::droid::session_history(&worker).await {
+                workers.push((worker, history));
+            }
+        }
+        let history = zeron_harness::droid::session_history(session_id).await;
         let device_id = self.inner.device_id.clone();
         let write = |doc_id: String, events: &[AgentEvent]| write_history(&host, &device_id, doc_id, events);
         let chat_doc = write(chat_id.to_owned(), history.as_deref().unwrap_or_default());
@@ -562,7 +553,7 @@ impl SessionsEngine {
     }
 
     /// A workstream agent opened in its lead's chat: write its transcript so
-    /// far from Droid's files into its worker doc (`mission_worker_doc_id`),
+    /// far from Droid's daemon into its worker doc (`mission_worker_doc_id`),
     /// when the doc has nothing yet (an agent that ran before this chat
     /// watched it). Live turns append after it.
     pub async fn hydrate_worker_history(&self, chat_id: &str, worker_session_id: &str) {
@@ -575,10 +566,7 @@ impl SessionsEngine {
         {
             return;
         }
-        let session = worker_session_id.to_owned();
-        let Ok(Some(history)) =
-            tokio::task::spawn_blocking(move || zeron_harness::droid::session_history(&session)).await
-        else {
+        let Some(history) = zeron_harness::droid::session_history(worker_session_id).await else {
             return;
         };
         write_history(&host, &self.inner.device_id, doc_id, &history);

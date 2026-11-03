@@ -145,17 +145,14 @@ async fn tail(
     }
 }
 
-/// A finished session's transcript as untagged events, read once from its
-/// file (`None` when there is none): user prompts, then each reply's
-/// reasoning, text and tool calls.
-pub(super) fn history(sessions: &Path, session: &str) -> Option<Vec<AgentEvent>> {
-    let mut reader = TailReader::new(locate(sessions, session)?);
+/// Saved messages (oldest first, as the daemon's `get_session_messages`
+/// pages turn them) as transcript events.
+pub(super) fn transcript_events(messages: &[Value]) -> Vec<AgentEvent> {
     let mut transcript = Transcript;
-    let mut events = Vec::new();
-    for entry in reader.read_new() {
-        events.extend(transcript.entry(&entry).0);
-    }
-    Some(events)
+    messages
+        .iter()
+        .flat_map(|message| transcript.message(message, string(message, "id")))
+        .collect()
 }
 
 /// A Task child on Droid's daemon, which the parent's run listens to as the
@@ -355,19 +352,14 @@ mod tests {
 
     /// A whole session file reads as one history: prompts, replies, tools.
     #[test]
-    fn a_session_file_reads_as_history() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("-C-work");
-        std::fs::create_dir_all(&dir).unwrap();
-        let lines = [
-            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"Build it"}]}}),
-            json!({"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}}),
-            json!({"type":"message","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main"}]}}),
-            json!({"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"text","text":"Done"},{"type":"text","text":"Really."}]}}),
+    fn saved_messages_read_as_history() {
+        let messages = [
+            json!({"role":"user","content":[{"type":"text","text":"Build it"}]}),
+            json!({"id":"a1","role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main"}]}),
+            json!({"id":"a2","role":"assistant","content":[{"type":"text","text":"Done"},{"type":"text","text":"Really."}]}),
         ];
-        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        std::fs::write(dir.join("s1.jsonl"), body).unwrap();
-        let events = history(home.path(), "s1").unwrap();
+        let events = transcript_events(&messages);
         let named = |event: &AgentEvent, id: &str| {
             matches!(event, AgentEvent::AssistantMessageStreaming { assistant_message_id, reasoning: false } if assistant_message_id == id)
         };
@@ -382,7 +374,6 @@ mod tests {
         assert!(matches!(&events[6], AgentEvent::TextDelta { text } if text == "Done"));
         assert!(named(&events[7], "a2"));
         assert!(matches!(&events[8], AgentEvent::TextDelta { text } if text == "\n\nReally."));
-        assert!(history(home.path(), "absent").is_none());
     }
 
     #[tokio::test]
