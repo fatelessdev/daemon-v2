@@ -75,6 +75,7 @@ mod chat_rename_tests;
 mod command_palette;
 mod file_mutations;
 mod files_panel;
+mod harness_archive;
 mod harness_updates;
 mod automations_page;
 mod workstreams_page;
@@ -2332,6 +2333,8 @@ pub struct Shell {
     chat_rename: Option<ChatRename>,
     /// Chat id awaiting delete confirmation.
     delete_confirm: Option<String>,
+    /// A working Droid chat's archive waits on "Stop and archive".
+    harness_archive_confirm: Option<String>,
     /// Global confirmation/error dialog for the Changes-pane trash action. The
     /// RPC task is retained separately so rerenders do not cancel it.
     discard_working_tree: Option<DiscardWorkingTreeFlow>,
@@ -2915,6 +2918,7 @@ impl Shell {
             chat_copy_left: false,
             chat_rename: None,
             delete_confirm: None,
+            harness_archive_confirm: None,
             discard_working_tree: None,
             discard_working_tree_task: None,
             space_menu: popover::Popup::default(),
@@ -6528,6 +6532,12 @@ impl Shell {
     }
 
     fn archive_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        if self.harness_archive_asks(&chat_id, cx) {
+            self.close_chat_menu(cx);
+            self.harness_archive_confirm = Some(chat_id);
+            cx.notify();
+            return;
+        }
         self.set_chat_archived(chat_id, true, cx);
     }
 
@@ -6779,6 +6789,7 @@ impl Shell {
         self.command_palette.is_some()
             || self.voice.read(cx).stage_open
             || self.section_dialog.is_some()
+            || self.harness_archive_confirm.is_some()
             || self.section_menu.is_some()
             || self.add_space.is_some()
             || self.composer.read(cx).pickers().read(cx).is_open()
@@ -11507,6 +11518,7 @@ impl Shell {
         }
 
         overlays.extend(self.render_space_overlays(viewport, window, cx));
+        overlays.extend(self.render_harness_archive_overlay(viewport, cx));
         overlays.extend(self.render_section_overlays(viewport, window, cx));
         if let Some(overlay) = self.render_command_palette(viewport, window, cx) {
             overlays.push(overlay);

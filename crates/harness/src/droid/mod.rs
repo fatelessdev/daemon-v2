@@ -84,14 +84,23 @@ pub async fn list_automations() -> Result<Vec<zeron_proto::automation::Automatio
 
 /// A Droid session's own record, kept in step with its chat as the desktop
 /// app keeps it: a rename is `rename_session` (Droid then never retitles
-/// it), an archive `archive_session` / `unarchive_session`. Archiving a
-/// session that is still working is refused, as without the app's `force`
-/// (archiving would hide a session that keeps spending).
+/// it), an archive `archive_session` / `unarchive_session`. A session still
+/// working is archived only with `force`, which the person gives through the
+/// app's "Stop and archive" (archiving alone would hide a session that keeps
+/// spending).
 pub async fn follow_chat(session: &str, change: ChatChange) -> Result<(), HarnessError> {
     let (method, params) = match change {
         ChatChange::Renamed(title) => ("daemon.rename_session", json!({"sessionId": session, "title": title})),
-        ChatChange::Archived(true) => ("daemon.archive_session", json!({"sessionId": session})),
-        ChatChange::Archived(false) => ("daemon.unarchive_session", json!({"sessionId": session})),
+        ChatChange::Archived {
+            archived: true,
+            force,
+        } => (
+            "daemon.archive_session",
+            json!({"sessionId": session, "force": force}),
+        ),
+        ChatChange::Archived { archived: false, .. } => {
+            ("daemon.unarchive_session", json!({"sessionId": session}))
+        }
     };
     let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
     connection
@@ -121,7 +130,8 @@ pub async fn fork_session(session: &str) -> Result<String, HarnessError> {
 #[derive(Debug, Clone)]
 pub enum ChatChange {
     Renamed(String),
-    Archived(bool),
+    /// `force`: archive it while it works (after "Stop and archive").
+    Archived { archived: bool, force: bool },
 }
 
 /// Pause, resume or delete an automation through Droid's daemon.

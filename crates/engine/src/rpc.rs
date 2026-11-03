@@ -761,7 +761,14 @@ enum MutateParams {
     #[serde(rename_all = "camelCase")]
     SetChatHost { chat_id: String, device_id: String },
     #[serde(rename_all = "camelCase")]
-    SetChatArchived { chat_id: String, archived: bool },
+    SetChatArchived {
+        chat_id: String,
+        archived: bool,
+        /// Archive a Droid session even while it works (Factory's "Stop and
+        /// archive", which stops it first).
+        #[serde(default)]
+        force: bool,
+    },
     /// Change one pin without replacing another device's edits.
     #[serde(rename_all = "camelCase")]
     ChangeSidebarPin {
@@ -1915,9 +1922,14 @@ impl EngineRpc {
                     .map_err(failed)
                     .map(drop)
             }
-            MutateParams::SetChatArchived { chat_id, archived } => {
+            MutateParams::SetChatArchived {
+                chat_id,
+                archived,
+                force,
+            } => {
                 self.workspace.set_chat_archived(&chat_id, archived).map_err(failed)?;
-                crate::droid_sync::follow(&self.workspace, &chat_id, ChatChange::Archived(archived));
+                let change = ChatChange::Archived { archived, force };
+                crate::droid_sync::follow(&self.workspace, &chat_id, change);
                 Ok(())
             }
             MutateParams::ChangeSidebarPin { change } => {
