@@ -8,10 +8,11 @@
 //!   Droid would switch to `missionOrchestratorModel`).
 //! - STATE. `mission_*` notifications and `load_session`'s mission become
 //!   [`AgentEvent::Mission`] updates, folded like Droid's mission store.
-//! - WORKERS. Droid relays each worker's own session notifications
-//!   (`forwardMissionWorkerNotifications`, a Daemon addition to our Droid);
-//!   they normalize into [`AgentEvent::MissionWorker`] for the worker's doc,
-//!   plus its model, activity and usage for Mission Control.
+//! - WORKERS. The run listens to each worker's own session on Droid's daemon;
+//!   the session driver hands its notifications here wrapped as
+//!   `mission_worker_notification`, and they normalize into
+//!   [`AgentEvent::MissionWorker`] for the worker's doc, plus its model,
+//!   activity and usage for Mission Control.
 use std::collections::HashMap;
 
 use serde_json::{Value, json};

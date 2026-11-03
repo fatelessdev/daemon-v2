@@ -169,8 +169,8 @@ impl AutomationsPage {
         cx.notify();
     }
 
-    /// Ask the row's device to act on the automation, then read again. A run
-    /// starts on Droid's daemon a few seconds later, so that reads twice.
+    /// Ask the row's device to act on the automation, then read again. Run
+    /// now opens the run's chat, as the desktop app does.
     fn act(&mut self, row: &Row, action: Action, cx: &mut Context<Self>) {
         let key = (row.device.clone(), row.listing.id.clone());
         if self.busy.contains(&key) {
@@ -180,6 +180,28 @@ impl AutomationsPage {
         let Some(engine) = state.engine().cloned() else {
             return;
         };
+        if action == Action::Run {
+            let remote = (state.local_device_id.as_deref() != Some(row.device.as_str()))
+                .then(|| row.device.clone());
+            let (id, device, name) = (row.listing.id.clone(), row.device.clone(), row.listing.name.clone());
+            self.busy.insert(key.clone());
+            self._actions.retain(|task| !task.is_ready());
+            self._actions.push(cx.spawn(async move |this, cx| {
+                let result =
+                    crate::harness::automation_run::run_now(&engine, &id, remote.as_deref(), &device).await;
+                this.update(cx, |page, cx| {
+                    page.busy.remove(&key);
+                    match result {
+                        Ok(chat) => cx.emit(AutomationsPageEvent::Open(chat)),
+                        Err(err) => page.error = Some(format!("Couldn't run {name}: {err}")),
+                    }
+                    page.refresh(cx);
+                })
+                .ok();
+            }));
+            cx.notify();
+            return;
+        }
         let mut params = serde_json::json!({
             "id": row.listing.id,
             "action": action.wire(),
@@ -204,12 +226,6 @@ impl AutomationsPage {
                 page.refresh(cx);
             })
             .ok();
-            if action == Action::Run {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
-                    .await;
-                this.update(cx, |page, cx| page.refresh(cx)).ok();
-            }
         }));
         cx.notify();
     }

@@ -31,7 +31,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -86,6 +86,15 @@ pub(super) struct Connection {
 
 static SHARED: tokio::sync::Mutex<Option<HashMap<u16, Arc<Connection>>>> =
     tokio::sync::Mutex::const_new(None);
+
+/// How many runs hold a [`Scope`] on a daemon connection right now.
+static SCOPES: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any run of this process is using Droid's daemon: one that is,
+/// would lose its session if the daemon were replaced.
+pub(super) fn in_use() -> bool {
+    SCOPES.load(Ordering::Relaxed) > 0
+}
 
 /// The daemon port a run uses: Factory's default, unless the run's env (a
 /// test's own daemon) or Zeron's names another (`ZERON_DROID_DAEMON_PORT`).
@@ -206,6 +215,7 @@ impl Connection {
     /// sessions it opens or attaches.
     pub fn scope(self: &Arc<Self>) -> (Client, mpsc::Receiver<Result<Inbound, HarnessError>>) {
         let (tx, rx) = mpsc::channel(SESSION_BUFFER);
+        SCOPES.fetch_add(1, Ordering::Relaxed);
         let scope = Arc::new(Scope {
             connection: self.clone(),
             tx,
@@ -321,6 +331,7 @@ impl Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
+        SCOPES.fetch_sub(1, Ordering::Relaxed);
         let sessions = std::mem::take(self.sessions.get_mut().unwrap_or_else(|e| e.into_inner()));
         let mut routes = self.connection.lock();
         for session in sessions {
@@ -358,6 +369,10 @@ fn daemon_method(method: &str, params: &mut Value) -> (String, Answer) {
         "droid.rename_agent_session" => {
             retarget(params, "agentSessionId");
             ("daemon.rename_session".into(), Answer::Plain)
+        }
+        "droid.archive_agent_session" => {
+            retarget(params, "agentSessionId");
+            ("daemon.archive_session".into(), Answer::Plain)
         }
         other => (
             match other.strip_prefix("droid.") {

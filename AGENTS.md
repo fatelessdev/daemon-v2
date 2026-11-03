@@ -26,7 +26,13 @@ Every place Daemon differs from Factory gets a row in `references/factory-deviat
 
 ## Native, not a wrapper
 
-Workstreams, missions, Software Factory and automations must feel like first-class parts of Daemon, the way Codex or Claude Code feel in their own apps, not like a pretty wrapper around Droid.
+Harness mode is the Factory desktop app rebuilt in Rust and GPUI (`docs/adr/0003-harness-mode-rebuilds-the-factory-app.md`). The goal is 1:1 parity: whatever Factory's app has, harness mode has. Zeron mode is not the priority.
+
+Workstreams, missions, Software Factory and automations must feel like first-class parts of Daemon, the way Codex or Claude Code feel in their own apps, not like a pretty shell around Droid's daemon with features missing.
+
+- Harness mode may look and lay out differently from Zeron mode wherever a Factory feature needs it. Don't bend a feature to fit how Zeron mode looks.
+- Keep it modular, custom primitives included: deep modules with small interfaces, each in its own file under the harness-mode tree, reusable rather than one-off.
+- No backward compatibility, migrations or fallbacks: Daemon has one user and no data worth keeping. Replace old code paths; don't keep them beside the new ones.
 
 - Daemon talks to Droid the way the Factory desktop app does: as a client of `droid daemon`, not through file reads or patches to Droid that work around the client surface.
 - Never shrink a feature to keep the diff against Zeron small. Fewer merge conflicts is not a reason to cut behaviour, skip a screen, or bend a Factory feature into a Zeron shape that doesn't fit it.

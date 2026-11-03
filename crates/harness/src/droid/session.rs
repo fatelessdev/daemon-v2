@@ -74,6 +74,10 @@ enum Pending {
     /// On Droid's daemon: a Task child's `load_session`, whose answer holds
     /// its messages so far.
     Child(String),
+    /// `list_commands`, for the composer's `/` popup.
+    Commands,
+    /// `list_skills`, for the same popup.
+    Skills,
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -130,6 +134,15 @@ pub(super) struct Runner {
     watched: HashMap<String, String>,
     /// On Droid's daemon: the Task children this run listens to, by session.
     children: HashMap<String, super::subagent::DaemonChild>,
+    /// The session's custom commands and skills, as last listed.
+    commands: Value,
+    skills: Value,
+    /// Droid's daemon let the session go (idle too long, its process ended,
+    /// closed): the run ends, and the next message loads it again, as the
+    /// desktop app reloads a session "on next interaction".
+    unloaded: bool,
+    /// The model last reported to the engine as the one the session runs.
+    reported_model: Option<String>,
 }
 
 /// A workstream agent waiting on the person for a relayed prompt.
@@ -137,21 +150,24 @@ struct AgentWaiting {
     tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     agent: String,
     attention: AgentAttention,
+    /// The roster's attention line ([`permission::attention_summary`]).
+    summary: String,
 }
 
 impl AgentWaiting {
     async fn set(&self) {
-        self.send(Some(self.attention)).await;
+        self.send(Some(self.attention), Some(self.summary.clone())).await;
     }
 
     async fn clear(self) {
-        self.send(None).await;
+        self.send(None, None).await;
     }
 
-    async fn send(&self, attention: Option<AgentAttention>) {
+    async fn send(&self, attention: Option<AgentAttention>, summary: Option<String>) {
         let update = MissionUpdate::AgentAttention {
             session_id: self.agent.clone(),
             attention,
+            summary,
         };
         let _ = self.tx.send(Ok(AgentEvent::Mission { update })).await;
     }
@@ -200,6 +216,10 @@ impl Runner {
             mission_inflight: false,
             watched: HashMap::new(),
             children: HashMap::new(),
+            commands: Value::Null,
+            skills: Value::Null,
+            unloaded: false,
+            reported_model: None,
         }
     }
 
@@ -390,7 +410,7 @@ impl Runner {
     /// the same dead id forever). Returns the session's settings.
     async fn open(&mut self, backlog: &mut Vec<Inbound>) -> Result<Value, HarnessError> {
         if let Some(id) = self.request.resume.clone() {
-            let mut params = json!({"sessionId": id, "forwardMissionWorkerNotifications": true});
+            let mut params = json!({"sessionId": id});
             if let Some(servers) = self.mcp_servers() {
                 params["mcpServers"] = servers;
             }
@@ -432,9 +452,6 @@ impl Runner {
             }
         }
         let mut params = self.settings();
-        if !self.title {
-            params["forwardMissionWorkerNotifications"] = json!(true);
-        }
         if self.mission_mode() {
             params["decompSessionType"] = json!("orchestrator");
             self.orchestrator = true;
@@ -509,6 +526,10 @@ impl Runner {
             .unwrap_or("default")
             .to_owned();
         self.started().await?;
+        if !self.title {
+            self.list_commands()?;
+            self.report_model(&settings).await?;
+        }
         if self.client.scope().is_some() && mission_v2::is_lead(&self.tags) {
             self.list_agents(None)?;
         }
@@ -546,7 +567,7 @@ impl Runner {
         }
         let mut open = !self.title;
         loop {
-            if !open && !self.active && self.pending_prompts() == 0 {
+            if self.unloaded || (!open && !self.active && self.pending_prompts() == 0) {
                 return Ok(());
             }
             tokio::select! {
@@ -559,6 +580,42 @@ impl Runner {
                 command = self.turn.mission_command_requested() => self.mission_command(command)?,
             }
         }
+    }
+
+    /// Ask for the session's custom commands and skills (the `/` popup).
+    fn list_commands(&mut self) -> Result<(), HarnessError> {
+        let id = self.client.request("droid.list_commands", json!({}))?;
+        self.pending.insert(id, Pending::Commands);
+        let id = self.client.request("droid.list_skills", json!({}))?;
+        self.pending.insert(id, Pending::Skills);
+        Ok(())
+    }
+
+    /// Tell the engine the model the session runs on when it changes: the
+    /// chat then shows Droid's own choice, as the desktop app's model shows
+    /// the session's `settings_updated` model (`setModelId`).
+    async fn report_model(&mut self, settings: &Value) -> Result<(), HarnessError> {
+        let Some(model) = settings["modelId"].as_str().filter(|m| !m.is_empty()) else {
+            return Ok(());
+        };
+        if self.reported_model.as_deref() == Some(model) {
+            return Ok(());
+        }
+        self.reported_model = Some(model.to_owned());
+        let update = MissionUpdate::SessionModel {
+            model: zeron_proto::mission::WorkerModel {
+                model_id: model.to_owned(),
+                reasoning_effort: settings["reasoningEffort"].as_str().map(str::to_owned),
+            },
+        };
+        self.emit(AgentEvent::Mission { update }).await
+    }
+
+    async fn advertise_commands(&self) -> Result<(), HarnessError> {
+        self.emit(AgentEvent::AvailableCommands {
+            commands: super::commands::slash_commands(&self.commands, &self.skills),
+        })
+        .await
     }
 
     fn pending_prompts(&self) -> usize {
@@ -765,6 +822,21 @@ impl Runner {
                 "droid.rename_agent_session",
                 json!({"agentSessionId": agent_session_id, "title": title}),
             ),
+            MissionCommand::ArchiveAgent {
+                agent_session_id,
+                stop,
+            } => {
+                if stop {
+                    self.mission_commands.push_back((
+                        "droid.stop_agent_session",
+                        json!({"agentSessionId": agent_session_id}),
+                    ));
+                }
+                (
+                    "droid.archive_agent_session",
+                    json!({"agentSessionId": agent_session_id, "force": stop}),
+                )
+            }
         };
         self.mission_commands.push_back((method, params));
         self.next_mission_command()
@@ -894,6 +966,17 @@ impl Runner {
                 .await?;
             }
             (Pending::Context, Err(_)) => {}
+            (Pending::Commands, Ok(listed)) => {
+                self.commands = listed;
+                self.advertise_commands().await?;
+            }
+            (Pending::Skills, Ok(listed)) => {
+                self.skills = listed;
+                self.advertise_commands().await?;
+            }
+            (Pending::Commands | Pending::Skills, Err(failure)) => {
+                tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing commands: {}", failure.message);
+            }
             (Pending::Agents, Ok(listing)) => {
                 for (agent, title) in super::daemon_client::lead_agents(&listing, &self.session) {
                     self.watch(&agent, &title)?;
@@ -1033,6 +1116,28 @@ impl Runner {
                     task.abort();
                 }
             }
+            // The daemon unloaded the session (`session_inactivity`,
+            // `session_process_exited`, `session_closed`,
+            // `session_unsubscribed`; the desktop app marks it not loaded).
+            "session_inactivity" | "session_process_exited" | "session_closed"
+            | "session_unsubscribed" => {
+                tracing::info!(target: "zeron_harness::droid", session = %self.session, kind = string(n, "type"), "Droid's daemon let the session go");
+                if self.active {
+                    self.error = Some("Droid's session ended during the turn.".into());
+                    self.end(DoneStatus::Errored).await?;
+                }
+                self.unloaded = true;
+            }
+            // Questions answered elsewhere, or withdrawn: their cards close,
+            // as the desktop app drops them from its pending store
+            // (`ask_user_resolved {requestIds}`).
+            "ask_user_resolved" => {
+                for request in n["requestIds"].as_array().into_iter().flatten() {
+                    if let Some(task) = request.as_str().and_then(|r| self.asking.remove(r)) {
+                        task.abort();
+                    }
+                }
+            }
             // Droid backing off a failed model call has nothing on the wire:
             // keep the turn visibly alive, and once retries add up, say why
             // it is slow — once (the Claude driver's api_retry treatment).
@@ -1095,6 +1200,9 @@ impl Runner {
                 let settings = &n["settings"];
                 if let Some(model) = settings["modelId"].as_str() {
                     self.model = model.to_owned();
+                }
+                if !self.title {
+                    self.report_model(settings).await?;
                 }
                 if settings["tags"].is_array() {
                     self.tags = settings["tags"].clone();
@@ -1163,6 +1271,7 @@ impl Runner {
             tx: self.tx.clone(),
             agent: agent.to_owned(),
             attention,
+            summary: permission::attention_summary(params, attention),
         })
     }
 
@@ -1232,12 +1341,12 @@ impl Runner {
                 Ok(())
             }
             "droid.request_permission" => {
-                match permission::decide(params, self.access(), self.title) {
+                match permission::decide(params, self.title) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),
-                    Decision::Ask { mut question, yes, no } => {
+                    Decision::Ask { mut question, choices } => {
                         permission::label_agent(params, std::slice::from_mut(&mut question));
                         let Some(input) = input else {
-                            return self.client.reply(&id, no);
+                            return self.client.reply(&id, permission::cancel());
                         };
                         let answers = (input)(vec![question.clone()]);
                         let client = self.client.clone();
@@ -1248,12 +1357,7 @@ impl Runner {
                                 waiting.set().await;
                             }
                             let answers = answers.await.unwrap_or_default();
-                            let answer = if crate::approval::approved(&question, &answers) {
-                                yes
-                            } else {
-                                no
-                            };
-                            let _ = client.reply(&reply_to, answer);
+                            let _ = client.reply(&reply_to, choices.answer(&question, &answers));
                             if let Some(waiting) = waiting {
                                 waiting.clear().await;
                             }

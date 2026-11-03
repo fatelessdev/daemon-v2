@@ -25,8 +25,10 @@
 //!   kept running and told what the Automations page asks ([`daemon`]).
 pub mod automations;
 mod catalog;
+mod commands;
 mod daemon;
 mod daemon_client;
+mod daemon_process;
 mod host;
 mod listing;
 mod mission;
@@ -44,13 +46,15 @@ pub use daemon::keep_running as keep_daemon_running;
 pub use proxy::prewarm as prewarm_model_proxy;
 
 /// What entering Mission mode in `cwd` shows first on this device.
-pub fn mission_entry(cwd: &Path) -> readiness::MissionEntry {
-    readiness::mission_entry_at(&factory_home(&Default::default()), cwd)
+pub async fn mission_entry(cwd: &Path) -> Result<readiness::MissionEntry, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    readiness::mission_entry_at(&factory_home(&Default::default()), cwd, port).await
 }
 
 /// The person went ahead with Mission mode in `cwd`.
-pub fn acknowledge_mission_entry(cwd: &Path) -> std::io::Result<()> {
-    readiness::acknowledge_mission_entry_at(&factory_home(&Default::default()), cwd)
+pub async fn acknowledge_mission_entry(cwd: &Path) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    readiness::acknowledge_mission_entry_at(&factory_home(&Default::default()), cwd, port).await
 }
 
 /// The missions on this device's disk, newest first (Droid's `/missions`).
@@ -66,29 +70,61 @@ pub async fn workstreams_on(
     mission_v2::list_live(&connection).await
 }
 
-/// This device's workstreams, most recently active first: as Droid's daemon
-/// reports them (live status), or from disk while it can't be reached.
-pub async fn list_missions_v2() -> Vec<zeron_proto::mission::MissionV2Listing> {
-    let port = daemon_client::port(&Default::default());
-    let live = match daemon_client::Connection::shared(port).await {
-        Ok(connection) => mission_v2::list_live(&connection).await,
-        Err(error) => Err(error),
+/// This device's workstreams, most recently active first, as Droid's daemon
+/// reports them. Like the desktop app, there is no other source: when the
+/// daemon can't be reached, the error says so.
+pub async fn list_missions_v2() -> Result<Vec<zeron_proto::mission::MissionV2Listing>, HarnessError> {
+    workstreams_on(daemon_client::port(&Default::default())).await
+}
+
+/// This device's automations, by name, as Droid's daemon hosts them.
+pub async fn list_automations() -> Result<Vec<zeron_proto::automation::AutomationListing>, HarnessError> {
+    automations::list(daemon_client::port(&Default::default())).await
+}
+
+/// A Droid session's own record, kept in step with its chat as the desktop
+/// app keeps it: a rename is `rename_session` (Droid then never retitles
+/// it), an archive `archive_session` / `unarchive_session`. Archiving a
+/// session that is still working is refused, as without the app's `force`
+/// (archiving would hide a session that keeps spending).
+pub async fn follow_chat(session: &str, change: ChatChange) -> Result<(), HarnessError> {
+    let (method, params) = match change {
+        ChatChange::Renamed(title) => ("daemon.rename_session", json!({"sessionId": session, "title": title})),
+        ChatChange::Archived(true) => ("daemon.archive_session", json!({"sessionId": session})),
+        ChatChange::Archived(false) => ("daemon.unarchive_session", json!({"sessionId": session})),
     };
-    live.unwrap_or_else(|error| {
-        tracing::warn!(target: "zeron_harness::droid", %error, "listing workstreams from disk");
-        mission_v2::list(&factory_home(&Default::default()).join("sessions"))
-    })
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    connection
+        .call(method, params)
+        .await?
+        .map(drop)
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
 }
 
-/// This device's automations, by name: as Droid's daemon hosts them, or
-/// from disk while it can't be reached.
-pub async fn list_automations() -> Vec<zeron_proto::automation::AutomationListing> {
-    let dir = factory_home(&Default::default()).join("automations");
-    automations::list(&dir, daemon_client::port(&Default::default())).await
+/// Fork a Droid session as the desktop app's Fork Session does
+/// (`daemon.fork_session`): a new, independent session carrying the
+/// conversation so far. Returns its id.
+pub async fn fork_session(session: &str) -> Result<String, HarnessError> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    let forked = connection
+        .call("daemon.fork_session", json!({"sessionId": session}))
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))?;
+    forked["newSessionId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| HarnessError::Protocol("Factory daemon forked no session".into()))
 }
 
-/// Pause, resume, run now or delete an automation through Droid's daemon;
-/// a run now answers with the session it started.
+/// What happened to a Droid chat that its session should follow.
+#[derive(Debug, Clone)]
+pub enum ChatChange {
+    Renamed(String),
+    Archived(bool),
+}
+
+/// Pause, resume or delete an automation through Droid's daemon.
 pub async fn automation_action(
     id: &str,
     action: AutomationAction,

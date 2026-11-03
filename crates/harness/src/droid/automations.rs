@@ -1,17 +1,12 @@
 //! Droid's automations, driven through its daemon as the Factory desktop app
 //! drives them: `daemon.list_automations`, `pause_automation`,
-//! `resume_automation`, `dispatch_automation_run`, `delete_automation` and
+//! `resume_automation`, `run_automation` (Run now), `delete_automation` and
 //! `get_automation_history` (`droid-sdk-core/.../daemon/schemas/automations.ts`).
 //! Every verb takes the automation's folder name (`getAutomationDirName`).
 //!
-//! The daemon's entry lacks two things the page shows, which its own state
-//! file keeps: the run count and the last run's session. Those are read from
-//! `<factory home>/automations/<id>/memory/state.json`, and when the daemon
-//! cannot be reached the whole list is read from disk the way the daemon
-//! reads it (`discoverAllAutomations`): `HEARTBEAT.md`'s front matter for what
-//! the automation is, `memory/state.json` for how its runs went.
-use std::path::Path;
-
+//! The daemon is the only source, as it is for the desktop app. Its entry
+//! lacks the run count and the last run's session, so those come from the
+//! first page of the automation's history (`totalCount`, the newest run).
 use serde_json::{Value, json};
 use zeron_proto::automation::{
     AutomationHistory, AutomationListing, AutomationRun, AutomationRunSpec,
@@ -26,43 +21,30 @@ use crate::HarnessError;
 pub enum AutomationAction {
     Pause,
     Resume,
-    Run,
     Delete,
 }
 
-/// The automations Droid's daemon hosts, by name; read from disk when the
-/// daemon cannot be reached.
-pub async fn list(automations_dir: &Path, port: u16) -> Vec<AutomationListing> {
-    match daemon_list(automations_dir, port).await {
-        Ok(listings) => listings,
-        Err(error) => {
-            tracing::warn!(target: "zeron_harness::droid", %error, "listing automations from disk");
-            list_automations(automations_dir)
-        }
-    }
-}
-
-async fn daemon_list(
-    automations_dir: &Path,
-    port: u16,
-) -> Result<Vec<AutomationListing>, HarnessError> {
+/// The automations Droid's daemon hosts, by name.
+pub async fn list(port: u16) -> Result<Vec<AutomationListing>, HarnessError> {
     let listed = call(port, "daemon.list_automations", json!({})).await?;
-    let mut listings: Vec<AutomationListing> = listed["automations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| from_entry(entry, automations_dir))
-        .collect();
+    let mut listings = Vec::new();
+    for entry in listed["automations"].as_array().into_iter().flatten() {
+        let Some(mut listing) = from_entry(entry) else {
+            continue;
+        };
+        let latest = history(&listing.id, 1, 0, port).await?;
+        listing.run_count = Some(latest.total_count);
+        listing.last_run_session_id = latest.runs.first().and_then(|run| run.session_id.clone());
+        listings.push(listing);
+    }
     listings.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(listings)
 }
 
-/// One `AutomationEntry`, with the run state only its state file keeps.
-fn from_entry(entry: &Value, automations_dir: &Path) -> Option<AutomationListing> {
+/// One `AutomationEntry`; its run count and last run come from its history.
+fn from_entry(entry: &Value) -> Option<AutomationListing> {
     let id = entry["id"].as_str().filter(|id| !id.is_empty())?;
     let text = |key: &str| entry[key].as_str().map(str::to_owned);
-    let state = read_state(&automations_dir.join(id));
-    let from_state = |key: &str| state[key].as_str().map(str::to_owned);
     let status = text("status");
     Some(AutomationListing {
         id: id.to_owned(),
@@ -71,12 +53,11 @@ fn from_entry(entry: &Value, automations_dir: &Path) -> Option<AutomationListing
         schedule: text("schedule"),
         paused: status.as_deref() == Some("paused"),
         model: text("model"),
-        last_run_at: text("lastRunAt").or_else(|| from_state("lastRunAt")),
-        last_run_status: text("lastRunStatus").or_else(|| from_state("lastRunStatus")),
-        last_run_session_id: from_state("lastRunSessionId"),
-        run_count: state["runCount"].as_u64(),
-        path: text("path")
-            .unwrap_or_else(|| automations_dir.join(id).to_string_lossy().into_owned()),
+        last_run_at: text("lastRunAt"),
+        last_run_status: text("lastRunStatus"),
+        last_run_session_id: None,
+        run_count: None,
+        path: text("path").unwrap_or_default(),
         uuid: text("uuid"),
         prompt: text("prompt"),
         reasoning_effort: text("reasoningEffort"),
@@ -87,8 +68,8 @@ fn from_entry(entry: &Value, automations_dir: &Path) -> Option<AutomationListing
     })
 }
 
-/// Pause, resume, run now or delete `id` through Droid's daemon. A run now
-/// answers with the session the daemon started for it.
+/// Pause, resume or delete `id` through Droid's daemon. (Run now is
+/// [`prepare_run`]: the run opens as a chat of its own.)
 pub async fn act(
     id: &str,
     action: AutomationAction,
@@ -98,7 +79,6 @@ pub async fn act(
     let method = match action {
         AutomationAction::Pause => "daemon.pause_automation",
         AutomationAction::Resume => "daemon.resume_automation",
-        AutomationAction::Run => "daemon.dispatch_automation_run",
         AutomationAction::Delete => "daemon.delete_automation",
     };
     let answer = call(port, method, params).await?;
@@ -228,123 +208,9 @@ async fn call(port: u16, method: &str, params: Value) -> Result<Value, HarnessEr
         .map_err(|failure| HarnessError::Protocol(format!("Factory daemon: {}", failure.message)))
 }
 
-fn read_state(dir: &Path) -> Value {
-    std::fs::read_to_string(dir.join("memory").join("state.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null)
-}
-
-/// Every automation under `automations_dir` with a readable `HEARTBEAT.md`,
-/// by name.
-pub fn list_automations(automations_dir: &Path) -> Vec<AutomationListing> {
-    let Ok(entries) = std::fs::read_dir(automations_dir) else {
-        return Vec::new();
-    };
-    let mut listings: Vec<AutomationListing> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .filter_map(|entry| {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            read_automation(&entry.path(), &id)
-        })
-        .collect();
-    listings.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    listings
-}
-
-fn read_automation(dir: &Path, id: &str) -> Option<AutomationListing> {
-    let heartbeat = std::fs::read_to_string(dir.join("HEARTBEAT.md")).ok()?;
-    let front: Value = front_matter(&heartbeat)
-        .and_then(|yaml| serde_yaml_ng::from_str(yaml).ok())
-        .unwrap_or(Value::Null);
-    let state = read_state(dir);
-    let text = |json: &Value, key: &str| json[key].as_str().map(str::to_owned);
-    Some(AutomationListing {
-        id: id.to_owned(),
-        name: text(&front, "name").unwrap_or_else(|| id.to_owned()),
-        description: text(&front, "description"),
-        schedule: text(&front, "schedule"),
-        paused: front["paused"].as_bool().unwrap_or(false),
-        model: text(&front, "model"),
-        last_run_at: text(&state, "lastRunAt"),
-        last_run_status: text(&state, "lastRunStatus"),
-        last_run_session_id: text(&state, "lastRunSessionId"),
-        run_count: state["runCount"].as_u64(),
-        path: dir.to_string_lossy().into_owned(),
-        uuid: text(&front, "id"),
-        prompt: heartbeat_body(&heartbeat),
-        reasoning_effort: text(&front, "reasoningEffort"),
-        next_run_at: None,
-        working_directory: text(&front, "workingDirectory"),
-        status: None,
-        valid: true,
-    })
-}
-
-/// The prompt under the front matter.
-fn heartbeat_body(markdown: &str) -> Option<String> {
-    let rest = markdown
-        .strip_prefix("---\r\n")
-        .or_else(|| markdown.strip_prefix("---\n"))?;
-    let end = rest.find("\n---")?;
-    let body = rest[end + 4..].trim();
-    (!body.is_empty()).then(|| body.to_owned())
-}
-
-/// The YAML between a leading `---` line and the next one.
-fn front_matter(markdown: &str) -> Option<&str> {
-    let rest = markdown
-        .strip_prefix("---\r\n")
-        .or_else(|| markdown.strip_prefix("---\n"))?;
-    let end = rest.find("\n---")?;
-    Some(&rest[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lists_automations_by_name_with_their_run_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |id: &str, file: &str, body: &str| {
-            let path = dir.path().join(id).join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        write(
-            "nightly",
-            "HEARTBEAT.md",
-            "---\nname: Nightly report\nschedule: 0 2 * * *\npaused: true\n---\n\nprompt",
-        );
-        write(
-            "nightly",
-            "memory/state.json",
-            r#"{"lastRunAt":"2026-11-01T02:00:00Z","lastRunStatus":"success","runCount":3}"#,
-        );
-        write(
-            "a-check",
-            "HEARTBEAT.md",
-            "---\r\nname: \"* check\"\r\nschedule: '* * * * *'\r\n---\r\nbody",
-        );
-        write("broken", "notes.md", "no heartbeat");
-
-        let listed = list_automations(dir.path());
-        let summary: Vec<_> = listed
-            .iter()
-            .map(|a| (a.id.as_str(), a.name.as_str(), a.schedule.as_deref(), a.paused, a.run_count))
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                ("a-check", "* check", Some("* * * * *"), false, None),
-                ("nightly", "Nightly report", Some("0 2 * * *"), true, Some(3)),
-            ]
-        );
-        assert_eq!(listed[1].last_run_status.as_deref(), Some("success"));
-        assert_eq!(listed[1].prompt.as_deref(), Some("prompt"));
-    }
 
     #[test]
     fn run_now_opens_what_the_desktop_app_opens() {
@@ -366,20 +232,12 @@ mod tests {
 
     #[test]
     fn daemon_entries_and_history_read_as_the_page_shows_them() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("nightly").join("memory")).unwrap();
-        std::fs::write(
-            dir.path().join("nightly").join("memory").join("state.json"),
-            r#"{"runCount":4,"lastRunSessionId":"s-9"}"#,
-        )
-        .unwrap();
         let entry = json!({"id":"nightly","uuid":"u-1","name":"Nightly","status":"paused",
             "schedule":"0 2 * * *","nextRunAt":"2026-11-04T02:00:00Z","isValid":true,
             "path":"/x/nightly","prompt":"Summarise"});
-        let listing = from_entry(&entry, dir.path()).unwrap();
+        let listing = from_entry(&entry).unwrap();
         assert!(listing.paused);
-        assert_eq!(listing.run_count, Some(4));
-        assert_eq!(listing.last_run_session_id.as_deref(), Some("s-9"));
+        assert_eq!(listing.path, "/x/nightly");
         assert_eq!(listing.next_run_at.as_deref(), Some("2026-11-04T02:00:00Z"));
         let history = read_history(&json!({"totalCount":2,"runs":[
             {"runId":"r2","type":"manual","status":"success","startedAt":"b","durationMs":1200.0,"sessionId":"s-9"},

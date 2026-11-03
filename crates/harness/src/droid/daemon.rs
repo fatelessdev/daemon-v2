@@ -13,6 +13,14 @@
 //!   the desktop's `probeFactoryDaemonOnPort`), and when the daemon is gone
 //!   it restarts it the desktop's way ([`ensure_running`]) instead of running
 //!   Droid any other way.
+//! - The desktop app replaces any Factory daemon it finds on its port when it
+//!   launches, so it always runs its own build. Ours outlives Zeron, so it is
+//!   replaced only when stale: on another Droid, or older than the installed
+//!   build ([`daemon_process::runs_current`]), and only while no run uses it.
+//!   A Droid holding the port without answering is stopped too; any other
+//!   program is left alone, and the error says which of the desktop's cases
+//!   it is (another application, a dead process's socket, a daemon it may
+//!   not stop).
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
@@ -21,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::DroidHarness;
+use super::{DroidHarness, daemon_process};
 use crate::HarnessError;
 
 /// Factory's default daemon port (`DEFAULT_PROD_PORT`).
@@ -76,10 +84,118 @@ fn listening() -> bool {
 
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Droid's daemon is running on its port, started (and restarted) as the
-/// desktop app restarts its own: a first start, then up to three more, 2 s,
-/// 4 s and 8 s apart. A port another program holds is not taken over: the
-/// error says so, as the desktop's does.
+/// The build of Droid last confirmed to be the one the daemon runs (its
+/// executable's modification time), so a run's start needn't look again.
+static CONFIRMED: std::sync::Mutex<Option<std::time::SystemTime>> = std::sync::Mutex::new(None);
+
+/// Why the port can't host our daemon, in the desktop app's words
+/// (`startInternal`'s `not_factory` / `zombie_socket` / `privilege_barrier`).
+fn blocked(reason: Blocked) -> HarnessError {
+    HarnessError::Protocol(match reason {
+        Blocked::NotFactory => format!(
+            "Factory daemon cannot start: port {PORT} is in use by another application"
+        ),
+        Blocked::ZombieSocket => format!(
+            "Factory daemon cannot start: port {PORT} is held by a process that no longer exists. This is typically caused by endpoint-protection software or a Windows kernel issue preventing socket cleanup. A reboot is usually required to clear it."
+        ),
+        Blocked::PrivilegeBarrier => format!(
+            "Factory daemon cannot start: a previous daemon is still running on port {PORT} and cannot be terminated. Please sign out and back in, or reboot, to clear it."
+        ),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    NotFactory,
+    ZombieSocket,
+    PrivilegeBarrier,
+}
+
+/// What a check of the port found.
+enum Port {
+    /// Our daemon, on the current build of `exe`.
+    Ready,
+    /// Free for a new daemon (perhaps after stopping a stale one).
+    Free,
+}
+
+/// Look at what holds the port, as the desktop app does before starting its
+/// daemon (`XH`). A Droid daemon on another executable, or started before
+/// `exe` was last rebuilt, is stale: it is stopped when `may_replace` (no run
+/// of ours is listening to it), else kept until it may be. A Droid that holds
+/// the port without answering is stopped. Any other program is left alone.
+fn check_port(exe: &Path, may_replace: bool) -> Result<Port, HarnessError> {
+    let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok();
+    match on_port() {
+        OnPort::Free => Ok(Port::Free),
+        OnPort::Daemon => {
+            let confirmed = CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
+            if built.is_some() && *confirmed == built {
+                return Ok(Port::Ready);
+            }
+            drop(confirmed);
+            let Some(pid) = daemon_process::listener(PORT) else {
+                return Ok(Port::Ready);
+            };
+            match daemon_process::image(pid) {
+                Some(image) if daemon_process::runs_current(&image, exe) => {
+                    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = built;
+                    Ok(Port::Ready)
+                }
+                Some(_) if !may_replace => {
+                    tracing::info!(target: "zeron_harness::droid", pid, "droid daemon is stale; replaced once no run uses it");
+                    Ok(Port::Ready)
+                }
+                Some(image) => {
+                    tracing::warn!(target: "zeron_harness::droid", pid, path = ?image.path, "stopping a stale droid daemon");
+                    replace(pid)
+                }
+                None => Err(blocked(Blocked::ZombieSocket)),
+            }
+        }
+        OnPort::Other => {
+            let Some(pid) = daemon_process::listener(PORT) else {
+                return Err(blocked(Blocked::NotFactory));
+            };
+            match daemon_process::image(pid) {
+                None => Err(blocked(Blocked::ZombieSocket)),
+                Some(image) if is_droid(&image) => {
+                    tracing::warn!(target: "zeron_harness::droid", pid, "stopping a droid daemon that does not answer");
+                    replace(pid)
+                }
+                Some(_) => Err(blocked(Blocked::NotFactory)),
+            }
+        }
+    }
+}
+
+/// A process running a Droid executable (`droid`, `droid.exe`, a renamed
+/// build such as `droid-1.0.0.exe`), as the app's identity check names it.
+fn is_droid(image: &daemon_process::Image) -> bool {
+    image
+        .path
+        .as_deref()
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.to_lowercase().starts_with("droid"))
+}
+
+/// Stop `pid` to free the port.
+fn replace(pid: u32) -> Result<Port, HarnessError> {
+    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    match daemon_process::stop(pid, PORT) {
+        daemon_process::Stopped::Gone => Ok(Port::Free),
+        daemon_process::Stopped::ZombieSocket => Err(blocked(Blocked::ZombieSocket)),
+        daemon_process::Stopped::PrivilegeBarrier | daemon_process::Stopped::Failed => {
+            Err(blocked(Blocked::PrivilegeBarrier))
+        }
+    }
+}
+
+/// Droid's daemon is running on its port on the current build, started (and
+/// restarted) as the desktop app restarts its own: a first start, then up to
+/// three more, 2 s, 4 s and 8 s apart. A port another program holds is not
+/// taken over: the error says why, in the desktop's words.
 pub(super) async fn ensure_running(exe: &Path) -> Result<(), HarnessError> {
     let exe = exe.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -90,14 +206,9 @@ pub(super) async fn ensure_running(exe: &Path) -> Result<(), HarnessError> {
             if attempt > 0 {
                 std::thread::sleep(RESTART_BACKOFF * 2u32.pow(attempt - 1));
             }
-            match on_port() {
-                OnPort::Daemon => return Ok(()),
-                OnPort::Other => {
-                    return Err(HarnessError::Protocol(format!(
-                        "Factory daemon cannot start: port {PORT} is in use by another application"
-                    )));
-                }
-                OnPort::Free => {}
+            match check_port(&exe, !super::daemon_client::in_use())? {
+                Port::Ready => return Ok(()),
+                Port::Free => {}
             }
             match start(&exe) {
                 Ok(()) => return Ok(()),
@@ -115,13 +226,34 @@ pub(super) async fn ensure_running(exe: &Path) -> Result<(), HarnessError> {
     .map_err(|e| HarnessError::Protocol(e.to_string()))?
 }
 
+/// Where the daemon's own output goes: the desktop app keeps it in
+/// `desktop-droid.log`; ours sits with Droid's other logs.
+fn log_file() -> std::io::Result<std::fs::File> {
+    let dir = super::factory_home(&Default::default()).join("logs");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(LOG_FILE))
+}
+
+/// The daemon's stdout and stderr, under `<factory home>/logs`.
+pub(super) const LOG_FILE: &str = "daemon-zeron.log";
+
 fn start(exe: &Path) -> std::io::Result<()> {
+    let log = log_file()?;
     let mut cmd = Command::new(exe);
-    cmd.args(["daemon", "--port", &PORT.to_string()])
+    // `--droid-path`: the sessions it spawns run this same Droid, as the
+    // desktop app passes its bundled exe (`DH()`), rather than whatever
+    // `droid` the daemon would resolve on PATH.
+    cmd.args(["daemon", "--port", &PORT.to_string(), "--droid-path"])
+        .arg(exe)
+        // As the desktop app starts its daemon: Zeron owns Droid's updates.
+        .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
         .current_dir(crate::executable::home_or_current_dir())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(log.try_clone()?)
+        .stderr(log);
     super::proxy::detach(&mut cmd);
     cmd.spawn()?;
     let deadline = Instant::now() + START_TIMEOUT;
@@ -142,15 +274,18 @@ pub fn keep_running() {
         .name("zeron-droid-daemon".into())
         .spawn(|| {
             loop {
-                if let Ok(exe) = DroidHarness::new().resolve_executable()
-                    && on_port() == OnPort::Free
-                {
+                if let Ok(exe) = DroidHarness::new().resolve_executable() {
                     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-                    if on_port() == OnPort::Free {
-                        match start(&exe) {
+                    // A stale daemon (an older build, another Droid) is
+                    // replaced as the desktop app replaces any it finds at
+                    // launch, but never under a run that is using it.
+                    match check_port(&exe, !super::daemon_client::in_use()) {
+                        Ok(Port::Ready) => {}
+                        Ok(Port::Free) => match start(&exe) {
                             Ok(()) => tracing::info!("droid daemon started on {PORT}"),
                             Err(error) => tracing::warn!("droid daemon: {error}"),
-                        }
+                        },
+                        Err(error) => tracing::warn!("droid daemon: {error}"),
                     }
                 }
                 std::thread::sleep(CHECK_EVERY);

@@ -234,20 +234,24 @@ impl popover::ScrollRailHost for WorkstreamsPage {
     }
 }
 
-/// "2 working · 1 failed", "Waiting on the lead", "No agents yet".
+/// The lead chat's team lines in Factory's words (`fju` "{{count}}
+/// waiting", `hju` "{{count}} agents working"), else "Waiting on the lead"
+/// or "No agents yet".
 fn team_status(listing: &MissionV2Listing) -> (String, bool) {
-    let failed = listing
+    let waiting = listing
         .agents
         .iter()
-        .filter(|agent| agent.status == MissionV2AgentStatus::Failed)
+        .filter(|agent| agent.status == MissionV2AgentStatus::WaitingOnYou)
         .count();
     let working = working(listing);
     let mut parts = Vec::new();
-    if working > 0 {
-        parts.push(format!("{working} working"));
+    if waiting > 0 {
+        parts.push(format!("{waiting} waiting"));
     }
-    if failed > 0 {
-        parts.push(format!("{failed} failed"));
+    match working {
+        0 => {}
+        1 => parts.push("1 agent working".into()),
+        n => parts.push(format!("{n} agents working")),
     }
     if parts.is_empty() {
         let text = if listing.agents.is_empty() {
@@ -563,11 +567,11 @@ mod tests {
     #[test]
     fn tabs_and_status_follow_the_team() {
         use MissionV2AgentStatus::*;
-        let busy = listing(&[Working, Idle, Failed]);
+        let busy = listing(&[Working, Idle, WaitingOnYou]);
         let quiet = listing(&[Idle]);
         assert!(Tab::Working.admits(&busy) && !Tab::Waiting.admits(&busy));
         assert!(Tab::Waiting.admits(&quiet) && Tab::All.admits(&quiet));
-        assert_eq!(team_status(&busy).0, "1 working · 1 failed");
+        assert_eq!(team_status(&busy).0, "1 waiting · 1 agent working");
         assert_eq!(team_status(&quiet).0, "Waiting on the lead");
         assert_eq!(team_status(&listing(&[])).0, "No agents yet");
     }

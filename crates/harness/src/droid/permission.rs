@@ -1,113 +1,84 @@
-//! Droid's requests to the person, decided from the run's access mode.
+//! Droid's requests to the person.
 //!
 //! - `droid.request_permission` (a batch of tool calls Droid's autonomy level
-//!   does not cover): answered with one of the options Droid offers. Full
-//!   access proceeds, a mode that covers the action proceeds, anything else
-//!   asks the person the yes/no question every driver asks
-//!   ([`crate::approval`]); a title run refuses. An `ExitSpecMode` plan asks
-//!   to start implementing it and continues at the run's own autonomy.
+//!   does not cover, or a spec to approve): the person picks one of the
+//!   options Droid offers, by Droid's own labels, as the desktop app's
+//!   permission card offers them; a title run refuses.
 //! - `droid.ask_user` (Droid's `AskUser` questionnaire) and
 //!   `droid.pick_options` (a picker over server-supplied rows) become
 //!   [`UserInputQuestion`]s; no answer is Droid's own cancel.
 use serde_json::{Value, json};
-use zeron_proto::{AccessMode, UserInputAnswer, UserInputQuestion};
+use zeron_proto::{UserInputAnswer, UserInputQuestion};
 
 use super::normalize::string;
-use crate::approval::{self, Action};
+use crate::approval;
 
 /// How to answer one permission request.
 pub(super) enum Decision {
     Answer(Value),
-    /// Ask the person; `yes`/`no` are the answers for each reply.
+    /// Ask the person to pick one of Droid's own options, by its label.
     Ask {
         question: UserInputQuestion,
-        yes: Value,
-        no: Value,
+        choices: Choices,
     },
+}
+
+/// The options Droid offered, as (label, value).
+#[derive(Clone, Debug)]
+pub(super) struct Choices {
+    options: Vec<(String, String)>,
+}
+
+impl Choices {
+    /// Droid's answer for what the person picked: the picked option, else a
+    /// cancel (no pick, free text, or the card closed).
+    pub(super) fn answer(&self, question: &UserInputQuestion, answers: &[UserInputAnswer]) -> Value {
+        answers
+            .iter()
+            .filter(|a| a.question_id == question.id)
+            .flat_map(|a| &a.labels)
+            .find_map(|label| self.options.iter().find(|(l, _)| l == label))
+            .map(|(_, value)| json!({"selectedOption": value}))
+            .unwrap_or_else(cancel)
+    }
+}
+
+/// Droid's refusal of a permission request.
+pub(super) fn cancel() -> Value {
+    json!({"selectedOption": "cancel"})
 }
 
 /// Confirmation kinds that only change files.
 const EDIT_KINDS: [&str; 3] = ["edit", "create", "apply_patch"];
 
-pub(super) fn decide(params: &Value, access: AccessMode, read_only: bool) -> Decision {
-    let offered: Vec<&str> = params["options"]
+/// Droid asks only when its autonomy level doesn't cover the call. Then the
+/// person picks among the options Droid offers, as the desktop app's
+/// permission card shows every one of them (`yeu`), labels included. A
+/// title run, or a read-only one, refuses.
+pub(super) fn decide(params: &Value, read_only: bool) -> Decision {
+    let options: Vec<(String, String)> = params["options"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|o| o["value"].as_str())
+        .filter_map(|o| {
+            let value = o["value"].as_str()?;
+            let label = o["label"]
+                .as_str()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .unwrap_or(value);
+            Some((label.to_owned(), value.to_owned()))
+        })
         .collect();
-    let answer = |preferred: &[&str]| {
-        let chosen = preferred
-            .iter()
-            .copied()
-            .find(|value| offered.contains(value))
-            .or_else(|| {
-                // Never answer with an option Droid did not offer.
-                let proceeding = !preferred.contains(&"cancel");
-                offered
-                    .iter()
-                    .copied()
-                    .find(|value| value.starts_with("proceed") == proceeding)
-            })
-            .unwrap_or("cancel");
-        json!({"selectedOption": chosen})
-    };
-    let cancel = answer(&["cancel"]);
-    if read_only {
-        return Decision::Answer(cancel);
-    }
     let uses: Vec<&Value> = params["toolUses"].as_array().into_iter().flatten().collect();
-    if uses.iter().any(|u| string(u, "confirmationType") == "exit_spec_mode") {
-        let continue_at = match access {
-            AccessMode::Supervised => "proceed_once",
-            AccessMode::AutoAcceptEdits => "proceed_auto_run_low",
-            AccessMode::FullAccess => "proceed_auto_run_high",
-        };
-        let yes = answer(&[continue_at, "proceed_once"]);
-        if access.is_full_access() {
-            return Decision::Answer(yes);
-        }
-        let title = uses
-            .iter()
-            .find_map(|u| u["details"]["title"].as_str())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(|t| format!(" ({t})"))
-            .unwrap_or_default();
-        return Decision::Ask {
-            question: approval::question(
-                "Approve plan",
-                format!("Droid wants to start implementing its plan{title}. Allow it?"),
-            ),
-            yes,
-            no: cancel,
-        };
+    if read_only || uses.is_empty() || options.is_empty() {
+        return Decision::Answer(cancel());
     }
-    let yes = answer(&["proceed_once"]);
-    if uses.is_empty() {
-        return Decision::Answer(cancel);
-    }
-    let action = if uses.iter().all(|u| is_edit(&u["details"])) {
-        Action::Edit
-    } else {
-        Action::Other
-    };
-    if approval::allowed_without_asking(access, action) {
-        return Decision::Answer(yes);
-    }
+    let mut question = question(&uses);
+    question.options = options.iter().map(|(label, _)| label.clone()).collect();
     Decision::Ask {
-        question: question(&uses),
-        yes,
-        no: cancel,
-    }
-}
-
-fn is_edit(details: &Value) -> bool {
-    match string(details, "type") {
-        "script" => details["calls"]
-            .as_array()
-            .is_some_and(|calls| calls.iter().all(|c| is_edit(&c["confirmation"]))),
-        kind => EDIT_KINDS.contains(&kind),
+        question,
+        choices: Choices { options },
     }
 }
 
@@ -126,6 +97,18 @@ fn paths(details: &Value) -> Vec<&str> {
 fn question(uses: &[&Value]) -> UserInputQuestion {
     if let [single] = uses {
         let details = &single["details"];
+        if string(single, "confirmationType") == "exit_spec_mode" {
+            let title = details["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            return approval::question(
+                "Approve spec",
+                format!("Droid wrote a spec{title}. How should it go ahead?"),
+            );
+        }
         return match string(details, "type") {
             "exec" => approval::command(
                 "Droid",
@@ -176,6 +159,30 @@ fn question(uses: &[&Value]) -> UserInputQuestion {
         "Approve actions",
         format!("Droid wants to {}. Allow it?", actions.join("; ")),
     )
+}
+
+/// What an agent's open request reads as on its roster row, in Factory's
+/// words (`gYd`, `missionV2Agents.*`).
+pub(super) fn attention_summary(params: &Value, attention: zeron_proto::mission::AgentAttention) -> String {
+    match attention {
+        zeron_proto::mission::AgentAttention::Permission => {
+            let uses = params["toolUses"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let Some(tool) = uses.first().and_then(|u| u["toolUse"]["name"].as_str()) else {
+                return "Needs your approval".into();
+            };
+            match uses.len() - 1 {
+                0 => format!("Needs approval to run {tool}"),
+                1 => format!("Needs approval to run {tool} and 1 more tool"),
+                more => format!("Needs approval to run {tool} and {more} more tools"),
+            }
+        }
+        zeron_proto::mission::AgentAttention::Question => {
+            match params["questions"].as_array().map_or(0, Vec::len) {
+                1 => "Has 1 question for you".into(),
+                count => format!("Has {count} questions for you"),
+            }
+        }
+    }
 }
 
 /// Mission Control's proposal menu (`MissionProposalConfirmation`).
@@ -394,78 +401,70 @@ mod tests {
         })
     }
 
-    fn answer(decision: Decision) -> Value {
+    fn asked(decision: Decision) -> (UserInputQuestion, Choices) {
         match decision {
-            Decision::Answer(value) => value["selectedOption"].clone(),
-            Decision::Ask { .. } => json!("ask"),
+            Decision::Ask { question, choices } => (question, choices),
+            Decision::Answer(value) => panic!("answered {value}"),
         }
     }
 
+    fn pick(question: &UserInputQuestion, label: &str) -> Vec<UserInputAnswer> {
+        vec![UserInputAnswer {
+            question_id: question.id.clone(),
+            labels: vec![label.into()],
+        }]
+    }
+
     #[test]
-    fn access_modes_decide_what_is_asked() {
-        let exec = request(
+    fn every_request_offers_droids_own_options() {
+        let mut exec = request(
             "exec",
             json!({"fullCommand": "cargo test", "command": "cargo"}),
             &["proceed_once", "proceed_always", "cancel"],
         );
+        exec["options"] = json!([
+            {"label": "Yes, allow once", "value": "proceed_once"},
+            {"label": "Yes, and always allow cargo", "value": "proceed_always"},
+            {"label": "No, cancel", "value": "cancel"},
+        ]);
+        let (question, choices) = asked(decide(&exec, false));
+        assert_eq!(question.question, "Droid wants to run `cargo test`. Allow it?");
+        assert_eq!(question.options, ["Yes, allow once", "Yes, and always allow cargo", "No, cancel"]);
+        let always = choices.answer(&question, &pick(&question, "Yes, and always allow cargo"));
+        assert_eq!(always["selectedOption"], "proceed_always");
+        assert_eq!(choices.answer(&question, &[])["selectedOption"], "cancel");
+        assert_eq!(choices.answer(&question, &pick(&question, "something typed"))["selectedOption"], "cancel");
+
         let edit = request(
             "apply_patch",
             json!({"filePath": "a.rs", "files": [{"filePath": "a.rs"}, {"filePath": "b.rs"}]}),
             &["proceed_once", "cancel"],
         );
-        assert_eq!(answer(decide(&exec, AccessMode::FullAccess, false)), "proceed_once");
-        assert_eq!(answer(decide(&edit, AccessMode::AutoAcceptEdits, false)), "proceed_once");
-        assert_eq!(answer(decide(&exec, AccessMode::AutoAcceptEdits, false)), "ask");
-        assert_eq!(answer(decide(&exec, AccessMode::FullAccess, true)), "cancel");
-        let Decision::Ask { question, yes, no } = decide(&edit, AccessMode::Supervised, false)
-        else {
-            panic!("supervised asks");
-        };
+        let (question, _) = asked(decide(&edit, false));
         assert_eq!(question.question, "Droid wants to modify a.rs, b.rs. Allow it?");
-        assert_eq!((yes["selectedOption"].as_str(), no["selectedOption"].as_str()), (Some("proceed_once"), Some("cancel")));
-        let Decision::Ask { question, .. } = decide(&exec, AccessMode::Supervised, false) else {
-            panic!("supervised asks");
-        };
-        assert_eq!(question.question, "Droid wants to run `cargo test`. Allow it?");
     }
 
     #[test]
-    fn a_script_is_an_edit_only_when_every_call_is() {
-        let script = |kinds: &[&str]| {
-            request(
-                "script",
-                json!({"impactLevel": "low", "calls": kinds.iter().map(|k| json!({"confirmation": {"type": k}})).collect::<Vec<_>>()}),
-                &["proceed_once", "cancel"],
-            )
-        };
-        assert_eq!(answer(decide(&script(&["edit", "create"]), AccessMode::AutoAcceptEdits, false)), "proceed_once");
-        assert_eq!(answer(decide(&script(&["edit", "exec"]), AccessMode::AutoAcceptEdits, false)), "ask");
+    fn a_read_only_run_or_an_empty_request_refuses() {
+        let exec = request("exec", json!({"command": "ls"}), &["proceed_once", "cancel"]);
+        assert!(matches!(decide(&exec, true), Decision::Answer(a) if a["selectedOption"] == "cancel"));
+        let nothing = request("exec", json!({}), &[]);
+        assert!(matches!(decide(&nothing, false), Decision::Answer(a) if a["selectedOption"] == "cancel"));
     }
 
     #[test]
-    fn a_plan_continues_at_the_runs_autonomy() {
+    fn a_spec_is_always_put_to_the_person_with_every_way_to_proceed() {
         let plan = request(
             "exit_spec_mode",
             json!({"plan": "- a", "title": "Add subtract"}),
             &["proceed_once", "proceed_auto_run_low", "proceed_auto_run_medium", "proceed_auto_run_high", "proceed_new_session", "cancel"],
         );
-        assert_eq!(answer(decide(&plan, AccessMode::FullAccess, false)), "proceed_auto_run_high");
-        let Decision::Ask { question, yes, no } = decide(&plan, AccessMode::AutoAcceptEdits, false)
-        else {
-            panic!("asks");
-        };
-        assert_eq!(question.header, "Approve plan");
+        let (question, choices) = asked(decide(&plan, false));
+        assert_eq!(question.header, "Approve spec");
         assert!(question.question.contains("(Add subtract)"));
-        assert_eq!(yes["selectedOption"], "proceed_auto_run_low");
-        assert_eq!(no["selectedOption"], "cancel");
-    }
-
-    #[test]
-    fn only_offered_options_are_ever_chosen() {
-        let mcp = request("mcp_tool", json!({"toolName": "x", "impactLevel": "high"}), &["proceed_always_tools", "cancel"]);
-        assert_eq!(answer(decide(&mcp, AccessMode::FullAccess, false)), "proceed_always_tools");
-        let nothing = request("exec", json!({}), &[]);
-        assert_eq!(answer(decide(&nothing, AccessMode::FullAccess, false)), "cancel");
+        assert_eq!(question.options.len(), 6);
+        let high = choices.answer(&question, &pick(&question, "proceed_auto_run_high"));
+        assert_eq!(high["selectedOption"], "proceed_auto_run_high");
     }
 
     #[test]

@@ -291,10 +291,24 @@ fn answering(label: &'static str) -> (RunControls, Controls) {
                     .iter()
                     .map(|q| UserInputAnswer {
                         question_id: q.id.clone(),
+                        // Droid's own options for its permission prompts: a
+                        // "Yes" takes the first that agrees ("Yes, allow…",
+                        // "Proceed…"), a "No" its cancel.
                         labels: vec![
                             q.options
                                 .iter()
                                 .find(|o| o.eq_ignore_ascii_case(label))
+                                .or_else(|| {
+                                    let yes = label.eq_ignore_ascii_case("yes");
+                                    q.options.iter().find(|o| {
+                                        let o = o.to_lowercase();
+                                        if yes {
+                                            o.starts_with("yes") || o.starts_with("proceed") || o.starts_with("allow")
+                                        } else {
+                                            o.starts_with("no") || o.contains("cancel")
+                                        }
+                                    })
+                                })
                                 .cloned()
                                 .unwrap_or_else(|| label.into()),
                         ],
@@ -617,7 +631,7 @@ async fn plan_mode_asks_before_implementing(backend: Backend) {
     while let Ok(questions) = controls.asked.try_recv() {
         asked.extend(questions);
     }
-    assert!(asked.iter().any(|q| q.header == "Approve plan"), "{asked:?}");
+    assert!(asked.iter().any(|q| q.header == "Approve spec"), "{asked:?}");
     s.assert_file("src/main.ts", |t| t.is_some_and(|t| t.contains("subtract")));
     ends(stream, controls).await;
 }
@@ -988,15 +1002,15 @@ Say hello.
     let find = |listed: Vec<zeron_proto::automation::AutomationListing>| {
         listed.into_iter().find(|a| a.id == "nightly").expect("listed")
     };
-    let listed = find(automations::list(&dir, port).await);
+    let listed = find(automations::list(port).await.unwrap());
     assert_eq!(listed.name, "Nightly check");
     assert!(listed.status.is_some(), "the daemon's own entry: {listed:?}");
     assert!(!listed.paused);
 
     automations::act("nightly", AutomationAction::Pause, port).await.unwrap();
-    assert!(find(automations::list(&dir, port).await).paused);
+    assert!(find(automations::list(port).await.unwrap()).paused);
     automations::act("nightly", AutomationAction::Resume, port).await.unwrap();
-    assert!(!find(automations::list(&dir, port).await).paused);
+    assert!(!find(automations::list(port).await.unwrap()).paused);
 
     let spec = automations::prepare_run("nightly", port).await.unwrap();
     assert_eq!(spec.title, "[Automation] Nightly check");
@@ -1008,8 +1022,9 @@ Say hello.
 
     automations::act("nightly", AutomationAction::Delete, port).await.unwrap();
     assert!(
-        automations::list(&dir, port)
+        automations::list(port)
             .await
+            .unwrap()
             .iter()
             .all(|a| a.id != "nightly")
     );

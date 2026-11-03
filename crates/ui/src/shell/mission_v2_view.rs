@@ -1,7 +1,8 @@
 //! Harness mode's workstream (Missions 2.0) workspace. The lead is an
 //! ordinary chat in the sessions list; its team lives in the right pane's
-//! Workstream tab, Factory's roster: the lead, then its agents grouped as
-//! needing you, working or ready, with the agents' model under Settings.
+//! Workstream tab, Factory's roster: the lead, then its agents grouped as the
+//! desktop app groups them (Waiting on you, Working, Idle, Archived; see
+//! [`crate::harness::roster`]), with the agents' model under Settings.
 //!
 //! - Live state: our Droid relays each agent's session notifications through
 //!   its lead (`relayWorkstreamAgentPrompts`), and the driver folds them into
@@ -20,9 +21,8 @@
 //!   Rename on the agent on show. Both go through the lead's live run.
 use super::*;
 use crate::composer::AgentTarget;
-use zeron_proto::mission::{
-    AgentAttention, MissionSnapshot, MissionV2Agent, MissionV2Listing,
-};
+use crate::harness::roster::{self, Status};
+use zeron_proto::mission::{AgentAttention, MissionSnapshot, MissionV2Listing};
 
 /// How often the team is read from Droid's files besides the live triggers.
 const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
@@ -48,6 +48,10 @@ pub(super) struct MissionV2View {
     /// Titles the person just gave agents, shown until the files have them
     /// (or [`RENAME_HOLD`] passes, so a rename Droid refused falls back).
     renamed: std::collections::HashMap<String, (String, std::time::Instant)>,
+    /// When the person last opened each agent (the unread dot).
+    seen: std::collections::HashMap<String, i64>,
+    /// When the roster opened: agents changed since then are unread.
+    since_ms: i64,
     _watch: Task<()>,
     _refresh: Task<()>,
     _models: Task<()>,
@@ -61,106 +65,41 @@ struct AgentView {
     transcript: Entity<Transcript>,
     /// Factory's Stop confirmation is up.
     confirm_stop: bool,
+    /// Factory's "Session is still running" archive confirmation is up.
+    confirm_archive: bool,
 }
 
 impl MissionV2View {
-    /// The roster's members, with titles the person just gave them.
-    fn team(&self) -> Vec<Member> {
-        let mut team = members(self.snapshot.as_ref(), self.listing.as_ref());
-        for member in &mut team {
-            if let Some((title, _)) = self.renamed.get(&member.session) {
-                member.title = title.clone();
+    /// The roster's agents (`lead` adds its pending spawns), with titles the
+    /// person just gave them.
+    fn roster(&self, lead: &[zeron_doc::SessionMessageEntry], lead_working: bool) -> Vec<roster::Agent> {
+        let mut team = roster::agents(&roster::Inputs {
+            listing: self.listing.as_ref(),
+            snapshot: self.snapshot.as_ref(),
+            lead,
+            lead_working,
+            seen: &self.seen,
+            since_ms: self.since_ms,
+            now_ms: Utc::now().timestamp_millis(),
+        });
+        for agent in &mut team {
+            if let Some((title, _)) = self.renamed.get(&agent.session) {
+                agent.name = title.clone();
             }
         }
         team
     }
-}
 
-/// Where an agent stands, from the live state when there is any, else from
-/// its files (an agent of a lead that no longer runs here).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standing {
-    NeedsYou(AgentAttention),
-    Working,
-    Ready,
-}
-
-impl Standing {
-    fn label(self) -> &'static str {
-        match self {
-            Standing::NeedsYou(AgentAttention::Question) => "Asked you a question",
-            Standing::NeedsYou(AgentAttention::Permission) => "Waits for your approval",
-            Standing::Working => "Working",
-            Standing::Ready => "Ready",
-        }
+    fn team(&self) -> Vec<roster::Agent> {
+        self.roster(&[], false)
     }
-}
 
-/// One roster row.
-#[derive(Debug, Clone)]
-struct Member {
-    session: String,
-    title: String,
-    preview: Option<String>,
-    updated_at: Option<String>,
-    standing: Standing,
-}
-
-/// The team: every agent the files list or the live state names.
-fn members(snapshot: Option<&MissionSnapshot>, listing: Option<&MissionV2Listing>) -> Vec<Member> {
-    let listed: Vec<MissionV2Agent> = listing.map(|l| l.agents.clone()).unwrap_or_default();
-    let mut members: Vec<Member> = listed
-        .iter()
-        .map(|agent| Member {
-            session: agent.session_id.clone(),
-            title: agent.title.clone().unwrap_or_else(|| short_title(&agent.session_id)),
-            preview: agent.last_text.clone(),
-            updated_at: agent.updated_at.clone(),
-            standing: standing(snapshot, &agent.session_id),
-        })
-        .collect();
-    if let Some(snapshot) = snapshot {
-        let live = snapshot
-            .worker_activity
-            .keys()
-            .chain(snapshot.agent_attention.keys());
-        for session in live {
-            if members.iter().any(|m| &m.session == session) {
-                continue;
-            }
-            members.push(Member {
-                session: session.clone(),
-                title: short_title(session),
-                preview: None,
-                updated_at: None,
-                standing: standing(Some(snapshot), session),
-            });
-        }
+    fn name_of(&self, session: &str) -> String {
+        self.team()
+            .into_iter()
+            .find(|a| a.session == session)
+            .map_or_else(|| roster::fallback_name(session), |a| a.name)
     }
-    members
-}
-
-fn short_title(session: &str) -> String {
-    format!("Agent {}", session.chars().take(8).collect::<String>())
-}
-
-/// Grouped as Factory's `droidState.ts` groups droids: a pending prompt needs
-/// you, a busy agent works, anything else (a failed turn too) is ready.
-fn standing(snapshot: Option<&MissionSnapshot>, session: &str) -> Standing {
-    if let Some(snapshot) = snapshot {
-        if let Some(attention) = snapshot.agent_attention.get(session) {
-            return Standing::NeedsYou(*attention);
-        }
-        if let Some(activity) = snapshot.worker_activity.get(session) {
-            return if activity.state == "idle" {
-                Standing::Ready
-            } else {
-                Standing::Working
-            };
-        }
-    }
-    // No live word: the agent does not run here now.
-    Standing::Ready
 }
 
 impl Shell {
@@ -255,6 +194,8 @@ impl Shell {
             models: Vec::new(),
             picking_model: false,
             renamed: Default::default(),
+            seen: Default::default(),
+            since_ms: Utc::now().timestamp_millis(),
             _watch: watch,
             _refresh: refresh,
             _models: models,
@@ -398,6 +339,7 @@ impl Shell {
                 .update(cx, |state, _| state.unwatch_subagent_doc(&old.doc_id));
         }
         if let Some(session) = agent {
+            view.seen.insert(session.clone(), Utc::now().timestamp_millis());
             let doc_id = zeron_proto::mission::worker_doc_id(&chat_id, &session);
             let transcript =
                 cx.new(|cx| Transcript::for_doc(self.state.clone(), doc_id.clone(), true, cx));
@@ -423,6 +365,7 @@ impl Shell {
                     doc_id,
                     transcript,
                     confirm_stop: false,
+                    confirm_archive: false,
                 });
             }
         }
@@ -454,11 +397,7 @@ impl Shell {
         let target = chat_id.and_then(|chat_id| {
             let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
             let agent = view.agent.as_ref()?;
-            let title = view.team()
-                .into_iter()
-                .find(|m| m.session == agent.session)
-                .map(|m| m.title)
-                .unwrap_or_else(|| short_title(&agent.session));
+            let title = view.name_of(&agent.session);
             Some(AgentTarget {
                 chat_id,
                 session_id: agent.session.clone(),
@@ -512,11 +451,7 @@ impl Shell {
         let Some(view) = self.mission_v2.as_ref() else {
             return;
         };
-        let current = view
-            .team()
-            .into_iter()
-            .find(|m| m.session == session)
-            .map_or_else(|| short_title(&session), |m| m.title);
+        let current = view.name_of(&session);
         self.open_workstream_roster(cx);
         self.start_inline_rename(session, ChatRenameSurface::WorkstreamAgent, current, None, cx);
     }
@@ -527,7 +462,7 @@ impl Shell {
         let Some(view) = self.mission_v2.as_mut() else {
             return;
         };
-        let current = view.team().into_iter().find(|m| m.session == session).map(|m| m.title);
+        let current = view.team().into_iter().find(|m| m.session == session).map(|m| m.name);
         if title.is_empty() || current.as_deref() == Some(title.as_str()) {
             return;
         }
@@ -573,6 +508,46 @@ impl Shell {
         );
     }
 
+    /// Archive the agent on show. One still working asks first, as Factory's
+    /// archive does ("Session is still running"), and is stopped before it
+    /// is archived; an idle one is archived at once. The view returns to the
+    /// lead, as the archived agent leaves the roster's live groups.
+    fn archive_mission_v2_agent(&mut self, session: String, working: bool, confirmed: bool, cx: &mut Context<Self>) {
+        if working && !confirmed {
+            if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
+                agent.confirm_archive = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.command_mission_v2_agent(
+            zeron_proto::mission::MissionCommand::ArchiveAgent {
+                agent_session_id: session,
+                stop: working,
+            },
+            cx,
+        );
+        self.show_mission_v2_agent(None, cx);
+        let chat = self.mission_v2.as_ref().map(|v| v.chat_id.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RENAME_REREAD).await;
+            this.update(cx, |shell, cx| {
+                if shell.mission_v2.as_ref().map(|v| v.chat_id.clone()) == chat {
+                    shell.read_mission_v2_listing(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn cancel_archive_mission_v2_agent(&mut self, cx: &mut Context<Self>) {
+        if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
+            agent.confirm_archive = false;
+        }
+        cx.notify();
+    }
+
     /// The Workstream tab: the lead, then its agents grouped as Factory's
     /// roster groups them. Picking one shows it in the conversation column.
     pub(super) fn render_workstream_roster(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -581,7 +556,15 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let selected = view.agent.as_ref().map(|a| a.session.clone());
         let lead_updated = view.listing.as_ref().and_then(|l| l.updated_at.clone());
-        let team = view.team();
+        let team = {
+            let state = self.state.read(cx);
+            let lead_working = state
+                .session_for(&chat_id)
+                .is_some_and(|s| s.status == zeron_proto::SessionStatus::Working);
+            let lead: &[zeron_doc::SessionMessageEntry] =
+                if state.selected_chat.as_deref() == Some(chat_id.as_str()) { &state.transcript } else { &[] };
+            view.roster(lead, lead_working)
+        };
         let age = |at: Option<&str>| {
             at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|at| {
@@ -666,31 +649,22 @@ impl Shell {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
             );
-        let groups: [(&str, fn(Standing) -> bool, gpui::Hsla); 3] = [
-            ("Needs you", |s| matches!(s, Standing::NeedsYou(_)), theme.warning),
-            ("Working", |s| s == Standing::Working, theme.accent),
-            ("Ready", |s| s == Standing::Ready, theme.text_faint),
-        ];
-        for (label, admits, dot) in groups {
-            let group: Vec<&Member> = team.iter().filter(|m| admits(m.standing)).collect();
-            if group.is_empty() {
-                continue;
-            }
-            list = list.child(heading(format!("{label} · {}", group.len())));
+        for (status, group) in roster::groups(team) {
+            let dot = match status {
+                Status::WaitingOnYou => theme.warning,
+                Status::Working => theme.accent,
+                Status::Idle | Status::Archived => theme.text_faint,
+            };
+            list = list.child(heading(format!("{} · {}", status.label(), group.len())));
             for member in group {
                 let active = selected.as_deref() == Some(member.session.as_str());
                 let session = member.session.clone();
-                let editor = self.rename_input_for(&member.session, ChatRenameSurface::WorkstreamAgent);
-                let needs_you = matches!(member.standing, Standing::NeedsYou(_));
-                let detail = if needs_you {
-                    Some(member.standing.label().to_owned())
-                } else {
-                    member
-                        .preview
-                        .as_deref()
-                        .and_then(|text| text.lines().find(|l| !l.trim().is_empty()))
-                        .map(str::to_owned)
-                };
+                let pending = member.pending_spawn.is_some();
+                let editor = (!pending)
+                    .then(|| self.rename_input_for(&member.session, ChatRenameSurface::WorkstreamAgent))
+                    .flatten();
+                let waiting = member.attention.is_some();
+                let detail = member.attention.clone().or_else(|| pending.then(|| "Starting".to_owned()));
                 list = list.child(
                     row(format!("workstream-roster-{}", member.session).into(), active)
                         .child(
@@ -714,9 +688,13 @@ impl Shell {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(crate::typography::ui_rems(13.0))
-                                        .text_color(theme.text)
-                                        .child(SharedString::from(member.title.clone()))
+                                        .text_color(if pending { theme.text_muted } else { theme.text })
+                                        .when(member.unread && !active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                                        .child(SharedString::from(member.name.clone()))
                                         .into_any_element(),
+                                })
+                                .when(member.unread && !active, |el| {
+                                    el.child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.accent))
                                 })
                                 .child(
                                     div()
@@ -732,17 +710,19 @@ impl Shell {
                                     .pl(px(14.0))
                                     .truncate()
                                     .text_size(crate::typography::ui_rems(12.0))
-                                    .text_color(if needs_you { theme.warning } else { theme.text_muted })
+                                    .text_color(if waiting { theme.warning } else { theme.text_muted })
                                     .child(SharedString::from(text)),
                             )
                         })
-                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                            this.show_mission_v2_agent(Some(session.clone()), cx);
-                            // A double-click edits the title in place, as on a chat's row.
-                            if event.click_count() >= 2 {
-                                this.open_rename_agent(session.clone(), cx);
-                            }
-                        })),
+                        .when(!pending, |el| {
+                            el.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                                this.show_mission_v2_agent(Some(session.clone()), cx);
+                                // A double-click edits the title in place, as on a chat's row.
+                                if event.click_count() >= 2 {
+                                    this.open_rename_agent(session.clone(), cx);
+                                }
+                            }))
+                        }),
                 );
             }
         }
@@ -879,25 +859,26 @@ impl Shell {
         let member = view.team()
             .into_iter()
             .find(|m| m.session == agent.session);
-        let standing = member.as_ref().map_or(Standing::Ready, |m| m.standing);
+        let status = member.as_ref().map_or(Status::Idle, |m| m.status);
+        let waiting_on = member.as_ref().and_then(|m| m.waiting_on);
         let title = member
             .as_ref()
-            .map_or_else(|| short_title(&agent.session), |m| m.title.clone());
+            .map_or_else(|| roster::fallback_name(&agent.session), |m| m.name.clone());
         let transcript = agent.transcript.clone();
         let session = agent.session.clone();
         let confirm_stop = agent.confirm_stop;
-        let note = match standing {
-            _ if confirm_stop => format!(
-                "Stop \u{2018}{title}\u{2019}? This cancels its current run and queued messages. Its conversation and file changes stay."
-            ),
-            Standing::NeedsYou(AgentAttention::Question) => {
+        let confirm_archive = agent.confirm_archive;
+        let working = matches!(status, Status::Working | Status::WaitingOnYou);
+        let note = match status {
+            _ if confirm_archive => "Session is still running. Archiving it will stop the agent where it is. Changes it has already made stay on disk, but the turn will not finish.".to_owned(),
+            // Factory's Stop confirmation (`stopAgent`, `theCurrentTurnWillEnd…`).
+            _ if confirm_stop => "Stop agent? The current turn will end. Changes already made will be kept.".to_owned(),
+            Status::WaitingOnYou if waiting_on == Some(AgentAttention::Question) => {
                 format!("{title} asked you a question: answer it in the card in the lead's chat.")
             }
-            Standing::NeedsYou(AgentAttention::Permission) => {
-                format!("{title} waits for your approval in the lead's chat.")
-            }
-            Standing::Working => format!("{title} is working. Its progress streams here."),
-            Standing::Ready => format!("{title} is ready. Message it below, or go back to the lead."),
+            Status::WaitingOnYou => format!("{title} waits for your approval in the lead's chat."),
+            Status::Working => format!("{title} is working. Its progress streams here."),
+            Status::Idle | Status::Archived => format!("{title} is idle. Message it below, or go back to the lead."),
         };
         let footer = div()
             .rounded(px(10.0))
@@ -917,7 +898,22 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(note)),
             )
-            .when(confirm_stop, |el| {
+            .when(confirm_archive, |el| {
+                let session = session.clone();
+                el.child(
+                    popover::btn_ghost(&theme, "Cancel", "workstream-agent-archive-cancel")
+                        .id("workstream-agent-archive-cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_archive_mission_v2_agent(cx))),
+                )
+                .child(
+                    popover::btn_danger(&theme, "Stop and archive")
+                        .id("workstream-agent-archive-confirm")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.archive_mission_v2_agent(session.clone(), true, true, cx)
+                        })),
+                )
+            })
+            .when(confirm_stop && !confirm_archive, |el| {
                 let session = session.clone();
                 el.child(
                     popover::btn_ghost(&theme, "Cancel", "workstream-agent-stop-cancel")
@@ -925,16 +921,17 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_mission_v2_agent(false, cx))),
                 )
                 .child(
-                    popover::btn_danger(&theme, "Stop")
+                    popover::btn_danger(&theme, "Stop agent")
                         .id("workstream-agent-stop-confirm")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stop_mission_v2_agent(session.clone(), cx)
                         })),
                 )
             })
-            .when(!confirm_stop, |el| {
+            .when(!confirm_stop && !confirm_archive, |el| {
                 let rename = session.clone();
-                el.when(standing != Standing::Ready, |el| {
+                let archive = session.clone();
+                el.when(working, |el| {
                     el.child(
                         popover::btn_ghost(&theme, "Stop", "workstream-agent-stop")
                             .id("workstream-agent-stop")
@@ -945,6 +942,13 @@ impl Shell {
                     popover::btn_ghost(&theme, "Rename", "workstream-agent-rename")
                         .id("workstream-agent-rename")
                         .on_click(cx.listener(move |this, _, _, cx| this.open_rename_agent(rename.clone(), cx))),
+                )
+                .child(
+                    popover::btn_ghost(&theme, "Archive", "workstream-agent-archive")
+                        .id("workstream-agent-archive")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.archive_mission_v2_agent(archive.clone(), working, false, cx)
+                        })),
                 )
                 .child(
                     popover::btn_primary(&theme, "Back to the lead")
@@ -964,59 +968,5 @@ impl Shell {
                 .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
                 .into_any_element(),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zeron_proto::mission::MissionV2AgentStatus;
-    use zeron_proto::mission::WorkerActivity;
-
-    fn listed(session: &str, status: MissionV2AgentStatus) -> MissionV2Agent {
-        MissionV2Agent {
-            session_id: session.into(),
-            title: Some(session.to_uppercase()),
-            status,
-            updated_at: None,
-            last_text: None,
-            pending_questions: 0,
-            pending_permissions: 0,
-        }
-    }
-
-    #[test]
-    fn the_roster_reads_live_state_first_and_files_after() {
-        let listing = MissionV2Listing {
-            session_id: "lead".into(),
-            title: None,
-            cwd: None,
-            updated_at: None,
-            agents: vec![
-                listed("asker", MissionV2AgentStatus::Working),
-                listed("keeper", MissionV2AgentStatus::Failed),
-                listed("idle", MissionV2AgentStatus::Working),
-            ],
-        };
-        let mut snapshot = MissionSnapshot::default();
-        snapshot
-            .agent_attention
-            .insert("asker".into(), AgentAttention::Question);
-        snapshot.worker_activity.insert(
-            "fresh".into(),
-            WorkerActivity {
-                state: "executing_tool".into(),
-                changed_at_ms: 1,
-            },
-        );
-        let team = members(Some(&snapshot), Some(&listing));
-        let of = |session: &str| team.iter().find(|m| m.session == session).unwrap().standing;
-        assert_eq!(of("asker"), Standing::NeedsYou(AgentAttention::Question));
-        // No live word: ready, whatever the files last said (a failure too).
-        assert_eq!(of("keeper"), Standing::Ready);
-        assert_eq!(of("idle"), Standing::Ready);
-        // Live before the files list it.
-        assert_eq!(of("fresh"), Standing::Working);
-        assert_eq!(team.iter().find(|m| m.session == "fresh").unwrap().title, "Agent fresh");
     }
 }

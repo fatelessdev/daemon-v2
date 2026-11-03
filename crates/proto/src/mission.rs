@@ -487,6 +487,11 @@ pub struct MissionSnapshot {
     /// turn. Absent while it needs nothing (Factory's roster "attention").
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_attention: BTreeMap<String, AgentAttention>,
+    /// The roster's attention line for each agent in `agent_attention`, in
+    /// Factory's words (`gYd`: "Needs approval to run Execute", "Has 2
+    /// questions for you").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_attention_summary: BTreeMap<String, String>,
 }
 
 /// Why a workstream agent needs the person: Factory's
@@ -582,6 +587,12 @@ pub enum MissionCommand {
         agent_session_id: String,
         title: String,
     },
+    /// The person's Archive on one of a workstream lead's agents
+    /// (`daemon.archive_session`): hidden from the roster's live groups.
+    /// `stop` is Factory's "Stop and archive" for an agent still working:
+    /// its turn ends first, then it is archived (`force`).
+    #[serde(rename_all = "camelCase")]
+    ArchiveAgent { agent_session_id: String, stop: bool },
 }
 
 /// The chat-level model option that puts a Droid chat in Mission mode
@@ -701,9 +712,6 @@ pub enum MissionV2AgentStatus {
     Working,
     /// Its last turn ended; it waits for a message.
     Idle,
-    /// Its last turn ended in a failure (read from disk, while Droid's
-    /// daemon can't be asked; the daemon's roster has no such state).
-    Failed,
     /// It waits on the person: a question or permission request is open,
     /// or it waits for a tool confirmation (the desktop roster's
     /// `WaitingOnYou`).
@@ -812,11 +820,17 @@ pub enum MissionUpdate {
         worker_session_id: String,
         activity: WorkerActivity,
     },
+    /// The model the chat's own Droid session runs on, as its
+    /// `settings_updated` reports it (the desktop app's `setModelId`).
+    SessionModel { model: WorkerModel },
     /// What a workstream agent now needs from the person (`None`: nothing).
     #[serde(rename_all = "camelCase")]
     AgentAttention {
         session_id: String,
         attention: Option<AgentAttention>,
+        /// Its attention line ([`MissionSnapshot::agent_attention_summary`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     /// The orchestrator's `missionSettings` from its `settings_updated`.
     Settings { settings: MissionModelSettings },
@@ -924,14 +938,21 @@ impl MissionSnapshot {
             } => {
                 self.worker_activity.insert(worker_session_id, activity);
             }
+            MissionUpdate::SessionModel { .. } => {}
             MissionUpdate::AgentAttention {
                 session_id,
                 attention,
+                summary,
             } => match attention {
                 Some(attention) => {
+                    match summary {
+                        Some(summary) => self.agent_attention_summary.insert(session_id.clone(), summary),
+                        None => self.agent_attention_summary.remove(&session_id),
+                    };
                     self.agent_attention.insert(session_id, attention);
                 }
                 None => {
+                    self.agent_attention_summary.remove(&session_id);
                     self.agent_attention.remove(&session_id);
                 }
             },

@@ -4708,6 +4708,12 @@ async fn drive_run(
         // never the transcript; like context usage it can settle after Done
         // and must not reopen a turn.
         if let AgentEvent::Mission { update } = event {
+            if let zeron_proto::mission::MissionUpdate::SessionModel { model } = &update
+                && let Some(workspace) = inner.workspace()
+            {
+                crate::droid_sync::session_model(&workspace, &chat_id, &model.model_id);
+                continue;
+            }
             inner.publish(&chat_id, &AgentEvent::Mission { update: update.clone() });
             let current = mission.get_or_insert_with(|| doc_ref.mission().unwrap_or_default());
             current.apply(update);

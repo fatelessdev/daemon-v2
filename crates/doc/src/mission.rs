@@ -87,6 +87,7 @@ impl SessionDoc {
             mission_settings: core.mission_settings,
             worker_activity: self.mission_json("activity"),
             agent_attention: self.mission_json("attention"),
+            agent_attention_summary: self.mission_json("attentionSummary"),
         })
     }
 
@@ -145,6 +146,10 @@ impl SessionDoc {
         changed |= put(
             "attention",
             serde_json::to_string(&snapshot.agent_attention)?,
+        )?;
+        changed |= put(
+            "attentionSummary",
+            serde_json::to_string(&snapshot.agent_attention_summary)?,
         )?;
 
         let features = map.ensure_mergeable_map("features")?;
@@ -247,6 +252,7 @@ mod tests {
         mission.apply(MissionUpdate::AgentAttention {
             session_id: "agent".into(),
             attention: Some(AgentAttention::Question),
+            summary: None,
         });
         let mut log = mission.progress_log.clone();
         log.push(ProgressLogEntry::MissionPaused {

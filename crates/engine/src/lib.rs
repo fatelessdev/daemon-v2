@@ -37,6 +37,7 @@ use zeron_sync::DocsStore;
 
 pub mod agent_accounts;
 mod droid_quota;
+mod droid_sync;
 pub mod auth;
 mod change_request_store;
 pub mod change_requests;

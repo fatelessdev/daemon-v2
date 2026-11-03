@@ -40,6 +40,7 @@ pub mod files;
 pub mod frost;
 mod glass;
 mod haptics;
+pub mod harness;
 pub mod harness_mode;
 pub mod history;
 pub mod icons;

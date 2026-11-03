@@ -3,6 +3,11 @@
 Status: agreed 2026-11-01; P1 built. Covers the whole mode; P1 is specified
 in full, P2–P4 in outline.
 
+**Superseded on 2026-11-03 by `docs/adr/0003-harness-mode-rebuilds-the-factory-app.md`.**
+The rule below that "Zeron's pattern wins" no longer holds: the Factory
+desktop app decides both layout and behaviour, and Zeron supplies only the
+design language and whatever primitives fit.
+
 ## Why
 
 Daemon has two jobs: Zeron's multi-harness orchestration, and a home for

@@ -12,6 +12,13 @@ keep Droid's similar-sounding features apart.
 This app: Zeron plus harness mode.
 _Avoid_: the daemon (unqualified)
 
+**Harness mode**:
+Daemon's mode for Droid: the Factory desktop app's features, in Zeron's design language.
+_Avoid_: Droid mode, wrapper
+
+**Zeron mode**:
+Daemon's mode for every other agent, as upstream Zeron ships it.
+
 **Droid's daemon**:
 Droid's own background service on a machine; the one that runs automations on schedule.
 _Avoid_: daemon (unqualified), Daemon

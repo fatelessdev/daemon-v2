@@ -65,6 +65,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use zeron_doc::{MessagePart, SessionCommandPayload};
+use zeron_harness::droid::ChatChange;
 use zeron_proto::{
     AgentEvent, ChatConfig, CreateWorktreeOutcome, EngineInfo, HarnessId, HarnessUpdatePolicy,
     ProjectActionDraft, Space, ToolCall, WorkspaceScope,
@@ -1881,11 +1882,11 @@ impl EngineRpc {
                 });
                 Ok(())
             }
-            MutateParams::RenameChat { chat_id, title } => self
-                .workspace
-                .rename_chat(&chat_id, &title)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::RenameChat { chat_id, title } => {
+                self.workspace.rename_chat(&chat_id, &title).map_err(failed)?;
+                crate::droid_sync::follow(&self.workspace, &chat_id, ChatChange::Renamed(title));
+                Ok(())
+            }
             MutateParams::SetChatBranch { chat_id, branch } => self
                 .workspace
                 .set_chat_branch(&chat_id, &branch)
@@ -1914,11 +1915,11 @@ impl EngineRpc {
                     .map_err(failed)
                     .map(drop)
             }
-            MutateParams::SetChatArchived { chat_id, archived } => self
-                .workspace
-                .set_chat_archived(&chat_id, archived)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::SetChatArchived { chat_id, archived } => {
+                self.workspace.set_chat_archived(&chat_id, archived).map_err(failed)?;
+                crate::droid_sync::follow(&self.workspace, &chat_id, ChatChange::Archived(archived));
+                Ok(())
+            }
             MutateParams::ChangeSidebarPin { change } => {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }
@@ -2924,6 +2925,15 @@ impl RpcService for EngineRpc {
                 chat.last_seen_at = None;
                 chat.harness_session_id = None;
                 chat.harness_session_cwd = None;
+                // A Droid chat's fork resumes Droid's own fork of its session.
+                if let Some(forked) = crate::droid_sync::fork(&source)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
+                {
+                    chat.harness_session_id = Some(forked);
+                    chat.harness_session_cwd = source.harness_session_cwd.clone();
+                    chat.harness_session_harness = Some(HarnessId::Droid.as_str().to_owned());
+                }
                 chat.room_gen = Some(2);
                 // Missing rows open on chat2. Persist history before publishing
                 // the registry row so a crash cannot leave a discoverable empty fork.
@@ -3188,16 +3198,15 @@ impl RpcService for EngineRpc {
                     acknowledge: bool,
                 }
                 let p: Params = parse_params(params)?;
-                let entry = tokio::task::spawn_blocking(move || {
-                    let cwd = std::path::PathBuf::from(&p.cwd);
-                    if p.acknowledge {
-                        zeron_harness::droid::acknowledge_mission_entry(&cwd)?;
-                    }
-                    Ok::<_, std::io::Error>(zeron_harness::droid::mission_entry(&cwd))
-                })
-                .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                let cwd = std::path::PathBuf::from(&p.cwd);
+                if p.acknowledge {
+                    zeron_harness::droid::acknowledge_mission_entry(&cwd)
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                }
+                let entry = zeron_harness::droid::mission_entry(&cwd)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&entry)
             }
             methods::LIST_MISSIONS => {
@@ -3207,10 +3216,16 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&missions)
             }
             methods::LIST_AUTOMATIONS => {
-                RpcReply::value(&zeron_harness::droid::list_automations().await)
+                let automations = zeron_harness::droid::list_automations()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&automations)
             }
             methods::LIST_MISSIONS_V2 => {
-                RpcReply::value(&zeron_harness::droid::list_missions_v2().await)
+                let workstreams = zeron_harness::droid::list_missions_v2()
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&workstreams)
             }
             methods::LOAD_WORKER_HISTORY => {
                 #[derive(Deserialize)]
