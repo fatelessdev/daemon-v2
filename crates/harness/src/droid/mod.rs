@@ -530,10 +530,9 @@ impl DroidHarness {
         &self,
         request: RunRequest,
         controls: RunControls,
-        title: bool,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let exe = self.resolve_executable()?;
-        let host = if on_daemon(&request, title) {
+        let host = if on_daemon(&request) {
             None
         } else {
             Some(Host::Exec(ExecHost::spawn(&exe, Path::new(&request.cwd), &request.env)?))
@@ -552,15 +551,12 @@ impl DroidHarness {
                     }
                 },
             };
-            // A title is never worth a browser window.
-            let sign_in = if title {
-                None
-            } else {
+            let sign_in = {
                 let model = request.model.as_deref().map(str::trim);
                 let model = model.filter(|m| !m.is_empty() && *m != "default");
                 proxy::sign_in_needed(&factory_home(&request.env), model).await
             };
-            let mut runner = session::Runner::new(host, tx, request, title);
+            let mut runner = session::Runner::new(host, tx, request);
             runner.sign_in = sign_in;
             // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
@@ -612,16 +608,11 @@ async fn daemon_host(
 
 /// Whether a run's session lives on Droid's daemon, as the Factory desktop
 /// app runs every session (factory-re `notes/10-daemon-plumbing.md`).
-/// A thread title stays a short-lived `droid exec` of its own (Droid as
-/// Zeron's title model for other chats; Droid chats take Droid's own title),
-/// and so does a run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`,
-/// the replay tests): the daemon serves one home. `ZERON_DROID_TRANSPORT=
-/// daemon` puts such a run on a test's own daemon serving the test's home
-/// (`ZERON_DROID_DAEMON_PORT`).
-fn on_daemon(request: &RunRequest, title: bool) -> bool {
-    if title {
-        return false;
-    }
+/// A run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`, the replay
+/// tests) stays a short-lived `droid exec`: the daemon serves one home.
+/// `ZERON_DROID_TRANSPORT=daemon` puts such a run on a test's own daemon
+/// serving the test's home (`ZERON_DROID_DAEMON_PORT`).
+fn on_daemon(request: &RunRequest) -> bool {
     let transport = request
         .env
         .get("ZERON_DROID_TRANSPORT")
@@ -707,22 +698,13 @@ impl Harness for DroidHarness {
             )
             .await
     }
-    /// A session with no tools, asked for the title as quoted data.
-    async fn run_title(
-        &self,
-        request: RunRequest,
-        controls: RunControls,
-    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        proxy::ensure_running(factory_home(&request.env)).await?;
-        self.start(request, controls, true)
-    }
     async fn run(
         &self,
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         proxy::ensure_running(factory_home(&request.env)).await?;
-        self.start(request, controls, false)
+        self.start(request, controls)
     }
 }
 

@@ -636,26 +636,6 @@ async fn plan_mode_asks_before_implementing(backend: Backend) {
     s.assert_file("src/main.ts", |t| t.is_some_and(|t| t.contains("subtract")));
     ends(stream, controls).await;
 }
-
-async fn titles_come_from_a_session_without_tools(backend: Backend) {
-    let s = setup(backend, "title");
-    let (run, controls) = answering("No");
-    let mut stream = s
-        .harness
-        .run_title(
-            s.request("Fix the flaky login test in the auth service", AccessMode::FullAccess),
-            run,
-        )
-        .await
-        .unwrap();
-    let events = turn(&mut stream).await;
-    assert_eq!(done(&events).0, DoneStatus::Completed);
-    assert!(calls(&events).is_empty(), "{events:?}");
-    let title = text(&events);
-    assert!(!title.trim().is_empty() && title.split_whitespace().count() <= 8, "{title}");
-    ends(stream, controls).await;
-}
-
 /// A chat in Mission mode: Droid proposes, the person approves, the
 /// runner spawns a worker whose own transcript streams to its doc, and
 /// Mission Control's commands reach the session (settings at the start, an
@@ -1206,7 +1186,6 @@ mod run {
         steers_join_the_turn_and_a_stop_keeps_the_runtime => live_steers_join_the_turn_and_a_stop_keeps_the_runtime,
         subagents_stream_into_their_chip => live_subagents_stream_into_their_chip,
         plan_mode_asks_before_implementing => live_plan_mode_asks_before_implementing,
-        titles_come_from_a_session_without_tools => live_titles_come_from_a_session_without_tools,
         missions_run_with_live_workers => live_missions_run_with_live_workers,
     }
 

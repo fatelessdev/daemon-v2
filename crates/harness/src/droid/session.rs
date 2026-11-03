@@ -58,8 +58,6 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// Droid's subagent tools (by tool id): off when Zeron's side chats replace them.
 const SUBAGENT_TOOLS: [&str; 3] = ["task-cli", "task-output-cli", "task-stop-cli"];
-/// A tool id no tool has: restricting a session to it leaves no tools.
-const NO_TOOLS: &str = "zeron-title-no-tools";
 
 /// What a request in flight was for.
 enum Pending {
@@ -88,7 +86,6 @@ pub(super) struct Runner {
     client: Client,
     pub tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     request: RunRequest,
-    title: bool,
     session: String,
     assistant: String,
     model: String,
@@ -181,7 +178,6 @@ impl Runner {
         host: Host,
         tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
         request: RunRequest,
-        title: bool,
     ) -> Self {
         let client = host.client();
         let subagents = Subagents::new(tx.clone(), &request.env);
@@ -190,7 +186,6 @@ impl Runner {
             client,
             tx,
             request,
-            title,
             session: String::new(),
             assistant: uuid::Uuid::new_v4().to_string(),
             model: String::new(),
@@ -292,27 +287,21 @@ impl Runner {
             .filter(|m| !m.is_empty() && *m != "default")
     }
 
-    /// The session settings this run asks for. A title run is spec mode with
-    /// no autonomy (and, at open, no tools).
+    /// The session settings this run asks for.
     fn settings(&self) -> Value {
-        let (mode, autonomy) = if self.title {
-            ("spec", "off")
+        // The chat's own level (Medium included), else its access mode's.
+        let autonomy = if self.request.auto_approve {
+            Autonomy::High
         } else {
-            // The chat's own level (Medium included), else its access mode's.
-            let autonomy = if self.request.auto_approve {
-                Autonomy::High
-            } else {
-                Autonomy::of(&self.request.model_options, self.request.access)
-            }
-            .wire();
-            let mode = if self.mission_mode() || self.mission_v2() {
-                "mission"
-            } else if self.request.plan {
-                "spec"
-            } else {
-                "auto"
-            };
-            (mode, autonomy)
+            Autonomy::of(&self.request.model_options, self.request.access)
+        }
+        .wire();
+        let mode = if self.mission_mode() || self.mission_v2() {
+            "mission"
+        } else if self.request.plan {
+            "spec"
+        } else {
+            "auto"
         };
         let mut settings = json!({"interactionMode": mode, "autonomyLevel": autonomy});
         if let Some(model) = self.model_id() {
@@ -323,9 +312,7 @@ impl Runner {
         }
         // The model Spec mode plans with, as the desktop app's spec model
         // picker sets it (`setSpecModeModelId`).
-        if !self.title
-            && let Some(model) = zeron_proto::droid_session::spec_model(&self.request.model_options)
-        {
+        if let Some(model) = zeron_proto::droid_session::spec_model(&self.request.model_options) {
             settings["specModeModelId"] = json!(model);
             if let Some(effort) = self
                 .request
@@ -345,9 +332,9 @@ impl Runner {
         settings
     }
 
-    /// The chat is in Mission mode (a title never is).
+    /// The chat is in Mission mode.
     fn mission_mode(&self) -> bool {
-        !self.title && zeron_proto::mission::mission_mode(&self.request.model_options)
+        zeron_proto::mission::mission_mode(&self.request.model_options)
     }
 
     /// The model a workstream lead's agents spawn on: the chat's pick, else
@@ -367,16 +354,14 @@ impl Runner {
         }
     }
 
-    /// The chat is a Missions 2.0 lead (a title never is).
+    /// The chat is a Missions 2.0 lead.
     fn mission_v2(&self) -> bool {
-        !self.title && zeron_proto::mission::mission_v2(&self.request.model_options)
+        zeron_proto::mission::mission_v2(&self.request.model_options)
     }
 
-    /// The chat's Script mode choice; a title keeps the model's default.
+    /// The chat's Script mode choice.
     fn tool_execution_mode(&self) -> Option<&'static str> {
-        (!self.title)
-            .then(|| catalog::tool_execution_mode(&self.request.model_options))
-            .flatten()
+        catalog::tool_execution_mode(&self.request.model_options)
     }
 
     /// [`Self::settings`] for a live session: no Script mode choice is a
@@ -384,7 +369,7 @@ impl Runner {
     /// word for.
     fn update_params(&mut self) -> Value {
         let mut settings = self.settings();
-        if !self.title && self.tool_execution_mode().is_none() {
+        if self.tool_execution_mode().is_none() {
             settings["toolExecutionMode"] = Value::Null;
         }
         // Entering or leaving Mission mode changes what the session is, as
@@ -501,11 +486,6 @@ impl Runner {
         if let Some(servers) = self.mcp_servers() {
             params["mcpServers"] = servers;
         }
-        if self.title {
-            params["restrictToolIds"] = json!([NO_TOOLS]);
-            params["autoRejectPermissionRequests"] = json!(true);
-            params["disableBuiltinSkills"] = json!(true);
-        }
         let opened = self.call("droid.initialize_session", params, backlog).await?;
         self.session = string(&opened, "sessionId").to_owned();
         if opened["settings"]["tags"].is_array() {
@@ -547,10 +527,8 @@ impl Runner {
             .unwrap_or("default")
             .to_owned();
         self.started().await?;
-        if !self.title {
-            self.list_commands()?;
-            self.report_model(&settings).await?;
-        }
+        self.list_commands()?;
+        self.report_model(&settings).await?;
         if self.client.scope().is_some() && mission_v2::is_lead(&self.tags) {
             self.list_agents(None)?;
         }
@@ -569,15 +547,7 @@ impl Runner {
             self.emit(AgentEvent::Error { message }).await?;
             login.finish().await?;
         }
-        let prompt = if self.title {
-            format!(
-                "{}\n\n<session_request>\n{}\n</session_request>",
-                crate::TITLE_INSTRUCTIONS,
-                self.request.prompt
-            )
-        } else {
-            self.request.prompt.clone()
-        };
+        let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
         let opener = self.submit(&prompt, &attachments)?;
         self.begin();
@@ -586,7 +556,7 @@ impl Runner {
         for frame in backlog {
             self.frame(frame).await?;
         }
-        let mut open = !self.title;
+        let mut open = true;
         loop {
             if self.unloaded || (!open && !self.active && self.pending_prompts() == 0) {
                 return Ok(());
@@ -1204,9 +1174,7 @@ impl Runner {
                 if let Some(model) = settings["modelId"].as_str() {
                     self.model = model.to_owned();
                 }
-                if !self.title {
-                    self.report_model(settings).await?;
-                }
+                self.report_model(settings).await?;
                 if settings["tags"].is_array() {
                     self.tags = settings["tags"].clone();
                     self.orchestrator = mission::is_orchestrator(settings);
@@ -1294,9 +1262,9 @@ impl Runner {
             }
             _ => params,
         };
-        let input = self.input.clone().filter(|_| !self.title);
+        let input = self.input.clone();
         match method {
-            "droid.request_permission" if !self.title && permission::mission_proposal(params).is_some() => {
+            "droid.request_permission" if permission::mission_proposal(params).is_some() => {
                 let question = permission::mission_proposal(params).expect("checked");
                 // Droid pins the proposal into its transcript above the menu;
                 // here it reads as the reply's own markdown.
@@ -1345,7 +1313,7 @@ impl Runner {
                 Ok(())
             }
             "droid.request_permission" => {
-                match permission::decide(params, self.title) {
+                match permission::decide(params, false) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),
                     Decision::Ask { mut question, choices } => {
                         permission::label_agent(params, std::slice::from_mut(&mut question));
