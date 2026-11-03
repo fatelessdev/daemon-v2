@@ -2378,6 +2378,8 @@ pub struct Shell {
     pending_workspace_command: Option<crate::composer::WorkspaceCommand>,
     /// Harness mode: a Factory app command typed in a Droid chat.
     pending_droid_command: Option<crate::harness::commands::DroidCommand>,
+    /// Harness mode: "Trust this folder?" is up for a new Droid chat's send.
+    droid_trust: Option<crate::harness::folder_trust::TrustAsk>,
     /// The sidebar's space-filter dropdown.
     spaces_menu: popover::Popup<spaces::SpacesMenu>,
     /// Hover/drag + scroll-linger state of the dropdown's floating rail.
@@ -2690,6 +2692,10 @@ impl Shell {
                     this.pending_droid_command = Some(command.clone());
                     cx.notify();
                 }
+                ComposerEvent::DroidFolderTrust(ask) => {
+                    this.droid_trust = Some(ask.clone());
+                    cx.notify();
+                }
                 ComposerEvent::AnnotationsChanged(numbers) => {
                     let key = this.panel_key(cx);
                     for surface in this.right_tabs.get(&key).into_iter().flatten() {
@@ -2960,6 +2966,7 @@ impl Shell {
             recent_files: std::collections::HashMap::new(),
             pending_workspace_command: None,
             pending_droid_command: None,
+            droid_trust: None,
             spaces_menu: popover::Popup::default(),
             spaces_menu_bar: popover::MenuScrollbarState::default(),
             sidebar_view_menu: popover::Popup::default(),
@@ -12323,6 +12330,7 @@ impl Shell {
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
             .children(self.mission_onboarding_overlay(window.viewport_size()))
+            .children(self.droid_trust_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
 

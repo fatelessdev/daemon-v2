@@ -5686,6 +5686,8 @@ pub enum ComposerEvent {
     WorkspaceCommand(WorkspaceCommand),
     /// Harness mode: one of Factory's app commands in a Droid chat.
     DroidCommand(crate::harness::commands::DroidCommand),
+    /// Harness mode: ask whether to trust the folder before this send.
+    DroidFolderTrust(crate::harness::folder_trust::TrustAsk),
     /// The annotation numbers the draft holds changed.
     AnnotationsChanged(Vec<u32>),
     /// The pointer is on this annotation's chip (`None`: on none).
@@ -6352,6 +6354,11 @@ pub struct Composer {
     /// Harness mode: this send came with Ctrl/Cmd+Enter
     /// ([`crate::harness::queue`]).
     modified_send: bool,
+    /// Harness mode: folders Droid trusts, as checked this run
+    /// ([`crate::harness::folder_trust`]), and the send waiting on a check
+    /// or on the person's answer.
+    droid_trusted: std::collections::HashSet<String>,
+    droid_trust_wait: Option<(String, bool)>,
     /// While a workstream agent is on show, sends go to it (Droid's
     /// `send_worker_message` through its lead) instead of to the chat.
     agent_target: Option<AgentTarget>,
@@ -6702,6 +6709,8 @@ impl Composer {
             state,
             input,
             modified_send: false,
+            droid_trusted: Default::default(),
+            droid_trust_wait: None,
             agent_target: None,
             queue_edit_draft: None,
             queue_edit_attachment_draft: None,
@@ -9431,6 +9440,16 @@ impl Composer {
         };
         let space_id = space.as_ref().map(|s| s.id.clone());
         let space_path = space.as_ref().map(|s| s.path.clone());
+        // Harness mode: a new Droid chat on this computer starts only in a
+        // folder Droid trusts, as Factory's new-session flow checks.
+        if is_new
+            && host_device_id.is_none()
+            && self.pickers.read(cx).droid_controls(cx)
+            && let Some(path) = space_path.clone().filter(|p| !self.droid_trusted.contains(p))
+        {
+            self.check_droid_trust(path, text, queue, false, cx);
+            return;
+        }
         // A host that predates scratch folders runs a projectless chat in `~`.
         let scratch_folders = {
             let state = self.state.read(cx);
@@ -17489,3 +17508,55 @@ impl Composer {
 #[cfg(test)]
 #[path = "composer_dictation_tests.rs"]
 mod dictation_tests;
+
+impl Composer {
+    /// Ask Droid whether it trusts `path` (trusting it first when `trust`),
+    /// then send `text` once it does, or ask the person.
+    fn check_droid_trust(&mut self, path: String, text: String, queue: bool, trust: bool, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.droid_trust_wait = Some((text, queue));
+        let params = serde_json::json!({ "path": path, "trust": trust });
+        cx.spawn(async move |this, cx| {
+            let answer = engine.client().call(methods::DROID_FOLDER_TRUST, params).await;
+            this.update(cx, |composer, cx| {
+                let Some((text, queue)) = composer.droid_trust_wait.take() else {
+                    return;
+                };
+                match answer {
+                    Ok(answer) if answer["promptRequired"] != true => {
+                        composer.droid_trusted.insert(path);
+                        composer.send(text, queue, cx);
+                    }
+                    Ok(answer) => {
+                        let root = answer["trustRootPath"].as_str().unwrap_or(&path).to_owned();
+                        composer.droid_trust_wait = Some((text, queue));
+                        cx.emit(ComposerEvent::DroidFolderTrust(crate::harness::folder_trust::TrustAsk {
+                            path,
+                            root,
+                        }));
+                    }
+                    Err(_) => {
+                        composer.failure = Some(crate::harness::folder_trust::UNVERIFIED.into());
+                        composer.failure_key = None;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The person answered "Trust this folder?".
+    pub fn droid_trust_answered(&mut self, ask: &crate::harness::folder_trust::TrustAsk, trusted: bool, cx: &mut Context<Self>) {
+        let Some((text, queue)) = self.droid_trust_wait.take() else {
+            return;
+        };
+        if trusted {
+            self.check_droid_trust(ask.path.clone(), text, queue, true, cx);
+        }
+        cx.notify();
+    }
+}

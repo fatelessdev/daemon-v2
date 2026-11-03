@@ -5,6 +5,7 @@ pub mod background_tasks;
 pub mod commands;
 pub mod cutoff;
 pub mod defaults_page;
+pub mod folder_trust;
 pub mod live;
 pub mod queue;
 pub mod roster;

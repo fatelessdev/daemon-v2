@@ -3466,6 +3466,19 @@ impl RpcService for EngineRpc {
             }
             methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
+            methods::DROID_FOLDER_TRUST => {
+                #[derive(Deserialize)]
+                struct Params {
+                    path: String,
+                    #[serde(default)]
+                    trust: bool,
+                }
+                let p: Params = parse_params(params)?;
+                let answer = zeron_harness::droid::folder_trust(&p.path, p.trust)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&answer)
+            }
             methods::BIND_DROID_SESSION => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]

@@ -487,6 +487,10 @@ pub mod methods {
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";
+    /// `{path, trust?}` → `{isTrusted, trustRootPath, promptRequired}`:
+    /// whether this device's Droid trusts a folder; `trust: true` trusts it
+    /// first.
+    pub const DROID_FOLDER_TRUST: &str = "DroidFolderTrust";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.

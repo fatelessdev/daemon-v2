@@ -152,6 +152,17 @@ pub async fn compact_session(
     store::call(daemon_client::port(&Default::default()), "daemon.compact_session", params).await
 }
 
+/// Whether Droid trusts the folder `path` (`daemon.check_folder_trust`):
+/// `{isTrusted, trustRootPath, promptRequired}`. With `trust`, trust it
+/// first (`daemon.trust_folder`).
+pub async fn folder_trust(path: &str, trust: bool) -> Result<serde_json::Value, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    if trust {
+        store::call(port, "daemon.trust_folder", json!({"path": path})).await?;
+    }
+    store::call(port, "daemon.check_folder_trust", json!({"path": path})).await
+}
+
 /// `/context`: the session's context window, by what fills it.
 pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, HarnessError> {
     store::call(

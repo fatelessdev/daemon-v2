@@ -682,3 +682,67 @@ fn format_tokens(n: f64) -> String {
         format!("{n:.0}")
     }
 }
+
+impl Shell {
+    /// "Trust this folder?" for a new Droid chat's send, worded as Factory's.
+    pub(super) fn droid_trust_overlay(
+        &self,
+        viewport: gpui::Size<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::harness::folder_trust as trust;
+        let ask = self.droid_trust.clone()?;
+        let theme = Theme::of(cx).for_popup();
+        let answer = |trusted: bool| {
+            let ask = ask.clone();
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                this.droid_trust = None;
+                this.composer.update(cx, |composer, cx| composer.droid_trust_answered(&ask, trusted, cx));
+                cx.notify();
+            })
+        };
+        let card = popover::popover_card(&theme)
+            .w(px(440.0))
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(crate::typography::ui_rems(15.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(SharedString::from(trust::TITLE)),
+            )
+            .child(
+                div()
+                    .font_family(crate::typography::code_effective_family_name(cx))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(ask.root.clone())),
+            )
+            .child(
+                div()
+                    .text_color(theme.text_muted)
+                    .whitespace_normal()
+                    .child(SharedString::from(trust::BODY)),
+            )
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        popover::btn_ghost(&theme, trust::DONT_TRUST, "droid-trust-decline")
+                            .id("droid-trust-decline")
+                            .on_click(answer(false)),
+                    )
+                    .child(
+                        popover::btn_primary(&theme, trust::TRUST)
+                            .id("droid-trust-accept")
+                            .on_click(answer(true)),
+                    ),
+            );
+        Some(popover::modal("droid-trust-overlay", viewport, card.into_any_element()))
+    }
+}
