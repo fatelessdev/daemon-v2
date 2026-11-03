@@ -335,6 +335,54 @@ pub enum DroidSessionAction {
     /// Stop a loop for good (`delete_cron`).
     #[serde(rename_all = "camelCase")]
     StopLoop { cron_id: String },
+    /// The messages the session can rewind to (`[RewindPoint]`).
+    RewindPoints,
+    /// Rewind to just before a message (`execute_rewind`); answers
+    /// `{newSessionId}`.
+    #[serde(rename_all = "camelCase")]
+    Rewind { message_id: String, fork_title: String },
+}
+
+/// A message of the person's a session can rewind to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindPoint {
+    pub message_id: String,
+    /// Its text, the content's text parts joined (`Npn`).
+    pub text: String,
+}
+
+impl RewindPoint {
+    /// A user message with text, else nothing.
+    pub fn of(message: &Value) -> Option<Self> {
+        if message["role"] != "user" {
+            return None;
+        }
+        let text = match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let text = text.trim();
+        let id = message["id"].as_str().filter(|id| !id.is_empty())?;
+        (!text.is_empty()).then(|| Self { message_id: id.to_owned(), text: text.to_owned() })
+    }
+
+    /// The modal's line for it (`Bri`): whitespace folded, 160 characters.
+    pub fn preview(&self) -> String {
+        let folded = self.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if folded.chars().count() <= 160 {
+            folded
+        } else {
+            format!("{}\u{2026}", folded.chars().take(160).collect::<String>())
+        }
+    }
 }
 
 /// One session Droid's search found (`daemon.search_sessions`), with the

@@ -65,6 +65,14 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
         DroidSessionAction::StopLoop { cron_id } => {
             loop_done(zeron_harness::droid::update_session_loop(&session_id, &cron_id, None).await)
         }
+        DroidSessionAction::RewindPoints => zeron_harness::droid::rewind_points(&session_id)
+            .await
+            .map(|points| serde_json::to_value(points).unwrap_or_default()),
+        DroidSessionAction::Rewind { message_id, fork_title } => {
+            zeron_harness::droid::rewind(&session_id, &message_id, &fork_title)
+                .await
+                .map(|id| serde_json::json!({ "newSessionId": id }))
+        }
     };
     done.map_err(|e| RpcError::Failed(e.to_string()))
 }

@@ -30,6 +30,8 @@ pub enum DroidCommand {
     Context,
     /// `/help`: keyboard shortcuts and tips.
     Help,
+    /// `/rewind-conversation`: back to before one of the person's messages.
+    Rewind,
 }
 
 /// A row of the `/` popup: its name, Factory's description, and a hint for
@@ -60,6 +62,11 @@ pub const ROWS: &[CommandRow] = &[
         argument: Some("title"),
     },
     CommandRow { name: "context", description: "Show context window usage breakdown", argument: None },
+    CommandRow {
+        name: "rewind-conversation",
+        description: "Rewind the conversation to a previous message",
+        argument: None,
+    },
     CommandRow { name: "copy", description: "Copy the last assistant message to clipboard", argument: None },
     CommandRow { name: "new", description: "Start a new session", argument: None },
     CommandRow { name: "clear", description: "Alias for /new", argument: None },
@@ -90,6 +97,7 @@ pub fn parse(text: &str) -> Option<DroidCommand> {
         "copy" => bare(DroidCommand::Copy),
         "context" => bare(DroidCommand::Context),
         "help" => bare(DroidCommand::Help),
+        "rewind-conversation" => bare(DroidCommand::Rewind),
         _ => None,
     }
 }

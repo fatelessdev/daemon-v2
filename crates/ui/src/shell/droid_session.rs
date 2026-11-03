@@ -30,6 +30,8 @@ pub(super) struct DroidSessionWatch {
     pub(super) loops_open: bool,
     /// Loops with a pause, resume or stop on its way (`pendingLoopIds`).
     pub(super) pending_loops: Vec<String>,
+    /// `/rewind-conversation`'s modal, while open.
+    pub(super) rewind: Option<super::droid_rewind::RewindModal>,
     _watch: Task<()>,
 }
 
@@ -135,6 +137,7 @@ impl Shell {
             context: None,
             loops_open: false,
             pending_loops: Vec::new(),
+            rewind: None,
             _watch: watch,
         });
     }
@@ -455,6 +458,7 @@ impl Shell {
                     self.open_rename_chat(chat.id, cx);
                 }
             }
+            DroidCommand::Rewind => self.open_droid_rewind(cx),
             DroidCommand::New => self.open_new_session(None, cx),
             DroidCommand::Model => self.composer.update(cx, |c, cx| c.open_model_menu(window, cx)),
             DroidCommand::Settings => self.open_last_settings(cx),

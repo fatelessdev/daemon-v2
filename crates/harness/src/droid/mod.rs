@@ -358,6 +358,55 @@ pub async fn session_history(session: &str) -> Option<Vec<AgentEvent>> {
     Some(subagent::transcript_events(&messages))
 }
 
+/// The session's own messages to rewind to, newest first, as the desktop
+/// app's rewind modal lists them (`uWd`): the person's messages with text
+/// (`daemon.get_session_messages`, `role: "user"`).
+pub async fn rewind_points(session: &str) -> Result<Vec<zeron_proto::droid_session::RewindPoint>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let mut points = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = json!({"sessionId": session, "limit": 100, "role": "user"});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let page = store::call(port, "daemon.get_session_messages", params).await?;
+        points.extend(
+            page["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(zeron_proto::droid_session::RewindPoint::of),
+        );
+        match page["nextCursor"].as_str().filter(|_| page["hasMore"] == true) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => return Ok(points),
+        }
+    }
+}
+
+/// Rewind the session to just before `message` (`daemon.execute_rewind`,
+/// files left as they are, as the desktop app sends it): a new session,
+/// titled `title`, holding the conversation before it. Answers its id.
+pub async fn rewind(session: &str, message: &str, title: &str) -> Result<String, HarnessError> {
+    let result = store::call(
+        daemon_client::port(&Default::default()),
+        "daemon.execute_rewind",
+        json!({
+            "sessionId": session,
+            "messageId": message,
+            "filesToRestore": [],
+            "filesToDelete": [],
+            "forkTitle": title,
+        }),
+    )
+    .await?;
+    result["newSessionId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| HarnessError::Protocol("Factory daemon: rewind made no session".into()))
+}
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
