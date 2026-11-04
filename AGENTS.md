@@ -38,6 +38,7 @@ Workstreams, missions, Software Factory and automations must feel like first-cla
 - Never shrink a feature to keep the diff against Zeron small. Fewer merge conflicts is not a reason to cut behaviour, skip a screen, or bend a Factory feature into a Zeron shape that doesn't fit it.
 - Among ways that deliver the same feature, pick the one that edits the least upstream code, in Zeron (`crates/`) and in Factory's Droid (`droid/`) alike: new files and modules over rewrites, small hooks into upstream code over changing it in place.
 - The Factory desktop app is the reference for how a Droid-native desktop app works. Use Zeron's primitive or Zeron's way only where it fits the Factory feature as well or better. Where it doesn't fit, build a custom piece instead of patching around the misfit.
+- A slash command exists only for an action with no click path, and never as an alias. When Factory offers a command for something Daemon already does by hand (pin, rename, model, rewind, …) or under a second name (`/compact`, `/favorite`, `/clear`), leave it out and note it in deviation 33.
 - Everything you draw keeps Zeron's design language: its theme tokens, glass, typography, spacing, motion and component patterns. A custom component should look like Zeron built it.
 
 ## Overlaps: best of both

@@ -445,68 +445,7 @@ impl Shell {
                     self.droid_handoff(chat, cx);
                 }
             }
-            DroidCommand::Fork => {
-                if let Some(chat) = chat {
-                    let parent = chat.parent_chat_id.clone().unwrap_or_else(|| chat.id.clone());
-                    self.fork_chat(chat, parent, cx);
-                }
-            }
-            DroidCommand::Rename(Some(title)) => {
-                if let Some(chat) = chat {
-                    self.mutate(
-                        serde_json::json!({ "op": "renameChat", "chatId": chat.id, "title": title }),
-                        cx,
-                    );
-                }
-            }
-            DroidCommand::Rename(None) => {
-                if let Some(chat) = chat {
-                    self.open_rename_chat(chat.id, cx);
-                }
-            }
-            DroidCommand::Rewind => self.open_droid_rewind(cx),
-            DroidCommand::Pin => {
-                if let Some(chat) = chat {
-                    let pinned = self.raw_sidebar_pins(cx).contains(&chat.id);
-                    self.set_chat_pinned(chat.id, !pinned, cx);
-                }
-            }
-            DroidCommand::Btw(question) => {
-                // Factory opens the side chat panel and asks there; Zeron's
-                // side chat forks the conversation, so the question waits in
-                // its composer.
-                self.create_side_chat(cx);
-                if let Some(question) = question {
-                    let key = self.panel_key(cx);
-                    let tab = match self.panels.get(&key).right_active {
-                        super::RightSurface::SideChat(id) => Some(id),
-                        _ => None,
-                    };
-                    if let Some(tab) = tab.and_then(|id| self.side_chats.get(&id)) {
-                        let input = tab.composer.read(cx).input.clone();
-                        input.update(cx, |input, cx| input.set_text(question, cx));
-                    }
-                }
-            }
-            DroidCommand::New => self.open_new_session(None, cx),
-            DroidCommand::Model => self.composer.update(cx, |c, cx| c.open_model_menu(window, cx)),
-            DroidCommand::Settings => self.open_last_settings(cx),
-            DroidCommand::Help => self.open_settings(super::SettingsSection::Shortcuts, cx),
-            DroidCommand::Copy => {
-                let text = last_reply_text(&self.state.read(cx).transcript);
-                match text {
-                    Some(text) => {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        crate::toast::success(cx, "Copied the last message");
-                    }
-                    None => crate::toast::error(cx, "No assistant message to copy"),
-                }
-            }
             DroidCommand::Context => self.open_droid_context(cx),
-            // Factory's Session Details (`N6l`): Zeron's session card holds
-            // the same details and Droid's token usage; Factory's credits
-            // section has no counterpart here (deviation 33).
-            DroidCommand::Cost => self.show_session_info(cx),
             DroidCommand::CreateSkill(description) => self.open_droid_create_skill(description, window, cx),
         }
     }
@@ -692,24 +631,6 @@ impl Shell {
                 .into_any_element(),
         )
     }
-}
-
-/// The text of the transcript's last assistant message.
-fn last_reply_text(entries: &[zeron_doc::SessionMessageEntry]) -> Option<String> {
-    let entry = entries
-        .iter()
-        .rev()
-        .find(|e| e.role == zeron_doc::MessageRole::Assistant)?;
-    let text: Vec<&str> = entry
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            zeron_doc::MessagePart::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let text = text.join("\n\n");
-    (!text.trim().is_empty()).then_some(text)
 }
 
 fn format_tokens(n: f64) -> String {
