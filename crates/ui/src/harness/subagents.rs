@@ -74,6 +74,17 @@ pub fn name(subagent: &Subagent) -> String {
     }
 }
 
+/// A subagent's session as its header names it: "Explorer: <its task>"
+/// (shot `27`), else its name alone.
+pub fn session_title(subagent: &Subagent) -> String {
+    let kind = subagent.subagent_type.trim();
+    if kind.is_empty() {
+        name(subagent)
+    } else {
+        format!("{}: {}", type_label(kind), name(subagent))
+    }
+}
+
 /// `zit`: the subagent type with its first letter capitalized.
 fn type_label(kind: &str) -> String {
     let mut chars = kind.chars();

@@ -65,7 +65,11 @@ impl Shell {
                         .text_color(theme.text_faint),
                 );
         }
-        let (path, tint) = crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid);
+        // A subagent wears Factory's bot; every other session Droid's mark.
+        let (path, tint) = match kind {
+            Some(children::Kind::Subagent) => (icons::BOT, None),
+            _ => crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid),
+        };
         row = row
             .child(icon(path).size(px(14.0)).flex_none().text_color(tint.unwrap_or(theme.text_muted)))
             .child(

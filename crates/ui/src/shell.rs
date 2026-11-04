@@ -83,6 +83,7 @@ mod harness_updates;
 mod automations_page;
 mod workstreams_section;
 mod new_workstream;
+mod droid_stop;
 mod mission_v2_view;
 mod composer_banners;
 mod droid_loops;
@@ -249,6 +250,7 @@ const CHAT_MENU_ROW_COPY: u8 = 3;
 const CHAT_MENU_ROW_DELETE: u8 = 4;
 const CHAT_MENU_ROW_TAB: u8 = 5;
 const CHAT_MENU_ROW_WORKSTREAM: u8 = 6;
+const CHAT_MENU_ROW_TERMINAL: u8 = 7;
 
 #[derive(Clone, Copy)]
 enum TabCloseAction {
@@ -2313,6 +2315,8 @@ pub struct Shell {
     workstreams_section: Option<workstreams_section::WorkstreamsSection>,
     /// The New Workstream form, while open (`new_workstream`).
     new_workstream: Option<new_workstream::NewWorkstreamForm>,
+    /// Escape's "Stop agent?" for a Droid chat, while it asks (`droid_stop`).
+    droid_stop_confirm: Option<droid_stop::StopConfirm>,
     /// The parent's subagents while one of them is on show
     /// (`droid_subagents`).
     droid_subagent_host: Option<droid_subagents::SubagentHost>,
@@ -2938,6 +2942,7 @@ impl Shell {
             automations_page: None,
             workstreams_section: None,
             new_workstream: None,
+            droid_stop_confirm: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -5714,6 +5719,12 @@ impl Shell {
             .and_then(|chat| chat.harness_session_id.as_deref())
             .is_some_and(|id| !id.trim().is_empty());
         let has_path = chat.as_ref().and_then(chat_copy_path).is_some();
+        let markdown_chat = chat.as_ref().filter(|chat| {
+            let state = self.state.read(cx);
+            state.mode.is_harness()
+                && state.selected_chat.as_deref() == Some(chat.id.as_str())
+                && chat.config.as_ref().is_some_and(|c| c.harness == zeron_proto::HarnessId::Droid)
+        });
         let zeron_id = chat_id.to_owned();
         let harness_id = chat_id.to_owned();
         let session_chat_id = chat_id.to_owned();
@@ -5753,6 +5764,22 @@ impl Shell {
                         move |this, _, _, cx| this.copy_harness_session_id(&session_chat_id, cx),
                     )),
                 )
+            })
+            // A Droid session on show, as Factory's "Copy as Markdown".
+            .when(markdown_chat.is_some(), |menu| {
+                menu.child(item("chat-copy-markdown", "Session as Markdown".into()).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        let text = crate::harness::session_markdown::markdown(&this.state.read(cx).transcript);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.show_notice(
+                            crate::toast::ToastKind::Success,
+                            crate::harness::session_markdown::COPIED,
+                            cx,
+                        );
+                        this.close_chat_menu(cx);
+                        cx.notify();
+                    },
+                )))
             })
             .child(
                 gpui::canvas(
@@ -11526,7 +11553,8 @@ impl Shell {
             ShellEscapeOutcome::Blocked => cx.stop_propagation(),
             ShellEscapeOutcome::InterruptChat(chat_id) => {
                 cx.stop_propagation();
-                composer.update(cx, |composer, cx| composer.interrupt_chat(chat_id, cx));
+                // A Droid chat asks first, as Factory's Escape stop does.
+                self.escape_stop(chat_id, cx);
             }
             ShellEscapeOutcome::OtherKey | ShellEscapeOutcome::Ignored => {}
         }
@@ -11609,6 +11637,32 @@ impl Shell {
                         .child(icon(icons::SETTINGS_MINIMALISTIC).size(px(16.0)).text_color(theme.text_muted))
                         .child(SharedString::from(format!("{}…", crate::harness::workstream_settings::TITLE)));
                     menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_WORKSTREAM, settings, cx))
+                } else {
+                    menu
+                };
+                // A Droid session's terminal in its folder (Factory's header
+                // menu, "Open Machine Terminal").
+                let droid = self.state.read(cx).mode.is_harness()
+                    && self.state.read(cx).chats.iter().any(|chat| {
+                        chat.id == chat_id
+                            && chat.config.as_ref().is_some_and(|c| c.harness == zeron_proto::HarnessId::Droid)
+                    });
+                let menu = if droid {
+                    let terminal_id = chat_id.clone();
+                    let terminal = popover::menu_row(&theme, false, format!("chat-menu-terminal-{chat_id}"))
+                        .id("chat-menu-terminal")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_chat_menu(cx);
+                            if this.active_chat != terminal_id {
+                                this.open_chat(terminal_id.clone(), cx);
+                            }
+                            if !this.terminal_open(cx) {
+                                this.toggle_terminal(window, cx);
+                            }
+                        }))
+                        .child(icon(icons::TERMINAL).size(px(16.0)).text_color(theme.text_muted))
+                        .child(SharedString::from("Open Machine Terminal"));
+                    menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_TERMINAL, terminal, cx))
                 } else {
                     menu
                 };
@@ -12406,6 +12460,7 @@ impl Shell {
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
             .children(self.droid_create_skill_overlay(window.viewport_size(), cx))
             .children(self.new_workstream_overlay(window.viewport_size(), cx))
+            .children(self.droid_stop_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
 

@@ -343,15 +343,24 @@ mod tests {
         let events = mission
             .notification("o", &relayed(json!({"type": "assistant_text_delta", "messageId": "m", "blockIndex": 0, "textDelta": "hi"})))
             .unwrap();
+        // The agent's words, then its step as the roster names it.
         assert!(
             matches!(&events[..], [
                 AgentEvent::MissionWorker { worker_session_id: named, event: opened },
                 AgentEvent::MissionWorker { worker_session_id, event },
+                AgentEvent::Mission { update: MissionUpdate::WorkerStep { step: Some(step), .. } },
             ]
             if named == "w" && worker_session_id == "w"
                 && matches!(opened.as_ref(), AgentEvent::AssistantMessageStreaming { assistant_message_id, .. } if assistant_message_id == "m")
-                && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "hi"))
+                && matches!(event.as_ref(), AgentEvent::TextDelta { text } if text == "hi")
+                && step == "Writing response"),
+            "{events:?}"
         );
+        // The same step again says nothing new.
+        let events = mission
+            .notification("o", &relayed(json!({"type": "assistant_text_delta", "messageId": "m", "blockIndex": 0, "textDelta": " there"})))
+            .unwrap();
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Mission { .. })), "{events:?}");
         let events = mission
             .notification(
                 "o",

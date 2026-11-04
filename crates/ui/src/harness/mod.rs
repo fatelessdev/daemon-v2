@@ -13,6 +13,7 @@ pub mod folder_trust;
 pub mod lead_cards;
 pub mod loops;
 pub mod queue;
+pub mod session_markdown;
 pub mod roster;
 pub mod subagents;
 pub mod tabs;

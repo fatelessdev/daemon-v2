@@ -241,7 +241,7 @@ impl Shell {
                     let selected = on_show.as_deref() == Some(session.as_str());
                     let activity = panel::activity(subagent);
                     let time = panel::time(subagent, now);
-                    let title = name.clone();
+                    let title = panel::session_title(subagent);
                     section = section.child(
                         div()
                             .id(SharedString::from(format!("droid-subagent-{session}")))
