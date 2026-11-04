@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio::sync::watch as tokio_watch;
 use zeron_proto::droid_session::{
     BackgroundProcess, DroidSessionSettings, DroidSessionState, HookExecution, LlmRetry,
-    QueuedMessage, SessionLoop, ToolActivity, ToolStep,
+    QueuedMessage, ReturnedDraft, SessionLoop, ToolActivity, ToolStep,
 };
 
 use super::{
@@ -93,11 +93,11 @@ impl Store {
         };
         state.background_work = count(&result["backgroundWork"]);
         state.background_processes = processes(&result["backgroundProcesses"]);
-        state.queued_messages = result["queuedMessages"]
-            .as_array()
+        // What a stop paused is the app's own, so a load doesn't touch it.
+        let paused: Vec<QueuedMessage> = state.queued_messages.iter().filter(|m| m.paused).cloned().collect();
+        state.queued_messages = paused
             .into_iter()
-            .flatten()
-            .filter_map(queued)
+            .chain(result["queuedMessages"].as_array().into_iter().flatten().filter_map(queued))
             .collect();
         state.settings = settings(&result["settings"], &DroidSessionSettings::default());
         let messages = result["session"]["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -215,10 +215,12 @@ impl Store {
             "background_processes_changed" => {
                 state.background_processes = processes(n);
             }
-            // A queued prompt entered the conversation, or Droid dropped it.
             "queued_messages_discarded" => {
-                if let Some(request) = n["requestId"].as_str() {
-                    state.queued_messages.retain(|m| m.request_id != request);
+                pause_after_stop(state, n["requestId"].as_str());
+                let text = string(n, "text");
+                if !text.is_empty() {
+                    let revision = state.returned_draft.as_ref().map_or(0, |d| d.revision) + 1;
+                    state.returned_draft = Some(ReturnedDraft { revision, text: text.to_owned() });
                 }
             }
             // The daemon let the session go: it loads again on next use.
@@ -271,6 +273,28 @@ impl Store {
             self.state.queued_messages.push(message);
         }
     }
+}
+
+/// A stop drained Droid's queue (`pauseDaemonQueuedMessagesAfterEsc`,
+/// renderer :100710). A steering message's text goes back to the composer, so
+/// its row goes; one with images, whose images can't, stays paused. What was
+/// waiting for the turn to end stays paused too.
+fn pause_after_stop(state: &mut DroidSessionState, discarded: Option<&str>) {
+    let messages = std::mem::take(&mut state.queued_messages);
+    state.queued_messages = messages
+        .into_iter()
+        .filter_map(|mut message| {
+            if message.paused {
+                return Some(message);
+            }
+            let steering = message.placement != "end_of_loop" || discarded == Some(message.request_id.as_str());
+            if steering && message.image_paths.is_empty() {
+                return None;
+            }
+            message.paused = true;
+            Some(message)
+        })
+        .collect();
 }
 
 fn activity<'a>(state: &'a mut DroidSessionState, id: &str, name: &str) -> &'a mut ToolActivity {
@@ -367,6 +391,7 @@ fn queued(message: &Value) -> Option<QueuedMessage> {
             .filter_map(|p| p.as_str().map(str::to_owned))
             .collect(),
         placement: string(message, "queuePlacement").to_owned(),
+        paused: false,
     })
 }
 
@@ -660,6 +685,7 @@ pub async fn queue_message(
             text: text.to_owned(),
             image_paths: image_paths.to_vec(),
             placement: placement.to_owned(),
+            paused: false,
         });
     });
     let mut params = serde_json::json!({
@@ -668,8 +694,9 @@ pub async fn queue_message(
         "text": zeron_proto::invocation::invocation_prompt(text),
         "queuePlacement": placement,
     });
-    if !image_paths.is_empty() {
-        params["imagePaths"] = serde_json::json!(image_paths);
+    let images = super::session::image_paths(image_paths);
+    if !images.is_empty() {
+        params["imagePaths"] = serde_json::json!(images);
     }
     let answered = connection.call_as(&request_id, "daemon.add_user_message", params).await;
     let refused = match answered {
@@ -684,14 +711,33 @@ pub async fn queue_message(
     Ok(request_id)
 }
 
+fn paused_message(port: u16, session: &str, request_id: &str) -> Option<QueuedMessage> {
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = watched.get(&(port, session.to_owned()))?;
+    entry
+        .store
+        .state()
+        .queued_messages
+        .iter()
+        .find(|m| m.paused && m.request_id == request_id)
+        .cloned()
+}
+
 fn forget_queued(port: u16, session: &str, request_id: &str) {
     change_state(port, session, |store| {
         store.state.queued_messages.retain(|m| m.request_id != request_id);
     });
 }
 
-/// A queued message steers instead of waiting.
+/// A queued message steers instead of waiting. One a stop paused is sent
+/// again, as a steering message (`NT`).
 pub async fn send_queued_now(port: u16, session: &str, request_id: &str) -> Result<(), HarnessError> {
+    if let Some(message) = paused_message(port, session, request_id) {
+        forget_queued(port, session, request_id);
+        queue_message(port, session, &message.text, &message.image_paths, false).await?;
+        return Ok(());
+    }
     call(
         port,
         "daemon.resolve_queued_user_message",
@@ -711,8 +757,13 @@ pub async fn send_queued_now(port: u16, session: &str, request_id: &str) -> Resu
     Ok(())
 }
 
-/// A queued message leaves the queue.
+/// A queued message leaves the queue: Droid's, or the app's if a stop paused
+/// it (`c2`).
 pub async fn remove_queued(port: u16, session: &str, request_id: &str) -> Result<(), HarnessError> {
+    if paused_message(port, session, request_id).is_some() {
+        forget_queued(port, session, request_id);
+        return Ok(());
+    }
     call(
         port,
         "daemon.resolve_queued_user_message",
@@ -910,12 +961,45 @@ mod tests {
             request_id: "r2".into(),
             text: "also this".into(),
             image_paths: vec![],
-            placement: "end_of_loop".into(),
+            placement: "end_of_turn".into(),
+            paused: false,
         });
-        assert_eq!(store.state().queued_messages[1].placement, "end_of_loop");
+        assert_eq!(store.state().queued_messages[1].placement, "end_of_turn");
         store.notification(&json!({"type": "create_message", "requestId": "r1", "message": {"id": "u", "role": "user", "content": []}}));
         store.notification(&json!({"type": "queued_messages_discarded", "requestId": "r2", "text": "also this"}));
         assert!(store.state().queued_messages.is_empty());
+    }
+
+    fn waiting(id: &str, placement: &str, images: usize) -> QueuedMessage {
+        QueuedMessage {
+            request_id: id.into(),
+            text: id.into(),
+            image_paths: vec!["a.png".into(); images],
+            placement: placement.into(),
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn a_stop_returns_steering_text_and_pauses_the_rest() {
+        let mut store = store();
+        store.queue(waiting("steer", "end_of_turn", 0));
+        store.queue(waiting("steer-image", "end_of_turn", 1));
+        store.queue(waiting("wait", "end_of_loop", 0));
+        store.notification(&json!({"type": "queued_messages_discarded", "text": "steer\nsteer-image"}));
+        let left: Vec<(&str, bool)> = store
+            .state()
+            .queued_messages
+            .iter()
+            .map(|m| (m.request_id.as_str(), m.paused))
+            .collect();
+        assert_eq!(left, [("steer-image", true), ("wait", true)]);
+        let draft = store.state().returned_draft.clone().unwrap();
+        assert_eq!((draft.revision, draft.text.as_str()), (1, "steer\nsteer-image"));
+        // A later load keeps what's paused: it's the app's, not Droid's.
+        store.loaded(&json!({"settings": {}, "queuedMessages": [{"requestId": "new", "text": "n"}]}));
+        let left: Vec<&str> = store.state().queued_messages.iter().map(|m| m.request_id.as_str()).collect();
+        assert_eq!(left, ["steer-image", "wait", "new"]);
     }
 
     #[test]

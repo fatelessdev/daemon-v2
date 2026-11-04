@@ -34,6 +34,8 @@ pub(super) struct DroidSessionWatch {
     pub(super) rewind: Option<super::droid_rewind::RewindModal>,
     /// `/create-skill`'s dialog, while open.
     pub(super) create_skill: Option<super::droid_create_skill::CreateSkillModal>,
+    /// The last text a stop handed back that the composer took.
+    returned_draft: u64,
     _watch: Task<()>,
 }
 
@@ -102,8 +104,28 @@ impl Shell {
                                     };
                                     let compacting = next.working_state == "compacting_conversation";
                                     let queued = next.queued_messages.clone();
+                                    let working = next.working();
+                                    // A stop's steering text goes back to the
+                                    // composer, once; one from before this watch
+                                    // is old news.
+                                    let first = watch.state.is_none();
+                                    let returned = next
+                                        .returned_draft
+                                        .clone()
+                                        .filter(|draft| draft.revision > watch.returned_draft);
+                                    if let Some(draft) = &returned {
+                                        watch.returned_draft = draft.revision;
+                                    }
                                     watch.state = Some(next);
+                                    if let Some(draft) = returned.filter(|_| !first) {
+                                        let composer = shell.composer.clone();
+                                        composer.update(cx, |composer, cx| composer.droid_return_text(&draft.text, cx));
+                                    }
                                     shell.state.update(cx, |state, cx| {
+                                        if state.droid_working != working {
+                                            state.droid_working = working;
+                                            cx.notify();
+                                        }
                                         if state.droid_queue_of(&chat_id) != queued.as_slice() {
                                             state.droid_queue = Some((chat_id.clone(), queued));
                                             cx.notify();
@@ -149,6 +171,7 @@ impl Shell {
             pending_loops: Vec::new(),
             rewind: None,
             create_skill: None,
+            returned_draft: 0,
             _watch: watch,
         });
     }

@@ -1074,6 +1074,8 @@ pub struct AppState {
     /// The selected Droid chat and what waits in Droid's queue for it
     /// ([`crate::harness::droid_queue`]).
     pub droid_queue: Option<(String, Vec<zeron_proto::droid_session::QueuedMessage>)>,
+    /// The selected Droid chat's session is working.
+    pub droid_working: bool,
     /// Harness mode: a Droid chat whose `/compress` is running, with when it
     /// started (ms) — the transcript's working line says so
     /// ([`crate::harness::compress`]).
@@ -1262,6 +1264,7 @@ impl AppState {
             transcript: Vec::new(),
             droid_compacting: None,
             droid_queue: None,
+            droid_working: false,
             droid_compressing: None,
             queue: Vec::new(),
             context_usage: None,

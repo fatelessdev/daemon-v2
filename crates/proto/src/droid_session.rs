@@ -42,6 +42,8 @@ pub struct DroidSessionState {
     /// Messages sent while the session worked, still waiting for their turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_messages: Vec<QueuedMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_draft: Option<ReturnedDraft>,
     #[serde(default)]
     pub settings: DroidSessionSettings,
     /// The session's scheduled loops (`daemon.list_crons`, its own
@@ -203,6 +205,20 @@ pub struct QueuedMessage {
     /// next boundary, `end_of_loop` waits for it to end.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub placement: String,
+    /// A stop took it out of Droid's queue, and it waits here until the person
+    /// sends or removes it (`LocalPausedAfterEsc`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+/// What a stop handed back to the person's composer: the steering messages it
+/// took out of Droid's queue (`queued_messages_discarded`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnedDraft {
+    /// Moves each time: a reader takes each once.
+    pub revision: u64,
+    pub text: String,
 }
 
 /// A Droid chat's autonomy level, kept in its config's model options: Zeron's

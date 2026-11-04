@@ -620,17 +620,7 @@ impl Runner {
         attachments: &[String],
         message_id: Option<String>,
     ) -> Result<String, HarnessError> {
-        let images: Vec<&String> = attachments
-            .iter()
-            .filter(|path| {
-                let path = Path::new(path);
-                path.is_file()
-                    && path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
-            })
-            .collect();
+        let images = image_paths(attachments);
         let text = if prompt.trim().is_empty() && images.is_empty() {
             "(no message)"
         } else {
@@ -1378,6 +1368,21 @@ impl Runner {
             other => self.client.reply_unknown(&id, other),
         }
     }
+}
+
+/// The attachments Droid inlines as images.
+pub(super) fn image_paths(attachments: &[String]) -> Vec<&String> {
+    attachments
+        .iter()
+        .filter(|path| {
+            let path = Path::new(path);
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        })
+        .collect()
 }
 
 /// The chat options that are Droid session settings: its autonomy level and

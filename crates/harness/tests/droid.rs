@@ -1100,6 +1100,67 @@ async fn droid_holds_the_queue(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A stop hands steering text back and keeps what waited for the turn's end,
+/// paused, as the Factory desktop app's panel does. Live only.
+async fn a_stop_pauses_the_queue(backend: Backend) {
+    use zeron_harness::droid::store;
+    let s = setup(backend, "queue_stop");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Run `ping -n 30 127.0.0.1` with the Execute tool and wait for it, then reply with one word.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    let mut session = None;
+    loop {
+        match next(&mut stream).await {
+            AgentEvent::SessionStarted { session_id, .. } => session = Some(session_id),
+            AgentEvent::ToolCall { call: ToolCall::Exec { .. }, .. } => break,
+            _ => {}
+        }
+    }
+    let session = session.expect("the session started");
+    let state = store::watch(port, &session).await.unwrap();
+    let steer = store::queue_message(port, &session, "Steer this.", &[], false).await.unwrap();
+    let wait = store::queue_message(port, &session, "Wait for this.", &[], true).await.unwrap();
+    controls.turn.stop_turn();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Interrupted, "{:?}", done(&events).1);
+    let settled = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut state = state.clone();
+        loop {
+            {
+                let now = state.borrow_and_update();
+                if now.returned_draft.is_some() {
+                    return now.clone();
+                }
+            }
+            state.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the stop handed the steering text back");
+    assert!(settled.returned_draft.as_ref().unwrap().text.contains("Steer this."), "{settled:?}");
+    assert!(settled.queued_messages.iter().all(|m| m.request_id != steer), "{settled:?}");
+    let paused = settled.queued_messages.iter().find(|m| m.request_id == wait).expect("still in the panel");
+    assert!(paused.paused, "{paused:?}");
+    store::remove_queued(port, &session, &wait).await.unwrap();
+    assert!(state.borrow().queued_messages.is_empty());
+    ends(stream, controls).await;
+}
+
 /// The session store follows a session on Droid's daemon while a run drives
 /// it, as the Factory desktop app's store follows the session it shows: the
 /// session works, an Execute's output streams into its tool, a background
@@ -1367,6 +1428,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_droid_holds_the_queue() {
         super::droid_holds_the_queue(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_a_stop_pauses_the_queue() {
+        super::a_stop_pauses_the_queue(super::Backend::Live).await;
     }
 
     #[tokio::test]

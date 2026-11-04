@@ -7,9 +7,13 @@
 //!   (`end_of_loop`). The first group that has rows highlights its first and
 //!   carries "Clear all".
 //! - Each row has Remove from queue and Edit message; a queued one also has
-//!   Send now, which makes it steer (`update_queue`, `end_of_turn`; `bC`).
-//! - Editing takes it out of the queue and puts its text back in the composer
-//!   (`sI`, `k3`).
+//!   Send now (`bC`): while Droid works it steers (`update_queue`,
+//!   `end_of_turn`, or sent again if a stop paused it), and while idle it moves
+//!   to the composer.
+//! - Editing takes it out of the queue and puts it back in the composer, images
+//!   and all (`sI`, `k3`).
+//! - A stop hands steering text back to the composer (`Qn`) and leaves the rest
+//!   here, paused, under "Queued messages" (`ZGt`).
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
@@ -35,17 +39,34 @@ pub const END_OF_LOOP: &str = "end_of_loop";
 
 /// `zYi`: the group a message shows in.
 fn is_queued(message: &QueuedMessage) -> bool {
-    message.placement == END_OF_LOOP
+    message.paused || message.placement == END_OF_LOOP
 }
 
 /// A row's one line (`W0a`): its text, or what it carries instead.
 fn preview(message: &QueuedMessage) -> String {
-    let text = message.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = typed_text(message);
+    let text = shown.split_whitespace().collect::<Vec<_>>().join(" ");
     match (text.is_empty(), message.image_paths.len()) {
         (false, _) => text,
         (true, 1) => "1 image queued".to_owned(),
         (true, count) => format!("{count} images queued"),
     }
+}
+
+/// What the person typed: a queued message's text also carries its images'
+/// paths, for Droid.
+fn typed_text(message: &QueuedMessage) -> String {
+    let text = crate::queue::queue_visible_text(&message.text, &message.image_paths);
+    if !message.image_paths.is_empty() && crate::attachments::is_attachment_only_text(&text) {
+        String::new()
+    } else {
+        text
+    }
+}
+
+/// `text` above what's already drafted (`Qn`).
+fn above_draft(text: &str, draft: &str) -> String {
+    if draft.is_empty() { text.to_owned() } else { format!("{text}\n\n{draft}") }
 }
 
 impl Composer {
@@ -132,10 +153,15 @@ impl Composer {
         };
         let id = message.request_id.clone();
         let send = send_now.then(|| {
-            let request_id = id.clone();
+            let held = message.clone();
             button(format!("droid-queue-send-{id}"), icons::ALT_ARROW_UP, SEND_NOW).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    this.droid_queue_act(DroidSessionAction::SendQueuedNow { request_id: request_id.clone() }, cx);
+                    if this.state.read(cx).droid_working {
+                        let request_id = held.request_id.clone();
+                        this.droid_queue_act(DroidSessionAction::SendQueuedNow { request_id }, cx);
+                    } else {
+                        this.droid_queue_to_composer(held.clone(), cx);
+                    }
                 },
             ))
         });
@@ -145,15 +171,9 @@ impl Composer {
                 this.droid_queue_act(DroidSessionAction::RemoveQueued { request_id: request_id.clone() }, cx);
             }),
         );
-        let request_id = id.clone();
-        let text = message.text.clone();
+        let held = message.clone();
         let edit = button(format!("droid-queue-edit-{id}"), icons::PEN, EDIT).on_click(cx.listener(
-            move |this, _, _, cx| {
-                this.droid_queue_act(DroidSessionAction::RemoveQueued { request_id: request_id.clone() }, cx);
-                let input = this.input.clone();
-                let text = text.clone();
-                input.update(cx, |input, cx| input.set_text(text, cx));
-            },
+            move |this, _, _, cx| this.droid_queue_to_composer(held.clone(), cx),
         ));
         div()
             .flex()
@@ -175,6 +195,60 @@ impl Composer {
             )
             .child(div().flex_none().flex().gap(px(2.0)).children(send).child(remove).child(edit))
             .into_any_element()
+    }
+
+    /// Take a message out of the queue and put it in the composer, with its
+    /// images (`k3`). If they can't be read, it stays in the queue.
+    fn droid_queue_to_composer(&mut self, message: QueuedMessage, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let device = self.droid_session(cx).and_then(|(_, device)| device);
+        cx.spawn(async move |this, cx| {
+            let mut images = Vec::new();
+            for path in &message.image_paths {
+                let loaded = crate::attachments::read_attachment_image(
+                    &engine,
+                    cx.background_executor(),
+                    device.as_deref(),
+                    path,
+                    None,
+                )
+                .await;
+                match loaded {
+                    Some(loaded) => images.push(crate::attachments::StagedAttachment {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        mention: None,
+                        name: loaded.name,
+                        content: crate::attachments::AttachmentContent::Image(loaded.image),
+                    }),
+                    None => {
+                        cx.update(|cx| crate::toast::error(cx, "Couldn't read the queued images."));
+                        return;
+                    }
+                }
+            }
+            this.update(cx, |composer, cx| {
+                let request_id = message.request_id.clone();
+                composer.droid_queue_act(DroidSessionAction::RemoveQueued { request_id }, cx);
+                composer.droid_return_text(&typed_text(&message), cx);
+                composer.droid_stage_images(images, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Put `text` in the composer above what's drafted, and focus it (`Qn`).
+    pub(crate) fn droid_return_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        let draft = self.input.read(cx).text().to_string();
+        let merged = above_draft(text, &draft);
+        self.focus_pending = true;
+        self.input.update(cx, |input, cx| input.set_text(merged, cx));
+        cx.notify();
     }
 
     /// Do something to the selected chat's queue on Droid's daemon.
@@ -228,6 +302,7 @@ mod tests {
             text: text.into(),
             image_paths: vec!["a.png".into(); images],
             placement: placement.into(),
+            paused: false,
         }
     }
 
@@ -236,6 +311,19 @@ mod tests {
         assert!(is_queued(&message(END_OF_LOOP, "x", 0)));
         assert!(!is_queued(&message("end_of_turn", "x", 0)));
         assert!(!is_queued(&message("", "x", 0)));
+    }
+
+    #[test]
+    fn a_paused_message_shows_under_queued_whatever_its_placement() {
+        let mut steer = message("end_of_turn", "x", 0);
+        steer.paused = true;
+        assert!(is_queued(&steer));
+    }
+
+    #[test]
+    fn returned_text_goes_above_the_draft() {
+        assert_eq!(above_draft("back", ""), "back");
+        assert_eq!(above_draft("back", "typing"), "back\n\ntyping");
     }
 
     #[test]

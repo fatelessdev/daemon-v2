@@ -216,7 +216,7 @@ fn one_line(text: &str) -> SharedString {
 /// New queue rows contain only editable user text. During a rolling upgrade,
 /// an older client may still have stored the attachment trailer in `text`.
 /// Hide it only when the parsed paths exactly match the row's attachment field.
-fn queue_visible_text(text: &str, attachments: &[String]) -> String {
+pub(crate) fn queue_visible_text(text: &str, attachments: &[String]) -> String {
     let text = crate::appshots::strip_context_for_display(text);
     if text.trim().is_empty() && !attachments.is_empty() {
         return crate::attachments::attachment_only_text(attachments).to_string();
@@ -1653,6 +1653,19 @@ impl Composer {
         self.appshots.insert(self.current_key.clone(), appshots);
         self.focus_pending = true;
         self.input.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    /// Add images to the composer's current draft.
+    pub(crate) fn droid_stage_images(
+        &mut self,
+        images: Vec<crate::attachments::StagedAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if images.is_empty() {
+            return;
+        }
+        self.attachments.entry(self.current_key.clone()).or_default().extend(images);
+        cx.notify();
     }
 
     /// The text a queue edit saves: a chip whose attachment was removed is
