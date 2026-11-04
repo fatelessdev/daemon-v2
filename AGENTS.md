@@ -39,3 +39,13 @@ Workstreams, missions, Software Factory and automations must feel like first-cla
 - Among ways that deliver the same feature, pick the one that edits the least upstream code, in Zeron (`crates/`) and in Factory's Droid (`droid/`) alike: new files and modules over rewrites, small hooks into upstream code over changing it in place.
 - The Factory desktop app is the reference for how a Droid-native desktop app works. Use Zeron's primitive or Zeron's way only where it fits the Factory feature as well or better. Where it doesn't fit, build a custom piece instead of patching around the misfit.
 - Everything you draw keeps Zeron's design language: its theme tokens, glass, typography, spacing, motion and component patterns. A custom component should look like Zeron built it.
+
+## Overlaps: best of both
+
+New work often overlaps something Daemon already has: an upstream Zeron commit ships a feature harness mode built its own way, a Factory feature matches a Zeron one, or a request asks for a feature that partly exists. Before keeping either, merge them:
+
+1. Read both implementations side by side: behaviour, states, edge cases, wording, and code shape (which module is deeper, which edits less upstream code).
+2. List what each does better.
+3. Build one implementation that keeps the better part of each, and retire the other code path in harness mode.
+
+Done when one implementation remains and each of its parts is the better of the two or the user's call. Behaviour still traces to Factory: where the merged version departs from Factory, ask the user first and add the row to `references/factory-deviations.md`.
