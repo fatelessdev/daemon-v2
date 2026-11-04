@@ -3,6 +3,7 @@
 pub mod agent_group;
 pub mod automation_run;
 pub mod background_tasks;
+pub mod children;
 pub mod commands;
 pub mod compress;
 pub mod create_skill;

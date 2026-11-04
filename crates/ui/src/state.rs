@@ -3686,6 +3686,18 @@ impl AppState {
         state
     }
 
+    /// Show `chat` (a row its host just wrote) until the engine's list has
+    /// it, so a chat opened the moment it is made doesn't drop out between
+    /// the write and the next list (a Droid child, docs/adr/0004).
+    pub(crate) fn hold_until_listed(&mut self, chat: Chat) {
+        if self.chats.iter().any(|c| c.id == chat.id) {
+            return;
+        }
+        self.chats.push(chat.clone());
+        sort_chats(&mut self.chats);
+        self.pending_side_chat = Some(chat);
+    }
+
     /// This is a side chat's state whose chat its first send has yet to mint.
     pub(crate) fn side_chat_unsaved(&self) -> bool {
         self.unsaved_side_chat

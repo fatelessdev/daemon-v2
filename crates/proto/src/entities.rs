@@ -340,6 +340,12 @@ pub enum ChildKind {
     Side,
     /// Delegated work: shown under the parent's subagents.
     Subagent,
+    /// A Droid workstream agent its lead spawned, opened as a chat of its
+    /// own (docs/adr/0004): listed in its lead's Agents tab, not the lanes.
+    Agent,
+    /// A Droid mission worker (or validator) its orchestrator started,
+    /// opened as a chat of its own: listed in the mission's sidebar.
+    Worker,
 }
 
 impl ChildKind {
@@ -347,6 +353,8 @@ impl ChildKind {
         match self {
             ChildKind::Side => "side",
             ChildKind::Subagent => "subagent",
+            ChildKind::Agent => "agent",
+            ChildKind::Worker => "worker",
         }
     }
 
@@ -355,6 +363,8 @@ impl ChildKind {
         match value {
             "side" => Some(ChildKind::Side),
             "subagent" => Some(ChildKind::Subagent),
+            "agent" => Some(ChildKind::Agent),
+            "worker" => Some(ChildKind::Worker),
             _ => None,
         }
     }

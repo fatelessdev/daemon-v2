@@ -2248,6 +2248,7 @@ fn forwardable(method: &str) -> bool {
     matches!(
         method,
         methods::FORK_SIDE_CHAT
+            | methods::OPEN_DROID_CHILD
             | methods::LIST_HARNESSES
             | methods::LIST_ACP_REGISTRY
             | methods::ADD_ACP_AGENT
@@ -3239,6 +3240,83 @@ impl RpcService for EngineRpc {
                 }
                 self.doc_host.persist_fork(&target).map_err(failed)?;
                 self.workspace.import_chat_row(&chat).map_err(failed)?;
+                RpcReply::value(&chat)
+            }
+            methods::OPEN_DROID_CHILD => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    parent_chat_id: String,
+                    session_id: String,
+                    #[serde(deserialize_with = "zeron_proto::lenient_child_kind")]
+                    kind: Option<zeron_proto::ChildKind>,
+                    #[serde(default)]
+                    title: Option<String>,
+                    /// The session's own folder (an agent's worktree);
+                    /// defaults to the parent's.
+                    #[serde(default)]
+                    cwd: Option<String>,
+                }
+                let p: Params = parse_params(params)?;
+                let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
+                let kind = p
+                    .kind
+                    .ok_or_else(|| RpcError::BadParams("kind: agent, subagent or worker".into()))?;
+                let parent = self
+                    .workspace
+                    .chat(&p.parent_chat_id)
+                    .map_err(failed)?
+                    .ok_or_else(|| RpcError::Failed("The parent chat no longer exists.".into()))?;
+                let chats = self.workspace.read_chats().map_err(failed)?;
+                if let Some(existing) = crate::droid_child::existing(&chats, &parent.id, &p.session_id) {
+                    return RpcReply::value(existing);
+                }
+                let chat_id = uuid::Uuid::new_v4().to_string();
+                let mut child = crate::droid_child::child_config(&parent);
+                // Its own model, reasoning and autonomy, read off its session.
+                if let Some(config) = child.as_mut()
+                    && let Ok(mut watch) = zeron_harness::droid::watch_session(&p.session_id).await
+                {
+                    let loaded = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        watch.wait_for(|state| state.loaded),
+                    )
+                    .await;
+                    if let Ok(Ok(state)) = loaded {
+                        crate::droid_child::seed(config, &state.settings);
+                    }
+                }
+                let cwd = p
+                    .cwd
+                    .filter(|cwd| !cwd.is_empty())
+                    .or_else(|| parent.harness_session_cwd.clone())
+                    .or_else(|| parent.cwd.clone());
+                self.workspace
+                    .create_chat_hosted(
+                        &chat_id,
+                        parent.space_id.as_deref(),
+                        Some(parent.device_id.as_str()),
+                        None,
+                        child,
+                        cwd.clone(),
+                        Some(parent.id.clone()),
+                        Some(kind),
+                    )
+                    .map_err(failed)?;
+                if let Some(title) = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    self.workspace.rename_chat(&chat_id, title).map_err(failed)?;
+                }
+                self.workspace.set_chat_harness_session(
+                    &chat_id,
+                    &p.session_id,
+                    cwd.as_deref().unwrap_or_default(),
+                    Some(HarnessId::Droid),
+                );
+                let chat = self
+                    .workspace
+                    .chat(&chat_id)
+                    .map_err(failed)?
+                    .ok_or_else(|| RpcError::Failed("The child chat wasn't written.".into()))?;
                 RpcReply::value(&chat)
             }
             methods::POST_NOTIFICATION => {

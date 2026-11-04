@@ -77,6 +77,7 @@ mod file_mutations;
 mod files_panel;
 mod droid_session;
 mod droid_subagents;
+mod droid_children;
 mod harness_archive;
 mod harness_updates;
 mod automations_page;
@@ -107,6 +108,7 @@ pub(crate) mod project_icon;
 mod pull_request_destination_tests;
 mod pull_request_pane;
 mod session_hover_card;
+mod session_identity;
 mod session_info;
 mod session_lanes;
 mod settings_search;
@@ -2310,12 +2312,12 @@ pub struct Shell {
             gpui::Subscription,
         ),
     >,
-    /// The worker whose transcript the conversation column shows in place
-    /// of its mission's orchestrator (`mission_view`).
-    mission_worker: Option<mission_view::MissionWorkerView>,
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
     droid_session: Option<droid_session::DroidSessionWatch>,
+    /// The parent's subagents while one of them is on show
+    /// (`droid_subagents`).
+    droid_subagent_host: Option<droid_subagents::SubagentHost>,
     droid_defaults_page: Option<Entity<crate::harness::defaults_page::DroidDefaultsPage>>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
@@ -2929,10 +2931,10 @@ impl Shell {
             parked_mode: None,
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
-            mission_worker: None,
             mission_v2: None,
             droid_session: None,
             droid_defaults_page: None,
+            droid_subagent_host: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
@@ -4754,6 +4756,23 @@ impl Shell {
                 title,
                 frozen,
             } => {
+                // A Droid subagent's chip opens the subagent as its own
+                // session (docs/adr/0004).
+                if let Some(session) =
+                    doc_id.strip_prefix(zeron_proto::droid_session::SESSION_TRANSCRIPT_PREFIX)
+                {
+                    self.open_droid_child(
+                        droid_children::DroidChild {
+                            parent_chat_id: chat_id.clone(),
+                            session_id: session.to_owned(),
+                            kind: zeron_proto::ChildKind::Subagent,
+                            title: Some(title.to_string()),
+                            cwd: None,
+                        },
+                        cx,
+                    );
+                    return;
+                }
                 self.add_subagent_surface(
                     chat_id.clone(),
                     doc_id.clone(),
@@ -11909,14 +11928,12 @@ impl Shell {
         if matches!(self.route, Route::Automations) {
             return self.render_automations_page(window, cx);
         }
-        if let Some(worker) = self.render_mission_worker(cx) {
-            return worker;
+        if let Some(feature) = self.render_mission_feature_column(cx) {
+            return feature;
         }
         self.prepare_mission_v2(cx);
         self.prepare_droid_session(cx);
-        if let Some(agent) = self.render_mission_v2_agent(main_content_width, cx) {
-            return agent;
-        }
+        self.prepare_subagent_host(cx);
         if matches!(self.route, Route::PullRequests) {
             if self.pull_requests_page.is_none() {
                 self.pull_requests_page =
@@ -12603,10 +12620,13 @@ impl Shell {
             self.close_mission_control(window, cx);
             return;
         }
-        if self.mission_v2_chat(cx).as_deref() == Some(chat_id.as_str()) {
+        // The lead or one of its agents: the workstream's tab.
+        if self.mission_v2_chat(cx).is_some() {
             self.open_workstream_roster(cx);
             return;
         }
+        // A worker: its orchestrator's Mission Control.
+        let chat_id = self.mission_chat(cx).unwrap_or(chat_id);
         if !crate::mission_control::is_mission_chat(&self.state.read(cx), &chat_id) {
             crate::toast::info(
                 cx,
@@ -13044,7 +13064,11 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .render_chat_pull_request(id, cx)
                     .unwrap_or_else(|| self.render_surface_picker(cx)),
-                RightSurface::Mission => match self.mission_tabs.get(&self.panel_key(cx)) {
+                // A worker's chat shows its orchestrator's Mission Control.
+                RightSurface::Mission => match self
+                    .mission_chat(cx)
+                    .and_then(|orchestrator| self.mission_tabs.get(&orchestrator))
+                {
                     Some((mission, _, _)) => mission.clone().into_any_element(),
                     None => match self.render_workstream_roster(cx) {
                         Some(roster) => roster,

@@ -12,7 +12,11 @@ impl Shell {
         let Some(chat_id) = self.mission_v2_chat(cx) else {
             return Vec::new();
         };
-        let Some(view) = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id && v.agent.is_none()) else {
+        // Only on the lead itself: an agent's own chat has its own questions.
+        if self.active_chat != chat_id {
+            return Vec::new();
+        }
+        let Some(view) = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id) else {
             return Vec::new();
         };
         let (team, archived, lead_asks) = {
@@ -110,7 +114,7 @@ impl Shell {
                             popover::btn_ghost(theme, lead_cards::VIEW_AGENT, "mission-v2-view-agent")
                                 .id("mission-v2-view-agent")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_mission_v2_agent(Some(session.clone()), cx)
+                                    this.open_mission_v2_agent(session.clone(), cx)
                                 })),
                         ),
                     ),

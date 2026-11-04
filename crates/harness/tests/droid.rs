@@ -1408,8 +1408,8 @@ async fn workstream_agent_actions(backend: Backend) {
                             agent_session_id: worker_session_id.clone(),
                             title: "Renamed Sleeper".into(),
                         },
-                        MissionCommand::StopAgent {
-                            agent_session_id: worker_session_id.clone(),
+                        MissionCommand::InterruptWorker {
+                            worker_session_id: worker_session_id.clone(),
                         },
                     ] {
                         assert!(controls.turn.send_mission_command(command));

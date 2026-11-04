@@ -22,6 +22,7 @@ mod droid_quota;
 mod droid_session;
 mod droid_transcript;
 mod droid_sync;
+mod droid_child;
 
 /// Which build this engine is: its git commit and when its executable was
 /// built (the file's modification time, in seconds), as

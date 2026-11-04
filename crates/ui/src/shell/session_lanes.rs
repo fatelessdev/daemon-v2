@@ -187,6 +187,8 @@ pub(super) fn child_chat_rows(
         .chats
         .iter()
         .filter(|chat| !chat.archived && chat.parent_chat_id.as_deref() == Some(chat_id))
+        // Droid's children list in its own tabs (docs/adr/0004).
+        .filter(|chat| crate::harness::children::lists_in_lanes(chat))
         .map(|chat| {
             let activity = chat.last_message_at.unwrap_or(chat.created_at);
             ChildChatRow {

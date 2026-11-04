@@ -12,17 +12,13 @@
 //! - The team as Droid's files list it (titles, last words) is read when the
 //!   chat opens, when an agent the files don't list yet shows up live, and
 //!   every half minute (`ListMissionsV2`).
-//! - Picking an agent shows its transcript in the conversation column with
-//!   Zeron's own transcript view over its worker doc, which the relay streams
-//!   into live; what it said before the chat watched it is written there first
-//!   (`LoadWorkerHistory`). While it is on show, the composer talks to it.
-//! - Stop and rename an agent as Factory's roster does: Stop (with its
-//!   confirmation) on the agent on show, rename by double-clicking its row or
-//!   Rename on the agent on show. Both go through the lead's live run.
+//! - Picking an agent opens its own session as a child chat of the lead
+//!   (docs/adr/0004): its transcript, composer and questions are its own,
+//!   and the roster stays on show beside it. Rename an agent by
+//!   double-clicking its row; stop or archive it as any chat.
 use super::*;
-use crate::composer::AgentTarget;
 use crate::harness::roster::{self, Status};
-use zeron_proto::mission::{AgentAttention, MissionSnapshot, MissionV2Listing};
+use zeron_proto::mission::{MissionSnapshot, MissionV2Listing};
 
 /// How often the team is read from Droid's files besides the live triggers.
 const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
@@ -39,8 +35,6 @@ pub(super) struct MissionV2View {
     pub(super) listing: Option<MissionV2Listing>,
     /// A read of the files in flight.
     reading: bool,
-    /// The agent the conversation column shows instead of the lead.
-    pub(super) agent: Option<AgentView>,
     /// Droid's models, for the workstream settings' model choices.
     pub(super) models: Vec<zeron_proto::Model>,
     /// The workstream settings dialog, while open.
@@ -58,17 +52,6 @@ pub(super) struct MissionV2View {
     _refresh: Task<()>,
     _models: Task<()>,
     _listing: Option<Task<()>>,
-}
-
-/// An agent on show: its worker doc and the transcript drawn over it.
-pub(super) struct AgentView {
-    session: String,
-    doc_id: String,
-    transcript: Entity<Transcript>,
-    /// Factory's Stop confirmation is up.
-    confirm_stop: bool,
-    /// Factory's "Session is still running" archive confirmation is up.
-    confirm_archive: bool,
 }
 
 impl MissionV2View {
@@ -104,14 +87,53 @@ impl MissionV2View {
 }
 
 impl Shell {
-    /// The selected chat when it is a Missions 2.0 lead in harness mode.
+    /// The workstream lead of the selected chat in harness mode: the chat
+    /// itself, or the lead of the agent on show.
     pub(super) fn mission_v2_chat(&self, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
         if !state.mode.is_harness() || !matches!(self.route, Route::Chat) {
             return None;
         }
         let chat = state.selected_chat_row()?;
-        crate::harness_mode::is_mission_v2(chat).then(|| chat.id.clone())
+        if crate::harness_mode::is_mission_v2(chat) {
+            return Some(chat.id.clone());
+        }
+        let parent = chat.parent_chat_id.as_deref()?;
+        let lead = state.chats.iter().find(|c| c.id == parent)?;
+        (crate::harness::children::kind(chat) == Some(crate::harness::children::Kind::Agent)
+            && crate::harness_mode::is_mission_v2(lead))
+        .then(|| lead.id.clone())
+    }
+
+    /// The agent session on show, when the selected chat is one of the
+    /// lead's agents.
+    pub(super) fn mission_v2_agent_on_show(&self, cx: &App) -> Option<String> {
+        let (kind, chat) = self.selected_droid_child(cx)?;
+        (kind == crate::harness::children::Kind::Agent)
+            .then_some(chat.harness_session_id)
+            .flatten()
+    }
+
+    /// Open one of the lead's agents as its own session.
+    pub(super) fn open_mission_v2_agent(&mut self, session: String, cx: &mut Context<Self>) {
+        let Some(view) = self.mission_v2.as_mut() else {
+            return;
+        };
+        view.seen.insert(session.clone(), Utc::now().timestamp_millis());
+        let lead = view.chat_id.clone();
+        let title = view.name_of(&session);
+        // Agents on the lead's machine start in its folder (Factory's New
+        // Workstream note); the child chat takes the lead's.
+        self.open_droid_child(
+            super::droid_children::DroidChild {
+                parent_chat_id: lead,
+                session_id: session,
+                kind: zeron_proto::ChildKind::Agent,
+                title: Some(title),
+                cwd: None,
+            },
+            cx,
+        );
     }
 
     /// The chat's device when it is not this one.
@@ -126,12 +148,7 @@ impl Shell {
         if self.mission_v2.as_ref().is_some_and(|view| view.chat_id == chat_id) {
             return;
         }
-        if let Some(old) = self.mission_v2.take()
-            && let Some(agent) = old.agent
-        {
-            self.state
-                .update(cx, |state, _| state.unwatch_subagent_doc(&agent.doc_id));
-        }
+        self.mission_v2 = None;
         let state = self.state.clone();
         let chat = chat_id.to_owned();
         let watch = cx.spawn(async move |this, cx| {
@@ -191,7 +208,6 @@ impl Shell {
             snapshot: None,
             listing: None,
             reading: false,
-            agent: None,
             models: Vec::new(),
             settings: None,
             prs_tab: false,
@@ -328,41 +344,6 @@ impl Shell {
     }
 
     /// Show `agent` in the conversation column (`None`: the lead's chat).
-    pub(super) fn show_mission_v2_agent(&mut self, agent: Option<String>, cx: &mut Context<Self>) {
-        let Some(view) = self.mission_v2.as_mut() else {
-            return;
-        };
-        if view.agent.as_ref().map(|a| &a.session) == agent.as_ref() {
-            return;
-        }
-        let chat_id = view.chat_id.clone();
-        if let Some(old) = view.agent.take() {
-            self.state
-                .update(cx, |state, _| state.unwatch_subagent_doc(&old.doc_id));
-        }
-        if let Some(session) = agent {
-            view.seen.insert(session.clone(), Utc::now().timestamp_millis());
-            // The agent's own session, read from Droid's daemon with all its
-            // history, as the desktop app opens an agent's session.
-            let _ = &chat_id;
-            let doc_id = zeron_proto::droid_session::session_transcript_id(&session);
-            let transcript =
-                cx.new(|cx| Transcript::for_doc(self.state.clone(), doc_id.clone(), true, cx));
-            self.state
-                .update(cx, |state, cx| state.watch_subagent_doc(doc_id.clone(), cx));
-            if let Some(view) = self.mission_v2.as_mut() {
-                view.agent = Some(AgentView {
-                    session,
-                    doc_id,
-                    transcript,
-                    confirm_stop: false,
-                    confirm_archive: false,
-                });
-            }
-        }
-        cx.notify();
-    }
-
     /// The tab's name in the right pane: Mission Control for a mission, the
     /// roster for a workstream.
     pub(super) fn mission_tab_label(&self, cx: &App) -> &'static str {
@@ -375,30 +356,18 @@ impl Shell {
         }
     }
 
-    /// Each render of the main column: keep the lead chat's team watched, put
-    /// the Workstream tab on show on its first open in this run (as a
-    /// mission's first open shows Mission Control), and point the composer at
-    /// the agent on show, or back at the chat.
+    /// Each render of the main column: keep the lead's team watched, and put
+    /// the Workstream tab on show the first time the lead or one of its
+    /// agents opens in this run (as a mission's first open shows Mission
+    /// Control).
     pub(super) fn prepare_mission_v2(&mut self, cx: &mut Context<Self>) {
-        let chat_id = self.mission_v2_chat(cx);
-        if let Some(chat_id) = &chat_id {
-            self.ensure_mission_v2(chat_id, cx);
-            if self.active_chat == *chat_id && self.missions_opened.insert(chat_id.clone()) {
+        if let Some(chat_id) = self.mission_v2_chat(cx) {
+            self.ensure_mission_v2(&chat_id, cx);
+            if !self.active_chat.is_empty() && self.missions_opened.insert(self.active_chat.clone()) {
                 self.open_workstream_roster(cx);
             }
         }
-        let target = chat_id.and_then(|chat_id| {
-            let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
-            let agent = view.agent.as_ref()?;
-            let title = view.name_of(&agent.session);
-            Some(AgentTarget {
-                chat_id,
-                session_id: agent.session.clone(),
-                title,
-            })
-        });
-        self.composer
-            .update(cx, |composer, cx| composer.set_agent_target(target, cx));
+        self.prepare_harness_prompt(cx);
         self.offer_droid_subagents(cx);
     }
 
@@ -483,72 +452,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Show or put away the Stop confirmation for the agent on show.
-    fn confirm_stop_mission_v2_agent(&mut self, open: bool, cx: &mut Context<Self>) {
-        if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
-            agent.confirm_stop = open;
-        }
-        cx.notify();
-    }
-
-    /// The confirmed Stop: the agent's turn and its subagents end.
-    fn stop_mission_v2_agent(&mut self, session: String, cx: &mut Context<Self>) {
-        self.confirm_stop_mission_v2_agent(false, cx);
-        self.command_mission_v2_agent(
-            zeron_proto::mission::MissionCommand::StopAgent {
-                agent_session_id: session,
-            },
-            cx,
-        );
-    }
-
-    /// Archive the agent on show. One still working asks first, as Factory's
-    /// archive does ("Session is still running"), and is stopped before it
-    /// is archived; an idle one is archived at once. The view returns to the
-    /// lead, as the archived agent leaves the roster's live groups.
-    fn archive_mission_v2_agent(&mut self, session: String, working: bool, confirmed: bool, cx: &mut Context<Self>) {
-        if working && !confirmed {
-            if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
-                agent.confirm_archive = true;
-            }
-            cx.notify();
-            return;
-        }
-        self.command_mission_v2_agent(
-            zeron_proto::mission::MissionCommand::ArchiveAgent {
-                agent_session_id: session,
-                stop: working,
-            },
-            cx,
-        );
-        self.show_mission_v2_agent(None, cx);
-        let chat = self.mission_v2.as_ref().map(|v| v.chat_id.clone());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(RENAME_REREAD).await;
-            this.update(cx, |shell, cx| {
-                if shell.mission_v2.as_ref().map(|v| v.chat_id.clone()) == chat {
-                    shell.read_mission_v2_listing(cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn cancel_archive_mission_v2_agent(&mut self, cx: &mut Context<Self>) {
-        if let Some(agent) = self.mission_v2.as_mut().and_then(|v| v.agent.as_mut()) {
-            agent.confirm_archive = false;
-        }
-        cx.notify();
-    }
-
     /// The Workstream tab: the lead, then its agents grouped as Factory's
     /// roster groups them. Picking one shows it in the conversation column.
     pub(super) fn render_workstream_roster(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
         let theme = Theme::of(cx).clone();
-        let selected = view.agent.as_ref().map(|a| a.session.clone());
+        let selected = self.mission_v2_agent_on_show(cx);
         let lead_updated = view.listing.as_ref().and_then(|l| l.updated_at.clone());
         let team = {
             let state = self.state.read(cx);
@@ -653,7 +563,10 @@ impl Shell {
                                     .child(age(lead_updated.as_deref())),
                             ),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
+                    .on_click(cx.listener({
+                        let lead = chat_id.clone();
+                        move |this, _, _, cx| this.open_chat(lead.clone(), cx)
+                    })),
             );
         for (status, group) in roster::groups(team) {
             let dot = match status {
@@ -722,7 +635,7 @@ impl Shell {
                         })
                         .when(!pending, |el| {
                             el.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                                this.show_mission_v2_agent(Some(session.clone()), cx);
+                                this.open_mission_v2_agent(session.clone(), cx);
                                 // A double-click edits the title in place, as on a chat's row.
                                 if event.click_count() >= 2 {
                                     this.open_rename_agent(session.clone(), cx);
@@ -752,153 +665,5 @@ impl Shell {
         );
         let tabs = self.render_workstream_tabs(&theme, cx);
         Some(div().size_full().flex().flex_col().child(tabs).child(list).into_any_element())
-    }
-
-    /// The conversation column while an agent is picked: its transcript,
-    /// live, where it stands, and the composer, which talks to it and serves
-    /// its question, as Factory opens an agent as a session of its own with
-    /// its input and AskUser card (`FKi` mounts `sZt`, R:338483).
-    pub(super) fn render_mission_v2_agent(
-        &mut self,
-        main_content_width: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let chat_id = self.mission_v2_chat(cx)?;
-        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
-        let agent = view.agent.as_ref()?;
-        let theme = Theme::of(cx).clone();
-        let member = view.team()
-            .into_iter()
-            .find(|m| m.session == agent.session);
-        let status = member.as_ref().map_or(Status::Idle, |m| m.status);
-        let waiting_on = member.as_ref().and_then(|m| m.waiting_on);
-        let title = member
-            .as_ref()
-            .map_or_else(|| roster::fallback_name(&agent.session), |m| m.name.clone());
-        let transcript = agent.transcript.clone();
-        let session = agent.session.clone();
-        let confirm_stop = agent.confirm_stop;
-        let confirm_archive = agent.confirm_archive;
-        let working = matches!(status, Status::Working | Status::WaitingOnYou);
-        // Its own session holds its question (deviation 6), whatever the
-        // roster's attention came from.
-        let asks = crate::composer::pending_input_request(
-            self.state
-                .read(cx)
-                .sub_transcript(&zeron_proto::droid_session::session_transcript_id(&session)),
-        )
-        .is_some();
-        let note = match status {
-            _ if asks && !confirm_stop && !confirm_archive => format!("{title} asked you a question: answer it below."),
-            _ if confirm_archive => "Session is still running. Archiving it will stop the agent where it is. Changes it has already made stay on disk, but the turn will not finish.".to_owned(),
-            // Factory's Stop confirmation (`stopAgent`, `theCurrentTurnWillEnd…`).
-            _ if confirm_stop => "Stop agent? The current turn will end. Changes already made will be kept.".to_owned(),
-            Status::WaitingOnYou if waiting_on == Some(AgentAttention::Question) => {
-                format!("{title} asked you a question: answer it below.")
-            }
-            Status::WaitingOnYou => format!("{title} waits for your approval in the lead's chat."),
-            Status::Working => format!("{title} is working. Its progress streams here."),
-            Status::Idle | Status::Archived => format!("{title} is idle. Message it below, or go back to the lead."),
-        };
-        let footer = div()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface_raised)
-            .px(px(14.0))
-            .py(px(10.0))
-            .text_size(crate::typography::ui_rems(13.0))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(note)),
-            )
-            .when(confirm_archive, |el| {
-                let session = session.clone();
-                el.child(
-                    popover::btn_ghost(&theme, "Cancel", "workstream-agent-archive-cancel")
-                        .id("workstream-agent-archive-cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_archive_mission_v2_agent(cx))),
-                )
-                .child(
-                    popover::btn_danger(&theme, "Stop and archive")
-                        .id("workstream-agent-archive-confirm")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.archive_mission_v2_agent(session.clone(), true, true, cx)
-                        })),
-                )
-            })
-            .when(confirm_stop && !confirm_archive, |el| {
-                let session = session.clone();
-                el.child(
-                    popover::btn_ghost(&theme, "Cancel", "workstream-agent-stop-cancel")
-                        .id("workstream-agent-stop-cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_mission_v2_agent(false, cx))),
-                )
-                .child(
-                    popover::btn_danger(&theme, "Stop agent")
-                        .id("workstream-agent-stop-confirm")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.stop_mission_v2_agent(session.clone(), cx)
-                        })),
-                )
-            })
-            .when(!confirm_stop && !confirm_archive, |el| {
-                let rename = session.clone();
-                let archive = session.clone();
-                el.when(working, |el| {
-                    el.child(
-                        popover::btn_ghost(&theme, "Stop", "workstream-agent-stop")
-                            .id("workstream-agent-stop")
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_stop_mission_v2_agent(true, cx))),
-                    )
-                })
-                .child(
-                    popover::btn_ghost(&theme, "Rename", "workstream-agent-rename")
-                        .id("workstream-agent-rename")
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_rename_agent(rename.clone(), cx))),
-                )
-                .child(
-                    popover::btn_ghost(&theme, "Archive", "workstream-agent-archive")
-                        .id("workstream-agent-archive")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.archive_mission_v2_agent(archive.clone(), working, false, cx)
-                        })),
-                )
-                .child(
-                    popover::btn_primary(&theme, "Back to the lead")
-                        .id("workstream-agent-back")
-                        .on_click(cx.listener(|this, _, _, cx| this.show_mission_v2_agent(None, cx))),
-                )
-            });
-        Some(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .pt(px(Theme::TITLEBAR_HEIGHT))
-                .child(div().flex_1().min_h_0().child(transcript))
-                .child(div().px(px(24.0)).pt(px(8.0)).child(footer))
-                .child(
-                    div()
-                        .w(px(composer_target_width(
-                            main_content_width,
-                            settings::current(cx).transcript_width,
-                            true,
-                        )))
-                        .mx_auto()
-                        .pb(px(16.0))
-                        .pt(px(8.0))
-                        .child(self.composer.clone()),
-                )
-                .into_any_element(),
-        )
     }
 }

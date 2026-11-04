@@ -796,32 +796,13 @@ impl Runner {
                 "daemon.update_session_settings",
                 json!({"missionSettings": settings}),
             ),
-            // As the desktop app stops, renames and archives a session
-            // (`droidActions.ts`).
-            MissionCommand::StopAgent { agent_session_id } => (
-                WORKSTREAM,
-                "daemon.interrupt_session",
-                json!({"sessionId": agent_session_id}),
-            ),
+            // As the desktop app renames a session (`droidActions.ts`); an
+            // agent stops and archives as its own chat (docs/adr/0004).
             MissionCommand::RenameAgent { agent_session_id, title } => (
                 WORKSTREAM,
                 "daemon.rename_session",
                 json!({"sessionId": agent_session_id, "title": title}),
             ),
-            MissionCommand::ArchiveAgent { agent_session_id, stop } => {
-                if stop {
-                    self.mission_commands.push_back((
-                        WORKSTREAM,
-                        "daemon.interrupt_session",
-                        json!({"sessionId": agent_session_id}),
-                    ));
-                }
-                (
-                    WORKSTREAM,
-                    "daemon.archive_session",
-                    json!({"sessionId": agent_session_id, "force": stop}),
-                )
-            }
         };
         self.mission_commands.push_back((surface, method, params));
         self.next_mission_command()

@@ -1,20 +1,12 @@
 //! Harness mode's mission workspace, after Factory's desktop app: with a
-//! mission chat open, the sidebar lists the mission's sessions (the
-//! orchestrator, then each worker and validator under its milestone) and the
-//! conversation column shows the one picked — the orchestrator's chat, or a
-//! worker's own transcript, its assignment the first message. The Mission
-//! tab in the right pane carries the mission itself.
+//! mission's orchestrator or one of its workers open, the sidebar lists the
+//! mission's sessions (the orchestrator, then each worker and validator
+//! under its milestone). A worker opens as its own session, a child chat of
+//! the orchestrator's (docs/adr/0004), its assignment the first message. The
+//! Mission tab in the right pane carries the mission itself.
 use super::*;
 use crate::mission_control::{MissionControl, MissionControlEvent, panel};
-use zeron_proto::mission::{self, MissionCommand, MissionSnapshot, WorkerStatus};
-
-/// The worker shown in the conversation column instead of the orchestrator.
-pub(super) struct MissionWorkerView {
-    chat_id: String,
-    worker: String,
-    doc_id: String,
-    transcript: Entity<Transcript>,
-}
+use zeron_proto::mission::{self, MissionSnapshot, WorkerStatus};
 
 /// One session row in the mission sidebar.
 struct WorkerRow {
@@ -25,14 +17,61 @@ struct WorkerRow {
 }
 
 impl Shell {
-    /// The selected chat when it is a mission's orchestrator in harness mode.
+    /// The mission orchestrator of the selected chat in harness mode: the
+    /// chat itself, or the orchestrator of the worker on show.
     pub(super) fn mission_chat(&self, cx: &App) -> Option<String> {
         let state = self.state.read(cx);
         if !state.mode.is_harness() || !matches!(self.route, Route::Chat) {
             return None;
         }
         let chat = state.selected_chat_row()?;
-        crate::harness_mode::is_mission_v1(chat).then(|| chat.id.clone())
+        if crate::harness_mode::is_mission_v1(chat) {
+            return Some(chat.id.clone());
+        }
+        let parent = chat.parent_chat_id.as_deref()?;
+        let orchestrator = state.chats.iter().find(|c| c.id == parent)?;
+        (crate::harness::children::kind(chat) == Some(crate::harness::children::Kind::Worker)
+            && crate::harness_mode::is_mission_v1(orchestrator))
+        .then(|| orchestrator.id.clone())
+    }
+
+    /// The worker session on show, when the selected chat is one of a
+    /// mission's workers.
+    pub(super) fn mission_worker_on_show(&self, cx: &App) -> Option<String> {
+        let (kind, chat) = self.selected_droid_child(cx)?;
+        (kind == crate::harness::children::Kind::Worker)
+            .then_some(chat.harness_session_id)
+            .flatten()
+    }
+
+    /// Why the mission's composer is locked, as Factory's `dYd` says it:
+    /// the orchestrator while the mission runs, a worker once it is done.
+    pub(super) fn mission_composer_lock(&self, cx: &App) -> Option<&'static str> {
+        use crate::harness::children::{Role, composer_lock};
+        let chat_id = self.mission_chat(cx)?;
+        let snapshot = self.mission_snapshot(&chat_id, cx)?;
+        let running = snapshot.state == zeron_proto::mission::MissionState::Running;
+        let Some(worker) = self.mission_worker_on_show(cx) else {
+            return composer_lock(Role::Orchestrator, running, false);
+        };
+        let session = mission::worker_sessions(&snapshot, mission::now_ms())
+            .into_iter()
+            .find(|w| w.session_id == worker)?;
+        let feature = session
+            .feature_id
+            .as_deref()
+            .and_then(|id| snapshot.features.iter().find(|f| f.id == id));
+        let role = if feature.is_some_and(|f| f.skill_name.contains("validator")) {
+            Role::Validator
+        } else {
+            Role::Worker
+        };
+        // `lYd`: the worker's state says it completed, or its feature did.
+        let completed = !session.status.is_active()
+            || feature.is_some_and(|f| {
+                matches!(f.status, mission::FeatureStatus::Completed | mission::FeatureStatus::Cancelled)
+            });
+        composer_lock(role, running, completed)
     }
 
     /// The chat's Mission Control, made on first use (it watches the
@@ -110,28 +149,34 @@ impl Shell {
             .and_then(|(mc, _, _)| mc.read(cx).snapshot().cloned())
     }
 
-    /// Show a worker's transcript in the conversation column (`None`: the
-    /// orchestrator's chat).
+    /// Open a worker as its own session (`None`: the orchestrator's chat).
     fn show_mission_worker(&mut self, chat_id: &str, worker: Option<String>, cx: &mut Context<Self>) {
         self.mission_feature = None;
-        if let Some(old) = self.mission_worker.take() {
-            self.state
-                .update(cx, |state, _| state.unwatch_subagent_doc(&old.doc_id));
-        }
-        if let Some(worker) = worker {
-            let doc_id = mission::worker_doc_id(chat_id, &worker);
-            let transcript =
-                cx.new(|cx| Transcript::for_doc(self.state.clone(), doc_id.clone(), true, cx));
-            self.state
-                .update(cx, |state, cx| state.watch_subagent_doc(doc_id.clone(), cx));
-            self.mission_worker = Some(MissionWorkerView {
-                chat_id: chat_id.to_owned(),
-                worker,
-                doc_id,
-                transcript,
-            });
-        }
-        cx.notify();
+        let Some(worker) = worker else {
+            if self.active_chat != chat_id {
+                self.open_chat(chat_id.to_owned(), cx);
+            }
+            cx.notify();
+            return;
+        };
+        let title = self.mission_snapshot(chat_id, cx).and_then(|snapshot| {
+            let (loose, milestones) = Self::worker_rows(&snapshot);
+            loose
+                .into_iter()
+                .chain(milestones.into_iter().flat_map(|(_, rows)| rows))
+                .find(|row| row.session == worker)
+                .map(|row| row.label)
+        });
+        self.open_droid_child(
+            super::droid_children::DroidChild {
+                parent_chat_id: chat_id.to_owned(),
+                session_id: worker,
+                kind: zeron_proto::ChildKind::Worker,
+                title,
+                cwd: None,
+            },
+            cx,
+        );
     }
 
     fn worker_rows(snapshot: &MissionSnapshot) -> (Vec<WorkerRow>, Vec<(String, Vec<WorkerRow>)>) {
@@ -189,19 +234,17 @@ impl Shell {
         let chat_id = self.mission_chat(cx)?;
         self.ensure_mission_tab(&chat_id, cx);
         // Its first open in this run puts the Mission tab on show.
-        if self.active_chat == chat_id && self.missions_opened.insert(chat_id.clone()) {
+        if !self.active_chat.is_empty() && self.missions_opened.insert(self.active_chat.clone()) {
             self.open_mission_workspace(&chat_id, cx);
         }
         let snapshot = self.mission_snapshot(&chat_id, cx);
-        let selected = self
-            .mission_worker
-            .as_ref()
-            .filter(|view| view.chat_id == chat_id)
-            .map(|view| view.worker.clone());
+        let selected = self.mission_worker_on_show(cx);
         let orchestrator_age = self
             .state
             .read(cx)
-            .selected_chat_row()
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
             .map(|chat| {
                 compact_age(&crate::pull_requests::relative_time(
                     chat.last_message_at.unwrap_or(chat.created_at),
@@ -348,87 +391,11 @@ impl Shell {
         )
     }
 
-    /// The conversation column while a worker is picked: its transcript
-    /// (assignment first) and where it stands at the bottom.
-    pub(super) fn render_mission_worker(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The conversation column while a feature's page is open (a worker
+    /// opens as its own chat).
+    pub(super) fn render_mission_feature_column(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_chat(cx)?;
-        if let Some(page) = self.render_mission_feature(&chat_id, cx) {
-            return Some(page);
-        }
-        let view = self.mission_worker.as_ref().filter(|v| v.chat_id == chat_id)?;
-        let theme = Theme::of(cx).clone();
-        let worker = view.worker.clone();
-        let transcript = view.transcript.clone();
-        let status = self
-            .mission_snapshot(&chat_id, cx)
-            .and_then(|snapshot| {
-                mission::worker_sessions(&snapshot, mission::now_ms())
-                    .into_iter()
-                    .find(|w| w.session_id == worker)
-                    .map(|w| w.status)
-            });
-        let running = status.is_some_and(WorkerStatus::is_active);
-        let card = |theme: &Theme| {
-            div()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_raised)
-                .px(px(14.0))
-                .py(px(10.0))
-                .text_size(crate::typography::ui_rems(13.0))
-        };
-        let back_chat = chat_id.clone();
-        let interrupt_chat = chat_id.clone();
-        let footer = card(&theme)
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(theme.text_muted)
-                    .child(if running {
-                        "Worker is running. Its progress streams here."
-                    } else {
-                        "Worker has completed. Return to the orchestrator to continue."
-                    }),
-            )
-            .when(running, |el| {
-                el.child(
-                    popover::btn_ghost(&theme, "Interrupt", "mission-worker-interrupt")
-                        .id("mission-worker-interrupt")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some((mc, _, _)) = this.mission_tabs.get(&interrupt_chat) {
-                                let command = MissionCommand::InterruptWorker {
-                                    worker_session_id: worker.clone(),
-                                };
-                                mc.update(cx, |mc, cx| mc.command(command, cx));
-                            }
-                        })),
-                )
-            })
-            .child(
-                popover::btn_primary(&theme, "Back to orchestrator")
-                    .id("mission-worker-back")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_mission_worker(&back_chat, None, cx)
-                    })),
-            );
-        Some(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .pt(px(Theme::TITLEBAR_HEIGHT))
-                // The assignment opens the transcript as its first message.
-                .child(div().flex_1().min_h_0().child(transcript))
-                .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
-                .into_any_element(),
-        )
+        self.render_mission_feature(&chat_id, cx)
     }
 }
 

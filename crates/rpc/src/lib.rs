@@ -103,6 +103,11 @@ pub mod methods {
     /// per pending command. Params `{chatId}`; IPC-only.
     pub const RETRY_DELIVERY: &str = "RetryDelivery";
     pub const FORK_SIDE_CHAT: &str = "ForkSideChat";
+    /// A Droid session another session started (a workstream agent, a
+    /// subagent, a mission worker) as a child chat of its parent's chat,
+    /// bound to that session (docs/adr/0004). Idempotent on the session:
+    /// `{parentChatId, sessionId, kind, title?, cwd?}` → the child's `Chat`.
+    pub const OPEN_DROID_CHILD: &str = "OpenDroidChild";
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
     /// Explicit user navigation, `{chatId}`. Prioritizes this device's sync
     /// connection; automatic subscriptions and retries must not call it.

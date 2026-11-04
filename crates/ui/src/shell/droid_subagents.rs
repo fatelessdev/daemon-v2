@@ -1,23 +1,122 @@
 //! A Droid chat's Subagents panel, in the right pane's Mission tab when the
 //! chat is neither a mission nor a workstream, as the Factory desktop app's
 //! session panel lists them (decided in [`crate::harness::subagents`]). A row
-//! opens the subagent's own session from Droid's daemon, in a subagent tab.
+//! opens the subagent as its own session, a child chat (docs/adr/0004), and
+//! the panel stays on show beside it listing its parent's subagents, as
+//! Factory keeps the Subagents tab open (shot `27`).
 use super::*;
 use crate::harness::subagents::{self as panel, Group};
+use zeron_proto::droid_session::{DroidSessionState, Subagent};
+
+/// The parent's subagents while one of them is the chat on show: the
+/// parent's session, watched for its list.
+pub(super) struct SubagentHost {
+    chat_id: String,
+    subagents: Vec<Subagent>,
+    _watch: Task<()>,
+}
 
 impl Shell {
-    /// The selected chat is a plain Droid chat whose Mission tab is its
-    /// Subagents panel.
+    /// The selected chat is a plain Droid chat, or one of its subagents,
+    /// whose Mission tab is its Subagents panel.
     pub(super) fn droid_subagents_tab(&self, cx: &App) -> bool {
-        self.droid_session_state().is_some()
+        let subagent = self
+            .selected_droid_child(cx)
+            .is_some_and(|(kind, _)| kind == crate::harness::children::Kind::Subagent);
+        (subagent || self.droid_session_state().is_some())
             && self.mission_v2_chat(cx).is_none()
+            && self.mission_chat(cx).is_none()
             && !self.mission_tabs.contains_key(&self.panel_key(cx))
+    }
+
+    /// The chat whose subagents the panel lists, with the subagent on show:
+    /// the selected chat, or its parent while a subagent of it is selected.
+    fn subagent_host(&self, cx: &App) -> Option<(String, Option<String>)> {
+        match self.selected_droid_child(cx) {
+            Some((crate::harness::children::Kind::Subagent, chat)) => {
+                Some((chat.parent_chat_id.clone()?, chat.harness_session_id.clone()))
+            }
+            _ => Some((self.state.read(cx).selected_chat.clone()?, None)),
+        }
+    }
+
+    /// Watch the parent's session while one of its subagents is on show.
+    pub(super) fn prepare_subagent_host(&mut self, cx: &mut Context<Self>) {
+        let Some((host, Some(_))) = self.subagent_host(cx) else {
+            self.droid_subagent_host = None;
+            return;
+        };
+        if self.droid_subagent_host.as_ref().is_some_and(|h| h.chat_id == host) {
+            return;
+        }
+        let (session, device) = {
+            let state = self.state.read(cx);
+            let Some(chat) = state.chats.iter().find(|c| c.id == host) else {
+                return;
+            };
+            let device = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
+                .then(|| chat.device_id.clone());
+            (chat.harness_session_id.clone().unwrap_or_default(), device)
+        };
+        if session.is_empty() {
+            return;
+        }
+        let state = self.state.clone();
+        let watched = host.clone();
+        let watch = cx.spawn(async move |this, cx| {
+            let Some(engine) = state.read_with(cx, |state, _| state.engine().cloned()) else {
+                return;
+            };
+            let mut params = serde_json::json!({ "sessionId": session });
+            if let Some(device) = &device {
+                params["targetDeviceId"] = serde_json::json!(device);
+            }
+            let Ok(mut rx) = engine.client().subscribe_checked(methods::WATCH_DROID_SESSION, params).await else {
+                return;
+            };
+            while let Some(value) = rx.recv().await {
+                let Ok(next) = serde_json::from_value::<DroidSessionState>(value) else {
+                    continue;
+                };
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        let Some(host) = shell.droid_subagent_host.as_mut().filter(|h| h.chat_id == watched) else {
+                            return false;
+                        };
+                        host.subagents = next.subagents;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+            }
+        });
+        self.droid_subagent_host = Some(SubagentHost {
+            chat_id: host,
+            subagents: Vec::new(),
+            _watch: watch,
+        });
     }
 
     /// Once the chat has started a subagent, its Subagents tab is there.
     pub(super) fn offer_droid_subagents(&mut self, cx: &mut Context<Self>) {
-        let started = self.droid_session_state().is_some_and(|s| !s.subagents.is_empty());
-        if !started || !self.droid_subagents_tab(cx) {
+        if !self.droid_subagents_tab(cx) {
+            return;
+        }
+        // A subagent opens with its parent's panel on show, as Factory keeps
+        // the Subagents tab open beside it.
+        let on_show = self.subagent_host(cx).is_some_and(|(_, on_show)| on_show.is_some());
+        if on_show && self.missions_opened.insert(self.active_chat.clone()) {
+            self.set_surfaces_open(true, cx);
+            let key = self.panel_key(cx);
+            push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
+            self.set_right_active(RightSurface::Mission, cx);
+            return;
+        }
+        let started = on_show || self.droid_session_state().is_some_and(|s| !s.subagents.is_empty());
+        if !started {
             return;
         }
         let key = self.panel_key(cx);
@@ -39,21 +138,38 @@ impl Shell {
     }
 
     fn open_droid_subagent(&mut self, session: String, title: String, cx: &mut Context<Self>) {
-        let chat_id = self.active_chat.clone();
-        let doc_id = zeron_proto::droid_session::session_transcript_id(&session);
-        self.add_subagent_surface(chat_id, doc_id, title, false, cx);
+        let Some((host, _)) = self.subagent_host(cx) else {
+            return;
+        };
+        self.open_droid_child(
+            super::droid_children::DroidChild {
+                parent_chat_id: host,
+                session_id: session,
+                kind: zeron_proto::ChildKind::Subagent,
+                title: Some(title),
+                cwd: None,
+            },
+            cx,
+        );
     }
 
     pub(super) fn render_droid_subagents(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.droid_subagents_tab(cx) {
             return None;
         }
-        let watch = self.droid_session.as_ref()?;
-        let subagents = watch.state.as_ref().map(|s| s.subagents.clone()).unwrap_or_default();
-        let folded = watch.subagent_groups_folded.clone();
+        let on_show = self.subagent_host(cx).and_then(|(_, on_show)| on_show);
+        let subagents = match (&on_show, &self.droid_subagent_host) {
+            (Some(_), Some(host)) => host.subagents.clone(),
+            (Some(_), None) => Vec::new(),
+            (None, _) => self.droid_session_state().map(|s| s.subagents.clone()).unwrap_or_default(),
+        };
+        let folded = self
+            .droid_session
+            .as_ref()
+            .map(|w| w.subagent_groups_folded.clone())
+            .unwrap_or_default();
         let theme = Theme::of(cx).clone();
         let now = Utc::now().timestamp_millis();
-        let open: Vec<String> = self.subagent_tabs.values().map(|tab| tab.doc_id.clone()).collect();
         if subagents.is_empty() {
             return Some(
                 div()
@@ -119,7 +235,7 @@ impl Shell {
                 for (_, subagent) in members {
                     let name = panel::name(subagent);
                     let session = subagent.session_id.clone();
-                    let selected = open.contains(&zeron_proto::droid_session::session_transcript_id(&session));
+                    let selected = on_show.as_deref() == Some(session.as_str());
                     let activity = panel::activity(subagent);
                     let time = panel::time(subagent, now);
                     let title = name.clone();

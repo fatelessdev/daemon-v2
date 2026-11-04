@@ -456,6 +456,7 @@ impl Shell {
                     .filter(|side| {
                         !side.archived
                             && side.parent_chat_id.as_deref() == Some(chat)
+                            && crate::harness::children::lists_in_lanes(side)
                             && state.display_status_for(side, now)
                                 == zeron_proto::ChatIndicator::Working
                     })
@@ -633,6 +634,9 @@ impl Shell {
                 crate::running_pill::mark_titlebar_button(button, running_lanes, &theme)
             })
         });
+        let identity = (!takeover && !on_canvas)
+            .then(|| self.render_session_identity(&theme, cx))
+            .flatten();
         let inner = div()
             .size_full()
             .flex()
@@ -644,8 +648,10 @@ impl Shell {
             // In panel takeover the header strip spans the whole band — the
             // title would sit UNDER it (both flex_none, the row overflows and
             // paint order stacks them), so it hides for the duration.
-            .when(!takeover, |el| {
-                el.child(
+            .when(!takeover, |el| match identity {
+                // A Droid session names itself under its parent (docs/adr/0004).
+                Some(identity) => el.child(identity),
+                None => el.child(
                     div()
                         .min_w_0()
                         .overflow_hidden()
@@ -677,7 +683,7 @@ impl Shell {
                                 })
                                 .child(title),
                         ),
-                )
+                ),
             })
             .child(div().flex_1())
             .children(session_info_toggle)

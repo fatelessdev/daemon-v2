@@ -580,11 +580,6 @@ pub enum MissionCommand {
     /// `missionSettings` on `droid.update_session_settings`: only the fields
     /// set change (Mission Models).
     Settings { settings: MissionModelSettings },
-    /// The person's Stop on one of a workstream lead's agents
-    /// (`droid.stop_agent_session`, Factory's roster Stop): its turn and its
-    /// subagents end; its conversation and file changes stay.
-    #[serde(rename_all = "camelCase")]
-    StopAgent { agent_session_id: String },
     /// The person's rename of one of a workstream lead's agents
     /// (`droid.rename_agent_session`); the lead keeps that name.
     #[serde(rename_all = "camelCase")]
@@ -592,12 +587,6 @@ pub enum MissionCommand {
         agent_session_id: String,
         title: String,
     },
-    /// The person's Archive on one of a workstream lead's agents
-    /// (`daemon.archive_session`): hidden from the roster's live groups.
-    /// `stop` is Factory's "Stop and archive" for an agent still working:
-    /// its turn ends first, then it is archived (`force`).
-    #[serde(rename_all = "camelCase")]
-    ArchiveAgent { agent_session_id: String, stop: bool },
 }
 
 /// The chat-level model option that puts a Droid chat in Mission mode
