@@ -267,13 +267,37 @@ fn in_folder(row: &Row, device: &str, path: &str) -> bool {
             .is_some_and(|dir| norm(dir) == norm(path))
 }
 
-/// Folder name, the full path in the tooltip.
-fn folder_name(path: &str) -> &str {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(path)
+/// Factory's Mission Control words (`missionControl`, I:1809-1835).
+const TITLE: &str = "Mission Control";
+const DESCRIPTION: &str = "Plan and ship long-horizon projects with a team of Droids working in parallel. Reach for a Mission when the work spans hours or days, multiple features, or more than one session can handle.";
+const NEW_MISSION: &str = "New Mission";
+const COLUMNS: [&str; 5] = ["Title", "Repository", "Computer", "Progress", "Created"];
+/// The progress bar's ticks (`Wfu`).
+const TICKS: usize = 24;
+
+/// Each filter's empty line (`missionControl.empty`).
+fn empty_line(tab: Tab) -> &'static str {
+    match tab {
+        Tab::All => "No missions yet",
+        Tab::Running => "No running missions",
+        Tab::Paused => "No paused missions",
+        Tab::Completed => "No completed missions",
+    }
+}
+
+/// Ticks filled for `done` of `total` features (`Wfu`: round(done / total
+/// × 24)), and the count beside them ("4/11", "—").
+pub(crate) fn progress(done: usize, total: usize) -> (usize, String) {
+    if total == 0 {
+        return (0, "—".into());
+    }
+    let filled = ((done as f64 / total as f64) * TICKS as f64).round() as usize;
+    (filled.min(TICKS), format!("{done}/{total}"))
+}
+
+/// "Nov 4, 2026 at 10:24 PM" (`fhu`), in local time.
+pub(crate) fn created_label(at: DateTime<Utc>) -> String {
+    at.with_timezone(&chrono::Local).format("%b %-d, %Y at %-I:%M %p").to_string()
 }
 
 fn state_color(state: MissionState, theme: &Theme) -> gpui::Hsla {
@@ -285,10 +309,34 @@ fn state_color(state: MissionState, theme: &Theme) -> gpui::Hsla {
     }
 }
 
+/// Column widths after the title (Repository, Computer, Progress, Created).
+const WIDTHS: [f32; 4] = [220.0, 110.0, 170.0, 170.0];
+
+/// Factory's table header (`mhu`).
+fn render_header(theme: &Theme) -> gpui::Div {
+    let label = |text: &'static str| {
+        div()
+            .text_size(crate::typography::ui_rems(12.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .child(text)
+    };
+    div()
+        .px(px(16.0))
+        .h(px(36.0))
+        .flex()
+        .items_center()
+        .gap(px(Theme::SPACE_LG))
+        .child(label(COLUMNS[0]).flex_1().min_w_0())
+        .children(COLUMNS[1..].iter().zip(WIDTHS).map(|(column, width)| label(column).w(px(width)).flex_none()))
+}
+
+/// One mission (`Kfu`): its title, repository, computer, progress and
+/// when it was made.
 fn render_row(
     row: &Row,
     ix: usize,
-    first: bool,
+    _first: bool,
     last: bool,
     theme: &Theme,
     state: &AppState,
@@ -300,38 +348,29 @@ fn render_row(
             .flex_none()
             .min_w_0()
             .truncate()
-            .text_size(crate::typography::ui_rems(12.0))
+            .text_size(crate::typography::ui_rems(12.5))
             .text_color(color)
             .child(text)
     };
-    let folder = listing.working_directory.clone().unwrap_or_default();
-    let device = state
-        .device_name(&row.device)
-        .unwrap_or(row.device.as_str())
-        .to_string();
-    let (done, total) = (
-        listing.completed_features.unwrap_or(0),
-        listing.total_features.unwrap_or(0),
-    );
-    let fraction = if total == 0 {
-        0.0
+    let folder = listing.working_directory.clone().unwrap_or_else(|| "—".into());
+    // Factory's computer: this machine is "Local".
+    let device = if state.local_device_id.as_deref() == Some(row.device.as_str()) {
+        "Local".to_string()
     } else {
-        done as f32 / total as f32
+        state.device_name(&row.device).unwrap_or(row.device.as_str()).to_string()
     };
-    let created = timestamp(listing)
-        .map(|at| crate::pull_requests::relative_time(at, Utc::now()))
-        .unwrap_or_else(|| "-".into());
-    // The Pull Requests table's row: edge to edge in its card, so the hover
-    // fills it (the card's own corners on the first and last).
+    let (filled, count) = progress(
+        listing.completed_features.unwrap_or(0) as usize,
+        listing.total_features.unwrap_or(0) as usize,
+    );
+    let tone = state_color(listing.state, theme);
+    let created = timestamp(listing).map(created_label).unwrap_or_else(|| "—".into());
     div()
         .id(("mission-row", ix))
         .px(px(16.0))
-        .py(px(12.0))
-        .min_h(px(60.0))
-        .when(!first, |el| {
-            el.border_t_1().border_color(widgets::row_divider(theme))
-        })
-        .when(first, |row| row.rounded_t(px(12.0)))
+        .h(px(40.0))
+        .border_t_1()
+        .border_color(widgets::row_divider(theme))
         .when(last, |row| row.rounded_b(px(12.0)))
         .flex()
         .items_center()
@@ -343,86 +382,41 @@ fn render_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(crate::typography::ui_rems(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(SharedString::from(
-                            listing
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Untitled mission".into()),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(crate::typography::ui_rems(11.5))
-                        .child(
-                            div()
-                                .text_color(state_color(listing.state, theme))
-                                .child(state_label(listing.state)),
-                        )
-                        .when(row.chat.is_none(), |el| {
-                            el.child(
-                                div()
-                                    .text_color(theme.text_faint)
-                                    .child("· not opened here"),
-                            )
-                        }),
-                ),
+                .truncate()
+                .text_size(crate::typography::ui_rems(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child(SharedString::from(listing.title.clone().unwrap_or_else(|| "-".into()))),
         )
         .child(
-            cell(
-                folder_name(&folder).to_string().into(),
-                140.0,
-                theme.text_muted,
-            )
-            .id(("mission-folder", ix))
-            .tooltip(widgets::text_tooltip(SharedString::from(folder.clone()))),
+            cell(SharedString::from(folder.clone()), WIDTHS[0], theme.text_muted)
+                .id(("mission-folder", ix))
+                .tooltip(widgets::text_tooltip(SharedString::from(folder))),
         )
-        .child(cell(device.into(), 110.0, theme.text_muted))
+        .child(cell(device.into(), WIDTHS[1], theme.text_muted))
         .child(
             div()
-                .w(px(120.0))
+                .w(px(WIDTHS[2]))
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
+                .child(div().flex().items_center().gap(px(2.0)).children((0..TICKS).map(|tick| {
                     div()
-                        .flex_1()
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(crate::theme::wash(0.10))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(gpui::relative(fraction))
-                                .bg(state_color(listing.state, theme)),
-                        ),
-                )
+                        .w(px(3.0))
+                        .h(px(8.0))
+                        .rounded(px(1.0))
+                        .bg(if tick < filled { tone } else { crate::theme::wash(0.10) })
+                })))
                 .child(
                     div()
                         .flex_none()
-                        .text_size(crate::typography::ui_rems(11.5))
+                        .text_size(crate::typography::ui_rems(12.0))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(if total == 0 {
-                            "-".to_string()
-                        } else {
-                            format!("{done}/{total}")
-                        })),
+                        .child(SharedString::from(count)),
                 ),
         )
-        .child(cell(created.into(), 72.0, theme.text_faint).text_right())
+        .child(cell(created.into(), WIDTHS[3], theme.text_muted))
 }
 
 impl Render for MissionsPage {
@@ -458,10 +452,6 @@ impl Render for MissionsPage {
             .gap(px(2.0))
             .children(Tab::ALL.into_iter().map(|(tab, label, id)| {
                 let chosen = self.tab == tab;
-                let count = all
-                    .iter()
-                    .filter(|row| tab.admits(row.listing.state))
-                    .count();
                 crate::surface_chrome::tab_frame(id, chosen, &theme)
                     .role(gpui::Role::Tab)
                     .when(chosen, |el| {
@@ -470,11 +460,7 @@ impl Render for MissionsPage {
                     .hover(|style| style.bg(crate::theme::wash(0.06)))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .px(px(12.0))
-                    .child(SharedString::from(if count > 0 && tab != Tab::All {
-                        format!("{label} {count}")
-                    } else {
-                        label.to_string()
-                    }))
+                    .child(SharedString::from(label))
                     .on_click(cx.listener(move |page, _, _, cx| page.select_tab(tab, cx)))
             }));
         let state = self.state.read(cx);
@@ -487,18 +473,17 @@ impl Render for MissionsPage {
                 .child(SharedString::from(
                     if self.loading && self.listings.is_empty() {
                         "Loading missions…"
-                    } else if all.is_empty() {
-                        "No missions yet. Start one with New mission."
                     } else {
-                        "No missions here."
+                        empty_line(self.tab)
                     },
                 ))
                 .into_any_element()
         } else {
             widgets::section_card(&theme)
+                .child(render_header(&theme))
                 .children(rows.iter().enumerate().map(|(ix, row)| {
                     let picked = row.clone();
-                    render_row(row, ix, ix == 0, ix + 1 == rows.len(), &theme, state)
+                    render_row(row, ix, false, ix + 1 == rows.len(), &theme, state)
                         .on_click(cx.listener(move |page, _, _, cx| page.open(picked.clone(), cx)))
                 }))
                 .into_any_element()
@@ -510,7 +495,7 @@ impl Render for MissionsPage {
                 .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_faint)
                 .child(SharedString::from(format!(
-                    "Couldn't read missions on {}.",
+                    "Failed to load missions on {}.",
                     failed.join(", ")
                 )))
         });
@@ -538,7 +523,7 @@ impl Render for MissionsPage {
                     ),
             )
             .child(
-                popover::btn_primary(&theme, "New mission")
+                popover::btn_primary(&theme, NEW_MISSION)
                     .id("missions-new")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(MissionsPageEvent::New))),
             );
@@ -570,17 +555,8 @@ impl Render for MissionsPage {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(widgets::page_header(
-                                                    &theme,
-                                                    "Missions",
-                                                    (!all.is_empty()).then_some(all.len()),
-                                                ))
-                                                .child(widgets::page_subtitle(
-                                                    &theme,
-                                                    "Long-running work: an orchestrator plans \
-                                                     features, workers build them, validators \
-                                                     check each milestone.",
-                                                )),
+                                                .child(widgets::page_header(&theme, TITLE, None))
+                                                .child(widgets::page_subtitle(&theme, DESCRIPTION)),
                                         )
                                         .child(actions),
                                 )
@@ -690,4 +666,16 @@ mod tests {
             [("b", "desktop", None), ("a", "laptop", Some("chat-a"))]
         );
     }
+
+    #[test]
+    fn progress_and_dates_read_as_factorys() {
+        assert_eq!(progress(4, 11), (9, "4/11".into()));
+        assert_eq!(progress(10, 10), (24, "10/10".into()));
+        assert_eq!(progress(0, 0), (0, "—".into()));
+        let at: DateTime<Utc> = "2026-11-04T22:24:00Z".parse().unwrap();
+        let label = created_label(at);
+        assert!(label.contains(", 2026 at ") && (label.ends_with(" AM") || label.ends_with(" PM")), "{label}");
+        assert_eq!(empty_line(Tab::Paused), "No paused missions");
+    }
 }
+
