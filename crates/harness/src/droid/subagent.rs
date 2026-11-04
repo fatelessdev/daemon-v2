@@ -1,149 +1,19 @@
 //! Droid subagents (the `Task` tool) on Zeron's subagent docs.
 //!
 //! A `Task` runs as a child session whose own stream never reaches the
-//! parent's wire: the parent reports `child_session_available` (the child's
-//! id and the spawning tool call), the spawn's result ("launched in
-//! background") and, later, a completion message. The child's transcript is
-//! its Droid session file, `<factory home>/sessions/<cwd slug>/<child>.jsonl`,
-//! appended as the child works. Each bound child is tailed into tagged
-//! [`AgentEvent::Subagent`] events (the engine routes them to the child's
-//! doc and keeps the parent's spawn chip), and the child's own
-//! `agent_turn_outcome` record settles the chip with a tagged `Done`. The
-//! file format is Droid's private one: every parse fails soft.
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+//! parent's: the parent reports `child_session_available` (the child's id and
+//! the spawning tool call), the spawn's result ("launched in background") and,
+//! later, a completion message. The run listens to the child's session on
+//! Droid's daemon, as the desktop app's Subagents panel does ([`DaemonChild`]),
+//! into tagged [`AgentEvent::Subagent`] events (the engine routes them to the
+//! child's doc and keeps the parent's spawn chip); its turn's end settles the
+//! chip with a tagged `Done`.
+use std::collections::HashSet;
 
 use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-use zeron_proto::{AgentEvent, DoneStatus};
+use zeron_proto::AgentEvent;
 
-use super::normalize::{OUTPUT_CAP, cap, content_text, string, terminal, tool_call};
-use crate::HarnessError;
-use crate::jsonl_tail::TailReader;
-
-/// Droid appends at message granularity: sub-second polling reads live.
-const TAIL_POLL: Duration = Duration::from_millis(250);
-
-type Events = mpsc::Sender<Result<AgentEvent, HarnessError>>;
-
-pub(super) struct Subagents {
-    event_tx: Events,
-    sessions: PathBuf,
-    bound: HashSet<String>,
-    /// Cancelled when the runtime ends: a child cannot outlive its Droid.
-    stop: CancellationToken,
-}
-
-impl Subagents {
-    pub fn new(event_tx: Events, run_env: &BTreeMap<String, String>) -> Self {
-        Self {
-            event_tx,
-            sessions: super::factory_home(run_env).join("sessions"),
-            bound: HashSet::new(),
-            stop: CancellationToken::new(),
-        }
-    }
-
-    /// `child_session_available`: tail `child` into the doc of the chip
-    /// `tool_use` announced. The wire's id becomes a file name, so only a
-    /// session id (a UUID) is taken (zeronsh/zeron#1131).
-    pub fn bind(&mut self, child: &str, tool_use: &str) {
-        if uuid::Uuid::parse_str(child).is_err()
-            || tool_use.is_empty()
-            || !self.bound.insert(child.into())
-        {
-            return;
-        }
-        tokio::spawn(tail(
-            self.event_tx.clone(),
-            self.sessions.clone(),
-            child.into(),
-            tool_use.into(),
-            self.stop.child_token(),
-        ));
-    }
-
-    /// Settle every live tail: the runtime (and the children in it) ended.
-    pub fn stop(&self) {
-        self.stop.cancel();
-    }
-}
-
-/// The child's transcript, found by id one level under the sessions root —
-/// scanning avoids re-deriving Droid's cwd slug, and the child's cwd can
-/// differ from the parent's.
-fn locate(sessions: &Path, child: &str) -> Option<PathBuf> {
-    let name = format!("{child}.jsonl");
-    std::fs::read_dir(sessions)
-        .ok()?
-        .flatten()
-        .map(|dir| dir.path().join(&name))
-        .find(|candidate| candidate.is_file())
-}
-
-async fn tail(
-    event_tx: Events,
-    sessions: PathBuf,
-    child: String,
-    parent: String,
-    stop: CancellationToken,
-) {
-    let send = |event: AgentEvent| {
-        let event_tx = event_tx.clone();
-        let parent = parent.clone();
-        async move {
-            event_tx
-                .send(Ok(AgentEvent::Subagent {
-                    parent_tool_use_id: parent,
-                    event: Box::new(event),
-                }))
-                .await
-                .is_ok()
-        }
-    };
-    let mut reader: Option<TailReader> = None;
-    let mut transcript = Transcript;
-    // The transcript is rendered only once its header names this child
-    // (and, when it records one, this spawning call), as zeronsh/zeron#1131
-    // checks; older headers name no call.
-    let mut verified: Option<bool> = None;
-    loop {
-        let stopping = stop.is_cancelled();
-        if reader.is_none() {
-            reader = locate(&sessions, &child).map(TailReader::new);
-        }
-        for entry in reader.as_mut().map(TailReader::read_new).unwrap_or_default() {
-            if verified.is_none() && entry["type"] == "session_start" {
-                let call = entry["callingToolUseId"].as_str();
-                verified = Some(entry["id"] == child.as_str() && call.is_none_or(|c| c == parent));
-            }
-            if verified == Some(false) {
-                return;
-            }
-            let (events, outcome) = transcript.entry(&entry);
-            for event in events {
-                if !send(event).await {
-                    return;
-                }
-            }
-            if let Some((status, error)) = outcome {
-                send(done(status, error, &child)).await;
-                return;
-            }
-        }
-        if stopping {
-            send(done(DoneStatus::Interrupted, None, &child)).await;
-            return;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(TAIL_POLL) => {}
-            // One more read after the stop: the last flush may be pending.
-            _ = stop.cancelled() => {}
-        }
-    }
-}
+use super::normalize::{OUTPUT_CAP, cap, content_text, string, tool_call};
 
 /// Saved messages (oldest first, as the daemon's `get_session_messages`
 /// pages turn them) as transcript events.
@@ -202,7 +72,7 @@ impl DaemonChild {
         }
         match super::normalize::child_events(&mut self.norm, n) {
             Some((mut events, ended)) => {
-                // Its end names the child, as a tailed child's does.
+                // Its end names the child.
                 for event in &mut events {
                     if let AgentEvent::Done { session_id, .. } = event {
                         *session_id = Some(self.session.clone());
@@ -225,29 +95,11 @@ impl DaemonChild {
     }
 }
 
-fn done(status: DoneStatus, error: Option<String>, child: &str) -> AgentEvent {
-    AgentEvent::Done {
-        status,
-        result: None,
-        error,
-        session_id: Some(child.into()),
-    }
-}
-
 /// One child transcript's entries as (untagged) transcript events.
 #[derive(Default)]
 struct Transcript;
 
 impl Transcript {
-    /// The events for `entry`, and the child's outcome once it ends.
-    fn entry(&mut self, entry: &Value) -> (Vec<AgentEvent>, Option<(DoneStatus, Option<String>)>) {
-        match string(entry, "type") {
-            "agent_turn_outcome" => (vec![], Some(terminal(string(entry, "reason"), None, false))),
-            "message" => (self.message(&entry["message"], string(entry, "id")), None),
-            _ => (vec![], None),
-        }
-    }
-
     /// A saved message. A reply's reasoning and text are named for its
     /// `id`, as when it streamed, so each message keeps its own parts, as
     /// the Factory desktop app keeps each loaded message whole.
@@ -255,7 +107,7 @@ impl Transcript {
         let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
         let mut events = Vec::new();
         match string(message, "role") {
-            "user" => {
+            "user" | "tool" => {
                 for block in blocks {
                     match string(block, "type") {
                         // The prompt into the child (and any later message
@@ -268,11 +120,11 @@ impl Transcript {
                             }
                         }
                         "tool_result" => {
-                            let id = string(block, "tool_use_id");
+                            let id = string(block, "toolUseId");
                             if !id.is_empty() {
                                 events.push(AgentEvent::ToolResult {
                                     id: id.into(),
-                                    is_error: block["is_error"] == true,
+                                    is_error: block["isError"] == true,
                                     output: content_text(&block["content"])
                                         .map(|text| cap(&text, OUTPUT_CAP)),
                                     diff: None,
@@ -340,8 +192,7 @@ impl Transcript {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Write as _;
-    use zeron_proto::ToolCall;
+    use zeron_proto::DoneStatus;
 
     fn untag(event: AgentEvent) -> (String, AgentEvent) {
         match event {
@@ -353,13 +204,13 @@ mod tests {
         }
     }
 
-    /// A whole session file reads as one history: prompts, replies, tools.
+    /// A session's messages read as one history: prompts, replies, tools.
     #[test]
     fn saved_messages_read_as_history() {
         let messages = [
             json!({"role":"user","content":[{"type":"text","text":"Build it"}]}),
             json!({"id":"a1","role":"assistant","content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.rs"}}]}),
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn main"}]}),
+            json!({"role":"tool","content":[{"type":"tool_result","toolUseId":"t1","content":"fn main"}]}),
             json!({"id":"a2","role":"assistant","content":[{"type":"text","text":"Done"},{"type":"text","text":"Really."}]}),
         ];
         let events = transcript_events(&messages);
@@ -377,72 +228,6 @@ mod tests {
         assert!(matches!(&events[6], AgentEvent::TextDelta { text } if text == "Done"));
         assert!(named(&events[7], "a2"));
         assert!(matches!(&events[8], AgentEvent::TextDelta { text } if text == "\n\nReally."));
-    }
-
-    #[tokio::test]
-    async fn a_child_transcript_streams_to_its_chip_and_settles_on_its_outcome() {
-        let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".factory").join("sessions").join("-C-work");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (tx, mut rx) = mpsc::channel(64);
-        let env = BTreeMap::from([(
-            "FACTORY_HOME_OVERRIDE".to_owned(),
-            home.path().to_string_lossy().into_owned(),
-        )]);
-        let mut subagents = Subagents::new(tx, &env);
-        let child = "6f0c2a8e-4b1d-4c7a-9e35-1d2f3a4b5c6d";
-        subagents.bind(child, "call_task");
-        subagents.bind(child, "call_task");
-        // The file appears after the bind, a record at a time.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut file = std::fs::File::create(dir.join(format!("{child}.jsonl"))).unwrap();
-        for line in [
-            json!({"type":"session_start","id":child,"callingToolUseId":"call_task"}),
-            json!({"type":"message","message":{"role":"user","content":[
-                {"type":"text","text":"<system-reminder>skills</system-reminder>"}]}}),
-            json!({"type":"message","message":{"role":"user","content":[
-                {"type":"text","text":"Read README and report its first line."}]}}),
-            json!({"type":"message","message":{"role":"assistant","content":[
-                {"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"README.md"}}]}}),
-            json!({"type":"message","message":{"role":"user","content":[
-                {"type":"tool_result","tool_use_id":"r1","is_error":false,"content":"# probe"}]}}),
-            json!({"type":"message","message":{"role":"assistant","content":[
-                {"type":"text","text":"# probe"}]}}),
-            json!({"type":"agent_turn_outcome","turnId":"t","reason":"completed","resultKind":"text"}),
-        ] {
-            writeln!(file, "{line}").unwrap();
-        }
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            let (parent, event) = untag(event.unwrap());
-            assert_eq!(parent, "call_task");
-            let done = matches!(event, AgentEvent::Done { .. });
-            events.push(event);
-            if done {
-                break;
-            }
-        }
-        assert!(matches!(&events[0], AgentEvent::UserMessage { text } if text.starts_with("Read README")));
-        assert!(matches!(&events[1], AgentEvent::ToolCall { call: ToolCall::ReadFile { path }, .. } if path == "README.md"));
-        assert!(matches!(&events[2], AgentEvent::ToolResult { output: Some(o), .. } if o == "# probe"));
-        assert!(matches!(&events[3], AgentEvent::TextDelta { text } if text == "# probe"));
-        assert!(matches!(&events[4], AgentEvent::Done { status: DoneStatus::Completed, session_id: Some(id), .. } if id == child));
-        assert_eq!(events.len(), 5, "the second bind started no second tail");
-    }
-
-    #[tokio::test]
-    async fn stopping_the_runtime_settles_unfinished_children() {
-        let home = tempfile::tempdir().unwrap();
-        let (tx, mut rx) = mpsc::channel(8);
-        let env = BTreeMap::from([(
-            "FACTORY_HOME_OVERRIDE".to_owned(),
-            home.path().to_string_lossy().into_owned(),
-        )]);
-        let mut subagents = Subagents::new(tx, &env);
-        subagents.bind("0d6c1e2f-3a4b-4c5d-8e9f-a0b1c2d3e4f5", "call_task");
-        subagents.stop();
-        let (_, event) = untag(rx.recv().await.unwrap().unwrap());
-        assert!(matches!(event, AgentEvent::Done { status: DoneStatus::Interrupted, .. }));
     }
 
     #[test]

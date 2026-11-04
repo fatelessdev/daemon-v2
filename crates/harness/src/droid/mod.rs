@@ -1,22 +1,19 @@
-//! Factory's Droid, driven natively over its stream-jsonrpc protocol:
-//! `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc`,
-//! the wire Factory's own Droid SDK speaks, with no adapter in between.
+//! Factory's Droid, driven as the Factory desktop app drives it: as a client
+//! of `droid daemon` ([`daemon_client`]), which hosts every session.
 //!
-//! - One process per Zeron runtime, one session in it ([`session`]). The
-//!   session is resumed by id on the next runtime; one Droid no longer has
-//!   starts fresh with a visible notice.
+//! - A run holds one session ([`session`]). The session is resumed by id on the
+//!   next run; one Droid no longer has starts fresh with a visible notice.
 //! - Turns end on Droid's `agent_turn_completed`, including the turns Droid
 //!   starts itself when background work finishes, so the turn end is
 //!   deterministic. Steers are queued prompts Droid folds into the running
-//!   turn at its next response boundary; a stop is `droid.interrupt_session`
-//!   and leaves the process (and its background work) running.
+//!   turn at its next response boundary; a stop is `daemon.interrupt_session`
+//!   and leaves the session (and its background work) running.
 //! - Access modes are Droid autonomy levels: supervised is `off`, auto-accept
 //!   edits `low`, full access `high`; plan mode is Droid's spec mode. Model,
 //!   effort, access and plan change on the live session.
-//! - Subagents (`Task`) stream into their own docs from the child session's
-//!   transcript ([`subagent`]).
-//! - The model catalog comes from a short-lived process (`droid.list_models`,
-//!   which needs no session); titles from a session with no tools.
+//! - A chat's transcript is its session, read from the daemon ([`store`],
+//!   [`thread`]); subagents (`Task`) stream into their own docs ([`subagent`]).
+//! - The model catalog comes from the daemon too (`daemon.list_models`).
 //! - Droid's own settings (`~/.factory`, or `FACTORY_HOME_OVERRIDE`) decide
 //!   its models and providers, so a BYOK or airgapped build works unchanged.
 //! - Custom models served by a local CLIProxyAPI get it started and signed in
@@ -479,7 +476,7 @@ use zeron_proto::{
 };
 
 use crate::{Harness, HarnessError, RunControls};
-use host::{DaemonHost, ExecHost, Host};
+use host::DaemonHost;
 
 /// The Droid harness. Construct with [`DroidHarness::new`]; tests point it
 /// at a fake CLI with [`DroidHarness::with_executable`].
@@ -487,7 +484,6 @@ pub struct DroidHarness {
     executable: Option<PathBuf>,
     models_cache: crate::catalog::Catalog,
     interrupt_grace: Duration,
-    kill_grace: Duration,
 }
 
 impl Default for DroidHarness {
@@ -496,7 +492,6 @@ impl Default for DroidHarness {
             executable: None,
             models_cache: Default::default(),
             interrupt_grace: Duration::from_secs(5),
-            kill_grace: Duration::from_secs(3),
         }
     }
 }
@@ -512,11 +507,9 @@ impl DroidHarness {
         self
     }
 
-    /// Tune how long a teardown waits for Droid to confirm the stop, and the
-    /// SIGTERM→SIGKILL grace after it.
-    pub fn with_graces(mut self, interrupt: Duration, kill: Duration) -> Self {
+    /// Tune how long a teardown waits for Droid to confirm the stop.
+    pub fn with_interrupt_grace(mut self, interrupt: Duration) -> Self {
         self.interrupt_grace = interrupt;
-        self.kill_grace = kill;
         self
     }
 
@@ -550,22 +543,12 @@ impl DroidHarness {
     }
 
     /// The models Droid's daemon offers (`daemon.list_models`), as the
-    /// desktop app lists them; with a Factory home of its own (the replay
-    /// tests), the models of that home, from a short-lived process.
+    /// desktop app lists them.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         proxy::ensure_running(factory_home(&Default::default())).await?;
         let env = Default::default();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
-            if std::env::var_os("FACTORY_HOME_OVERRIDE").is_some() {
-                let mut host = ExecHost::spawn(&exe, &std::env::current_dir()?, &env)?;
-                let models = host
-                    .call("droid.list_models", json!({}), &mut Vec::new())
-                    .await?
-                    .map_err(|failure| host::failed("list_models", &failure));
-                host.shutdown(self.kill_grace).await;
-                return models;
-            }
             drop(daemon_host(&exe, &env).await?);
             store::call(daemon_client::port(&env), "daemon.list_models", json!({})).await
         })
@@ -592,24 +575,15 @@ impl DroidHarness {
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let exe = self.resolve_executable()?;
-        let host = if on_daemon(&request) {
-            None
-        } else {
-            Some(Host::Exec(ExecHost::spawn(&exe, Path::new(&request.cwd), &request.env)?))
-        };
         let (tx, rx) = mpsc::channel(256);
-        let kill_grace = self.kill_grace;
         let interrupt_grace = self.interrupt_grace;
         tokio::spawn(async move {
-            let host = match host {
-                Some(host) => host,
-                None => match daemon_host(&exe, &request.env).await {
-                    Ok(host) => Host::Daemon(host),
-                    Err(error) => {
-                        let _ = tx.send(Err(error)).await;
-                        return;
-                    }
-                },
+            let host = match daemon_host(&exe, &request.env).await {
+                Ok(host) => host,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
             };
             let sign_in = {
                 let model = request.model.as_deref().map(str::trim);
@@ -636,9 +610,8 @@ impl DroidHarness {
                 _ = consumer.closed() => Ok(()),
             };
             if let Err(error) = result {
-                runner.error = Some(runner.host.crash(error).await);
+                runner.error = Some(error.to_string());
             }
-            runner.host.shutdown(kill_grace).await;
             let _ = runner.finish().await;
         });
         Ok(
@@ -664,23 +637,6 @@ async fn daemon_host(
         }
         Err(error) => Err(error),
     }
-}
-
-/// Whether a run's session lives on Droid's daemon, as the Factory desktop
-/// app runs every session (factory-re `notes/10-daemon-plumbing.md`).
-/// A run with a Factory home of its own (`FACTORY_HOME_OVERRIDE`, the replay
-/// tests) stays a short-lived `droid exec`: the daemon serves one home.
-/// `ZERON_DROID_TRANSPORT=daemon` puts such a run on a test's own daemon
-/// serving the test's home (`ZERON_DROID_DAEMON_PORT`).
-fn on_daemon(request: &RunRequest) -> bool {
-    let transport = request
-        .env
-        .get("ZERON_DROID_TRANSPORT")
-        .cloned()
-        .or_else(|| std::env::var("ZERON_DROID_TRANSPORT").ok());
-    transport.as_deref() == Some("daemon")
-        || (!request.env.contains_key("FACTORY_HOME_OVERRIDE")
-            && std::env::var_os("FACTORY_HOME_OVERRIDE").is_none())
 }
 
 #[async_trait]

@@ -1,7 +1,7 @@
-//! One Droid session over one process: open (or resume) it, run its turns,
+//! One Droid session on Droid's daemon: open (or resume) it, run its turns,
 //! and carry Zeron's steering, stops, settings and answers in.
 //!
-//! - TURNS. Every prompt is `droid.add_user_message`. Droid echoes it
+//! - TURNS. Every prompt is `daemon.add_user_message`. Droid echoes it
 //!   (`create_message` naming our request id) when it enters the
 //!   conversation and ends the turn with `agent_turn_completed` —
 //!   authoritative, also for the wake turns Droid starts on its own when
@@ -11,24 +11,23 @@
 //!   there, also after a final text reply); its echo confirms it
 //!   (`Steered`). One that reaches Droid after the turn ended starts the
 //!   next turn, which the run waits for instead of ending.
-//! - STOP. `droid.interrupt_session` ends the turn in place (`cancelled`);
+//! - STOP. `daemon.interrupt_session` ends the turn in place (`cancelled`);
 //!   the process, its session and its background work stay. Droid drops
 //!   prompts still queued.
 //! - SETTINGS. A changed model, effort, access or plan mode applies to the
-//!   live session (`droid.update_session_settings`) before the prompt it
+//!   live session (`daemon.update_session_settings`) before the prompt it
 //!   came with. Approving a plan leaves Droid's spec mode; the next turn of
 //!   a chat still in plan mode returns to it.
 //! - REQUESTS. Permission prompts, questions and pickers are answered from
 //!   the run's access mode or asked of the person ([`super::permission`]).
 use super::{
     catalog,
-    host::{Host, failed},
+    host::{DaemonHost, failed},
     mission::{self, Mission},
     mission_v2,
     normalize::{Normalizer, string, terminal},
     permission::{self, Decision},
     rpc::{Client, Failure, Inbound},
-    subagent::Subagents,
 };
 use crate::{HarnessError, SteerMessage, TurnControl};
 use serde_json::{Value, json};
@@ -63,15 +62,14 @@ const SUBAGENT_TOOLS: [&str; 3] = ["task-cli", "task-output-cli", "task-stop-cli
 enum Pending {
     /// A prompt's `add_user_message`.
     Prompt,
-    /// A Mission Control command; the next one waits for its answer.
-    Mission(&'static str),
-    /// `get_context_stats` after a turn.
+    /// A Mission Control or workstream command; the next one waits for its
+    /// answer.
+    Mission { surface: &'static str, method: &'static str },
+    /// `get_context_breakdown` after a turn.
     Context,
-    /// On Droid's daemon: the sessions listing a resumed lead's agents
-    /// are read from.
+    /// The sessions listing a resumed lead's agents are read from.
     Agents,
-    /// On Droid's daemon: a Task child's `load_session`, whose answer holds
-    /// its messages so far.
+    /// A Task child's `load_session`, whose answer holds its messages so far.
     Child(String),
     /// `list_commands`, for the composer's `/` popup.
     Commands,
@@ -82,7 +80,7 @@ enum Pending {
 }
 
 pub(super) struct Runner {
-    pub host: Host,
+    pub host: DaemonHost,
     client: Client,
     pub tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     request: RunRequest,
@@ -109,7 +107,6 @@ pub(super) struct Runner {
     /// Droid's requests waiting on the person, by request id.
     asking: HashMap<String, AbortHandle>,
     pub turn: TurnControl,
-    subagents: Subagents,
     lost_context: Option<String>,
     /// A browser sign-in the model needs before the first prompt.
     pub sign_in: Option<super::proxy::SignIn>,
@@ -122,13 +119,14 @@ pub(super) struct Runner {
     loaded_mission: Option<AgentEvent>,
     /// Mission Control's commands waiting for the one in flight: a worker's
     /// interrupt settles (Droid answers once its turn has ended) before the
-    /// message that follows it goes out, or Droid's interrupt drops it.
-    mission_commands: std::collections::VecDeque<(&'static str, Value)>,
+    /// message that follows it goes out, or Droid's interrupt drops it. Each
+    /// with the surface a refusal names.
+    mission_commands: std::collections::VecDeque<(&'static str, &'static str, Value)>,
     mission_inflight: bool,
-    /// On Droid's daemon: the agents and workers this run listens to, by
-    /// session, with their titles ([`Runner::watch`]).
+    /// The agents and workers this run listens to, by session, with their
+    /// titles ([`Runner::watch`]).
     watched: HashMap<String, String>,
-    /// On Droid's daemon: the Task children this run listens to, by session.
+    /// The Task children this run listens to, by session.
     children: HashMap<String, super::subagent::DaemonChild>,
     /// The session's custom commands and skills, as last listed.
     commands: Value,
@@ -175,12 +173,11 @@ impl AgentWaiting {
 
 impl Runner {
     pub fn new(
-        host: Host,
+        host: DaemonHost,
         tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
         request: RunRequest,
     ) -> Self {
         let client = host.client();
-        let subagents = Subagents::new(tx.clone(), &request.env);
         Self {
             host,
             client,
@@ -202,7 +199,6 @@ impl Runner {
             dialogs: JoinSet::new(),
             asking: HashMap::new(),
             turn: TurnControl::default(),
-            subagents,
             lost_context: None,
             sign_in: None,
             mission: Mission::default(),
@@ -242,7 +238,6 @@ impl Runner {
     /// The run's last word: an unfinished turn ends (teardown, crash), and
     /// children still running end with the runtime.
     pub async fn finish(&mut self) -> Result<(), HarnessError> {
-        self.subagents.stop();
         self.dialogs.abort_all();
         // Task children still running settle with the run, as a tailed one
         // does.
@@ -420,7 +415,7 @@ impl Runner {
             if let Some(servers) = self.mcp_servers() {
                 params["mcpServers"] = servers;
             }
-            match self.host.call("droid.load_session", params, backlog).await? {
+            match self.host.call("daemon.load_session", params, backlog).await? {
                 Ok(loaded) => {
                     self.session = id;
                     self.tags = loaded["settings"]["tags"].clone();
@@ -433,7 +428,7 @@ impl Runner {
                     }
                     self.loaded_mission = self.mission.loaded(&loaded);
                     let params = self.update_params();
-                    self.call("droid.update_session_settings", params, backlog)
+                    self.call("daemon.update_session_settings", params, backlog)
                         .await?;
                     // A resumed session keeps the directory it was created
                     // in; pin it to this run's checkout so edits land where
@@ -442,7 +437,7 @@ impl Runner {
                         && !same_dir(cwd, &self.request.cwd)
                     {
                         let params = json!({"workingDirectory": self.request.cwd});
-                        self.call("droid.change_working_directory", params, backlog)
+                        self.call("daemon.change_working_directory", params, backlog)
                             .await?;
                     }
                     return Ok(loaded["settings"].clone());
@@ -486,7 +481,7 @@ impl Runner {
         if let Some(servers) = self.mcp_servers() {
             params["mcpServers"] = servers;
         }
-        let opened = self.call("droid.initialize_session", params, backlog).await?;
+        let opened = self.call("daemon.initialize_session", params, backlog).await?;
         self.session = string(&opened, "sessionId").to_owned();
         if opened["settings"]["tags"].is_array() {
             self.tags = opened["settings"]["tags"].clone();
@@ -508,7 +503,7 @@ impl Runner {
         self.host
             .call(method, params, backlog)
             .await?
-            .map_err(|f| failed(method.trim_start_matches("droid."), &f))
+            .map_err(|f| failed(method.trim_start_matches("daemon."), &f))
     }
 
     /// Run the opening prompt, then every steer, until steering closes and
@@ -529,7 +524,7 @@ impl Runner {
         self.started().await?;
         self.list_commands()?;
         self.report_model(&settings).await?;
-        if self.client.scope().is_some() && mission_v2::is_lead(&self.tags) {
+        if mission_v2::is_lead(&self.tags) {
             self.list_agents(None)?;
         }
         if let Some(mission) = self.loaded_mission.take() {
@@ -576,9 +571,9 @@ impl Runner {
 
     /// Ask for the session's custom commands and skills (the `/` popup).
     fn list_commands(&mut self) -> Result<(), HarnessError> {
-        let id = self.client.request("droid.list_commands", json!({}))?;
+        let id = self.client.request("daemon.list_commands", json!({}))?;
         self.pending.insert(id, Pending::Commands);
-        let id = self.client.request("droid.list_skills", json!({}))?;
+        let id = self.client.request("daemon.list_skills", json!({}))?;
         self.pending.insert(id, Pending::Skills);
         Ok(())
     }
@@ -650,7 +645,7 @@ impl Runner {
         if !images.is_empty() {
             params["imagePaths"] = json!(images);
         }
-        let id = self.client.request("droid.add_user_message", params)?;
+        let id = self.client.request("daemon.add_user_message", params)?;
         self.pending.insert(id.clone(), Pending::Prompt);
         Ok(id)
     }
@@ -659,7 +654,7 @@ impl Runner {
         let params = self.update_params();
         let id = self
             .client
-            .request("droid.update_session_settings", params)?;
+            .request("daemon.update_session_settings", params)?;
         self.pending
             .insert(id, Pending::Other("update_session_settings"));
         Ok(())
@@ -705,8 +700,8 @@ impl Runner {
         Ok(())
     }
 
-    /// On Droid's daemon, listen to an agent's or worker's own session, as
-    /// the Factory desktop app does when it shows one: its stream comes to
+    /// Listen to an agent's or worker's own session, as the Factory desktop
+    /// app does when it shows one: its stream comes to
     /// this run, and its questions and permission requests (which the
     /// daemon sends only to a session's listeners) with it.
     fn watch(&mut self, session: &str, title: &str) -> Result<(), HarnessError> {
@@ -716,13 +711,13 @@ impl Runner {
         self.watched.insert(session.to_owned(), title.to_owned());
         let id = self
             .client
-            .request("droid.load_session", json!({"sessionId": session}))?;
+            .request("daemon.load_session", json!({"sessionId": session}))?;
         self.pending.insert(id, Pending::Other("load_session"));
         Ok(())
     }
 
-    /// On Droid's daemon, listen to a Task child's own session (its history
-    /// comes with the load), as the desktop app's Subagents panel does.
+    /// Listen to a Task child's own session (its history comes with the
+    /// load), as the desktop app's Subagents panel does.
     fn watch_child(&mut self, child: &str, tool_use: &str) -> Result<(), HarnessError> {
         if uuid::Uuid::parse_str(child).is_err()
             || tool_use.is_empty()
@@ -734,7 +729,7 @@ impl Runner {
             .insert(child.to_owned(), super::subagent::DaemonChild::new(child, tool_use));
         let id = self
             .client
-            .request("droid.load_session", json!({"sessionId": child}))?;
+            .request("daemon.load_session", json!({"sessionId": child}))?;
         self.pending.insert(id, Pending::Child(child.to_owned()));
         Ok(())
     }
@@ -749,7 +744,7 @@ impl Runner {
         if let Some(cursor) = end_before {
             params["endBefore"] = cursor;
         }
-        let id = self.client.request("droid.list_available_sessions", params)?;
+        let id = self.client.request("daemon.list_available_sessions", params)?;
         self.pending.insert(id, Pending::Agents);
         Ok(())
     }
@@ -788,54 +783,57 @@ impl Runner {
         if self.session.is_empty() {
             return Ok(());
         }
-        let (method, params) = match command {
+        const WORKSTREAM: &str = "Workstream";
+        const MISSION_CONTROL: &str = "Mission Control";
+        let (surface, method, params) = match command {
             MissionCommand::KillWorker { worker_session_id } => (
-                "droid.kill_worker_session",
+                MISSION_CONTROL,
+                "daemon.kill_worker_session",
                 json!({"workerSessionId": worker_session_id}),
             ),
             MissionCommand::InterruptWorker { worker_session_id } => (
-                "droid.interrupt_worker_session",
-                json!({"workerSessionId": worker_session_id}),
+                MISSION_CONTROL,
+                "daemon.interrupt_session",
+                json!({"sessionId": worker_session_id}),
             ),
-            MissionCommand::MessageWorker {
-                worker_session_id,
-                text,
-            } => (
-                "droid.send_worker_message",
-                json!({"workerSessionId": worker_session_id, "text": text}),
+            MissionCommand::MessageWorker { worker_session_id, text } => (
+                MISSION_CONTROL,
+                "daemon.add_user_message",
+                json!({"sessionId": worker_session_id, "text": text}),
             ),
             MissionCommand::Settings { settings } => (
-                "droid.update_session_settings",
+                MISSION_CONTROL,
+                "daemon.update_session_settings",
                 json!({"missionSettings": settings}),
             ),
+            // As the desktop app stops, renames and archives a session
+            // (`droidActions.ts`).
             MissionCommand::StopAgent { agent_session_id } => (
-                "droid.stop_agent_session",
-                json!({"agentSessionId": agent_session_id}),
+                WORKSTREAM,
+                "daemon.interrupt_session",
+                json!({"sessionId": agent_session_id}),
             ),
-            MissionCommand::RenameAgent {
-                agent_session_id,
-                title,
-            } => (
-                "droid.rename_agent_session",
-                json!({"agentSessionId": agent_session_id, "title": title}),
+            MissionCommand::RenameAgent { agent_session_id, title } => (
+                WORKSTREAM,
+                "daemon.rename_session",
+                json!({"sessionId": agent_session_id, "title": title}),
             ),
-            MissionCommand::ArchiveAgent {
-                agent_session_id,
-                stop,
-            } => {
+            MissionCommand::ArchiveAgent { agent_session_id, stop } => {
                 if stop {
                     self.mission_commands.push_back((
-                        "droid.stop_agent_session",
-                        json!({"agentSessionId": agent_session_id}),
+                        WORKSTREAM,
+                        "daemon.interrupt_session",
+                        json!({"sessionId": agent_session_id}),
                     ));
                 }
                 (
-                    "droid.archive_agent_session",
-                    json!({"agentSessionId": agent_session_id, "force": stop}),
+                    WORKSTREAM,
+                    "daemon.archive_session",
+                    json!({"sessionId": agent_session_id, "force": stop}),
                 )
             }
         };
-        self.mission_commands.push_back((method, params));
+        self.mission_commands.push_back((surface, method, params));
         self.next_mission_command()
     }
 
@@ -843,12 +841,17 @@ impl Runner {
         if self.mission_inflight {
             return Ok(());
         }
-        let Some((method, params)) = self.mission_commands.pop_front() else {
+        let Some((surface, method, params)) = self.mission_commands.pop_front() else {
             return Ok(());
         };
         let id = self.client.request(method, params)?;
-        self.pending
-            .insert(id, Pending::Mission(method.trim_start_matches("droid.")));
+        self.pending.insert(
+            id,
+            Pending::Mission {
+                surface,
+                method: method.trim_start_matches("daemon."),
+            },
+        );
         self.mission_inflight = true;
         Ok(())
     }
@@ -859,7 +862,7 @@ impl Runner {
             return;
         }
         self.stopping = true;
-        if let Ok(id) = self.client.request("droid.interrupt_session", json!({})) {
+        if let Ok(id) = self.client.request("daemon.interrupt_session", json!({})) {
             self.pending.insert(id, Pending::Other("interrupt_session"));
         }
     }
@@ -900,8 +903,8 @@ impl Runner {
         match frame {
             Inbound::Response { id, result } => self.response(&id, result).await,
             Inbound::Request { id, method, params } => self.request(id, &method, &params),
-            // A watched Task child's own traffic, on Droid's daemon: into its
-            // chip's doc; its turn's end settles the chip.
+            // A watched Task child's own traffic: into its chip's doc; its
+            // turn's end settles the chip.
             Inbound::Notification {
                 session: Some(session),
                 notification,
@@ -916,8 +919,8 @@ impl Runner {
                 }
                 Ok(())
             }
-            // A watched agent's or worker's own traffic, on Droid's daemon:
-            // it reaches the mission as exec's relay delivers it.
+            // A watched agent's or worker's own traffic reaches the mission
+            // tagged with its session.
             Inbound::Notification {
                 session: Some(session),
                 notification,
@@ -957,8 +960,8 @@ impl Runner {
             (Pending::Context, Ok(stats)) => {
                 let tokens = |key: &str| stats[key].as_f64().map(|n| n.max(0.0).round() as u64);
                 self.emit(AgentEvent::ContextUsage {
-                    tokens: tokens("used"),
-                    window: tokens("limit"),
+                    tokens: tokens("usedTokens"),
+                    window: tokens("contextBudget"),
                 })
                 .await?;
             }
@@ -995,14 +998,9 @@ impl Runner {
             (Pending::Agents, Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing the lead's agents: {}", failure.message);
             }
-            (Pending::Mission(method), result) => {
+            (Pending::Mission { surface, method }, result) => {
                 if let Err(failure) = result {
                     tracing::warn!(target: "zeron_harness::droid", %method, code = failure.code, "{}", failure.message);
-                    let surface = if method.ends_with("_agent_session") {
-                        "Workstream"
-                    } else {
-                        "Mission Control"
-                    };
                     self.emit(AgentEvent::Error {
                         message: format!("{surface}: {method} failed: {}", failure.message),
                     })
@@ -1025,9 +1023,7 @@ impl Runner {
     }
 
     async fn notification(&mut self, n: &Value) -> Result<(), HarnessError> {
-        if self.client.scope().is_some() {
-            self.watch_spawned(n)?;
-        }
+        self.watch_spawned(n)?;
         if let Some(events) = self.mission.notification(&self.session, n) {
             for event in events {
                 self.emit(event).await?;
@@ -1074,11 +1070,7 @@ impl Runner {
             }
             "child_session_available" => {
                 let (child, tool_use) = (string(n, "childSessionId"), string(n, "toolUseId"));
-                if self.client.scope().is_some() {
-                    self.watch_child(child, tool_use)?;
-                } else {
-                    self.subagents.bind(child, tool_use);
-                }
+                self.watch_child(child, tool_use)?;
             }
             "droid_working_state_changed" => {
                 if string(n, "newState") == "idle" {
@@ -1234,7 +1226,7 @@ impl Runner {
         })
         .await?;
         self.norm.reset();
-        if let Ok(id) = self.client.request("droid.get_context_stats", json!({})) {
+        if let Ok(id) = self.client.request("daemon.get_context_breakdown", json!({})) {
             self.pending.insert(id, Pending::Context);
         }
         Ok(())
@@ -1255,8 +1247,8 @@ impl Runner {
 
     /// Answer one of Droid's requests, asking the person when it must.
     fn request(&mut self, id: String, method: &str, params: &Value) -> Result<(), HarnessError> {
-        // On Droid's daemon an agent's request names its own session; it
-        // reads as exec's relay labels it.
+        // An agent's request names its own session; it's labelled with the
+        // agent.
         let agent_params;
         let params = match params["sessionId"].as_str().and_then(|s| self.watched.get_key_value(s)) {
             Some((agent, title)) if *agent != self.session => {
@@ -1270,7 +1262,7 @@ impl Runner {
         };
         let input = self.input.clone();
         match method {
-            "droid.request_permission" if permission::mission_proposal(params).is_some() => {
+            "daemon.request_permission" if permission::mission_proposal(params).is_some() => {
                 let question = permission::mission_proposal(params).expect("checked");
                 // Droid pins the proposal into its transcript above the menu;
                 // here it reads as the reply's own markdown.
@@ -1318,7 +1310,7 @@ impl Runner {
                 self.asking.insert(id, task);
                 Ok(())
             }
-            "droid.request_permission" => {
+            "daemon.request_permission" => {
                 match permission::decide(params, false) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),
                     Decision::Ask { mut question, choices } => {
@@ -1345,7 +1337,7 @@ impl Runner {
                     }
                 }
             }
-            "droid.ask_user" => {
+            "daemon.ask_user" => {
                 let mut questions = permission::ask_user_questions(params);
                 permission::label_agent(params, &mut questions);
                 let Some(input) = input.filter(|_| !questions.is_empty()) else {
@@ -1368,7 +1360,7 @@ impl Runner {
                 self.asking.insert(id, task);
                 Ok(())
             }
-            "droid.pick_options" => {
+            "daemon.pick_options" => {
                 let (question, rows) = permission::pick_question(params);
                 let Some(input) = input.filter(|_| !rows.is_empty()) else {
                     return self.client.reply(&id, permission::pick_result(&rows, &[]));

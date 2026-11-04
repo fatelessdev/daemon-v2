@@ -1,8 +1,9 @@
 //! The Droid driver, each scenario run two ways:
 //!
-//! - REPLAY (default): against fixtures/droid/fake-droid.py replaying the
-//!   scenario `fixtures/droid/<scenario>.ndjson`, recorded from this driver
-//!   talking to a real Droid. No Droid, no tokens, any platform.
+//! - REPLAY (default): against a fake daemon ([`droid_fake_daemon`]) hosting
+//!   fixtures/droid/fake-droid.py replaying the scenario
+//!   `fixtures/droid/<scenario>.ndjson`, recorded from a real Droid. No Droid,
+//!   no tokens, any platform.
 //! - LIVE (`--ignored`, the `live_` tests): against a real `droid`, spending
 //!   model tokens.
 //!
@@ -16,6 +17,9 @@
 //!   `python fixtures/droid/fake-droid.py convert <that dir> fixtures/droid/<scenario>.ndjson`.
 //!
 //! Each run gets its own Droid home and work directory.
+#[path = "droid_fake_daemon/mod.rs"]
+mod droid_fake_daemon;
+
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -86,7 +90,6 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>) -> std::process::C
         assert!(std::time::Instant::now() < deadline, "droid daemon never listened on {port}");
         std::thread::sleep(Duration::from_millis(300));
     }
-    env.push(("ZERON_DROID_TRANSPORT".into(), "daemon".into()));
     env.push(("ZERON_DROID_DAEMON_PORT".into(), port.to_string()));
     child
 }
@@ -141,7 +144,15 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
                 "DROID_FAKE_STATE".into(),
                 dir.path().join("state").display().to_string(),
             ));
-            DroidHarness::new().with_executable(launcher(&bin, "fake-droid.py"))
+            let launcher = launcher(&bin, "fake-droid.py");
+            let port = droid_fake_daemon::start(droid_fake_daemon::Replay {
+                launcher: launcher.clone(),
+                work: work.clone(),
+                home: home.clone(),
+                env: env.clone(),
+            });
+            env.push(("ZERON_DROID_DAEMON_PORT".into(), port.to_string()));
+            DroidHarness::new().with_executable(launcher)
         }
         Backend::Live => {
             let source = PathBuf::from(std::env::var("DROID_LIVE_HOME").expect("DROID_LIVE_HOME"));
@@ -172,7 +183,7 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
         _dir: dir,
         home,
         work,
-        harness: harness.with_graces(Duration::from_secs(5), Duration::from_secs(3)),
+        harness: harness.with_interrupt_grace(Duration::from_secs(5)),
         env,
         record,
     }
@@ -956,6 +967,139 @@ async fn workstream_agents_stream_and_take_steering(backend: Backend) {
 /// The person's Stop and rename on a workstream agent (Factory's roster
 /// actions, through the lead's run): the busy agent's turn ends cancelled,
 /// and its session carries the person's title. Live only.
+/// A session's conversation, followed as a run drives it and read again as a
+/// chat opening it later reads it: Droid files the message under the chat's id,
+/// and hidden context stays hidden. Live only (the store reads the daemon).
+async fn the_conversation_reads_from_the_daemon(backend: Backend) {
+    use zeron_doc::MessagePart;
+    use zeron_harness::droid::{MESSAGE_ID_ENV, store, thread::Piece};
+    let s = setup(backend, "thread");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let message_id = "11111111-2222-4333-8444-555555555555";
+    let mut request = s.request(
+        "Run `git --version` with the Execute tool, then reply with exactly the word PICKLE.",
+        AccessMode::FullAccess,
+    );
+    request.env.insert(MESSAGE_ID_ENV.into(), message_id.into());
+    let (run, controls) = answering("Yes");
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let session = loop {
+        if let AgentEvent::SessionStarted { session_id, .. } = next(&mut stream).await {
+            break session_id;
+        }
+    };
+    let watched = store::watch_thread(port, &session).await.unwrap();
+    let events = turn(&mut stream).await;
+    assert_eq!(done(&events).0, DoneStatus::Completed, "{:?}", done(&events).1);
+    let _ = &watched;
+    let check = |pieces: &[Piece]| {
+        let user = pieces.iter().find(|p| p.user).expect("the person's message");
+        assert_eq!(user.id, message_id, "Droid files it under the chat's id");
+        assert!(pieces.iter().filter(|p| p.user).count() == 1, "hidden context stays hidden: {pieces:#?}");
+        let parts: Vec<&MessagePart> = pieces.iter().filter(|p| !p.user).flat_map(|p| &p.parts).collect();
+        assert!(
+            parts.iter().any(|p| matches!(p,
+                MessagePart::Tool { call: ToolCall::Exec { .. }, resolved: true, exit_code: Some(0), .. })),
+            "{parts:#?}"
+        );
+        assert!(
+            parts.iter().any(|p| matches!(p, MessagePart::Text { text, .. } if text.contains("PICKLE"))),
+            "{parts:#?}"
+        );
+    };
+    let live = store::thread_view(port, &session).expect("watched");
+    assert!(!live.working || live.pieces.iter().any(|p| !p.user), "{live:?}");
+    check(&live.pieces);
+    // As a chat opening the session later reads it.
+    let loaded = store::call(
+        port,
+        "daemon.load_session",
+        serde_json::json!({"sessionId": session, "token": "airgapped-token"}),
+    )
+    .await
+    .unwrap();
+    let mut reopened = store::Store::new(&session);
+    reopened.loaded(&loaded);
+    check(&reopened.view().pieces);
+    let ids = |pieces: &[Piece]| pieces.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&live.pieces), ids(&reopened.view().pieces), "streamed and reopened read the same");
+    ends(stream, controls).await;
+}
+
+/// Messages sent while a session works wait in Droid's own queue, and leave it
+/// as they enter the conversation or are taken back, as the Factory desktop
+/// app's panel shows them. Live only.
+async fn droid_holds_the_queue(backend: Backend) {
+    use zeron_harness::droid::store;
+    let s = setup(backend, "queue");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request(
+                "Run `ping -n 8 127.0.0.1` with the Execute tool and wait for it, then reply with one word.",
+                AccessMode::FullAccess,
+            ),
+            run,
+        )
+        .await
+        .unwrap();
+    let mut session = None;
+    loop {
+        match next(&mut stream).await {
+            AgentEvent::SessionStarted { session_id, .. } => session = Some(session_id),
+            AgentEvent::ToolCall { call: ToolCall::Exec { .. }, .. } => break,
+            _ => {}
+        }
+    }
+    let session = session.expect("the session started");
+    let state = store::watch(port, &session).await.unwrap();
+    let _thread = store::watch_thread(port, &session).await.unwrap();
+    let steer = store::queue_message(port, &session, "Also say STEERED.", &[], false).await.unwrap();
+    let wait = store::queue_message(port, &session, "Afterwards say QUEUED.", &[], true).await.unwrap();
+    let drop = store::queue_message(port, &session, "Say REMOVED.", &[], true).await.unwrap();
+    let queued = state.borrow().queued_messages.clone();
+    let placement = |id: &str| queued.iter().find(|m| m.request_id == id).map(|m| m.placement.clone());
+    assert_eq!(placement(&steer).as_deref(), Some("end_of_turn"), "{queued:?}");
+    assert_eq!(placement(&wait).as_deref(), Some("end_of_loop"), "{queued:?}");
+    store::remove_queued(port, &session, &drop).await.unwrap();
+    assert!(state.borrow().queued_messages.iter().all(|m| m.request_id != drop));
+    store::send_queued_now(port, &session, &wait).await.unwrap();
+    assert!(
+        state.borrow().queued_messages.iter().all(|m| m.placement == "end_of_turn"),
+        "Send now makes it steer"
+    );
+    // Both enter the conversation; the one taken back never does.
+    let conversation = tokio::time::timeout(TURN, async {
+        loop {
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+            let view = store::thread_view(port, &session).expect("watched");
+            let empty = state.borrow().queued_messages.is_empty();
+            if empty && !view.working && view.pieces.iter().filter(|p| p.user).count() == 3 {
+                return view;
+            }
+        }
+    })
+    .await
+    .expect("the queue drained");
+    let said: String = format!("{:?}", conversation.pieces);
+    assert!(said.contains("Also say STEERED."), "{said}");
+    assert!(said.contains("Afterwards say QUEUED."), "{said}");
+    assert!(!said.contains("Say REMOVED."), "{said}");
+    ends(stream, controls).await;
+}
+
 /// The session store follows a session on Droid's daemon while a run drives
 /// it, as the Factory desktop app's store follows the session it shows: the
 /// session works, an Execute's output streams into its tool, a background
@@ -1211,6 +1355,18 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_session_store_follows_the_daemon() {
         super::session_store_follows_the_daemon(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_the_conversation_reads_from_the_daemon() {
+        super::the_conversation_reads_from_the_daemon(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_droid_holds_the_queue() {
+        super::droid_holds_the_queue(super::Backend::Live).await;
     }
 
     #[tokio::test]

@@ -4,11 +4,10 @@
 //! speaks to it over one connection (factory-re `notes/10-daemon-plumbing.md`).
 //! That daemon hosts every session — a chat, a mission's workers, a
 //! workstream's lead and its agents — in one process, and tags every frame
-//! with the session it belongs to. Its protocol is exec's stream-jsonrpc with
-//! a `daemon.` prefix and a `sessionId` on each call, notification and
-//! request (`droid-sdk-core/src/protocol/daemon/schemas/droid.ts`), so the
-//! exec driver ([`super::session`]) runs on it unchanged: a [`Scope`] renames
-//! its calls, adds the session, and routes the session's frames back to it.
+//! with the session it belongs to, with a `sessionId` on each call,
+//! notification and request (`droid-sdk-core/src/protocol/daemon/schemas/droid.ts`).
+//! A run's [`Scope`] names its session on the run's calls and routes the
+//! session's frames back to it.
 //!
 //! - ONE CONNECTION. [`Connection::shared`] opens (and after a drop, reopens)
 //!   a WebSocket to the daemon on Factory's default port and authenticates it
@@ -49,20 +48,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session's frames wait here while its driver is busy.
 const SESSION_BUFFER: usize = 512;
 
-/// What a daemon method's answer is to the driver that asked.
-#[derive(Clone, Copy)]
-enum Answer {
-    /// As the daemon sent it.
-    Plain,
-    /// `get_context_breakdown` read as exec's `get_context_stats`.
-    ContextStats,
-}
-
 enum Reply {
-    Session {
-        tx: mpsc::Sender<Result<Inbound, HarnessError>>,
-        answer: Answer,
-    },
+    Session(mpsc::Sender<Result<Inbound, HarnessError>>),
     Call(oneshot::Sender<Result<Value, Failure>>),
 }
 
@@ -234,7 +221,7 @@ impl Connection {
             sessions: Mutex::new(Vec::new()),
             primary: Mutex::new(None),
         });
-        (Client::scoped(self.writer.clone(), self.next_id.clone(), scope), rx)
+        (Client::new(self.writer.clone(), self.next_id.clone(), scope), rx)
     }
 
     fn id(&self) -> String {
@@ -282,8 +269,8 @@ impl Scope {
         self.primary.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Rewrite a request the exec driver built into its daemon form, and
-    /// note where its answer goes. Called with the frame's id already set.
+    /// Name the session a request is about, and note where its answer goes.
+    /// Called with the frame's id already set.
     pub(super) fn outgoing(&self, frame: &mut Value) -> Result<(), HarnessError> {
         let id = frame["id"].as_str().unwrap_or_default().to_owned();
         let method = frame["method"].as_str().unwrap_or_default().to_owned();
@@ -291,7 +278,6 @@ impl Scope {
         if !params.is_object() {
             *params = json!({});
         }
-        let (method, answer) = daemon_method(&method, params);
         match method.as_str() {
             "daemon.initialize_session" | "daemon.load_session" => {
                 // The daemon routes by session from its first frame on, so
@@ -321,14 +307,7 @@ impl Scope {
                 }
             }
         }
-        frame["method"] = json!(method);
-        self.connection.lock().replies.insert(
-            id,
-            Reply::Session {
-                tx: self.tx.clone(),
-                answer,
-            },
-        );
+        self.connection.lock().replies.insert(id, Reply::Session(self.tx.clone()));
         Ok(())
     }
 
@@ -350,48 +329,6 @@ impl Drop for Scope {
                 routes.sessions.remove(&session);
             }
         }
-    }
-}
-
-/// The daemon method for an exec method, with what its answer becomes.
-/// Exec-only additions of ours map onto the daemon's own calls on the
-/// target session, as the desktop app makes them (`droidActions.ts`:
-/// `stopDroid` interrupts the session; rename is `rename_session`).
-fn daemon_method(method: &str, params: &mut Value) -> (String, Answer) {
-    let retarget = |params: &mut Value, key: &str| {
-        if let Some(session) = params.get(key).cloned() {
-            params["sessionId"] = session;
-        }
-    };
-    match method {
-        "droid.get_context_stats" => ("daemon.get_context_breakdown".into(), Answer::ContextStats),
-        "droid.send_worker_message" => {
-            retarget(params, "workerSessionId");
-            ("daemon.add_user_message".into(), Answer::Plain)
-        }
-        "droid.interrupt_worker_session" => {
-            retarget(params, "workerSessionId");
-            ("daemon.interrupt_session".into(), Answer::Plain)
-        }
-        "droid.stop_agent_session" => {
-            retarget(params, "agentSessionId");
-            ("daemon.interrupt_session".into(), Answer::Plain)
-        }
-        "droid.rename_agent_session" => {
-            retarget(params, "agentSessionId");
-            ("daemon.rename_session".into(), Answer::Plain)
-        }
-        "droid.archive_agent_session" => {
-            retarget(params, "agentSessionId");
-            ("daemon.archive_session".into(), Answer::Plain)
-        }
-        other => (
-            match other.strip_prefix("droid.") {
-                Some(rest) => format!("daemon.{rest}"),
-                None => other.to_owned(),
-            },
-            Answer::Plain,
-        ),
     }
 }
 
@@ -449,8 +386,7 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
                 Some(Reply::Call(tx)) => {
                     let _ = tx.send(result);
                 }
-                Some(Reply::Session { tx, answer }) => {
-                    let result = result.map(|value| answer.read(value));
+                Some(Reply::Session(tx)) => {
                     let _ = tx.send(Ok(Inbound::Response { id, result })).await;
                 }
                 None => {}
@@ -471,8 +407,7 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
             // Unrouted, it stays unanswered: the daemon replays a pending
             // request to the next listener of its session.
             if let Some(tx) = tx {
-                let method = frame["method"].as_str().unwrap_or_default();
-                let method = method.replacen("daemon.", "droid.", 1);
+                let method = frame["method"].as_str().unwrap_or_default().to_owned();
                 let _ = tx.send(Ok(Inbound::Request { id, method, params })).await;
             }
         }
@@ -492,18 +427,6 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
         }
         _ => {
             let _ = events.send(frame);
-        }
-    }
-}
-
-impl Answer {
-    fn read(self, value: Value) -> Value {
-        match self {
-            Answer::Plain => value,
-            Answer::ContextStats => json!({
-                "used": value["usedTokens"],
-                "limit": value["contextBudget"],
-            }),
         }
     }
 }
@@ -576,27 +499,27 @@ mod tests {
         let connection = Arc::new(Connection::connect(port).await.unwrap());
         let (client, mut incoming) = connection.scope();
         let id = client
-            .request("droid.initialize_session", json!({"sessionId":"lead","cwd":"."}))
+            .request("daemon.initialize_session", json!({"sessionId":"lead","cwd":"."}))
             .unwrap();
         let mut frames = Vec::new();
         for _ in 0..3 {
             frames.push(incoming.recv().await.unwrap().unwrap());
         }
         assert!(matches!(&frames[0], Inbound::Notification { session: Some(s), notification } if s == "lead" && notification["type"] == "mine"));
-        assert!(matches!(&frames[1], Inbound::Request { method, .. } if method == "droid.ask_user"));
+        assert!(matches!(&frames[1], Inbound::Request { method, .. } if method == "daemon.ask_user"));
         assert!(matches!(&frames[2], Inbound::Response { id: answered, result: Ok(_) } if *answered == id));
 
-        let id = client.request("droid.get_context_stats", json!({})).unwrap();
+        let id = client.request("daemon.get_context_breakdown", json!({})).unwrap();
         match incoming.recv().await.unwrap().unwrap() {
             Inbound::Response { id: answered, result: Ok(stats) } => {
                 assert_eq!(answered, id);
-                assert_eq!(stats["used"], 10);
-                assert_eq!(stats["limit"], 100);
+                assert_eq!(stats["usedTokens"], 10);
+                assert_eq!(stats["contextBudget"], 100);
             }
             other => panic!("{other:?}"),
         }
         client
-            .request("droid.stop_agent_session", json!({"agentSessionId":"agent-1"}))
+            .request("daemon.interrupt_session", json!({"sessionId":"agent-1"}))
             .unwrap();
         assert!(matches!(incoming.recv().await.unwrap().unwrap(), Inbound::Response { result: Ok(_), .. }));
     }
@@ -620,13 +543,4 @@ mod tests {
         assert_eq!(lead_agents(&listing, "lead"), vec![("a-1".to_owned(), "Keeper".to_owned())]);
     }
 
-    #[test]
-    fn exec_methods_map_onto_the_daemons() {
-        let mut params = json!({"workerSessionId":"w","text":"hi"});
-        let (method, _) = daemon_method("droid.send_worker_message", &mut params);
-        assert_eq!(method, "daemon.add_user_message");
-        assert_eq!(params["sessionId"], "w");
-        let (method, _) = daemon_method("droid.update_session_settings", &mut json!({}));
-        assert_eq!(method, "daemon.update_session_settings");
-    }
 }
