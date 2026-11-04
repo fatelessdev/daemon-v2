@@ -67,6 +67,17 @@ pub struct Agent {
     /// `true` while the spawn call is still in flight.
     pub pending_spawn: Option<bool>,
     pub updated_at: Option<String>,
+    /// Its newest pull request and the badge naming it (`giu`, `miu`).
+    pub pull_request: Option<(String, String)>,
+}
+
+/// An agent's newest pull request, and its badge: `#12`, or `#12 +2` when
+/// it has more (Factory's `giu`, `miu`, R:884139-884146).
+pub fn pull_request_badge(prs: &[zeron_proto::mission::WorkstreamPullRequest]) -> Option<(String, String)> {
+    let newest = prs.iter().max_by_key(|pr| pr.recorded_at_ms)?;
+    let extra = prs.len() - 1;
+    let label = if extra > 0 { format!("#{} +{extra}", newest.number) } else { format!("#{}", newest.number) };
+    Some((newest.url.clone(), label))
 }
 
 /// How long a returned spawn shows as a "New agent" row before its agent
@@ -155,6 +166,7 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             unread,
             pending_spawn: None,
             updated_at: listed.updated_at.clone(),
+            pull_request: pull_request_badge(&listed.pull_requests),
         });
     }
     // Live agents the listing doesn't have yet.
@@ -195,12 +207,81 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                 unread: false,
                 pending_spawn: None,
                 updated_at: None,
+                pull_request: None,
             });
         }
     }
     let pending = pending_spawns(inputs, &agents);
     agents.extend(pending);
     agents
+}
+
+/// A group folded until the person opens it: Archived (`Hru`).
+pub fn folded_by_default(status: Status) -> bool {
+    status == Status::Archived
+}
+
+/// The search's match: the agent's name or session id holds the query
+/// (`zru`, R:896830), ignoring case.
+pub fn matches_search(agent: &Agent, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || [&agent.name, &agent.session].iter().any(|v| v.to_lowercase().contains(&query))
+}
+
+/// The Idle group's "Last activity" window (`fCe`, R:507290; words
+/// `missionAgentGroupHeader`, I:14808-14817).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LastActivity {
+    #[default]
+    All,
+    OneHour,
+    FourHours,
+    EightHours,
+    OneDay,
+    TwoDays,
+    SevenDays,
+}
+
+impl LastActivity {
+    pub const ALL: [LastActivity; 7] = [
+        LastActivity::All,
+        LastActivity::OneHour,
+        LastActivity::FourHours,
+        LastActivity::EightHours,
+        LastActivity::OneDay,
+        LastActivity::TwoDays,
+        LastActivity::SevenDays,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LastActivity::All => "All",
+            LastActivity::OneHour => "1 hour",
+            LastActivity::FourHours => "4 hours",
+            LastActivity::EightHours => "8 hours",
+            LastActivity::OneDay => "1 day",
+            LastActivity::TwoDays => "2 days",
+            LastActivity::SevenDays => "7 days",
+        }
+    }
+
+    fn max_age_ms(self) -> Option<i64> {
+        const HOUR: i64 = 3_600_000;
+        Some(match self {
+            LastActivity::All => return None,
+            LastActivity::OneHour => HOUR,
+            LastActivity::FourHours => 4 * HOUR,
+            LastActivity::EightHours => 8 * HOUR,
+            LastActivity::OneDay => 24 * HOUR,
+            LastActivity::TwoDays => 48 * HOUR,
+            LastActivity::SevenDays => 7 * 24 * HOUR,
+        })
+    }
+
+    /// Whether an idle agent whose state changed at `changed_at_ms` shows.
+    pub fn admits(self, changed_at_ms: i64, now_ms: i64) -> bool {
+        self.max_age_ms().is_none_or(|max| now_ms - changed_at_ms <= max)
+    }
 }
 
 /// The roster in groups, each sorted as the app sorts it (`yYd`).
@@ -335,6 +416,7 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
                 unread: false,
                 pending_spawn: Some(in_flight),
                 updated_at: None,
+                pull_request: None,
             });
         }
     }
@@ -392,6 +474,7 @@ mod tests {
             last_text: None,
             pending_questions: 0,
             pending_permissions: 0,
+            pull_requests: Vec::new(),
         }
     }
 
@@ -640,6 +723,7 @@ mod tests {
             unread: false,
             pending_spawn: pending,
             updated_at: None,
+            pull_request: None,
         };
         assert_eq!(activity_line(&agent(Status::Working, None, Some(true))), Some(("Starting".into(), true)));
         assert_eq!(
@@ -649,4 +733,51 @@ mod tests {
         assert_eq!(activity_line(&agent(Status::Working, None, None)), Some(("Working".into(), true)));
         assert_eq!(activity_line(&agent(Status::Idle, None, None)), None);
     }
+
+    #[test]
+    fn an_agents_badge_names_its_newest_pull_request() {
+        use zeron_proto::mission::WorkstreamPullRequest;
+        let pr = |number, at| WorkstreamPullRequest {
+            url: format!("https://github.com/o/r/pull/{number}"),
+            number,
+            title: None,
+            last_action: "create".into(),
+            recorded_at_ms: at,
+        };
+        assert_eq!(pull_request_badge(&[]), None);
+        assert_eq!(pull_request_badge(&[pr(7, 1)]), Some(("https://github.com/o/r/pull/7".into(), "#7".into())));
+        assert_eq!(pull_request_badge(&[pr(7, 1), pr(9, 5), pr(8, 3)]).map(|(_, l)| l), Some("#9 +2".into()));
+    }
+
+    #[test]
+    fn folding_search_and_the_idle_window_are_factorys() {
+        assert!(folded_by_default(Status::Archived));
+        assert!(!folded_by_default(Status::Idle));
+        let mut agent = Agent {
+            session: "abc123".into(),
+            name: "Question Asker".into(),
+            status: Status::Idle,
+            attention: None,
+            waiting_on: None,
+            attention_since_ms: None,
+            live: false,
+            changed_at_ms: 0,
+            spawn_index: 0,
+            unread: false,
+            pending_spawn: None,
+            updated_at: None,
+            pull_request: None,
+        };
+        assert!(matches_search(&agent, "asker"));
+        assert!(matches_search(&agent, "ABC1"));
+        assert!(!matches_search(&agent, "writer"));
+        agent.changed_at_ms = 0;
+        let hour = 3_600_000;
+        assert!(LastActivity::All.admits(0, 100 * hour));
+        assert!(LastActivity::OneHour.admits(0, hour));
+        assert!(!LastActivity::OneHour.admits(0, hour + 1));
+        assert!(LastActivity::SevenDays.admits(0, 7 * 24 * hour));
+        assert_eq!(LastActivity::ALL.map(LastActivity::label).join(", "), "All, 1 hour, 4 hours, 8 hours, 1 day, 2 days, 7 days");
+    }
 }
+

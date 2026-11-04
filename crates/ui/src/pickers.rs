@@ -1867,11 +1867,6 @@ impl Pickers {
         }
     }
 
-    /// The Workstreams page's "New workstream": the draft becomes one.
-    pub(crate) fn start_workstream(&mut self, cx: &mut Context<Self>) {
-        self.pick_mission_kind(MissionKind::Workstream, cx);
-    }
-
     /// Which kind of mission the chat (else the draft) is.
     fn effective_mission_kind(&self, cx: &App) -> MissionKind {
         if self.effective_mission(cx) {

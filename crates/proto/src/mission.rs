@@ -727,6 +727,10 @@ pub struct MissionV2Agent {
     /// Permission requests it has open for the person.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pending_permissions: u32,
+    /// The pull requests its own session recorded (its roster row's badge,
+    /// Factory's `giu`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<WorkstreamPullRequest>,
 }
 
 fn is_zero(n: &u32) -> bool {

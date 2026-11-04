@@ -82,6 +82,7 @@ mod harness_archive;
 mod harness_updates;
 mod automations_page;
 mod workstreams_section;
+mod new_workstream;
 mod mission_v2_view;
 mod composer_banners;
 mod droid_loops;
@@ -2310,6 +2311,8 @@ pub struct Shell {
     droid_session: Option<droid_session::DroidSessionWatch>,
     /// The sidebar's Workstreams section (`workstreams_section`).
     workstreams_section: Option<workstreams_section::WorkstreamsSection>,
+    /// The New Workstream form, while open (`new_workstream`).
+    new_workstream: Option<new_workstream::NewWorkstreamForm>,
     /// The parent's subagents while one of them is on show
     /// (`droid_subagents`).
     droid_subagent_host: Option<droid_subagents::SubagentHost>,
@@ -2934,6 +2937,7 @@ impl Shell {
             missions_page: None,
             automations_page: None,
             workstreams_section: None,
+            new_workstream: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -12401,6 +12405,7 @@ impl Shell {
             .children(self.workstream_settings_overlay(window.viewport_size(), cx))
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
             .children(self.droid_create_skill_overlay(window.viewport_size(), cx))
+            .children(self.new_workstream_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
 

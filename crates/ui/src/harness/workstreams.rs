@@ -50,6 +50,29 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
                 .is_none_or(|id| chats.iter().any(|chat| &chat.id == id && !chat.archived))
         })
         .collect();
+    // A lead whose Droid session hasn't started yet (a new workstream waits
+    // for its first message) lists by its chat.
+    for chat in chats.iter().filter(|chat| {
+        !chat.archived
+            && chat.parent_chat_id.is_none()
+            && chat.config.as_ref().is_some_and(|c| zeron_proto::mission::mission_v2(&c.model_options))
+    }) {
+        if rows.iter().any(|row| row.chat.as_deref() == Some(chat.id.as_str())) {
+            continue;
+        }
+        rows.push(Row {
+            listing: MissionV2Listing {
+                pull_requests: Vec::new(),
+                session_id: chat.harness_session_id.clone().unwrap_or_default(),
+                title: chat.title.clone(),
+                cwd: chat.cwd.clone(),
+                updated_at: Some(chat.last_message_at.unwrap_or(chat.created_at).to_rfc3339()),
+                agents: Vec::new(),
+            },
+            device: chat.device_id.clone(),
+            chat: Some(chat.id.clone()),
+        });
+    }
     rows.sort_by(|a, b| b.listing.updated_at.cmp(&a.listing.updated_at));
     rows
 }
@@ -93,6 +116,60 @@ pub fn name(row: &Row, chats: &[Chat]) -> String {
         .unwrap_or_else(|| "New session".into())
 }
 
+/// The branch a new worktree for a workstream named `title` is cut on, as
+/// Factory names it (`FVi` + `QVi`, R:310062-310125): `droid/`, then the
+/// title's first five words, lower case, joined by `-`, padded with
+/// "session", "worktree", "task" to three, and cut at a word to fit 32
+/// characters in all. Factory folds accents first (NFKD); here a letter
+/// outside ASCII separates words.
+pub fn worktree_branch(title: &str) -> String {
+    const PREFIX: &str = "droid/";
+    const MAX: usize = 32;
+    let lower = title.to_lowercase();
+    let mut words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .collect();
+    let pad = ["session", "worktree", "task"];
+    let have = words.len();
+    words.extend(pad.iter().skip(have.min(3)).take(3usize.saturating_sub(have)));
+    let budget = MAX - PREFIX.len();
+    let mut slug = String::new();
+    for word in &words {
+        let next = if slug.is_empty() { (*word).to_owned() } else { format!("{slug}-{word}") };
+        if next.len() > budget {
+            break;
+        }
+        slug = next;
+    }
+    if slug.is_empty() {
+        slug = words.first().map(|w| w.chars().take(budget).collect()).unwrap_or_default();
+    }
+    format!("{PREFIX}{slug}")
+}
+
+/// Factory's live note under the form's location (`newMissionDialog`,
+/// I:1740-1751, chosen as R:860900-860930 chooses it): `worktree` is the base
+/// branch a new worktree is cut from, `None` for the current checkout.
+pub fn location_note(path: &str, branch: Option<&str>, worktree: Option<&str>, title: &str) -> String {
+    match (worktree, branch) {
+        (None, Some(branch)) => format!(
+            "The orchestrator starts in {path} on {branch}. Agents on this machine share that checkout."
+        ),
+        (None, None) => format!(
+            "The orchestrator starts in {path} on its current checkout. Agents on this machine share it."
+        ),
+        (Some(base), _) if title.trim().is_empty() => format!(
+            "The orchestrator starts in a new worktree of {path}, cut from {base} on a branch named after the workstream. Agents on this machine share it."
+        ),
+        (Some(base), _) => format!(
+            "The orchestrator starts in a new worktree of {path} on {}, cut from {base}. Agents on this machine share it.",
+            worktree_branch(title)
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +193,7 @@ mod tests {
                     last_text: None,
                     pending_questions: *questions,
                     pending_permissions: *permissions,
+                    pull_requests: Vec::new(),
                 })
                 .collect(),
         }
@@ -157,5 +235,40 @@ mod tests {
         let ids: Vec<_> = rows.iter().map(|r| (r.listing.session_id.as_str(), r.chat.as_deref())).collect();
         assert_eq!(ids, [("new", Some("c-new")), ("tui", None), ("old", Some("c-old"))]);
         assert_eq!(name(&rows[1], &chats), "ws tui");
+        // A new lead with no session yet lists by its chat.
+        let mut fresh = chat("c-fresh", "", false);
+        fresh.harness_session_id = None;
+        fresh.title = Some("Billing cleanup".into());
+        fresh.created_at = "2026-11-06T00:00:00Z".parse().unwrap();
+        fresh.config = Some(
+            serde_json::from_value(serde_json::json!({
+                "harness": "droid", "model": null, "reasoning": null, "sandbox": "workspace-write",
+                "modelOptions": {"missionMode": "v2"},
+            }))
+            .unwrap(),
+        );
+        let rows = super::rows(&listings, &[chats, vec![fresh.clone()]].concat());
+        assert_eq!(rows[0].chat.as_deref(), Some("c-fresh"));
+        assert_eq!(name(&rows[0], &[fresh]), "Billing cleanup");
+    }
+
+    #[test]
+    fn a_worktree_branch_is_named_as_factory_names_it() {
+        assert_eq!(worktree_branch("Landing page refresh"), "droid/landing-page-refresh");
+        assert_eq!(worktree_branch("Fix"), "droid/fix-worktree-task");
+        assert_eq!(worktree_branch(""), "droid/session-worktree-task");
+        assert_eq!(worktree_branch("Billing: clean up the invoice export path now please"), "droid/billing-clean-up-the");
+        assert!(worktree_branch("A very-long-title-with-many-words here").len() <= 32);
+    }
+
+    #[test]
+    fn the_location_note_says_where_the_orchestrator_starts() {
+        assert_eq!(
+            location_note("~/app", Some("main"), None, "x"),
+            "The orchestrator starts in ~/app on main. Agents on this machine share that checkout."
+        );
+        assert!(location_note("~/app", Some("main"), Some("main"), "Billing cleanup")
+            .contains("new worktree of ~/app on droid/billing-cleanup, cut from main"));
+        assert!(location_note("~/app", Some("main"), Some("main"), " ").contains("named after the workstream"));
     }
 }

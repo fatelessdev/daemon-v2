@@ -230,6 +230,7 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
             last_text: None,
             pending_questions: questions,
             pending_permissions: permissions,
+            pull_requests: pull_requests(std::iter::once(&session["artifacts"])),
         };
         let updated = session["updatedAt"].as_f64().unwrap_or_default();
         agents.entry(mission).or_default().push((updated, agent));

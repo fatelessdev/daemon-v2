@@ -1,0 +1,44 @@
+# Try it: the redesign, phase by phase
+
+What to run and click on your laptop after each phase (brief `references/ui-map/brief.md`). The cloud session builds and runs the unit and replay tests on Linux; the live Droid tests and the clicks are yours.
+
+## Live Droid tests
+
+In PowerShell 7 with the MSVC environment loaded (as `references/unlazy/gate.mjs` does), from the repo:
+
+```powershell
+$env:DROID_EXECUTABLE = "$env:USERPROFILE\bin\droid.exe"; $env:DROID_LIVE_HOME = $env:USERPROFILE; $env:DROID_LIVE_MODEL = 'custom:Gemini-3.8-Flash-2'
+cargo test -p zeron-harness --test droid -- --ignored --test-threads 1 workstream
+```
+
+They spend tokens. The ones these phases depend on:
+
+| Test | Proves |
+|---|---|
+| `live_workstream_agents_run_as_their_own_chats` (new) | An agent's own chat resumes the agent's session, its question asks in that chat, and its report reaches the lead tagged with the agent as sender. |
+| `live_workstream_agent_questions_reach_the_person` | An agent's question waits in its own session and is answered there. |
+| `live_workstream_agents_stream_and_take_steering` | Agents stream and take a message mid-run. |
+| `live_missions_v2_lead_relays_between_agents` | Agents and the lead message each other; the roster lists both. |
+| `live_workstream_agent_actions` | Rename reaches the agent's session. |
+
+## Phase 1: the session view
+
+1. Open a workstream lead that has agents. The titlebar reads the lead's name with a state chip (Idle / Working / Waiting on you) and a `···`.
+2. Click an agent in the right pane. It opens in the center; the titlebar reads `Lead › Agent` with its state. Click the lead's crumb: you're back on the lead.
+3. Message the agent from its own composer ("Message this agent…"). It answers in its own transcript; the lead doesn't receive your message.
+4. Have an agent ask you a question (the live test's prompt works). It shows in the agent's composer; answer it there. **Check it shows once, not twice.**
+5. The agent's `···`: Pin, Rename, Archive, Copy are all there. Archive a working agent: "Session is still running" asks first.
+6. A plain Droid chat that ran subagents: open one from the Subagents tab or its chip. It opens in the center with its prompt as the first message, the Subagents tab still showing the parent's list, and you can message it.
+7. A mission: click a worker in the mission sidebar. It opens as its own chat; Mission Control stays in the right pane. While the mission runs, the **orchestrator's** composer reads "Mission is running. Pause to send messages."; a running worker can be messaged; a finished one reads "Worker has completed. Return to the orchestrator to continue."
+8. Ctrl+T from an agent or a worker opens its workstream's or mission's tab.
+
+## Phase 2: workstreams
+
+1. Sidebar: a **Workstreams** section above Sessions with one row per lead, no agents. A lead no longer appears in Sessions. With more than five, "Show N more" / "Show less".
+2. A row's corner: a question waiting on you, an approval, the working spinner, or the age. Clicking a row opens the lead; it stays highlighted while you're on one of its agents.
+3. The header's **+** opens **New Workstream**: name (counter to 120; Start disabled until named), Working directory (your projects on this machine), "Run in a worktree" (only for git folders), Factory's note under it. ↵ starts. With a worktree, the branch is `droid/<title-slug>` (check `git branch`).
+4. Start: the steps show, then the new lead opens, listed in the section, placeholder "Message the orchestrator…". Its Droid session starts with your first message.
+5. The lead's right pane has **Agents** and **PRs** tabs. Agents: search (by name or id), groups Waiting on you / Working / Idle / Archived that fold (Archived folded at first), Idle's "Last activity" window, each row's line ("Has 1 question for you", "Starting", "Working"), unread dot, time since its state changed, and its PR badge (`#12 +1`) which opens the PR.
+6. The lead's `···` holds **Workstream settings…** (name, models).
+7. In the lead's chat, an agent's report reads "Received message from <agent>" with the message under it, not as your bubble; clicking the name opens the agent. In the agent's chat, its assignment reads "From workstream orchestrator".
+8. The old Workstreams page and its sidebar entry are gone.

@@ -24,6 +24,7 @@ use zeron_proto::mission::{MissionSnapshot, MissionV2Listing};
 const SEARCH_AGENTS: &str = "Search agents…";
 const NO_MATCHING_AGENTS: &str = "No agents match your search";
 const NO_AGENTS_YET: &str = "No agents yet";
+const LOADING_AGENTS: &str = "Loading agents…";
 const AGENTS_SHOW_UP: &str = "Agents show up here as the orchestrator delegates work.";
 
 /// How often the team is read from Droid's files besides the live triggers.
@@ -45,6 +46,11 @@ pub(super) struct MissionV2View {
     pub(super) models: Vec<zeron_proto::Model>,
     /// The workstream settings dialog, while open.
     pub(super) settings: Option<super::workstream_settings::SettingsDialog>,
+    /// Groups the person folded or opened, over [`roster::folded_by_default`].
+    folded: std::collections::HashMap<Status, bool>,
+    /// The Idle group's "Last activity" window, and whether its choices show.
+    idle_window: roster::LastActivity,
+    idle_window_open: bool,
     /// The Agents tab's search ("Search agents…").
     search: Entity<ComposerInput>,
     _search_edits: gpui::Subscription,
@@ -225,6 +231,9 @@ impl Shell {
             settings: None,
             search,
             _search_edits: search_edits,
+            folded: Default::default(),
+            idle_window: Default::default(),
+            idle_window_open: false,
             prs: Default::default(),
             renamed: Default::default(),
             seen: Default::default(),
@@ -482,14 +491,14 @@ impl Shell {
                 if state.selected_chat.as_deref() == Some(chat_id.as_str()) { &state.transcript } else { &[] };
             view.roster(lead, lead_working)
         };
-        let age = |at: Option<&str>| {
-            at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|at| {
-                    mission_view::compact_age(&crate::pull_requests::relative_time(
-                        at.to_utc(),
-                        Utc::now(),
-                    ))
-                })
+        // A row's time is since its state last changed (`RYd`), else its
+        // last update.
+        let age = |changed_ms: i64, at: Option<&str>| {
+            let at = (changed_ms > 0)
+                .then(|| chrono::DateTime::from_timestamp_millis(changed_ms))
+                .flatten()
+                .or_else(|| at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.to_utc()));
+            at.map(|at| mission_view::compact_age(&crate::pull_requests::relative_time(at, Utc::now())))
                 .unwrap_or_default()
         };
         let row = |id: SharedString, active: bool| {
@@ -516,15 +525,21 @@ impl Shell {
                 .text_color(theme.text_muted)
                 .child(text)
         };
-        // Factory's search matches agents by name (`missionV2AgentsPanel`).
-        let query = view.search.read(cx).text().trim().to_lowercase();
-        let searching = !query.is_empty();
+        // Factory's search (`zru`): by name or session id; the Idle group
+        // also keeps to its "Last activity" window.
+        let query = view.search.read(cx).text().to_owned();
         let empty = team.is_empty();
+        let now_ms = Utc::now().timestamp_millis();
+        let window = view.idle_window;
         let team: Vec<roster::Agent> = team
             .into_iter()
-            .filter(|agent| !searching || agent.name.to_lowercase().contains(&query))
+            .filter(|agent| roster::matches_search(agent, &query))
+            .filter(|agent| agent.status != Status::Idle || window.admits(agent.changed_at_ms, now_ms))
             .collect();
+        let folded = view.folded.clone();
+        let window_open = view.idle_window_open;
         let search = view.search.clone();
+        let pr_device = self.mission_v2_target(&chat_id, cx);
         let mut list = div()
             .id("workstream-roster")
             .flex_1()
@@ -535,7 +550,10 @@ impl Shell {
             .px(px(8.0))
             .pb(px(12.0));
         if team.is_empty() {
-            let (title, detail) = if empty {
+            let loading = view.listing.is_none() && view.reading;
+            let (title, detail) = if loading {
+                (LOADING_AGENTS, None)
+            } else if empty {
                 (NO_AGENTS_YET, Some(AGENTS_SHOW_UP))
             } else {
                 (NO_MATCHING_AGENTS, None)
@@ -569,7 +587,83 @@ impl Shell {
                 Status::Working => theme.accent,
                 Status::Idle | Status::Archived => theme.text_faint,
             };
-            list = list.child(heading(format!("{} · {}", status.label(), group.len())));
+            let is_folded = folded.get(&status).copied().unwrap_or_else(|| roster::folded_by_default(status));
+            // A group's header folds it (Factory's `Dsn`); Idle's carries
+            // the last-activity window.
+            list = list.child(
+                heading(String::new())
+                    .id(SharedString::from(format!("workstream-group-{status:?}")))
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .rounded(px(6.0))
+                    .hover(|el| el.bg(theme.glass_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(view) = this.mission_v2.as_mut() {
+                            view.folded.insert(status, !is_folded);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        icon(if is_folded { icons::ALT_ARROW_RIGHT } else { icons::ALT_ARROW_DOWN })
+                            .size(px(10.0))
+                            .text_color(theme.text_faint),
+                    )
+                    .child(status.label())
+                    .child(div().text_color(theme.text_faint).child(SharedString::from(group.len().to_string())))
+                    .when(status == Status::Idle, |el| {
+                        el.child(div().flex_1()).child(
+                            div()
+                                .id("workstream-idle-window")
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(theme.text_faint)
+                                .hover(|el| el.bg(theme.glass_hover()).text_color(theme.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(view) = this.mission_v2.as_mut() {
+                                        view.idle_window_open = !view.idle_window_open;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(SharedString::from(format!("Last activity: {}", window.label()))),
+                        )
+                    }),
+            );
+            if status == Status::Idle && window_open {
+                list = list.child(
+                    div()
+                        .ml(px(10.0))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .children(roster::LastActivity::ALL.into_iter().map(|option| {
+                            div()
+                                .id(SharedString::from(format!("workstream-idle-window-{option:?}")))
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(11.0))
+                                .cursor_pointer()
+                                .text_size(crate::typography::ui_rems(11.0))
+                                .text_color(if option == window { theme.text } else { theme.text_muted })
+                                .when(option == window, |el| el.bg(theme.glass_hover()))
+                                .hover(|el| el.bg(theme.glass_hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(view) = this.mission_v2.as_mut() {
+                                        view.idle_window = option;
+                                        view.idle_window_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(option.label())
+                        })),
+                );
+            }
+            if is_folded {
+                continue;
+            }
             for member in group {
                 let active = selected.as_deref() == Some(member.session.as_str());
                 let session = member.session.clone();
@@ -610,12 +704,38 @@ impl Shell {
                                 .when(member.unread && !active, |el| {
                                     el.child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.accent))
                                 })
+                                // Its newest pull request (Factory's row badge),
+                                // opening in the pane.
+                                .when_some(member.pull_request.clone(), |el, (url, label)| {
+                                    let device = pr_device.clone();
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("workstream-agent-pr-{}", member.session)))
+                                            .flex_none()
+                                            .h(px(18.0))
+                                            .px(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.glass_hover())
+                                            .text_size(crate::typography::ui_rems(11.0))
+                                            .text_color(theme.text_muted)
+                                            .hover(|el| el.text_color(theme.text))
+                                            .child(icon(icons::PULL_REQUEST).size(px(11.0)))
+                                            .child(SharedString::from(label))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_chat_pull_request(url.clone(), device.clone(), window, cx)
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_none()
                                         .text_size(crate::typography::ui_rems(11.5))
                                         .text_color(theme.text_faint)
-                                        .child(age(member.updated_at.as_deref())),
+                                        .child(age(member.changed_at_ms, member.updated_at.as_deref())),
                                 ),
                         )
                         .when_some(detail, |el, text| {

@@ -278,6 +278,10 @@ struct CreateWorktreeParams {
     branch: String,
     #[serde(default)]
     space_id: Option<String>,
+    /// The new branch to cut, when the caller names one (a Droid
+    /// workstream's); else Zeron's generated `zeron/<name>`.
+    #[serde(default)]
+    new_branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4992,7 +4996,7 @@ impl RpcService for EngineRpc {
                 };
                 let worktree = self
                     .repos
-                    .create_worktree(std::path::Path::new(&p.repo_path), &p.branch)
+                    .create_worktree_on(std::path::Path::new(&p.repo_path), &p.branch, p.new_branch.as_deref())
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 let mut outcome = CreateWorktreeOutcome {

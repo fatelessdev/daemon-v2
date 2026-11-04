@@ -1405,6 +1405,18 @@ impl Repos {
         repo_path: &Path,
         branch: &str,
     ) -> Result<Worktree, EngineError> {
+        self.create_worktree_on(repo_path, branch, None).await
+    }
+
+    /// [`Self::create_worktree`], on `new_branch` when one is named (a
+    /// Droid workstream's `droid/<title>`, Factory's `QVi`), with `-2`, `-3`…
+    /// added while that branch or folder is taken.
+    pub async fn create_worktree_on(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        new_branch: Option<&str>,
+    ) -> Result<Worktree, EngineError> {
         let repo_name = repo_path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1434,7 +1446,26 @@ impl Repos {
             .into_iter()
             .collect();
         let mut name = None;
+        let mut named_branch = None;
+        if let Some(wanted) = new_branch.map(str::trim).filter(|b| !b.is_empty()) {
+            let folder = wanted.rsplit('/').next().unwrap_or(wanted).to_owned();
+            for n in 1..50u32 {
+                let (dir, branch_name) = if n == 1 {
+                    (folder.clone(), wanted.to_owned())
+                } else {
+                    (format!("{folder}-{n}"), format!("{wanted}-{n}"))
+                };
+                if !base.join(&dir).exists() && !existing.contains(&branch_name) {
+                    name = Some(dir);
+                    named_branch = Some(branch_name);
+                    break;
+                }
+            }
+        }
         for attempt in 0..50u64 {
+            if name.is_some() {
+                break;
+            }
             let seed = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos() as u64)
@@ -1457,7 +1488,7 @@ impl Repos {
         #[cfg(windows)]
         validate_windows_worktree_path(&path.to_string_lossy())?;
         std::fs::create_dir_all(&base)?;
-        let branch_name = format!("zeron/{name}");
+        let branch_name = named_branch.unwrap_or_else(|| format!("zeron/{name}"));
         #[cfg(windows)]
         self.add_worktree_in_two_steps(repo_path, &path, &branch_name, branch)
             .await?;
@@ -2734,6 +2765,29 @@ mod tests {
             Repos::with_worktrees_root(&tmp.path().join("data2"), "test", code.join("wt"));
         let worktree = sibling.create_worktree(&repo, "main").await.unwrap();
         assert!(Path::new(&worktree.path).starts_with(code.join("wt").join("comet")));
+    }
+
+    #[tokio::test]
+    async fn a_named_worktree_branch_is_cut_and_numbered_when_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("code").join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repos = Repos::with_worktrees_root(&tmp.path().join("data"), "test", tmp.path().join("wt"));
+        repos.git(&["init", "-b", "main"], Some(&repo)).await.unwrap();
+        repos
+            .git(
+                &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init"],
+                Some(&repo),
+            )
+            .await
+            .unwrap();
+        let first = repos.create_worktree_on(&repo, "main", Some("droid/billing-cleanup")).await.unwrap();
+        assert_eq!(first.branch, "droid/billing-cleanup");
+        assert!(first.path.ends_with("billing-cleanup"), "{}", first.path);
+        let second = repos.create_worktree_on(&repo, "main", Some("droid/billing-cleanup")).await.unwrap();
+        assert_eq!(second.branch, "droid/billing-cleanup-2");
+        // Without a name, Zeron's own.
+        assert!(repos.create_worktree(&repo, "main").await.unwrap().branch.starts_with("zeron/"));
     }
 
     async fn two_step_fixture(hook_exit: u8) -> (tempfile::TempDir, Repos, PathBuf) {

@@ -137,6 +137,7 @@ mod tests {
             unread: false,
             pending_spawn: None,
             updated_at: None,
+            pull_request: None,
         }
     }
 

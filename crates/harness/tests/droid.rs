@@ -1039,6 +1039,106 @@ async fn workstream_agents_stream_and_take_steering(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A workstream agent opened as a chat of its own (docs/adr/0004): its own
+/// run resumes the agent's session, out of mission mode, so the person's
+/// message goes straight to the agent, its question asks in that run, and
+/// its report reaches the lead tagged with the agent as sender (Factory's
+/// `sender`, which the lead's transcript shows as the agent's). Live only.
+async fn workstream_agents_run_as_their_own_chats(backend: Backend) {
+    let s = setup(backend, "mission_v2_child_chat");
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    // The lead spawns one idle agent and ends its turn.
+    let (run, controls) = answering(PROCEED);
+    let mut lead_request = s.request(
+        "Test. Spawn exactly one agent named Echo with this prompt: Use no tools. Reply with \
+         the single word READY and stop. Do not message the lead. After spawning it, end your \
+         turn without waiting.",
+        AccessMode::FullAccess,
+    );
+    lead_request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(lead_request, run).await.unwrap();
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    let mut lead: Option<String> = None;
+    let mut agent: Option<String> = None;
+    loop {
+        let event = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out")
+            .expect("stream ended early")
+            .unwrap();
+        match &event {
+            AgentEvent::SessionStarted { session_id, .. } => {
+                lead.get_or_insert_with(|| session_id.clone());
+            }
+            AgentEvent::MissionWorker { worker_session_id, event: inner } => {
+                agent.get_or_insert_with(|| worker_session_id.clone());
+                if matches!(inner.as_ref(), AgentEvent::Done { .. }) {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (lead, agent) = (lead.expect("the lead's session"), agent.expect("the agent streamed"));
+    ends(stream, controls).await;
+
+    // The agent's own chat: a run on its session, as the child chat sends.
+    let (run, mut controls) = answering("Blue");
+    let mut own = s.request(
+        "Use the AskUser tool to ask me one question: red or blue (options Red and Blue). \
+         Then use Create to write own.txt in the current folder containing my answer. Then \
+         use SendMessage to tell the lead: DONE-OWN. Then stop.",
+        AccessMode::FullAccess,
+    );
+    own.resume = Some(agent.clone());
+    let mut stream = s.harness.run(own, run).await.unwrap();
+    let events = tokio::time::timeout(MISSION_TURN, turn(&mut stream)).await.expect("the agent's turn");
+    assert_eq!(done(&events).0, DoneStatus::Completed, "{:?}", done(&events).1);
+    // It ran on the agent's session, not a new one.
+    assert!(
+        events.iter().all(|e| !matches!(e, AgentEvent::SessionStarted { session_id, .. } if *session_id != agent)),
+        "the agent's chat resumed its session"
+    );
+    // Its question asked in its own run.
+    let asked = controls.asked.try_recv().expect("the agent asked in its own chat");
+    assert!(asked[0].question.to_lowercase().contains("red") || asked[0].question.to_lowercase().contains("blue"), "{asked:?}");
+    s.assert_file("own.txt", |c| c.is_some_and(|c| c.contains("Blue")));
+    ends(stream, controls).await;
+
+    // Its report reached the lead under the agent's name.
+    let _watch = store::watch_thread(port, &lead).await.unwrap();
+    let reported = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let sent = store::thread_view(port, &lead).into_iter().flat_map(|v| v.pieces).any(|piece| {
+                piece.parts.iter().any(|part| match part {
+                    zeron_doc::MessagePart::Text { text, .. } => {
+                        zeron_proto::agent_messages::agent_message_sender(text).is_some_and(|(sender, body)| {
+                            body.contains("DONE-OWN")
+                                && zeron_proto::droid_session::DroidSender::from_chat_key(&sender.chat_id, &sender.title)
+                                    .is_some_and(|d| d.session_id() == agent)
+                        })
+                    }
+                    _ => false,
+                })
+            });
+            if sent {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    assert!(reported.is_ok(), "the lead's thread shows DONE-OWN from the agent");
+}
+
 /// The person's Stop and rename on a workstream agent (Factory's roster
 /// actions, through the lead's run): the busy agent's turn ends cancelled,
 /// and its session carries the person's title. Live only.
@@ -1521,6 +1621,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME"]
     async fn live_automations_through_the_daemon() {
         super::automations_through_the_daemon(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_workstream_agents_run_as_their_own_chats() {
+        super::workstream_agents_run_as_their_own_chats(super::Backend::Live).await;
     }
 
     #[tokio::test]

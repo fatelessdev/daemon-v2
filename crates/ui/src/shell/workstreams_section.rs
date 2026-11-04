@@ -91,14 +91,6 @@ impl Shell {
         }))
     }
 
-    /// The header's +: a new workstream.
-    fn new_workstream(&mut self, cx: &mut Context<Self>) {
-        self.open_new_session(None, cx);
-        self.composer.update(cx, |composer, cx| {
-            composer.pickers().update(cx, |pickers, cx| pickers.start_workstream(cx))
-        });
-    }
-
     pub(super) fn render_workstreams_section(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.state.read(cx).mode.is_harness() {
             return None;
@@ -117,9 +109,9 @@ impl Shell {
             .rounded(px(4.0))
             .hover(|el| el.bg(theme.glass_hover()))
             .tooltip(crate::settings::widgets::text_tooltip(section::NEW))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.new_workstream(cx);
+                this.open_new_workstream(window, cx);
             }))
             .child(icon(icons::PLUS).size(px(14.0)).text_color(spaces::sidebar_header_glyph(theme)))
             .into_any_element();
