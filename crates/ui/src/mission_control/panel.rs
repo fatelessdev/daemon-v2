@@ -147,7 +147,7 @@ pub(super) fn panel(
         .size_full()
         .flex()
         .flex_col()
-        .child(header(mc, &snapshot, &p, theme, cx))
+
         .child(models(mc, &snapshot, theme, cx))
         .child(
             div()
@@ -168,7 +168,7 @@ pub(super) fn panel(
         .into_any_element()
 }
 
-fn header(
+pub(super) fn header(
     mc: &MissionControl,
     snapshot: &MissionSnapshot,
     p: &Palette,

@@ -49,6 +49,26 @@ pub(crate) fn seed(config: &mut ChatConfig, settings: &DroidSessionSettings) {
     config.plan = settings.interaction_mode.as_deref() == Some("spec");
 }
 
+/// A mission worker's first message is its orchestrator's assignment
+/// ("## Your Assigned Feature", Droid's `mission/prompts.ts`), which Droid
+/// files as a plain user message. In the worker's chat it reads as the
+/// orchestrator's, as a workstream agent's assignment does from its
+/// `sender` (Zeron's routing header, keyed to `orchestrator`'s session).
+pub(crate) fn attribute_assignment(entries: &mut [zeron_doc::SessionMessageEntry], orchestrator: &str) {
+    use zeron_doc::{MessagePart, MessageRole};
+    let Some(first) = entries.iter_mut().find(|e| e.role == MessageRole::User) else {
+        return;
+    };
+    let Some(MessagePart::Text { text, .. }) = first.parts.iter_mut().find(|p| matches!(p, MessagePart::Text { .. })) else {
+        return;
+    };
+    if zeron_proto::agent_messages::agent_message_sender(text).is_some() {
+        return;
+    }
+    let sender = zeron_proto::droid_session::DroidSender::Orchestrator { session_id: orchestrator.to_owned() };
+    *text = zeron_proto::agent_messages::agent_message(sender.label(), &sender.chat_key(), text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,4 +147,39 @@ mod tests {
         assert_eq!(other.reasoning, None);
         assert_eq!(other.model.as_deref(), Some("lead-model"));
     }
+
+    #[test]
+    fn a_workers_assignment_reads_as_its_orchestrators() {
+        use zeron_doc::{MessagePart, MessageRole, SessionMessageEntry};
+        let entry = |id: &str, role, text: &str| SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text { id: "t".into(), text: text.into() }],
+            created_at: 0,
+            device_id: "d".into(),
+            status: None,
+            continuation_of: None,
+            duration_ms: None,
+        };
+        let mut entries = vec![
+            entry("a", MessageRole::User, "## Your Assigned Feature"),
+            entry("b", MessageRole::Assistant, "On it"),
+            entry("c", MessageRole::User, "later"),
+        ];
+        attribute_assignment(&mut entries, "orch");
+        let MessagePart::Text { text, .. } = &entries[0].parts[0] else { panic!() };
+        let (sender, body) = zeron_proto::agent_messages::agent_message_sender(text).expect("header");
+        assert_eq!(body, "## Your Assigned Feature");
+        assert_eq!(
+            zeron_proto::droid_session::DroidSender::from_chat_key(&sender.chat_id, &sender.title),
+            Some(zeron_proto::droid_session::DroidSender::Orchestrator { session_id: "orch".into() })
+        );
+        let MessagePart::Text { text, .. } = &entries[2].parts[0] else { panic!() };
+        assert_eq!(text, "later");
+        // Twice changes nothing.
+        let before = entries.clone();
+        attribute_assignment(&mut entries, "orch");
+        assert_eq!(entries, before);
+    }
 }
+

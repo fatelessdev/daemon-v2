@@ -84,6 +84,7 @@ mod automations_page;
 mod workstreams_section;
 mod new_workstream;
 mod droid_stop;
+mod mission_header;
 mod mission_v2_view;
 mod composer_banners;
 mod droid_loops;
@@ -2325,6 +2326,9 @@ pub struct Shell {
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
     missions_opened: std::collections::HashSet<String>,
+    /// The mission sidebar's session filter and its menu (`mission_view`).
+    mission_filter: mission_view::SessionFilter,
+    mission_filter_menu: popover::Popup<()>,
     /// Droid's mission onboarding / readiness warning before Mission mode.
     mission_onboarding: Option<(
         Entity<crate::mission_control::onboarding::MissionOnboarding>,
@@ -2938,6 +2942,8 @@ impl Shell {
             droid_subagent_host: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
+            mission_filter: Default::default(),
+            mission_filter_menu: popover::Popup::default(),
             missions_page: None,
             automations_page: None,
             workstreams_section: None,
@@ -12344,7 +12350,7 @@ impl Shell {
                             // Fully faded BY the titlebar's bottom edge (the
                             // title text is opaque — overlap read as collision),
                             // ramping in the band just below it.
-                            .inset_top(Theme::TITLEBAR_HEIGHT)
+                            .inset_top(Theme::TITLEBAR_HEIGHT + self.mission_header_height(cx))
                             .band_top(Theme::TRANSCRIPT_FADE_BAND)
                             .band_bottom(bottom_band),
                             terminal_geometry.clone(),
@@ -13242,7 +13248,7 @@ impl Shell {
             // row; the panel's own chrome starts below it.
             .when(
                 !matches!(self.resolved_right_active(cx), RightSurface::SideChat(_)),
-                |el| el.pt(px(Theme::TITLEBAR_HEIGHT)),
+                |el| el.pt(px(Theme::TITLEBAR_HEIGHT + self.mission_header_height(cx))),
             )
             .child(content);
         let target = self.right_target(cx);
@@ -15108,7 +15114,9 @@ impl Render for Shell {
                     self.bottom_stack_has_composer.get(),
                     expected_has_composer,
                 );
+                let mission_header_h = self.mission_header_height(cx);
                 self.transcript.update(cx, |t, cx| {
+                    t.set_top_extra(mission_header_h, cx);
                     t.set_rail_enabled(rail::rail_visible(main_width), cx);
                     if bottom_stack_ready && expected_has_composer {
                         t.set_bottom_clearance(stack_h, cx);
@@ -15233,6 +15241,7 @@ impl Render for Shell {
                     Empty.into_any_element()
                 };
                 let title_bar = self.render_title_bar(cx);
+                let mission_header = on_chat.then(|| self.render_mission_header(cx)).flatten();
                 // Sidebar tone: a slightly lighter column behind the sidebar.
                 // Its width rides the same tween as the sidebar, so the tone
                 // melts away with the collapse instead of vanishing in a frame.
@@ -15275,6 +15284,7 @@ impl Render for Shell {
                                     .child(right_seam),
                             ),
                     )
+                    .children(mission_header)
                     .child(
                         div()
                             .absolute()

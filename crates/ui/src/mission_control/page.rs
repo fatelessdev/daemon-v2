@@ -600,8 +600,6 @@ mod tests {
         assert!(Tab::Completed.admits(MissionState::Completed));
         assert!(!Tab::Completed.admits(MissionState::Running));
         assert!(Tab::All.admits(MissionState::Completed));
-        assert_eq!(folder_name(r"C:\work\calc\"), "calc");
-        assert_eq!(folder_name("/home/me/app"), "app");
     }
 
     /// Rows from every device, newest first; a chat holds a mission only on

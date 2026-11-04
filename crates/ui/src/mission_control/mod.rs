@@ -757,6 +757,24 @@ fn spawn_models_load(
     })
 }
 
+impl MissionControl {
+    /// The mission's header (folder, title, time, progress, usage, its
+    /// state bar with pause and resume), drawn by the shell across the
+    /// mission's content as Factory draws it (shot `07`); `None` before the
+    /// mission is read.
+    pub(crate) fn render_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = Theme::of(cx).clone();
+        let snapshot = self.snapshot.clone()?;
+        let palette = Palette::of(&theme);
+        Some(
+            panel::header(self, &snapshot, &palette, &theme, cx)
+                .px(px(24.0))
+                .py(px(10.0))
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for MissionControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();

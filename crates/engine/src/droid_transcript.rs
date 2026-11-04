@@ -389,6 +389,18 @@ impl Watch {
             Source::Session(_) => Default::default(),
         };
         let mut entries = join(view.as_ref(), &doc, &self.device);
+        // A mission worker's chat: its assignment is its orchestrator's.
+        if let Source::Chat { chat_id, workspace, .. } = &self.source
+            && let Some(chat) = workspace.chat(chat_id).ok().flatten()
+            && chat.child_kind == Some(zeron_proto::ChildKind::Worker)
+            && let Some(orchestrator) = chat
+                .parent_chat_id
+                .as_deref()
+                .and_then(|parent| workspace.chat(parent).ok().flatten())
+                .and_then(|parent| parent.harness_session_id)
+        {
+            crate::droid_child::attribute_assignment(&mut entries, &orchestrator);
+        }
         if let Some((session, _)) = &self.session {
             let session = session.clone();
             for entry in entries.iter_mut().filter(|e| e.role == MessageRole::User) {

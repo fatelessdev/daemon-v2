@@ -42,3 +42,11 @@ They spend tokens. The ones these phases depend on:
 6. The lead's `···` holds **Workstream settings…** (name, models).
 7. In the lead's chat, an agent's report reads "Received message from <agent>" with the message under it, not as your bubble; clicking the name opens the agent. In the agent's chat, its assignment reads "From workstream orchestrator".
 8. The old Workstreams page and its sidebar entry are gone.
+
+## Phase 4: Mission Control
+
+1. Sidebar's **Mission Control** opens Factory's list: "Mission Control", its description, **New Mission**; All / Running / Paused / Completed, each with its own empty line ("No paused missions"); columns Title · Repository · Computer ("Local" for this machine) · Progress (24 ticks, green when complete, `4/11` or `—`) · Created ("Nov 4, 2026 at 10:24 PM"). A row opens the mission.
+2. In a mission, its header (title, state, progress, Pause/Resume) spans the chat and the right pane under the titlebar; the transcript, the right pane and the top fade all start below it.
+3. The mission sidebar: Back to Missions, **Sessions** with a filter button beside it. All shows the Orchestrator and each worker under its milestone; **Workers** and **Validators** show only those, dropping empty milestones and the Orchestrator; "No sessions match this filter." when none are left. The filter's menu closes on a click outside.
+4. Open a worker: its first message reads **From orchestrator** (not your bubble). Scroll it under the header: it stays pinned at the top as one line; the next prompt you send pushes it out as it reaches the top; clicking it scrolls back to it ("Scroll to pinned message" on hover). In the orchestrator's or any Droid chat, your own latest prompt pins the same way; a message from another agent never does.
+5. A running worker can be messaged; a finished one shows Factory's lock line in place of the composer; the orchestrator is locked while the mission runs.

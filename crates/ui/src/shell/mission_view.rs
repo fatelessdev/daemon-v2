@@ -14,6 +14,44 @@ struct WorkerRow {
     label: String,
     age: String,
     status: WorkerStatus,
+    validator: bool,
+}
+
+/// The mission sidebar's filter, Factory's (`MZu`, words
+/// `missionSessionsSidebar.filter.*`): All shows the orchestrator and every
+/// worker; Workers and Validators show only those, by milestone, dropping
+/// the milestones left empty (`UZu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SessionFilter {
+    #[default]
+    All,
+    Workers,
+    Validators,
+}
+
+impl SessionFilter {
+    const ALL: [SessionFilter; 3] = [SessionFilter::All, SessionFilter::Workers, SessionFilter::Validators];
+
+    fn label(self) -> &'static str {
+        match self {
+            SessionFilter::All => "All",
+            SessionFilter::Workers => "Workers",
+            SessionFilter::Validators => "Validators",
+        }
+    }
+
+    fn keeps(self, row: &WorkerRow) -> bool {
+        match self {
+            SessionFilter::All => true,
+            SessionFilter::Workers => !row.validator,
+            SessionFilter::Validators => row.validator,
+        }
+    }
+}
+
+/// `J8e`: a feature run by one of Droid's validator skills.
+fn is_validator(feature: Option<&mission::MissionFeature>) -> bool {
+    feature.is_some_and(|f| mission::VALIDATION_SKILL_NAMES.contains(&f.skill_name.as_str()))
 }
 
 impl Shell {
@@ -61,7 +99,7 @@ impl Shell {
             .feature_id
             .as_deref()
             .and_then(|id| snapshot.features.iter().find(|f| f.id == id));
-        let role = if feature.is_some_and(|f| f.skill_name.contains("validator")) {
+        let role = if is_validator(feature) {
             Role::Validator
         } else {
             Role::Worker
@@ -192,7 +230,7 @@ impl Shell {
             .collect();
         for worker in mission::worker_sessions(snapshot, now) {
             let feature = feature(worker.feature_id.as_deref());
-            let validator = feature.is_some_and(|f| f.skill_name.contains("validator"));
+            let validator = is_validator(feature);
             let title = worker
                 .feature_id
                 .as_deref()
@@ -213,6 +251,7 @@ impl Shell {
                     .map(|age| compact_age(&age))
                     .unwrap_or_default(),
                 status: worker.status,
+                validator,
             };
             match feature
                 .and_then(|f| f.milestone.clone())
@@ -225,7 +264,7 @@ impl Shell {
         (loose, by_milestone)
     }
 
-    /// The sidebar while a mission chat is open: back to Missions, then the
+    /// The sidebar while a mission chat is open: back to the app, then the
     /// mission's sessions.
     pub(super) fn render_mission_sidebar(
         &mut self,
@@ -329,45 +368,58 @@ impl Shell {
             text_row("mission-back".into(), false, theme)
                 .text_color(theme.text_muted)
                 .child(icon(icons::ARROW_LEFT).size(px(14.0)).text_color(theme.text_muted))
-                .child("Back to Missions")
+                // `missionSessionsSidebar.backToApp`: out of the mission to
+                // the app's home (Factory's goes to All Sessions).
+                .child("Back to App")
                 .on_click(cx.listener(|this, _, _, cx| {
                     let chat = this.mission_chat(cx);
                     if let Some(chat) = chat {
                         this.show_mission_worker(&chat, None, cx);
                     }
-                    this.open_missions(cx);
+                    this.open_new_session(None, cx);
                 })),
         );
-        list = list.child(heading("Sessions".into(), false, theme)).child({
+        let filter = self.mission_filter;
+        list = list.child(
+            heading("Sessions".into(), false, theme)
+                .justify_between()
+                .child(self.render_mission_filter(theme, cx)),
+        );
+        if filter == SessionFilter::All {
             let chat = chat_id.clone();
-            text_row("mission-orchestrator".into(), selected.is_none(), theme)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.text)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("Orchestrator"),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::typography::ui_rems(11.5))
-                        .text_color(theme.text_faint)
-                        .child(orchestrator_age),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_mission_worker(&chat, None, cx)
-                }))
-        });
+            list = list.child(
+                text_row("mission-orchestrator".into(), selected.is_none(), theme)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("Orchestrator"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .text_color(theme.text_faint)
+                            .child(orchestrator_age),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_mission_worker(&chat, None, cx)
+                    })),
+            );
+        }
+        let mut shown = 0;
         if let Some(snapshot) = snapshot {
             let (loose, milestones) = Self::worker_rows(&snapshot);
-            for row in loose {
+            for row in loose.into_iter().filter(|row| filter.keeps(row)) {
+                shown += 1;
                 list = list.child(worker_row(row, chat_id.clone(), cx));
             }
             for (ix, (milestone, rows)) in milestones.into_iter().enumerate() {
-                if milestone.is_empty() && rows.is_empty() {
+                let rows: Vec<WorkerRow> = rows.into_iter().filter(|row| filter.keeps(row)).collect();
+                if (milestone.is_empty() || filter != SessionFilter::All) && rows.is_empty() {
                     continue;
                 }
                 list = list.child(heading(
@@ -376,9 +428,22 @@ impl Shell {
                     theme,
                 ));
                 for row in rows {
+                    shown += 1;
                     list = list.child(worker_row(row, chat_id.clone(), cx));
                 }
             }
+        }
+        if filter != SessionFilter::All && shown == 0 {
+            list = list.child(
+                div()
+                    .py(px(Theme::SPACE_LG))
+                    .px(px(Theme::SPACE_SM))
+                    .flex()
+                    .justify_center()
+                    .text_size(crate::typography::ui_rems(12.5))
+                    .text_color(theme.text_muted)
+                    .child("No sessions match this filter."),
+            );
         }
         Some(
             div()
@@ -535,7 +600,7 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .overflow_y_scroll()
-                .pt(px(Theme::TITLEBAR_HEIGHT))
+                .pt(px(Theme::TITLEBAR_HEIGHT + self.mission_header_height(cx)))
                 .child(page)
                 .into_any_element(),
         )
@@ -570,5 +635,75 @@ mod tests {
         assert_eq!(super::compact_age("5 hours ago"), "5h");
         assert_eq!(super::compact_age("1 minute ago"), "1m");
         assert_eq!(super::compact_age("just now"), "now");
+    }
+}
+
+impl Shell {
+    /// The filter button beside "Sessions" (`filterMissionSessionsByType`)
+    /// and its menu.
+    fn render_mission_filter(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let label = "Filter mission sessions by type";
+        let open = self.mission_filter_menu.is_open();
+        let mut trigger = div()
+            .id("mission-session-filter")
+            .relative()
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .when(open || self.mission_filter != SessionFilter::All, |el| el.bg(theme.glass_hover()))
+            .hover(|style| style.bg(theme.glass_hover()))
+            .aria_label(label)
+            .tooltip(crate::settings::widgets::text_tooltip(label))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| this.mission_filter_menu.note_trigger_press()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this.mission_filter_menu.take_press_was_open() {
+                    this.close_mission_filter(cx);
+                } else {
+                    this.mission_filter_menu.open(());
+                }
+                cx.notify();
+            }))
+            .child(icon(icons::SORT).size(px(14.0)).text_color(theme.text_muted));
+        if self.mission_filter_menu.get().is_some() {
+            let current = self.mission_filter;
+            let menu = popover::popover_card(theme)
+                .w(px(160.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_mission_filter(cx)))
+                .children(SessionFilter::ALL.into_iter().map(|filter| {
+                    let id = SharedString::from(format!("mission-filter-{}", filter.label()));
+                    popover::menu_row(theme, filter == current, id.clone())
+                        .id(id)
+                        .child(filter.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.mission_filter = filter;
+                            this.close_mission_filter(cx);
+                            cx.notify();
+                        }))
+                }));
+            trigger = trigger.child(popover::anchored_menu_below_end(
+                "mission-filter-menu",
+                menu.into_any_element(),
+                self.mission_filter_menu.closing_since(),
+            ));
+        }
+        trigger.into_any_element()
+    }
+
+    fn close_mission_filter(&mut self, cx: &mut Context<Self>) {
+        if self.mission_filter_menu.begin_close() {
+            popover::reap_popup(cx, |this: &mut Self| &mut this.mission_filter_menu);
+            cx.notify();
+        }
     }
 }

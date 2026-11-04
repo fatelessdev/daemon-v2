@@ -57,6 +57,8 @@ use crate::syntax_cache::{DocumentHighlightKey, SyntaxHighlightCache};
 use crate::theme::Theme;
 use zeron_syntax::LanguageId as Lang;
 
+mod pinned_message;
+
 // ---------------------------------------------------------------------------
 // Constants (mugen ports)
 // ---------------------------------------------------------------------------
@@ -3520,6 +3522,9 @@ pub struct Transcript {
     selection_scroll_task: Option<Task<()>>,
     /// MessageRail width gate (set by the shell from the container width).
     rail_enabled: bool,
+    /// Chrome under the titlebar the first row clears too (harness mode's
+    /// mission header).
+    top_extra: f32,
     /// Height of the shell's composer/status/terminal stack overlaying the
     /// transcript's bottom (measured last frame): the last row pads past it
     /// so pinned content rests above the glass chrome it scrolls under.
@@ -3895,6 +3900,7 @@ impl Transcript {
             selection_drag_position: None,
             selection_scroll_task: None,
             rail_enabled,
+            top_extra: 0.0,
             bottom_clearance: 0.0,
             rail_hover: None,
             rail_bounds: Rc::new(Cell::new(None)),
@@ -4041,6 +4047,14 @@ impl Transcript {
             if self.pinned {
                 self.wake_spring();
             }
+            cx.notify();
+        }
+    }
+
+    /// Clear `extra` more chrome under the titlebar (a mission's header).
+    pub(crate) fn set_top_extra(&mut self, extra: f32, cx: &mut Context<Self>) {
+        if self.top_extra != extra {
+            self.top_extra = extra;
             cx.notify();
         }
     }
@@ -7003,7 +7017,16 @@ impl Transcript {
         use zeron_proto::droid_session::DroidSender;
         let (lead, name) = match sender {
             DroidSender::Agent { .. } => ("Received message from", Some(sender.label().to_owned())),
-            DroidSender::Orchestrator { .. } => ("From workstream orchestrator", None),
+            // A mission worker's assignment, else a workstream lead's word.
+            DroidSender::Orchestrator { .. } => {
+                let worker = self
+                    .state
+                    .read(cx)
+                    .selected_chat_row()
+                    .and_then(crate::harness::children::kind)
+                    == Some(crate::harness::children::Kind::Worker);
+                (if worker { "From orchestrator" } else { "From workstream orchestrator" }, None)
+            }
         };
         let key = sender.chat_key();
         let (path, tint) = crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid);
@@ -8115,7 +8138,7 @@ impl Transcript {
             if self.doc_override.is_some() {
                 Theme::SPACE_LG
             } else {
-                Theme::TITLEBAR_HEIGHT + Theme::SPACE_LG + 10.0
+                Theme::TITLEBAR_HEIGHT + self.top_extra + Theme::SPACE_LG + 10.0
             }
         } else {
             top_gap_for(ix.checked_sub(1).and_then(|i| self.rows.get(i)), &row)
@@ -11670,6 +11693,7 @@ impl Render for Transcript {
                 cx.entity_id().as_u64(),
             ))
             .child(content)
+            .children(self.render_pinned_message(cx))
             .child(rail);
         let root = root.children(self.render_image_menu(cx));
         let loader = self
