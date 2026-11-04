@@ -9,6 +9,7 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         let mut banners: Vec<AnyElement> = self.droid_loops(&theme, cx).into_iter().collect();
         banners.extend(self.workstream_lead_banners(&theme, cx));
+        banners.extend(self.droid_handoff_note(&theme, cx));
         if banners.is_empty() {
             return None;
         }

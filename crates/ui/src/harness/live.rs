@@ -35,6 +35,9 @@ pub struct DroidLive {
     pub outputs: HashMap<String, LiveOutput>,
     /// Hook rows, each after the call it ran around (if any).
     pub hooks: Vec<(Option<String>, MessagePart)>,
+    /// Droid is compacting the conversation mid-turn (automatic compaction,
+    /// `compacting_conversation`).
+    pub compacting: bool,
 }
 
 impl DroidLive {
@@ -61,8 +64,10 @@ impl DroidLive {
             pending,
             outputs,
             hooks,
+            compacting: state.working_state == "compacting_conversation",
         };
         (live.cutoff.is_some()
+            || live.compacting
             || !live.pending.is_empty()
             || !live.outputs.is_empty()
             || !live.hooks.is_empty())

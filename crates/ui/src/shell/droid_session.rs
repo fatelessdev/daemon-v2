@@ -435,11 +435,7 @@ impl Shell {
     ) {
         let chat = self.state.read(cx).selected_chat_row().cloned();
         match command {
-            DroidCommand::Compress(instructions) => self.droid_session_act(
-                DroidSessionAction::Compact { instructions, handoff: false },
-                None,
-                cx,
-            ),
+            DroidCommand::Compress(instructions) => self.droid_compress(instructions, cx),
             DroidCommand::Handoff => {
                 if let Some(chat) = chat {
                     self.droid_handoff(chat, cx);
@@ -461,6 +457,14 @@ impl Shell {
         };
         let local = self.state.read(cx).local_device_id.clone();
         let target = (local.as_deref() != Some(chat.device_id.as_str())).then(|| chat.device_id.clone());
+        // A handoff is a compression into a new session: the working line
+        // says so while Droid summarizes ([`crate::harness::compress`]).
+        let source = chat.id.clone();
+        let started = chrono::Utc::now().timestamp_millis();
+        self.state.update(cx, |state, cx| {
+            state.droid_compressing = Some((source.clone(), started));
+            cx.notify();
+        });
         cx.spawn(async move |this, cx| {
             let target_device = |mut params: serde_json::Value| {
                 if let Some(device) = &target {
@@ -478,6 +482,15 @@ impl Shell {
                     })),
                 )
                 .await;
+            this.update(cx, |shell, cx| {
+                shell.state.update(cx, |state, cx| {
+                    if state.droid_compressing.as_ref().is_some_and(|(chat, _)| *chat == source) {
+                        state.droid_compressing = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .ok();
             let new_session = match compacted {
                 Ok(result) => result["newSessionId"].as_str().unwrap_or_default().to_owned(),
                 Err(error) => {
@@ -509,7 +522,11 @@ impl Shell {
             .await;
             match made {
                 Ok(_) => {
-                    this.update(cx, |shell, cx| shell.open_chat(chat_id, cx)).ok();
+                    this.update(cx, |shell, cx| {
+                        shell.droid_handoffs.insert(chat_id.clone(), source.clone());
+                        shell.open_chat(chat_id, cx);
+                    })
+                    .ok();
                 }
                 Err(error) => {
                     cx.update(|cx| crate::toast::error(cx, format!("Couldn't open the handoff: {error}")));

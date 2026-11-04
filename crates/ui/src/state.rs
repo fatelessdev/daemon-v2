@@ -1071,6 +1071,10 @@ pub struct AppState {
     /// Harness mode: what the selected Droid chat's session store adds to
     /// its transcript ([`crate::harness::live`]).
     pub droid_live: Option<crate::harness::live::DroidLive>,
+    /// Harness mode: a Droid chat whose `/compress` is running, with when it
+    /// started (ms) — the transcript's working line says so
+    /// ([`crate::harness::compress`]).
+    pub droid_compressing: Option<(String, i64)>,
     /// The selected chat's pending-message queue — what was typed while the
     /// agent was busy, in the order it will be sent. Device-agnostic: the
     /// chat's doc holds them (every device sees the same queue).
@@ -1254,6 +1258,7 @@ impl AppState {
             mode: Default::default(),
             transcript: Vec::new(),
             droid_live: None,
+            droid_compressing: None,
             queue: Vec::new(),
             context_usage: None,
             transcript_replayed: false,

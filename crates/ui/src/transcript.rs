@@ -7839,6 +7839,8 @@ impl Transcript {
 
     fn render_working_trailer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let now = chrono::Utc::now();
+        // Harness mode: a Droid `/compress` running says so on this line.
+        let mut compressing = false;
         // `turn` (the turn's start, ms) keys the rolling word and timer, so a
         // new turn's labels appear fresh instead of rolling from the last
         // turn's final values.
@@ -7892,7 +7894,13 @@ impl Transcript {
                         .into_any_element(),
                 );
             }
-            let (sending, queued, elapsed, turn, booting) = {
+            let compress_started = crate::harness::compress::started(self.state.read(cx), &chat_id);
+            compressing = compress_started.is_some()
+                || crate::harness::compress::automatic(self.state.read(cx), &chat_id);
+            let (sending, queued, elapsed, turn, booting) = if let Some(started) = compress_started {
+                let elapsed = ((now.timestamp_millis() - started).max(0) / 1000) as i64;
+                (false, false, elapsed, started, None)
+            } else {
                 let state = self.state.read(cx);
                 if state.indicator_for(&chat_id, now) != crate::state::Indicator::Working {
                     return None;
@@ -7984,6 +7992,8 @@ impl Transcript {
             }
         } else if sending {
             "Sending"
+        } else if compressing {
+            crate::harness::compress::WORD
         } else {
             flavour_word(seed, elapsed_secs)
         };

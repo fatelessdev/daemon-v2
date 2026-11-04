@@ -87,6 +87,8 @@ mod workstream_banners;
 mod workstream_settings;
 mod workstream_prs;
 mod droid_search;
+mod droid_compress;
+mod droid_handoff_note;
 mod droid_create_skill;
 mod droid_rewind;
 mod mission_view;
@@ -2388,6 +2390,9 @@ pub struct Shell {
     pending_workspace_command: Option<crate::composer::WorkspaceCommand>,
     /// Harness mode: a Factory app command typed in a Droid chat.
     pending_droid_command: Option<crate::harness::commands::DroidCommand>,
+    /// Harness mode: each `/handoff` chat and the chat it continues
+    /// ([`droid_handoff_note`]).
+    droid_handoffs: std::collections::HashMap<String, String>,
     /// Harness mode: "Trust this folder?" is up for a new Droid chat's send.
     droid_trust: Option<crate::harness::folder_trust::TrustAsk>,
     /// The sidebar's space-filter dropdown.
@@ -2976,6 +2981,7 @@ impl Shell {
             recent_files: std::collections::HashMap::new(),
             pending_workspace_command: None,
             pending_droid_command: None,
+            droid_handoffs: std::collections::HashMap::new(),
             droid_trust: None,
             spaces_menu: popover::Popup::default(),
             spaces_menu_bar: popover::MenuScrollbarState::default(),
