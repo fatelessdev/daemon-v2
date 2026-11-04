@@ -5,7 +5,7 @@
 //! closing tag is missing stays as written (`YPs`).
 //!
 //! Droid's own prompts carry them: an automation run's instructions, and
-//! `/create-skill`'s task ([`super::create_skill`]).
+//! `/create-skill`'s task.
 
 const TAGS: [&str; 7] = [
     "system-reminder",

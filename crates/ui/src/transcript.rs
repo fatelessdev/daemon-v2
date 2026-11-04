@@ -3636,8 +3636,9 @@ pub enum TranscriptEvent {
     /// An agent message's sender caption: open the chat that sent it.
     OpenChat { chat_id: String },
     /// Harness mode: a user message's "Rewind conversation to this message"
-    /// (Factory's `droidMessageV3`), naming the message by its text.
-    Rewind { text: String },
+    /// (Factory's `droidMessageV3`), naming the message by its id, which is
+    /// Droid's (`initialMessageId`).
+    Rewind { message_id: String },
 }
 
 impl gpui::EventEmitter<TranscriptEvent> for Transcript {}
@@ -5221,24 +5222,15 @@ impl Transcript {
         let (entries_empty, tail_streaming) = {
             let state = self.state.clone();
             let state = state.read(cx);
-            // Harness mode: the Droid session store's part of the transcript.
-            let live = state
-                .droid_live
-                .as_ref()
-                .filter(|l| self.doc_override.is_none() && self.chat_id.as_deref() == Some(l.chat_id.as_str()));
             let entries = match &self.doc_override {
                 Some(doc_id) => state.sub_transcript(doc_id),
-                None => live.map_or(state.transcript.as_slice(), |l| l.visible(&state.transcript)),
+                None => state.transcript.as_slice(),
             };
             let prepared = self
                 .chat_id
                 .as_ref()
                 .and_then(|id| state.prepared_transcripts.get(id));
-            for (ix, entry) in entries.iter().enumerate() {
-                if let Some(drawn) = live.and_then(|l| l.patch(entry, ix + 1 == entries.len())) {
-                    new_rows.extend(self.rows_for(&drawn, false));
-                    continue;
-                }
+            for entry in entries {
                 if !self.compact_mode
                     && let Some(rows) = prepared.and_then(|p| p.rows.get(&entry.id))
                 {
@@ -5250,9 +5242,6 @@ impl Transcript {
             if self.doc_override.is_none() {
                 for echo in state.pending_echoes() {
                     new_rows.extend(self.rows_for(echo, true));
-                }
-                if let Some(pending) = live.and_then(|l| l.pending_entry(entries)) {
-                    new_rows.extend(self.rows_for(&pending, false));
                 }
             }
             (
@@ -8456,9 +8445,8 @@ impl Transcript {
                 .gap(px(Theme::SPACE_SM));
             // Harness mode: Factory's rewind on the person's own messages.
             let rewind = (is_user_row && self.droid_rewind)
-                .then(|| row.copy_text.clone())
-                .flatten()
-                .map(|text| {
+                .then(|| row.entry_id.clone())
+                .map(|message_id| {
                     let fade_key = format!("rewind-message-hover-{}", row.entry_id);
                     div()
                         .id(SharedString::from(format!("rewind-message-{}", row.entry_id)))
@@ -8471,7 +8459,7 @@ impl Transcript {
                         .bg(motion::hover_blend(&fade_key, gpui::transparent_black(), crate::theme::ink(0.08)))
                         .on_hover(motion::hover_listener(fade_key))
                         .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(TranscriptEvent::Rewind { text: text.to_string() })
+                            cx.emit(TranscriptEvent::Rewind { message_id: message_id.to_string() })
                         }))
                         .tooltip(crate::settings::widgets::text_tooltip("Rewind conversation to this message"))
                         .child(crate::icons::icon(crate::icons::RESTART).size(px(14.0)).text_color(theme.text_muted))

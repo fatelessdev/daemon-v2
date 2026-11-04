@@ -1070,7 +1070,10 @@ pub struct AppState {
     pub transcript: Vec<SessionMessageEntry>,
     /// Harness mode: what the selected Droid chat's session store adds to
     /// its transcript ([`crate::harness::live`]).
-    pub droid_live: Option<crate::harness::live::DroidLive>,
+    pub droid_compacting: Option<String>,
+    /// The selected Droid chat and what waits in Droid's queue for it
+    /// ([`crate::harness::droid_queue`]).
+    pub droid_queue: Option<(String, Vec<zeron_proto::droid_session::QueuedMessage>)>,
     /// Harness mode: a Droid chat whose `/compress` is running, with when it
     /// started (ms) — the transcript's working line says so
     /// ([`crate::harness::compress`]).
@@ -1257,7 +1260,8 @@ impl AppState {
             selected_chat: None,
             mode: Default::default(),
             transcript: Vec::new(),
-            droid_live: None,
+            droid_compacting: None,
+            droid_queue: None,
             droid_compressing: None,
             queue: Vec::new(),
             context_usage: None,
@@ -1999,6 +2003,14 @@ impl AppState {
             AuthState::SignedIn { user, .. } | AuthState::NeedsOrganization { user } => Some(user),
             AuthState::SignedOut => None,
         }
+    }
+
+    /// What waits in Droid's queue for `chat`.
+    pub fn droid_queue_of(&self, chat: &str) -> &[zeron_proto::droid_session::QueuedMessage] {
+        self.droid_queue
+            .as_ref()
+            .filter(|(held, _)| held == chat)
+            .map_or(&[], |(_, messages)| messages.as_slice())
     }
 
     pub fn apply_transcript(&mut self, entries: Vec<SessionMessageEntry>) {

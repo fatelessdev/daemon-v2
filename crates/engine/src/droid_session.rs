@@ -79,6 +79,21 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
         DroidSessionAction::Skills => zeron_harness::droid::skill_files(&session_id)
             .await
             .map(|files| serde_json::json!(files)),
+        DroidSessionAction::QueueMessage { text, image_paths, wait_for_turn_end } => {
+            zeron_harness::droid::queue_message(&session_id, &text, &image_paths, wait_for_turn_end)
+                .await
+                .map(|id| serde_json::json!({ "requestId": id }))
+        }
+        DroidSessionAction::SendQueuedNow { request_id } => {
+            zeron_harness::droid::send_queued_now(&session_id, &request_id)
+                .await
+                .map(|()| serde_json::json!({}))
+        }
+        DroidSessionAction::RemoveQueued { request_id } => {
+            zeron_harness::droid::remove_queued(&session_id, &request_id)
+                .await
+                .map(|()| serde_json::json!({}))
+        }
     };
     done.map_err(|e| RpcError::Failed(e.to_string()))
 }

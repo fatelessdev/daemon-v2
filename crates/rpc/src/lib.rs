@@ -497,11 +497,6 @@ pub mod methods {
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";
-    /// `{sourceChatId, chatId, before?}` → `{copied}`: a chat opened on a
-    /// fork of a Droid chat's session gets the source chat's history, all of
-    /// it or up to the message reading `before` (Rewind). Routed to the
-    /// chats' host.
-    pub const COPY_DROID_HISTORY: &str = "CopyDroidHistory";
     /// `{path, trust?}` → `{isTrusted, trustRootPath, promptRequired}`:
     /// whether this device's Droid trusts a folder; `trust: true` trusts it
     /// first.

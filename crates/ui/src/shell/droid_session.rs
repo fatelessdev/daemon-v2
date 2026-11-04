@@ -10,7 +10,7 @@ use zeron_rpc::methods;
 
 use super::Shell;
 use crate::{
-    harness::{background_tasks, commands::DroidCommand, live::DroidLive, status_line::StatusLine},
+    harness::{background_tasks, commands::DroidCommand, status_line::StatusLine},
     popover,
     theme::Theme,
 };
@@ -100,12 +100,17 @@ impl Shell {
                                     else {
                                         return false;
                                     };
-                                    let live = DroidLive::of(&chat_id, &next);
+                                    let compacting = next.working_state == "compacting_conversation";
+                                    let queued = next.queued_messages.clone();
                                     watch.state = Some(next);
                                     shell.state.update(cx, |state, cx| {
-                                        let stale = state.droid_live.as_ref().is_some_and(|l| l.chat_id == chat_id);
-                                        if (live.is_some() || stale) && state.droid_live != live {
-                                            state.droid_live = live;
+                                        if state.droid_queue_of(&chat_id) != queued.as_slice() {
+                                            state.droid_queue = Some((chat_id.clone(), queued));
+                                            cx.notify();
+                                        }
+                                        let held = state.droid_compacting.as_deref() == Some(chat_id.as_str());
+                                        if compacting != held {
+                                            state.droid_compacting = compacting.then(|| chat_id.clone());
                                             cx.notify();
                                         }
                                     });

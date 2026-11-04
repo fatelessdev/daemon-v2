@@ -19,8 +19,8 @@ use zeron_sync::DocsStore;
 pub mod acp_registry;
 pub mod agent_accounts;
 mod droid_quota;
-mod droid_history;
 mod droid_session;
+mod droid_transcript;
 mod droid_sync;
 
 /// Which build this engine is: its git commit and when its executable was

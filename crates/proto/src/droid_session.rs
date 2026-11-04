@@ -30,9 +30,6 @@ pub struct DroidSessionState {
     /// (`session_compacted.visibleBoundaryMessageId`); earlier ones are hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_cutoff: Option<String>,
-    /// Where the cutoff falls in what the transcript shows, once known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cutoff_anchor: Option<CutoffAnchor>,
     /// Tools the session is calling or running, in the order they started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolActivity>,
@@ -99,19 +96,6 @@ impl DroidSessionState {
     pub fn tool(&self, tool_use_id: &str) -> Option<&ToolActivity> {
         self.tools.iter().find(|t| t.tool_use_id == tool_use_id)
     }
-}
-
-/// The compaction cutoff as the transcript can find it: the first visible
-/// assistant message with text (a transcript part names it `<part>@<id>`),
-/// and whether the prompt before it is visible too (the boundary is a user
-/// message).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CutoffAnchor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assistant_message_id: Option<String>,
-    #[serde(default)]
-    pub from_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +199,10 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_paths: Vec<String>,
+    /// Droid's `queuePlacement`: `end_of_turn` joins the running turn at its
+    /// next boundary, `end_of_loop` waits for it to end.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub placement: String,
 }
 
 /// A Droid chat's autonomy level, kept in its config's model options: Zeron's
@@ -348,6 +336,25 @@ pub enum DroidSessionAction {
     /// The skill files the session can use (`list_skills`, each skill's
     /// `filePath`).
     Skills,
+    /// A message sent while the session works, into Droid's queue
+    /// (`add_user_message`). `wait_for_turn_end` queues it for after the turn
+    /// (`end_of_loop`), else it steers into it. Answers `{requestId}`.
+    #[serde(rename_all = "camelCase")]
+    QueueMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        image_paths: Vec<String>,
+        #[serde(default)]
+        wait_for_turn_end: bool,
+    },
+    /// A queued message steers instead of waiting (`resolve_queued_user_message`,
+    /// `update_queue`, `end_of_turn`).
+    #[serde(rename_all = "camelCase")]
+    SendQueuedNow { request_id: String },
+    /// A queued message leaves the queue (`resolve_queued_user_message`,
+    /// `delete`).
+    #[serde(rename_all = "camelCase")]
+    RemoveQueued { request_id: String },
 }
 
 /// A message of the person's a session can rewind to.

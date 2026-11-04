@@ -2,9 +2,8 @@
 //! desktop app sends it: Enter steers it into the running turn (Droid's
 //! `queuePlacement: end_of_turn`), Ctrl/Cmd+Enter queues it for after the
 //! turn (`end_of_loop`; renderer `renderer-index.js:335021`, `:876966`).
-//! Zeron's queue carries both: a row that isn't held steers at the next
-//! boundary, a held one waits for the turn to end. Other harnesses keep
-//! Zeron's own default (held).
+//! In harness mode Droid holds them ([`super::droid_queue`]). Other harnesses
+//! keep Zeron's own default (held).
 use zeron_proto::{Chat, HarnessId};
 
 /// Whether a message sent to `chat` while it works waits for the turn to

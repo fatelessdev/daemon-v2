@@ -1,0 +1,826 @@
+//! A Droid session's conversation, kept as the Factory desktop app's store
+//! keeps it (`daemon-sdk` `SessionStore`, the renderer's notification switch
+//! at `renderer-index.js:100063-100480`): messages by id, in order, filled by
+//! `load_session` and then each notification. A saved message takes the place
+//! of what streamed (`upsertMessage`), a retraction takes it out
+//! (`removeMessage`), and a compaction hides what's before its boundary
+//! (`pruneMessagesBeforeCutoff`).
+//!
+//! [`Thread::pieces`] says what the transcript draws, in Zeron's own message
+//! parts: one piece per message that shows anything. The engine joins them
+//! with what only the chat holds and folds them into turns.
+use std::collections::HashMap;
+
+use serde_json::Value;
+use zeron_doc::{MessagePart, fold_event_into_parts, sanitize_tool_call};
+use zeron_proto::{
+    AgentEvent, ToolCall,
+    droid_session::{DroidSessionState, HookExecution, ToolActivity},
+};
+
+use super::normalize::{card, result_event, string};
+use super::system_blocks;
+
+const HOOK_PREFIX: &str = "hook-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+    /// A tool's result, shown on its call's card.
+    Tool,
+    System,
+}
+
+#[derive(Debug, Clone)]
+struct Message {
+    role: Role,
+    created_at: i64,
+    updated_at: i64,
+    /// What it shows; empty for a hidden message or a tool result.
+    parts: Vec<MessagePart>,
+}
+
+/// One message of the conversation as the transcript draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    pub id: String,
+    pub user: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub parts: Vec<MessagePart>,
+}
+
+/// One session's messages.
+#[derive(Debug, Clone, Default)]
+pub struct Thread {
+    order: Vec<String>,
+    messages: HashMap<String, Message>,
+    /// Calls' names and inputs, by tool use id, for reading their results.
+    calls: HashMap<String, (String, Value)>,
+    /// Results by tool use id: a call's message can be replaced after its
+    /// result came (`create_message` for one streamed so far).
+    results: HashMap<String, AgentEvent>,
+    /// The assistant message opened for a streamed call when none could hold
+    /// it (`pendingAssistantMessageId`).
+    pending: Option<String>,
+    /// Hide what's before this message.
+    cutoff: Option<String>,
+    /// The last message of a turn that was stopped.
+    stopped: Option<String>,
+}
+
+impl Thread {
+    /// The session as `load_session` gave it.
+    pub fn load(&mut self, messages: &[Value]) {
+        let (calls, results) = (std::mem::take(&mut self.calls), std::mem::take(&mut self.results));
+        *self = Self {
+            calls,
+            results,
+            cutoff: self.cutoff.take(),
+            ..Self::default()
+        };
+        for message in messages {
+            self.upsert(message);
+        }
+    }
+
+    /// Messages older than what's held (`hasOlderMessages`), oldest first.
+    pub fn prepend(&mut self, older: &[Value]) {
+        let newer = std::mem::take(&mut self.order);
+        for message in older {
+            let known = message["id"].as_str().is_some_and(|id| newer.iter().any(|n| n == id));
+            if !known {
+                self.upsert(message);
+            }
+        }
+        self.order.extend(newer);
+    }
+
+    fn order_if_new(&mut self, id: &str) {
+        if !self.messages.contains_key(id) {
+            self.order.push(id.to_owned());
+        }
+    }
+
+    /// `upsertMessage`: a saved message, in place of what streamed under its
+    /// id. A hidden one (`visibility: llm_only`, `hiddenFromUserViews`) keeps
+    /// its place, since a compaction boundary can name it, and shows nothing.
+    pub fn upsert(&mut self, message: &Value) {
+        let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let role = match string(message, "role") {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            "system" => Role::System,
+            _ => return,
+        };
+        let created_at = message["createdAt"].as_i64().unwrap_or(0);
+        let updated_at = message["updatedAt"].as_i64().unwrap_or(created_at);
+        let blocks = message["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if role == Role::Tool {
+            for block in blocks.iter().filter(|b| string(b, "type") == "tool_result") {
+                self.result(block);
+            }
+        }
+        for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
+            self.calls.insert(
+                string(block, "id").to_owned(),
+                (string(block, "name").to_owned(), block["input"].clone()),
+            );
+        }
+        let hidden = message["hiddenFromUserViews"] == true || string(message, "visibility") == "llm_only";
+        let parts = if hidden { Vec::new() } else { self.parts_of(id, role, message, blocks) };
+        // The streamed call's stand-in gives way to the saved reply, which
+        // takes its place in the order.
+        if role == Role::Assistant
+            && let Some(pending) = self.pending.take()
+        {
+            if let Some(at) = self.order.iter().position(|m| *m == pending) {
+                self.order.remove(at);
+            }
+            self.messages.remove(&pending);
+        }
+        self.order_if_new(id);
+        self.messages.insert(id.to_owned(), Message { role, created_at, updated_at, parts });
+    }
+
+    fn parts_of(&self, id: &str, role: Role, message: &Value, blocks: &[Value]) -> Vec<MessagePart> {
+        if let Some(hook) = hook_of(id, message) {
+            return vec![hook_part(&hook)];
+        }
+        let mut parts = Vec::new();
+        match role {
+            Role::Tool => {}
+            Role::User | Role::System => {
+                let mut texts = 0;
+                let plain = message["content"].as_str().map(|text| json_text(text));
+                for block in plain.iter().chain(blocks.iter()) {
+                    if string(block, "type") != "text" {
+                        continue;
+                    }
+                    let shown = system_blocks::visible(string(block, "text"));
+                    if !shown.is_empty() {
+                        parts.push(MessagePart::Text { id: format!("t{texts}@{id}"), text: shown.into_owned() });
+                        texts += 1;
+                    }
+                }
+            }
+            Role::Assistant => {
+                let (mut texts, mut thoughts) = (0, 0);
+                for block in blocks {
+                    match string(block, "type") {
+                        "text" if !string(block, "text").is_empty() => {
+                            parts.push(MessagePart::Text {
+                                id: format!("t{texts}@{id}"),
+                                text: string(block, "text").to_owned(),
+                            });
+                            texts += 1;
+                        }
+                        "thinking" if !string(block, "thinking").is_empty() => {
+                            parts.push(MessagePart::Reasoning {
+                                id: format!("r{thoughts}@{id}"),
+                                text: string(block, "thinking").to_owned(),
+                            });
+                            thoughts += 1;
+                        }
+                        "tool_use" => self.fold_call(&mut parts, string(block, "id"), string(block, "name"), &block["input"]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        parts
+    }
+
+    /// A call's card, with its result if that came first.
+    fn fold_call(&self, parts: &mut Vec<MessagePart>, id: &str, name: &str, input: &Value) {
+        let Some(call) = card(name, input) else {
+            return;
+        };
+        fold_event_into_parts(parts, &AgentEvent::ToolCall { id: id.to_owned(), call: sanitize_tool_call(&call) });
+        if let Some(result) = self.results.get(id) {
+            fold_event_into_parts(parts, result);
+        }
+    }
+
+    fn message_mut(&mut self, id: &str, role: Role) -> &mut Message {
+        self.order_if_new(id);
+        let now = now_ms();
+        self.messages.entry(id.to_owned()).or_insert_with(|| Message {
+            role,
+            created_at: now,
+            updated_at: now,
+            parts: Vec::new(),
+        })
+    }
+
+    /// `assistant_text_delta` (`handleStreamingTextDelta`): onto the message's
+    /// last text, or a new one.
+    pub fn text_delta(&mut self, id: &str, delta: &str) {
+        if id.is_empty() || delta.is_empty() {
+            return;
+        }
+        let message = self.message_mut(id, Role::Assistant);
+        let last = message.parts.iter_mut().rev().find_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        });
+        match last {
+            Some(text) => text.push_str(delta),
+            None => {
+                let part = format!("t0@{id}");
+                message.parts.push(MessagePart::Text { id: part, text: delta.to_owned() });
+            }
+        }
+        message.updated_at = now_ms();
+    }
+
+    /// `thinking_text_delta` (`handleStreamingThinkingDelta`): onto its block.
+    pub fn thinking_delta(&mut self, id: &str, block: u64, delta: &str) {
+        if id.is_empty() || delta.is_empty() {
+            return;
+        }
+        let part = format!("r{block}@{id}");
+        let message = self.message_mut(id, Role::Assistant);
+        let held = message.parts.iter_mut().find_map(|p| match p {
+            MessagePart::Reasoning { id, text } if *id == part => Some(text),
+            _ => None,
+        });
+        match held {
+            Some(text) => text.push_str(delta),
+            None => message.parts.push(MessagePart::Reasoning { id: part, text: delta.to_owned() }),
+        }
+        message.updated_at = now_ms();
+    }
+
+    /// `assistant_message_retracted`: the message goes, and any stand-in with
+    /// it (a retried attempt's calls never ran).
+    pub fn retract(&mut self, id: &str) {
+        let pending = self.pending.take();
+        for gone in std::iter::once(id).chain(pending.as_deref()) {
+            if self.messages.remove(gone).is_some() {
+                self.order.retain(|m| m != gone);
+            }
+        }
+    }
+
+    /// `tool_call`: its card on the pending message, else the last message if
+    /// that's a reply, else a stand-in reply opened for it. A call some reply
+    /// already holds stays there.
+    pub fn tool_call(&mut self, tool: &Value) {
+        let (id, name, input) = (string(tool, "id"), string(tool, "name"), &tool["input"]);
+        if id.is_empty() {
+            return;
+        }
+        self.calls.insert(id.to_owned(), (name.to_owned(), input.clone()));
+        let Some(call) = card(name, input) else {
+            return;
+        };
+        let call = AgentEvent::ToolCall { id: id.to_owned(), call: sanitize_tool_call(&call) };
+        if self.pending.as_ref().is_some_and(|p| !self.messages.contains_key(p)) {
+            self.pending = None;
+        }
+        let holder = match self.pending.clone() {
+            Some(pending) => Some(pending),
+            None => self.last_conversation_message().filter(|m| self.messages[m].role == Role::Assistant),
+        };
+        if let Some(holder) = holder {
+            if let Some(message) = self.messages.get_mut(&holder) {
+                fold_event_into_parts(&mut message.parts, &call);
+            }
+            return;
+        }
+        let held = self.messages.values().any(|m| {
+            m.role == Role::Assistant && m.parts.iter().any(|p| matches!(p, MessagePart::Tool { id: t, .. } if t == id))
+        });
+        if held {
+            return;
+        }
+        let pending = format!("pending-assistant-{id}");
+        let message = self.message_mut(&pending, Role::Assistant);
+        fold_event_into_parts(&mut message.parts, &call);
+        self.pending = Some(pending);
+    }
+
+    /// The last message that's part of the conversation (`uX`: not a saved
+    /// hook, not a notice for the person).
+    fn last_conversation_message(&self) -> Option<String> {
+        self.order
+            .iter()
+            .rev()
+            .find(|id| {
+                self.messages.get(*id).is_some_and(|m| {
+                    m.role != Role::System && !m.parts.iter().any(|p| p.id().starts_with(HOOK_PREFIX))
+                })
+            })
+            .cloned()
+    }
+
+    /// A tool's result (a `tool_result` notification, or a saved `tool`
+    /// message's block): onto its call's card.
+    pub fn result(&mut self, block: &Value) {
+        let id = string(block, "toolUseId");
+        if id.is_empty() {
+            return;
+        }
+        let (name, input) = self.calls.get(id).cloned().unwrap_or_default();
+        let result = result_event(id, &name, &input, block["isError"] == true, &block["content"]);
+        for message in self.messages.values_mut() {
+            if message.parts.iter().any(|p| matches!(p, MessagePart::Tool { id: t, .. } if t == id)) {
+                fold_event_into_parts(&mut message.parts, &result);
+                message.updated_at = now_ms();
+                break;
+            }
+        }
+        self.results.insert(id.to_owned(), result);
+    }
+
+    /// `session_compacted`: what's before `boundary` stops showing.
+    pub fn set_cutoff(&mut self, boundary: Option<String>) {
+        self.cutoff = boundary;
+    }
+
+    /// `agent_turn_completed`.
+    pub fn turn_completed(&mut self, reason: &str) {
+        self.stopped = (reason == "cancelled").then(|| self.order.last().cloned()).flatten();
+    }
+
+    /// The turn holding the last message was stopped.
+    pub fn stopped_at(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
+    /// What the transcript draws: from the cutoff on, each message that shows
+    /// something, with running tools' output so far and hooks after the calls
+    /// they ran around. A boundary no longer in the history fails open, as
+    /// Droid's does.
+    pub fn pieces(&self, state: &DroidSessionState) -> Vec<Piece> {
+        let from = self
+            .cutoff
+            .as_ref()
+            .and_then(|boundary| self.order.iter().position(|m| m == boundary))
+            .unwrap_or(0);
+        let mut pieces: Vec<Piece> = self.order[from..]
+            .iter()
+            .filter_map(|id| {
+                let message = self.messages.get(id)?;
+                let hook = message.parts.iter().any(|p| p.id().starts_with(HOOK_PREFIX));
+                (!message.parts.is_empty()).then(|| Piece {
+                    id: id.clone(),
+                    // Droid saves a hook's run as a user-role message.
+                    user: message.role == Role::User && !hook,
+                    created_at: message.created_at,
+                    updated_at: message.updated_at,
+                    parts: message.parts.clone(),
+                })
+            })
+            .collect();
+        for piece in &mut pieces {
+            for part in &mut piece.parts {
+                live_output(part, &state.tools);
+            }
+        }
+        for hook in &state.hooks {
+            place_hook(&mut pieces, hook);
+        }
+        pieces
+    }
+}
+
+/// A prompt given as plain text, as the block it stands for.
+fn json_text(text: &str) -> Value {
+    serde_json::json!({"type": "text", "text": text})
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn optional(value: &Value, key: &str) -> Option<String> {
+    value[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// A saved hook run (`isPersistedHookMessage`: it names its event, commands
+/// and status).
+fn hook_of(id: &str, message: &Value) -> Option<HookExecution> {
+    let event = message["hookEventName"].as_str()?;
+    message["hookCommands"].as_array()?;
+    let status = message["hookStatus"].as_str()?;
+    Some(HookExecution {
+        hook_id: optional(message, "hookId").unwrap_or_else(|| id.to_owned()),
+        event_name: event.to_owned(),
+        matcher: optional(message, "hookMatcher"),
+        commands: hook_commands(&message["hookCommands"]),
+        tool_call_id: optional(message, "hookToolCallId"),
+        parent_id: optional(message, "hookParentId"),
+        status: status.to_owned(),
+        prevented_action: message["hookPreventedAction"] == true,
+        results: message["hookResults"].as_array().cloned().unwrap_or_default(),
+    })
+}
+
+/// A hook's configured commands.
+pub(super) fn hook_commands(commands: &Value) -> Vec<String> {
+    commands
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["command"].as_str().or(c.as_str()).map(str::to_owned))
+        .collect()
+}
+
+fn place_hook(pieces: &mut Vec<Piece>, hook: &HookExecution) {
+    let part = hook_part(hook);
+    // A run that's also saved shows once.
+    if pieces.iter().any(|p| p.parts.iter().any(|x| x.id() == part.id())) {
+        return;
+    }
+    if let Some(tool) = &hook.tool_call_id
+        && let Some((piece, at)) = pieces
+            .iter_mut()
+            .find_map(|p| p.parts.iter().position(|x| x.id() == tool).map(|at| (p, at)))
+    {
+        // After the call and the hooks already placed after it.
+        let mut at = at + 1;
+        while piece.parts.get(at).is_some_and(|p| p.id().starts_with(HOOK_PREFIX)) {
+            at += 1;
+        }
+        piece.parts.insert(at, part);
+        return;
+    }
+    match pieces.last_mut() {
+        Some(last) if !last.user => last.parts.push(part),
+        last => {
+            let at = last.map(|p| p.updated_at).unwrap_or_else(now_ms);
+            pieces.push(Piece {
+                id: format!("droid-hook-{}", hook.hook_id),
+                user: false,
+                created_at: at,
+                updated_at: at,
+                parts: vec![part],
+            });
+        }
+    }
+}
+
+/// A running tool's card, with its output so far.
+fn live_output(part: &mut MessagePart, tools: &[ToolActivity]) {
+    let MessagePart::Tool { id, resolved: false, output, output_bytes, output_truncated, output_lines, .. } = part else {
+        return;
+    };
+    let Some(live) = tools.iter().find(|t| t.tool_use_id == *id).and_then(output_of) else {
+        return;
+    };
+    *output = Some(live.text);
+    *output_truncated = live.truncated;
+    *output_bytes = live.truncated.then_some(live.bytes);
+    *output_lines = live.truncated.then_some(live.lines);
+}
+
+/// A running tool's output as its card shows it. A command's is cut and
+/// redacted as Zeron keeps a finished command's tail
+/// ([`zeron_doc::command_output_tail`]), so the card reads the same while it
+/// runs and once it ends; a subagent's steps show whole.
+struct LiveOutput {
+    text: String,
+    truncated: bool,
+    bytes: u64,
+    lines: u64,
+}
+
+/// What a running tool shows so far: an Execute's output, else its steps (a
+/// subagent's), one per line as the TUI's panel lists them.
+fn output_of(tool: &ToolActivity) -> Option<LiveOutput> {
+    if let Some(output) = tool.output.as_ref().filter(|o| !o.trim().is_empty()) {
+        if let Some(ToolCall::Exec { command }) = &tool.call {
+            let tail = zeron_doc::command_output_tail(command, output)?;
+            return Some(LiveOutput { text: tail.text, truncated: tail.truncated, bytes: tail.bytes, lines: tail.lines });
+        }
+        return Some(whole(output.clone()));
+    }
+    (!tool.steps.is_empty()).then(|| {
+        whole(
+            tool.steps
+                .iter()
+                .map(|step| match &step.tool_name {
+                    Some(name) if step.kind == "tool_call" => format!("[tool] {name} {}", step.text),
+                    _ => step.text.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    })
+}
+
+fn whole(text: String) -> LiveOutput {
+    let lines = text.lines().count() as u64;
+    LiveOutput { bytes: text.len() as u64, text, truncated: false, lines }
+}
+
+/// A hook run as a "Hooks" row, as Droid's TUI draws it
+/// (`components/HookDisplay.tsx`; the desktop app keeps runs but draws none):
+/// its header (`getHookContextLabel`, `common:hooks.hookCount`,
+/// `common:parallelHooks.*Count`) and what its commands printed (only the
+/// failures when any failed, `getCompactOutput`).
+fn hook_part(hook: &HookExecution) -> MessagePart {
+    let commands = hook.commands.len().max(1);
+    let exit = |r: &Value| r["exitCode"].as_i64().unwrap_or(0);
+    let (executing, completed, failed) = if hook.status == "executing" {
+        (commands, 0, 0)
+    } else if !hook.results.is_empty() {
+        let failed = hook.results.iter().filter(|r| exit(r) != 0).count();
+        (0, hook.results.len() - failed, failed)
+    } else if hook.status == "error" {
+        (0, 0, commands)
+    } else {
+        (0, commands, 0)
+    };
+    let mut label = hook.event_name.clone();
+    if let Some(matcher) = hook.matcher.as_deref().filter(|m| !m.is_empty() && *m != "*") {
+        label.push_str(&format!(" → {matcher}"));
+    }
+    let noun = if commands == 1 { "hook" } else { "hooks" };
+    label.push_str(&format!(" · {commands} {noun}"));
+    let counts: Vec<String> = [(executing, "executing"), (completed, "completed"), (failed, "failed")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+    if !counts.is_empty() {
+        label.push_str(&format!(" · {}", counts.join(", ")));
+    }
+    let shown: Vec<&Value> = if failed > 0 {
+        hook.results.iter().filter(|r| exit(r) != 0).collect()
+    } else {
+        hook.results.iter().collect()
+    };
+    let lines: Vec<String> = shown
+        .iter()
+        .filter_map(|r| {
+            let out = r["stdout"].as_str().unwrap_or("");
+            let err = r["stderr"].as_str().unwrap_or("");
+            let (preferred, fallback) = if exit(r) == 0 { (out, err) } else { (err, out) };
+            let text = if preferred.trim().is_empty() { fallback.trim() } else { preferred.trim() };
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .collect();
+    let output = (!lines.is_empty()).then(|| lines.join("\n"));
+    MessagePart::Tool {
+        id: format!("{HOOK_PREFIX}{}", hook.hook_id),
+        call: ToolCall::Unknown {
+            name: "Hooks".into(),
+            input: Some(Value::String(label)),
+        },
+        is_error: failed > 0 || hook.prevented_action,
+        resolved: executing == 0,
+        output_bytes: None,
+        output_lines: None,
+        output,
+        diff: None,
+        output_ref: None,
+        diff_ref: None,
+        diff_stats: None,
+        subagent_ref: None,
+        subagent_status: None,
+        subagent_tail: None,
+        exit_code: None,
+        output_truncated: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use zeron_proto::droid_session::ToolStep;
+
+    fn text(id: &str, role: &str, body: &str) -> Value {
+        json!({"id": id, "role": role, "createdAt": 10, "content": [{"type": "text", "text": body}]})
+    }
+
+    fn state() -> DroidSessionState {
+        DroidSessionState::new("s")
+    }
+
+    fn ids(thread: &Thread) -> Vec<String> {
+        thread.pieces(&state()).into_iter().map(|p| p.id).collect()
+    }
+
+    fn body(piece: &Piece) -> String {
+        piece
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                MessagePart::Text { text, .. } | MessagePart::Reasoning { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn a_loaded_session_shows_what_the_person_sees() {
+        let mut thread = Thread::default();
+        thread.load(&[
+            json!({"id": "context-u1", "role": "user", "visibility": "llm_only", "content": [{"type": "text", "text": "<system-reminder>x</system-reminder>"}]}),
+            text("u1", "user", "hello"),
+            json!({"id": "a1", "role": "assistant", "createdAt": 11, "content": [
+                {"type": "thinking", "thinking": "hm"},
+                {"type": "tool_use", "id": "t1", "name": "Execute", "input": {"command": "ls"}},
+            ]}),
+            json!({"id": "r1", "role": "tool", "createdAt": 12, "content": [
+                {"type": "tool_result", "toolUseId": "t1", "content": "a.txt\n[Process exited with code 3]", "isError": true},
+            ]}),
+            text("a2", "assistant", "done"),
+        ]);
+        let pieces = thread.pieces(&state());
+        assert_eq!(pieces.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["u1", "a1", "a2"]);
+        assert!(pieces[0].user && !pieces[1].user);
+        match &pieces[1].parts[1] {
+            MessagePart::Tool { id, resolved, is_error, output, exit_code, .. } => {
+                assert_eq!(id, "t1");
+                assert!(*resolved && *is_error);
+                assert_eq!(output.as_deref(), Some("a.txt"));
+                assert_eq!(*exit_code, Some(3));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn model_only_blocks_leave_a_prompt_and_an_empty_one_shows_nothing() {
+        let mut thread = Thread::default();
+        thread.load(&[
+            text("u1", "user", "<system-reminder>x</system-reminder>\nreal words"),
+            text("u2", "user", "<system-reminder>only this</system-reminder>"),
+        ]);
+        let pieces = thread.pieces(&state());
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(body(&pieces[0]), "real words");
+    }
+
+    #[test]
+    fn a_saved_message_takes_the_place_of_what_streamed() {
+        let mut thread = Thread::default();
+        thread.upsert(&text("u1", "user", "hi"));
+        thread.text_delta("a1", "Hel");
+        thread.text_delta("a1", "lo wrold");
+        thread.upsert(&text("u2", "user", "later"));
+        assert_eq!(body(&thread.pieces(&state())[1]), "Hello wrold");
+        // The rewrite lands in place, not after what came since.
+        thread.upsert(&text("a1", "assistant", "Hello world"));
+        let pieces = thread.pieces(&state());
+        assert_eq!(pieces.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["u1", "a1", "u2"]);
+        assert_eq!(body(&pieces[1]), "Hello world");
+    }
+
+    #[test]
+    fn thinking_streams_by_block_and_a_retraction_takes_the_message_out() {
+        let mut thread = Thread::default();
+        thread.thinking_delta("a1", 0, "first ");
+        thread.thinking_delta("a1", 0, "thought");
+        thread.thinking_delta("a1", 1, "second");
+        thread.text_delta("a1", "text");
+        assert_eq!(body(&thread.pieces(&state())[0]), "first thought|second|text");
+        thread.retract("a1");
+        assert!(thread.pieces(&state()).is_empty());
+    }
+
+    #[test]
+    fn a_streaming_call_shows_on_the_reply_or_its_own_stand_in() {
+        let mut thread = Thread::default();
+        thread.upsert(&text("u1", "user", "go"));
+        // No reply to hold it: a stand-in opens, as the app's pending message.
+        thread.tool_call(&json!({"id": "t1", "name": "Read", "input": {"file_path": "a"}}));
+        assert_eq!(ids(&thread), ["u1", "pending-assistant-t1"]);
+        // The next streamed call joins it.
+        thread.tool_call(&json!({"id": "t2", "name": "Read", "input": {"file_path": "b"}}));
+        assert_eq!(thread.pieces(&state())[1].parts.len(), 2);
+        // The saved reply replaces it, and a result that came first still lands.
+        thread.result(&json!({"toolUseId": "t1", "content": "x"}));
+        thread.upsert(&json!({"id": "a1", "role": "assistant", "createdAt": 20, "content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a"}},
+            {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "b"}},
+        ]}));
+        assert_eq!(ids(&thread), ["u1", "a1"]);
+        let pieces = thread.pieces(&state());
+        assert!(matches!(&pieces[1].parts[0], MessagePart::Tool { resolved: true, .. }));
+        assert!(matches!(&pieces[1].parts[1], MessagePart::Tool { resolved: false, .. }));
+        // A later call goes on the reply that's now last.
+        thread.tool_call(&json!({"id": "t3", "name": "Read", "input": {"file_path": "c"}}));
+        assert_eq!(thread.pieces(&state())[1].parts.len(), 3);
+    }
+
+    #[test]
+    fn a_question_tool_has_no_card() {
+        let mut thread = Thread::default();
+        thread.upsert(&json!({"id": "a1", "role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "AskUser", "input": {}},
+        ]}));
+        assert!(thread.pieces(&state()).is_empty());
+    }
+
+    #[test]
+    fn a_compaction_hides_exactly_what_is_before_its_boundary() {
+        let mut thread = Thread::default();
+        thread.load(&[
+            text("u1", "user", "one"),
+            text("a1", "assistant", "two"),
+            text("u2", "user", "three"),
+            text("a2", "assistant", "four"),
+        ]);
+        thread.set_cutoff(Some("u2".into()));
+        assert_eq!(ids(&thread), ["u2", "a2"]);
+        // One the history no longer has fails open.
+        thread.set_cutoff(Some("gone".into()));
+        assert_eq!(ids(&thread).len(), 4);
+    }
+
+    #[test]
+    fn a_running_tool_shows_its_output_so_far() {
+        let mut thread = Thread::default();
+        thread.upsert(&json!({"id": "a1", "role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Task", "input": {"description": "look"}},
+        ]}));
+        let mut state = state();
+        state.tools.push(ToolActivity {
+            tool_use_id: "t1".into(),
+            name: "Task".into(),
+            phase: "executing".into(),
+            input: Value::Null,
+            call: None,
+            unsaved: false,
+            output: None,
+            exit_code: None,
+            steps: vec![ToolStep { kind: "tool_call".into(), tool_name: Some("Read".into()), text: "a.rs".into() }],
+        });
+        match &thread.pieces(&state)[0].parts[0] {
+            MessagePart::Tool { output, .. } => assert_eq!(output.as_deref(), Some("[tool] Read a.rs")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn hook(id: &str, tool: Option<&str>) -> HookExecution {
+        HookExecution {
+            hook_id: id.into(),
+            event_name: "PreToolUse".into(),
+            matcher: Some("Execute".into()),
+            commands: vec!["./a.sh".into(), "./b.sh".into()],
+            tool_call_id: tool.map(Into::into),
+            parent_id: None,
+            status: "completed".into(),
+            prevented_action: false,
+            results: vec![
+                json!({"exitCode": 0, "stdout": "fine", "stderr": ""}),
+                json!({"exitCode": 2, "stdout": "", "stderr": "blocked rm -rf"}),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_hook_row_follows_its_call_worded_as_the_tui() {
+        let mut thread = Thread::default();
+        thread.upsert(&json!({"id": "a1", "role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a"}},
+            {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "b"}},
+        ]}));
+        let mut state = state();
+        state.hooks = vec![hook("h1", Some("t1"))];
+        let pieces = thread.pieces(&state);
+        let order: Vec<&str> = pieces[0].parts.iter().map(|p| p.id()).collect();
+        assert_eq!(order, ["t1", "hook-h1", "t2"]);
+        match &pieces[0].parts[1] {
+            MessagePart::Tool { call: ToolCall::Unknown { name, input }, is_error, output, resolved, .. } => {
+                assert_eq!(name, "Hooks");
+                assert_eq!(
+                    input.as_ref().and_then(|i| i.as_str()),
+                    Some("PreToolUse → Execute · 2 hooks · 1 completed, 1 failed")
+                );
+                assert!(*is_error && *resolved);
+                assert_eq!(output.as_deref(), Some("blocked rm -rf"), "only the failure's output");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_saved_hook_shows_after_a_reopen_and_is_not_the_persons_message() {
+        let mut thread = Thread::default();
+        thread.load(&[json!({
+            "id": "h1", "role": "user", "visibility": "user_only", "createdAt": 5, "content": [],
+            "hookEventName": "SessionStart", "hookMatcher": "startup",
+            "hookCommands": [{"type": "command", "command": "./start.sh"}],
+            "hookStatus": "completed",
+            "hookResults": [{"exitCode": 0, "stdout": "ok"}],
+        })]);
+        let pieces = thread.pieces(&state());
+        assert!(!pieces[0].user);
+        assert_eq!(pieces[0].parts[0].id(), "hook-h1");
+    }
+}

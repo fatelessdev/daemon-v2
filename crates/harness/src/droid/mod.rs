@@ -40,9 +40,14 @@ mod rpc;
 mod session;
 pub mod store;
 mod subagent;
+pub mod system_blocks;
+pub mod thread;
 
 pub use automations::AutomationAction;
 pub use daemon::keep_running as keep_daemon_running;
+
+/// A run's env: the id Droid files its opening message under (`messageId`).
+pub const MESSAGE_ID_ENV: &str = "ZERON_DROID_MESSAGE_ID";
 pub use proxy::prewarm as prewarm_model_proxy;
 
 /// What entering Mission mode in `cwd` shows first on this device.
@@ -184,6 +189,38 @@ pub async fn watch_session(
 ) -> Result<tokio::sync::watch::Receiver<zeron_proto::droid_session::DroidSessionState>, HarnessError> {
     let port = daemon_client::port(&Default::default());
     store::watch(port, session).await
+}
+
+/// Follow a Droid session's conversation on this device's daemon.
+pub async fn watch_thread(session: &str) -> Result<store::ThreadWatch, HarnessError> {
+    store::watch_thread(daemon_client::port(&Default::default()), session).await
+}
+
+/// Send a working session a message, into Droid's queue. Answers its request
+/// id.
+pub async fn queue_message(
+    session: &str,
+    text: &str,
+    image_paths: &[String],
+    wait_for_turn_end: bool,
+) -> Result<String, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    store::queue_message(port, session, text, image_paths, wait_for_turn_end).await
+}
+
+/// A queued message steers instead of waiting.
+pub async fn send_queued_now(session: &str, request_id: &str) -> Result<(), HarnessError> {
+    store::send_queued_now(daemon_client::port(&Default::default()), session, request_id).await
+}
+
+/// A queued message leaves the queue.
+pub async fn remove_queued(session: &str, request_id: &str) -> Result<(), HarnessError> {
+    store::remove_queued(daemon_client::port(&Default::default()), session, request_id).await
+}
+
+/// What a watched session's conversation draws now.
+pub fn thread_view(session: &str) -> Option<store::ThreadView> {
+    store::thread_view(daemon_client::port(&Default::default()), session)
 }
 
 /// `/compress` (or, `handoff`, `/handoff`): compact the session through the

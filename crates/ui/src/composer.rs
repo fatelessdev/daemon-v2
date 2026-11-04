@@ -9395,6 +9395,8 @@ impl Composer {
                 self.modified_send,
             )
         };
+        // Harness mode: Droid holds a working Droid chat's queue itself.
+        let droid_queue = self.droid_session(cx);
         // Where the new session runs (Current checkout / reuse an existing
         // worktree / fresh worktree off the picked base) — resolved NOW so
         // the async block needs no picker access.
@@ -10037,6 +10039,23 @@ impl Composer {
                     .ok();
                 }
 
+                if queue && let Some((session, device)) = droid_queue {
+                    let action = zeron_proto::droid_session::DroidSessionAction::QueueMessage {
+                        text: content.clone(),
+                        image_paths: attachment_paths,
+                        wait_for_turn_end: hold_for_turn_end,
+                    };
+                    let mut params = serde_json::json!({ "sessionId": session, "action": action });
+                    if let Some(device) = device {
+                        params["targetDeviceId"] = serde_json::json!(device);
+                    }
+                    let reply = engine
+                        .client()
+                        .call(methods::DROID_SESSION_ACTION, params)
+                        .await
+                        .map_err(|e| format!("Send failed: {e}"))?;
+                    return Ok(reply["requestId"].as_str().map(str::to_owned));
+                }
                 if queue {
                     // A queue row is editable UI state, so its text must stay
                     // free of the internal attachment-path trailer. The host
@@ -11687,7 +11706,14 @@ impl Render for Composer {
         // The checklist tray stacks above the queue (or directly above the
         // composer), one step narrower than what follows it; the background
         // processes' tray tops the stack, a step narrower again.
-        let has_queue = !self.state.read(cx).queue.is_empty();
+        let has_queue = {
+            let state = self.state.read(cx);
+            !state.queue.is_empty()
+                || state
+                    .selected_chat
+                    .as_deref()
+                    .is_some_and(|chat| !state.droid_queue_of(chat).is_empty())
+        };
         let todo = self.render_todo_panel(has_queue, window, cx);
         let trays_below = usize::from(has_queue) + usize::from(todo.is_some());
         let container = container.when_some(
@@ -11697,8 +11723,11 @@ impl Render for Composer {
         let container = container.when_some(todo, |el, panel| {
             el.child(motion::fade_quick("composer-todo", div().child(panel)))
         });
+        let queue_panel = self
+            .render_queue_panel(show_queue_latest_shortcut, window, cx)
+            .or_else(|| self.render_droid_queue(cx));
         let container = container.when_some(
-            self.render_queue_panel(show_queue_latest_shortcut, window, cx),
+            queue_panel,
             |el, panel| {
                 el.child(motion::fade_quick(
                     "composer-queue",

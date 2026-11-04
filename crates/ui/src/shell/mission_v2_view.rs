@@ -54,8 +54,6 @@ pub(super) struct MissionV2View {
     renamed: std::collections::HashMap<String, (String, std::time::Instant)>,
     /// When the person last opened each agent (the unread dot).
     seen: std::collections::HashMap<String, i64>,
-    /// When the roster opened: agents changed since then are unread.
-    since_ms: i64,
     _watch: Task<()>,
     _refresh: Task<()>,
     _models: Task<()>,
@@ -83,7 +81,6 @@ impl MissionV2View {
             lead,
             lead_working,
             seen: &self.seen,
-            since_ms: self.since_ms,
             now_ms: Utc::now().timestamp_millis(),
         });
         for agent in &mut team {
@@ -201,7 +198,6 @@ impl Shell {
             prs: Default::default(),
             renamed: Default::default(),
             seen: Default::default(),
-            since_ms: Utc::now().timestamp_millis(),
             _watch: watch,
             _refresh: refresh,
             _models: models,

@@ -2283,7 +2283,6 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_DROID_SESSIONS
             | methods::DROID_SESSION_CWD
             | methods::BIND_DROID_SESSION
-            | methods::COPY_DROID_HISTORY
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -3128,17 +3127,26 @@ impl RpcService for EngineRpc {
                     .doc()
                     .read_entries()
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let boundary = entries
-                    .iter()
-                    .rposition(|entry| {
-                        entry.role == zeron_doc::MessageRole::Assistant
-                            && entry.status == Some(zeron_doc::MessageStatus::Complete)
-                    })
-                    .ok_or_else(|| {
-                        RpcError::Failed(
-                            "Wait for a completed response before starting a side chat".into(),
-                        )
-                    })?;
+                // A Droid chat's history is its session, which Droid forks
+                // below; its doc holds nothing to copy.
+                let copied: &[zeron_doc::SessionMessageEntry] =
+                    if crate::droid_transcript::is_droid_chat(&source) {
+                        &[]
+                    } else {
+                        let boundary = entries
+                            .iter()
+                            .rposition(|entry| {
+                                entry.role == zeron_doc::MessageRole::Assistant
+                                    && entry.status == Some(zeron_doc::MessageStatus::Complete)
+                            })
+                            .ok_or_else(|| {
+                                RpcError::Failed(
+                                    "Wait for a completed response before starting a side chat"
+                                        .into(),
+                                )
+                            })?;
+                        &entries[..=boundary]
+                    };
                 let mut chat = source.clone();
                 chat.id = p.chat_id;
                 chat.parent_chat_id = Some(parent_chat_id);
@@ -3167,7 +3175,7 @@ impl RpcService for EngineRpc {
                     .doc()
                     .read_entries()
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                for entry in entries[..=boundary]
+                for entry in copied
                     .iter()
                     .filter(|entry| !existing.iter().any(|e| e.id == entry.id))
                 {
@@ -3299,7 +3307,20 @@ impl RpcService for EngineRpc {
                 // discardable) even when the chat is archived; the guard lives
                 // exactly as long as the stream.
                 let interest = self.diff_sync.retain_chat(&p.chat_id);
-                let stream = if opening_tail {
+                // A Droid chat's transcript is its session on Droid's daemon.
+                let droid = self
+                    .workspace
+                    .chat(&p.chat_id)
+                    .ok()
+                    .flatten()
+                    .filter(crate::droid_transcript::is_droid_chat);
+                let stream = if let Some(chat) = droid {
+                    let handle = self
+                        .doc_host
+                        .open(&p.chat_id)
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                    crate::droid_transcript::watch(&chat, &handle, self.workspace.clone())
+                } else if opening_tail {
                     opening_doc_messages_stream(self.doc_host.clone(), p.chat_id).await?
                 } else {
                     let handle = self
@@ -3522,21 +3543,6 @@ impl RpcService for EngineRpc {
                 self.workspace
                     .set_chat_harness_session(&p.chat_id, &p.session_id, &p.cwd, Some(HarnessId::Droid));
                 RpcReply::value(&serde_json::json!({}))
-            }
-            methods::COPY_DROID_HISTORY => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Params {
-                    source_chat_id: String,
-                    chat_id: String,
-                    #[serde(default)]
-                    before: Option<String>,
-                }
-                let p: Params = parse_params(params)?;
-                let copied =
-                    crate::droid_history::copy(&self.doc_host, &p.source_chat_id, &p.chat_id, p.before.as_deref())
-                        .map_err(RpcError::Failed)?;
-                RpcReply::value(&serde_json::json!({ "copied": copied }))
             }
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();

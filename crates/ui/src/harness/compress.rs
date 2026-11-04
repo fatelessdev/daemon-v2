@@ -19,7 +19,7 @@ pub const WORD: &str = "Compressing history";
 /// Droid is compacting `chat_id` on its own, mid-turn: the working line
 /// keeps the turn's timer and reads [`WORD`].
 pub fn automatic(state: &AppState, chat_id: &str) -> bool {
-    state.droid_live.as_ref().is_some_and(|live| live.chat_id == chat_id && live.compacting)
+    state.droid_compacting.as_deref() == Some(chat_id)
 }
 
 /// When `chat_id`'s `/compress` started (ms), while it runs.

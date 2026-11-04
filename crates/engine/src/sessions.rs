@@ -1047,6 +1047,14 @@ impl SessionsEngine {
                 _ => None,
             }
         };
+        // Droid files the message under this chat's id for it, so the two are
+        // one message. A retry goes under its own: Droid drops a message id
+        // it has already taken.
+        if harness_id == HarnessId::Droid && !idle && revival.is_none() && !startup_retry && spawn_attempt == 0 {
+            request
+                .env
+                .insert(zeron_harness::droid::MESSAGE_ID_ENV.to_owned(), user_id.clone());
+        }
         // A message the user sent breaks a chain of recovery revivals: only
         // consecutive revive-and-die-again cycles spend the budget.
         if !idle && revival.is_none() && !startup_retry && spawn_attempt == 0 {
@@ -1858,8 +1866,10 @@ impl SessionsEngine {
             // under this message (an unconfirmed steer below a streaming
             // reply has none of its own). Dispatch drops the continuation
             // again if no session resumes.
-            let continuation = (tail.reached_provider && answered_in(&entries, &user_id))
-                .then(|| revival_prompt(&prompt_text));
+            // (A Droid chat's doc doesn't hold the reply; its session does.)
+            let continuation = (tail.reached_provider
+                && (harness_id == HarnessId::Droid || answered_in(&entries, &user_id)))
+            .then(|| revival_prompt(&prompt_text));
             lock(&self.inner.revivals).insert(
                 chat_id.clone(),
                 Revival {
@@ -3786,7 +3796,7 @@ async fn drive_run(
                 &entry_id,
                 &device_id,
                 segment_started,
-                &folded,
+                &crate::droid_transcript::doc_parts(harness_id, &folded),
             ) {
                 tracing::warn!(chat = %chat_id, error = %err, "cloud setup steps write failed");
             }
@@ -3930,7 +3940,7 @@ async fn drive_run(
                     &entry_id,
                     &device_id,
                     segment_started,
-                    &folded,
+                    &crate::droid_transcript::doc_parts(harness_id, &folded),
                     if stopped {
                         MessageStatus::Aborted
                     } else {
@@ -4351,7 +4361,12 @@ async fn drive_run(
                     // (parent + any dirty subagent docs).
                     if dirty {
                         if let Err(err) = sync_segment(
-                            doc_ref, &mut writer, &entry_id, &device_id, segment_started, &folded,
+                            doc_ref,
+                            &mut writer,
+                            &entry_id,
+                            &device_id,
+                            segment_started,
+                            &crate::droid_transcript::doc_parts(harness_id, &folded),
                         ) {
                             tracing::warn!(chat = %chat_id, error = %err, "segment sync failed");
                         }
@@ -4414,7 +4429,7 @@ async fn drive_run(
                             &entry_id,
                             &device_id,
                             segment_started,
-                            &folded,
+                            &crate::droid_transcript::doc_parts(harness_id, &folded),
                             MessageStatus::Complete,
                         ) {
                             tracing::warn!(chat = %chat_id, error = %err, "quiesce segment finish failed");
@@ -5032,7 +5047,7 @@ async fn drive_run(
                 &entry_id,
                 &device_id,
                 segment_started,
-                &folded,
+                &crate::droid_transcript::doc_parts(harness_id, &folded),
                 MessageStatus::Complete,
             ) {
                 tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
@@ -5115,6 +5130,34 @@ async fn drive_run(
         // background re-invocations) must not wipe the segment being written.
         let skip_fold = matches!(&event, AgentEvent::SessionStarted { .. }) && !folded.is_empty();
         if !skip_fold {
+            // A Droid chat's doc entry holds only what the session doesn't,
+            // and sits among the session's messages by its date: one that
+            // starts now is dated now, and what's written so far closes
+            // first, unless a question in it still waits.
+            if crate::droid_transcript::dates_doc_entry(harness_id, &event) {
+                let waiting = folded
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::Input { resolved: false, .. }));
+                if writer.is_some() && !waiting {
+                    if let Err(err) = finish_segment(
+                        doc_ref,
+                        writer.take(),
+                        &entry_id,
+                        &device_id,
+                        segment_started,
+                        &crate::droid_transcript::doc_parts(harness_id, &folded),
+                        MessageStatus::Complete,
+                    ) {
+                        tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
+                    }
+                    inner.note_message(&chat_id, &folded_text(&folded));
+                    folded.clear();
+                    entry_id = new_id();
+                }
+                if writer.is_none() {
+                    segment_started = now_ms();
+                }
+            }
             fold_event_into_parts(&mut folded, &event);
             // R2 sidecar PARKED (2026-08-10, product call): the fold's
             // summary/stats ARE the doc's whole record — no refs stamped, no
@@ -5171,7 +5214,7 @@ async fn drive_run(
                     &entry_id,
                     &device_id,
                     segment_started,
-                    &folded,
+                    &crate::droid_transcript::doc_parts(harness_id, &folded),
                     message_status,
                 ) {
                     tracing::warn!(chat = %chat_id, error = %err, "final segment finish failed");

@@ -59,7 +59,9 @@ pub struct Agent {
     pub changed_at_ms: i64,
     /// Its place in the lead's spawn order.
     pub spawn_index: usize,
-    /// It has messages the person hasn't opened.
+    /// It came to need the person since they last opened it. The app marks
+    /// a session unread when it needs input while not on show; a subagent
+    /// finishing doesn't count (`EZu`), and opening it clears the mark.
     pub unread: bool,
     /// A spawn the lead made whose agent isn't listed yet (`pendingSpawn`):
     /// `true` while the spawn call is still in flight.
@@ -81,10 +83,8 @@ pub struct Inputs<'a> {
     pub lead: &'a [SessionMessageEntry],
     /// The lead's turn is running (`isOrchestratorWorking`).
     pub lead_working: bool,
-    /// When the person last opened each agent, in Unix milliseconds; an
-    /// agent never opened counts from `since_ms`.
+    /// When the person last opened each agent, in Unix milliseconds.
     pub seen: &'a HashMap<String, i64>,
-    pub since_ms: i64,
     pub now_ms: i64,
 }
 
@@ -134,7 +134,10 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             .map(|a| a.changed_at_ms)
             .or(updated_ms)
             .unwrap_or_default();
-        let seen = inputs.seen.get(session).copied().unwrap_or(inputs.since_ms);
+        let seen = inputs.seen.get(session).copied();
+        let attention_since_ms = snapshot.and_then(|s| s.agent_attention_since.get(session).copied());
+        let unread = status == Status::WaitingOnYou
+            && seen.is_none_or(|seen| attention_since_ms.or(updated_ms).is_some_and(|since| since > seen));
         agents.push(Agent {
             session: session.to_owned(),
             name: listed
@@ -145,11 +148,11 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             status,
             attention: attention.filter(|_| status == Status::WaitingOnYou),
             waiting_on,
-            attention_since_ms: snapshot.and_then(|s| s.agent_attention_since.get(session).copied()),
+            attention_since_ms,
             live: live.is_some() || waiting_on.is_some(),
             changed_at_ms,
             spawn_index: agents.len(),
-            unread: updated_ms.is_some_and(|updated| updated > seen),
+            unread,
             pending_spawn: None,
             updated_at: listed.updated_at.clone(),
         });
@@ -471,7 +474,6 @@ mod tests {
             lead: &[],
             lead_working: true,
             seen: &seen,
-            since_ms: 0,
             now_ms: 0,
         };
         let grouped = groups(agents(&inputs));
@@ -492,11 +494,9 @@ mod tests {
             grouped[0].1[0].attention.as_deref(),
             Some("Needs approval to run Execute")
         );
-        assert!(
-            grouped[1].1[0].unread,
-            "never opened, changed after the roster opened"
-        );
-        assert!(!grouped[2].1[0].unread, "opened after its last change");
+        assert!(grouped[0].1[0].unread, "it needs the person, who hasn't opened it");
+        assert!(!grouped[1].1[0].unread, "working doesn't count");
+        assert!(!grouped[2].1[0].unread, "nor does an agent finishing");
     }
 
     #[test]
@@ -536,7 +536,6 @@ mod tests {
             lead: &[],
             lead_working: false,
             seen: &seen,
-            since_ms: 0,
             now_ms: 0,
         });
         let of = |s: &str| all.iter().find(|a| a.session == s).unwrap().status;
@@ -584,7 +583,6 @@ mod tests {
             lead: &lead,
             lead_working: working,
             seen: &seen,
-            since_ms: 0,
             now_ms: 2_000,
         };
         let pending: Vec<(String, String, Option<bool>)> = agents(&inputs(true))

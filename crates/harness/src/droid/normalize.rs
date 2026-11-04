@@ -197,20 +197,30 @@ impl Normalizer {
                 call: tool_call(&name, &input),
             });
         }
-        let is_error = notification["isError"] == true;
-        let text = content_text(&notification["content"]);
-        let (output, exit_code) = match (name.as_str(), text) {
-            ("Execute", Some(text)) => command_result(&text),
-            (_, text) => (text.map(|text| cap(&text, OUTPUT_CAP)), None),
-        };
-        events.push(AgentEvent::ToolResult {
-            id: id.into(),
-            is_error,
-            output,
-            diff: (!is_error).then(|| diff(&name, &input)).flatten(),
-            exit_code,
-        });
+        events.push(result_event(
+            id,
+            &name,
+            &input,
+            notification["isError"] == true,
+            &notification["content"],
+        ));
         events
+    }
+}
+
+/// A tool's result, as Zeron's parts take it.
+pub(super) fn result_event(id: &str, name: &str, input: &Value, is_error: bool, content: &Value) -> AgentEvent {
+    let text = content_text(content);
+    let (output, exit_code) = match (name, text) {
+        ("Execute", Some(text)) => command_result(&text),
+        (_, text) => (text.map(|text| cap(&text, OUTPUT_CAP)), None),
+    };
+    AgentEvent::ToolResult {
+        id: id.into(),
+        is_error,
+        output,
+        diff: (!is_error).then(|| diff(name, input)).flatten(),
+        exit_code,
     }
 }
 

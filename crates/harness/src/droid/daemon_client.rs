@@ -188,9 +188,20 @@ impl Connection {
     /// sessions, models) and wait for its answer.
     pub async fn call(&self, method: &str, params: Value) -> Result<Result<Value, Failure>, HarnessError> {
         let id = self.id();
+        self.call_as(&id, method, params).await
+    }
+
+    /// A request id of this connection's, for a call whose id matters before
+    /// it goes (a message names its request when it enters the conversation).
+    pub fn fresh_id(&self) -> String {
+        self.id()
+    }
+
+    /// [`Self::call`] under `id`.
+    pub async fn call_as(&self, id: &str, method: &str, params: Value) -> Result<Result<Value, Failure>, HarnessError> {
         let (tx, rx) = oneshot::channel();
-        self.lock().replies.insert(id.clone(), Reply::Call(tx));
-        self.send(super::rpc::request_frame(&id, method, params))?;
+        self.lock().replies.insert(id.to_owned(), Reply::Call(tx));
+        self.send(super::rpc::request_frame(id, method, params))?;
         rx.await
             .map_err(|_| HarnessError::Protocol("Factory daemon disconnected".into()))
     }

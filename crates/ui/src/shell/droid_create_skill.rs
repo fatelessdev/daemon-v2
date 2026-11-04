@@ -138,7 +138,6 @@ impl Shell {
             "action": DroidSessionAction::Fork { title: title.clone() },
         }));
         let chat_id = uuid::Uuid::new_v4().to_string();
-        let source_id = chat.id.clone();
         let cwd = chat.cwd.clone().unwrap_or_default();
         // The fork works in Spec mode (`interactionMode: spec`), never as a
         // mission.
@@ -167,14 +166,6 @@ impl Shell {
                     .call(
                         methods::BIND_DROID_SESSION,
                         target(serde_json::json!({ "chatId": chat_id, "sessionId": new_session, "cwd": cwd })),
-                    )
-                    .await?;
-                // The fork carries the whole conversation (`HZd` forks it).
-                engine
-                    .client()
-                    .call(
-                        methods::COPY_DROID_HISTORY,
-                        target(serde_json::json!({ "sourceChatId": source_id, "chatId": chat_id })),
                     )
                     .await?;
                 let renamed = engine

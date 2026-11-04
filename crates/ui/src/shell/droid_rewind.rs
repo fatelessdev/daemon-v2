@@ -26,13 +26,9 @@ pub(super) enum RewindModal {
 }
 
 impl Shell {
-    pub(super) fn open_droid_rewind(&mut self, cx: &mut Context<Self>) {
-        self.open_droid_rewind_at(None, cx);
-    }
-
-    /// The modal, at its confirm step for the message reading `text` when
-    /// given (a message's own rewind, `initialMessageId`), else at the list.
-    pub(super) fn open_droid_rewind_at(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+    /// The modal, at its confirm step for the message `message_id` when given
+    /// (a message's own rewind, `initialMessageId`), else at the list.
+    pub(super) fn open_droid_rewind_at(&mut self, message_id: Option<String>, cx: &mut Context<Self>) {
         if self.droid_session_state().is_some_and(|s| s.working()) {
             crate::toast::error(cx, ONLY_IDLE);
             return;
@@ -60,9 +56,9 @@ impl Shell {
                 };
                 match points.map(|v| serde_json::from_value::<Vec<RewindPoint>>(v).unwrap_or_default()) {
                     Ok(points) => {
-                        let picked = text
+                        let picked = message_id
                             .as_deref()
-                            .and_then(|text| points.iter().find(|p| p.text.trim() == text.trim()).cloned());
+                            .and_then(|id| points.iter().find(|p| p.message_id == id).cloned());
                         watch.rewind = Some(match picked {
                             Some(picked) => RewindModal::Confirm { points, picked, working: false },
                             None => RewindModal::Select(points),
@@ -134,8 +130,6 @@ impl Shell {
             None => create["deviceId"] = serde_json::json!(chat.device_id),
         }
         let old = chat.id.clone();
-        let old_id = old.clone();
-        let picked_text = picked.text.clone();
         let pinned = self.raw_sidebar_pins(cx).contains(&old);
         cx.spawn(async move |this, cx| {
             let made = async {
@@ -147,14 +141,6 @@ impl Shell {
                     .call(
                         methods::BIND_DROID_SESSION,
                         target(serde_json::json!({ "chatId": chat_id, "sessionId": new_session, "cwd": cwd })),
-                    )
-                    .await?;
-                // The fork's conversation, up to the message rewound to.
-                engine
-                    .client()
-                    .call(
-                        methods::COPY_DROID_HISTORY,
-                        target(serde_json::json!({ "sourceChatId": old_id, "chatId": chat_id, "before": picked_text })),
                     )
                     .await?;
                 engine

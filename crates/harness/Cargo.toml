@@ -24,6 +24,7 @@ required-features = ["native-fixture"]
 [dependencies]
 zeron-voice-media.workspace = true
 zeron-proto.workspace = true
+zeron-doc.workspace = true
 base64 = "0.22"
 reqwest.workspace = true
 tokio.workspace = true
@@ -57,5 +58,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-zeron-doc.workspace = true
 tempfile.workspace = true

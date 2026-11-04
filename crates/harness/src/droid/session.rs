@@ -549,7 +549,8 @@ impl Runner {
         }
         let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
-        let opener = self.submit(&prompt, &attachments)?;
+        let message_id = self.request.env.get(super::MESSAGE_ID_ENV).cloned();
+        let opener = self.submit(&prompt, &attachments, message_id)?;
         self.begin();
         self.opener = Some(opener);
         self.first = true;
@@ -618,7 +619,12 @@ impl Runner {
 
     /// `add_user_message` for `prompt`; returns its request id, which Droid
     /// names when the message enters the conversation.
-    fn submit(&mut self, prompt: &str, attachments: &[String]) -> Result<String, HarnessError> {
+    fn submit(
+        &mut self,
+        prompt: &str,
+        attachments: &[String],
+        message_id: Option<String>,
+    ) -> Result<String, HarnessError> {
         let images: Vec<&String> = attachments
             .iter()
             .filter(|path| {
@@ -636,7 +642,7 @@ impl Runner {
             prompt
         };
         let mut params = json!({
-            "messageId": uuid::Uuid::new_v4().to_string(),
+            "messageId": message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             "text": text,
         });
         // The path refs already ride the prompt text; Droid inlines the
@@ -689,7 +695,7 @@ impl Runner {
             self.left_plan = false;
             self.update_settings()?;
         }
-        let id = self.submit(&steer.prompt, &steer.attachments)?;
+        let id = self.submit(&steer.prompt, &steer.attachments, steer.message_id)?;
         self.deliveries.insert(id.clone());
         if !self.active {
             // Idle: this prompt starts the next turn.

@@ -1,9 +1,9 @@
-//! A Droid session's live state, kept the way the Factory desktop app's
-//! per-session store keeps it (renderer `renderer-index.js:98600-98800`, fed
-//! by the daemon notification switch at `:100150-100480`), for everything
-//! Zeron's chat doc doesn't model: working state, the model retry status,
-//! the compaction cutoff, tool calls while they stream and run, hooks,
-//! background processes, the message queue and the session's settings.
+//! A Droid session, kept the way the Factory desktop app's per-session store
+//! keeps it (renderer `renderer-index.js:98600-98800`, fed by the daemon
+//! notification switch at `:100063-100480`): its conversation ([`Thread`]),
+//! working state, the model retry status, the compaction cutoff, tool calls
+//! while they stream and run, hooks, background processes, the message queue
+//! and the session's settings.
 //!
 //! - SOURCE. Droid's daemon only. [`watch`] loads the session on Zeron's one
 //!   daemon connection (`load_session`, as the desktop app does when it shows
@@ -11,7 +11,9 @@
 //!   notification, run or no run. Nothing here goes through the doc.
 //! - SHAPE. [`Store`] is the state machine; it knows nothing of the wire.
 //!   [`watch`] hands out a `watch::Receiver` per session, and a session nobody
-//!   watches any more is forgotten.
+//!   watches any more is forgotten. The conversation changes far more often
+//!   than anything is drawn, so [`watch_thread`] says only that it changed;
+//!   [`thread_view`] reads it when the reader is ready.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -20,11 +22,14 @@ use std::{
 use serde_json::Value;
 use tokio::sync::watch as tokio_watch;
 use zeron_proto::droid_session::{
-    BackgroundProcess, CutoffAnchor, DroidSessionSettings, DroidSessionState, HookExecution,
-    LlmRetry, QueuedMessage, SessionLoop, ToolActivity, ToolStep,
+    BackgroundProcess, DroidSessionSettings, DroidSessionState, HookExecution, LlmRetry,
+    QueuedMessage, SessionLoop, ToolActivity, ToolStep,
 };
 
-use super::normalize::{OUTPUT_CAP, cap, string};
+use super::{
+    normalize::{OUTPUT_CAP, cap, string},
+    thread::{Piece, Thread, hook_commands},
+};
 use crate::HarnessError;
 
 /// Steps of a subagent kept per tool call.
@@ -45,82 +50,36 @@ const PROGRESS: [&str; 10] = [
     "error",
 ];
 
-/// A message of the conversation, as far as placing the cutoff needs it.
-#[derive(Debug, Clone)]
-struct Mark {
-    id: String,
-    user: bool,
-    /// It has text or thinking: the transcript names it on a part.
-    text: bool,
-}
-
-impl Mark {
-    fn of(message: &Value) -> Option<Self> {
-        let id = message["id"].as_str().filter(|s| !s.is_empty())?;
-        let role = string(message, "role");
-        if role != "user" && role != "assistant" {
-            return None;
-        }
-        let blocks = message["content"].as_array();
-        let text = blocks.into_iter().flatten().any(|b| {
-            matches!(string(b, "type"), "text" | "thinking")
-                && !(string(b, "text").is_empty() && string(b, "thinking").is_empty())
-        });
-        Some(Self {
-            id: id.to_owned(),
-            user: role == "user",
-            text,
-        })
-    }
-}
-
 /// One session's state machine.
 #[derive(Debug, Clone)]
 pub struct Store {
     state: DroidSessionState,
-    /// The conversation's messages in order (ids and roles only).
-    order: Vec<Mark>,
+    thread: Thread,
+    /// Moves each time what the conversation draws may have changed.
+    revision: u64,
 }
 
 impl Store {
     pub fn new(session: &str) -> Self {
         Self {
             state: DroidSessionState::new(session),
-            order: Vec::new(),
+            thread: Thread::default(),
+            revision: 0,
         }
-    }
-
-    fn note(&mut self, message: &Value) {
-        if let Some(mark) = Mark::of(message)
-            && !self.order.iter().any(|m| m.id == mark.id)
-        {
-            self.order.push(mark);
-        }
-    }
-
-    /// Place the cutoff among the messages: the first assistant message with
-    /// text at or after the boundary, and whether the boundary is a prompt.
-    fn anchor(&mut self) {
-        let Some(cutoff) = self.state.render_cutoff.clone() else {
-            self.state.cutoff_anchor = None;
-            return;
-        };
-        let Some(at) = self.order.iter().position(|m| m.id == cutoff) else {
-            // A boundary no longer in the history fails open, as Droid's does.
-            self.state.cutoff_anchor = None;
-            return;
-        };
-        self.state.cutoff_anchor = Some(CutoffAnchor {
-            assistant_message_id: self.order[at..]
-                .iter()
-                .find(|m| !m.user && m.text)
-                .map(|m| m.id.clone()),
-            from_prompt: self.order[at].user,
-        });
     }
 
     pub fn state(&self) -> &DroidSessionState {
         &self.state
+    }
+
+    /// What the conversation draws now.
+    pub fn view(&self) -> ThreadView {
+        ThreadView {
+            pieces: self.thread.pieces(&self.state),
+            working: self.state.working(),
+            loaded: self.state.loaded,
+            stopped_at: self.thread.stopped_at().map(str::to_owned),
+        }
     }
 
     /// The daemon's `load_session` answer: the session as it is now.
@@ -141,11 +100,15 @@ impl Store {
             .filter_map(queued)
             .collect();
         state.settings = settings(&result["settings"], &DroidSessionSettings::default());
-        self.order.clear();
-        for message in result["session"]["messages"].as_array().into_iter().flatten() {
-            self.note(message);
-        }
-        self.anchor();
+        let messages = result["session"]["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+        self.thread.load(messages);
+        self.revision += 1;
+    }
+
+    /// Messages older than the ones `load_session` gave, oldest first.
+    pub fn older(&mut self, messages: &[Value]) {
+        self.thread.prepend(messages);
+        self.revision += 1;
     }
 
     /// Apply one of the session's notifications. True when what it shows
@@ -153,6 +116,7 @@ impl Store {
     pub fn notification(&mut self, n: &Value) -> bool {
         let before = self.state.clone();
         let kind = string(n, "type");
+        self.thread_notification(kind, n);
         if PROGRESS.contains(&kind) {
             self.state.retry = None;
         }
@@ -231,12 +195,7 @@ impl Store {
                         hook_id: id,
                         event_name: string(n, "hookEventName").to_owned(),
                         matcher: optional(n, "hookMatcher"),
-                        commands: n["hookCommands"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|c| c["command"].as_str().or(c.as_str()).map(str::to_owned))
-                            .collect(),
+                        commands: hook_commands(&n["hookCommands"]),
                         tool_call_id: optional(n, "hookToolCallId"),
                         parent_id: optional(n, "hookParentId"),
                         status: "executing".into(),
@@ -277,31 +236,39 @@ impl Store {
         {
             state.queued_messages.retain(|m| m.request_id != request);
         }
-        if kind == "create_message" {
-            self.note(&n["message"]);
-            if self.state.cutoff_anchor.as_ref().is_some_and(|a| a.assistant_message_id.is_none()) {
-                self.anchor();
-            }
+        let changed = self.state != before;
+        if changed {
+            self.revision += 1;
         }
-        if kind == "session_compacted" || kind == "assistant_message_retracted" {
-            if kind == "assistant_message_retracted" {
-                let gone = string(n, "messageId");
-                self.order.retain(|m| m.id != gone);
-            }
-            self.anchor();
+        changed
+    }
+
+    /// The conversation's part of a notification, as the desktop app's
+    /// switch has it (`handleNotification`).
+    fn thread_notification(&mut self, kind: &str, n: &Value) {
+        match kind {
+            "create_message" => self.thread.upsert(&n["message"]),
+            "assistant_text_delta" => self.thread.text_delta(string(n, "messageId"), string(n, "textDelta")),
+            "thinking_text_delta" => self.thread.thinking_delta(
+                string(n, "messageId"),
+                n["blockIndex"].as_u64().unwrap_or(0),
+                string(n, "textDelta"),
+            ),
+            "assistant_message_retracted" => self.thread.retract(string(n, "messageId")),
+            "tool_call" => self.thread.tool_call(&n["toolUse"]),
+            "tool_result" => self.thread.result(n),
+            "session_compacted" => self.thread.set_cutoff(optional(n, "visibleBoundaryMessageId")),
+            "agent_turn_completed" => self.thread.turn_completed(string(n, "reason")),
+            _ => return,
         }
-        self.state != before
+        self.revision += 1;
     }
 
     /// A message the person sent while the session worked: it waits in
     /// Droid's queue until it enters the conversation.
-    pub fn queue(&mut self, request_id: &str, text: &str) {
-        if !self.state.queued_messages.iter().any(|m| m.request_id == request_id) {
-            self.state.queued_messages.push(QueuedMessage {
-                request_id: request_id.to_owned(),
-                text: text.to_owned(),
-                image_paths: vec![],
-            });
+    pub fn queue(&mut self, message: QueuedMessage) {
+        if !self.state.queued_messages.iter().any(|m| m.request_id == message.request_id) {
+            self.state.queued_messages.push(message);
         }
     }
 }
@@ -399,6 +366,7 @@ fn queued(message: &Value) -> Option<QueuedMessage> {
             .flatten()
             .filter_map(|p| p.as_str().map(str::to_owned))
             .collect(),
+        placement: string(message, "queuePlacement").to_owned(),
     })
 }
 
@@ -463,6 +431,34 @@ fn count(v: &Value) -> u32 {
 struct Watched {
     store: Store,
     tx: tokio_watch::Sender<DroidSessionState>,
+    revisions: tokio_watch::Sender<u64>,
+}
+
+impl Watched {
+    /// Tell the conversation's readers if it moved.
+    fn publish_revision(&self) {
+        self.revisions.send_if_modified(|sent| {
+            let moved = *sent != self.store.revision;
+            *sent = self.store.revision;
+            moved
+        });
+    }
+}
+
+/// What a session's conversation draws now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadView {
+    pub pieces: Vec<Piece>,
+    pub working: bool,
+    pub loaded: bool,
+    /// The last message of a turn that was stopped.
+    pub stopped_at: Option<String>,
+}
+
+/// A watch of a session's conversation; the session stays held while it lives.
+pub struct ThreadWatch {
+    pub revisions: tokio_watch::Receiver<u64>,
+    _state: tokio_watch::Receiver<DroidSessionState>,
 }
 
 /// The sessions someone watches, by daemon port and session id.
@@ -490,7 +486,8 @@ pub async fn watch(
         let entry = watched.entry(key.clone()).or_insert_with(|| {
             let store = Store::new(session);
             let (tx, _) = tokio_watch::channel(store.state().clone());
-            Watched { store, tx }
+            let (revisions, _) = tokio_watch::channel(0);
+            Watched { store, tx, revisions }
         });
         if entry.store.state().loaded {
             return Ok(entry.tx.subscribe());
@@ -498,12 +495,16 @@ pub async fn watch(
         entry.tx.subscribe()
     };
     let loaded = connection.load_session(session).await?;
-    {
+    let older = {
         let registry = registry();
         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut older = false;
         if let Some(entry) = watched.get_mut(&key) {
             match loaded {
-                Ok(result) => entry.store.loaded(&result),
+                Ok(result) => {
+                    older = result["hasOlderMessages"] == true;
+                    entry.store.loaded(&result);
+                }
                 Err(failure) => {
                     return Err(HarnessError::Protocol(format!(
                         "Factory daemon: {}",
@@ -512,10 +513,71 @@ pub async fn watch(
                 }
             }
             entry.tx.send_replace(entry.store.state().clone());
+            entry.publish_revision();
         }
+        older
+    };
+    if older {
+        load_older(port, session).await;
     }
     refresh_loops(port, session).await;
     Ok(rx)
+}
+
+/// The whole of a long session: `load_session` gives its tail, and
+/// `get_session_messages` the rest, newest first, a page at a time. The
+/// desktop app pages these in as the transcript scrolls up; Zeron's transcript
+/// holds a chat whole.
+async fn load_older(port: u16, session: &str) {
+    let mut messages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = serde_json::json!({"sessionId": session, "limit": 100});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = serde_json::json!(cursor);
+        }
+        let page = match call(port, "daemon.get_session_messages", params).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(target: "zeron_harness::droid", %session, %error, "reading a session's older messages");
+                return;
+            }
+        };
+        messages.extend(page["messages"].as_array().into_iter().flatten().cloned());
+        match page["nextCursor"].as_str().filter(|_| page["hasMore"] == true) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    messages.reverse();
+    let registry = registry();
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
+        entry.store.older(&messages);
+        entry.publish_revision();
+    }
+}
+
+/// Follow `session`'s conversation on the daemon on `port`: its revision moves
+/// each time what [`thread_view`] gives may have changed.
+pub async fn watch_thread(port: u16, session: &str) -> Result<ThreadWatch, HarnessError> {
+    let state = watch(port, session).await?;
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = watched
+        .get(&(port, session.to_owned()))
+        .ok_or_else(|| HarnessError::Protocol("Factory daemon disconnected".into()))?;
+    Ok(ThreadWatch {
+        revisions: entry.revisions.subscribe(),
+        _state: state,
+    })
+}
+
+/// What `session`'s conversation draws now, while it's watched.
+pub fn thread_view(port: u16, session: &str) -> Option<ThreadView> {
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    watched.get(&(port, session.to_owned())).map(|entry| entry.store.view())
 }
 
 /// Read `session`'s loops again (`daemon.list_crons`), as the desktop app
@@ -569,14 +631,96 @@ pub async fn call(port: u16, method: &str, params: Value) -> Result<Value, Harne
         .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
 }
 
-/// A message the person sent `session` while it worked, queued in Droid.
-pub fn note_queued(port: u16, session: &str, request_id: &str, text: &str) {
+/// Change what a watched session's state says.
+fn change_state(port: u16, session: &str, change: impl FnOnce(&mut Store)) {
     let registry = registry();
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
-        entry.store.queue(request_id, text);
+        change(&mut entry.store);
         entry.tx.send_replace(entry.store.state().clone());
     }
+}
+
+/// Send `session` a message while it works, as the desktop app does
+/// (`addUserMessage`): it waits in Droid's queue, in the panel from now on, till
+/// it enters the conversation or is taken back. Answers its request id.
+pub async fn queue_message(
+    port: u16,
+    session: &str,
+    text: &str,
+    image_paths: &[String],
+    wait_for_turn_end: bool,
+) -> Result<String, HarnessError> {
+    let connection = super::daemon_client::Connection::shared(port).await?;
+    let request_id = connection.fresh_id();
+    let placement = if wait_for_turn_end { "end_of_loop" } else { "end_of_turn" };
+    change_state(port, session, |store| {
+        store.queue(QueuedMessage {
+            request_id: request_id.clone(),
+            text: text.to_owned(),
+            image_paths: image_paths.to_vec(),
+            placement: placement.to_owned(),
+        });
+    });
+    let mut params = serde_json::json!({
+        "sessionId": session,
+        "messageId": uuid::Uuid::new_v4().to_string(),
+        "text": zeron_proto::invocation::invocation_prompt(text),
+        "queuePlacement": placement,
+    });
+    if !image_paths.is_empty() {
+        params["imagePaths"] = serde_json::json!(image_paths);
+    }
+    let answered = connection.call_as(&request_id, "daemon.add_user_message", params).await;
+    let refused = match answered {
+        Ok(Ok(_)) => None,
+        Ok(Err(failure)) => Some(HarnessError::Protocol(format!("Factory daemon: {}", failure.message))),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = refused {
+        forget_queued(port, session, &request_id);
+        return Err(error);
+    }
+    Ok(request_id)
+}
+
+fn forget_queued(port: u16, session: &str, request_id: &str) {
+    change_state(port, session, |store| {
+        store.state.queued_messages.retain(|m| m.request_id != request_id);
+    });
+}
+
+/// A queued message steers instead of waiting.
+pub async fn send_queued_now(port: u16, session: &str, request_id: &str) -> Result<(), HarnessError> {
+    call(
+        port,
+        "daemon.resolve_queued_user_message",
+        serde_json::json!({
+            "sessionId": session,
+            "requestId": request_id,
+            "action": "update_queue",
+            "queuePlacement": "end_of_turn",
+        }),
+    )
+    .await?;
+    change_state(port, session, |store| {
+        if let Some(message) = store.state.queued_messages.iter_mut().find(|m| m.request_id == request_id) {
+            message.placement = "end_of_turn".to_owned();
+        }
+    });
+    Ok(())
+}
+
+/// A queued message leaves the queue.
+pub async fn remove_queued(port: u16, session: &str, request_id: &str) -> Result<(), HarnessError> {
+    call(
+        port,
+        "daemon.resolve_queued_user_message",
+        serde_json::json!({"sessionId": session, "requestId": request_id, "action": "delete"}),
+    )
+    .await?;
+    forget_queued(port, session, request_id);
+    Ok(())
 }
 
 /// Follow `connection`'s broadcast of session notifications into the
@@ -644,6 +788,7 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
     if entry.store.notification(&params["notification"]) {
         entry.tx.send_replace(entry.store.state().clone());
     }
+    entry.publish_revision();
 }
 
 #[cfg(test)]
@@ -684,27 +829,24 @@ mod tests {
     }
 
     #[test]
-    fn the_cutoff_names_the_first_visible_reply() {
+    fn the_conversation_follows_the_notifications_and_a_compaction_cuts_it() {
         let mut store = Store::new("s");
         let message = |id: &str, role: &str, text: &str| json!({"id": id, "role": role, "content": [{"type": "text", "text": text}]});
         store.loaded(&json!({"settings": {}, "session": {"messages": [
             message("u1", "user", "first"),
             message("a1", "assistant", "one"),
-            message("u2", "user", "second"),
-            json!({"id": "a2", "role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {}}]}),
-            message("a3", "assistant", "two"),
         ]}}));
+        store.notification(&json!({"type": "create_message", "requestId": "r", "message": message("u2", "user", "second")}));
+        let before = store.revision;
+        store.notification(&json!({"type": "assistant_text_delta", "messageId": "a2", "textDelta": "tw"}));
+        assert!(store.revision > before, "a delta moves the conversation without changing the state");
+        store.notification(&json!({"type": "create_message", "message": message("a2", "assistant", "two")}));
+        let ids = |store: &Store| store.view().pieces.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
         store.notification(&json!({"type": "session_compacted", "summaryId": "s", "removedCount": 2, "visibleBoundaryMessageId": "u2"}));
-        assert_eq!(store.state().cutoff_anchor, Some(CutoffAnchor { assistant_message_id: Some("a3".into()), from_prompt: true }));
-        // A boundary with no reply after it yet takes the first one that comes.
-        store.notification(&json!({"type": "create_message", "message": message("u3", "user", "third")}));
-        store.notification(&json!({"type": "session_compacted", "summaryId": "s2", "removedCount": 5, "visibleBoundaryMessageId": "u3"}));
-        assert_eq!(store.state().cutoff_anchor.as_ref().unwrap().assistant_message_id, None);
-        store.notification(&json!({"type": "create_message", "message": message("a4", "assistant", "three")}));
-        assert_eq!(store.state().cutoff_anchor.as_ref().unwrap().assistant_message_id.as_deref(), Some("a4"));
-        // One the history no longer has fails open.
-        store.notification(&json!({"type": "session_compacted", "summaryId": "s3", "removedCount": 1, "visibleBoundaryMessageId": "gone"}));
-        assert_eq!(store.state().cutoff_anchor, None);
+        assert_eq!(ids(&store), ["u2", "a2"]);
+        store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
+        assert_eq!(ids(&store), ["u2"]);
     }
 
     #[test]
@@ -764,7 +906,13 @@ mod tests {
         assert_eq!(store.state().queued_messages[0].text, "and then?");
         store.notification(&json!({"type": "background_processes_changed", "capturedAtMs": 2, "processes": []}));
         assert!(store.state().background_processes.is_empty());
-        store.queue("r2", "also this");
+        store.queue(QueuedMessage {
+            request_id: "r2".into(),
+            text: "also this".into(),
+            image_paths: vec![],
+            placement: "end_of_loop".into(),
+        });
+        assert_eq!(store.state().queued_messages[1].placement, "end_of_loop");
         store.notification(&json!({"type": "create_message", "requestId": "r1", "message": {"id": "u", "role": "user", "content": []}}));
         store.notification(&json!({"type": "queued_messages_discarded", "requestId": "r2", "text": "also this"}));
         assert!(store.state().queued_messages.is_empty());
