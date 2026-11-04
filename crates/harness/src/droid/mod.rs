@@ -215,6 +215,22 @@ pub async fn remove_queued(session: &str, request_id: &str) -> Result<(), Harnes
     store::remove_queued(daemon_client::port(&Default::default()), session, request_id).await
 }
 
+/// Answer a question Droid is waiting on that no run took. False when the
+/// session isn't waiting on it.
+pub async fn answer_question(
+    session: &str,
+    request: &str,
+    answers: &[zeron_proto::UserInputAnswer],
+) -> Result<bool, HarnessError> {
+    store::answer(daemon_client::port(&Default::default()), session, request, answers).await
+}
+
+/// A person's image in a watched session, by its part's id: (media type,
+/// base64 data).
+pub fn thread_image(session: &str, part: &str) -> Option<(String, String)> {
+    store::thread_image(daemon_client::port(&Default::default()), session, part)
+}
+
 /// What a watched session's conversation draws now.
 pub fn thread_view(session: &str) -> Option<store::ThreadView> {
     store::thread_view(daemon_client::port(&Default::default()), session)
@@ -256,6 +272,51 @@ pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, Harne
         json!({"sessionId": session}),
     )
     .await
+}
+
+/// `/cwd`: move a session to another folder, as the desktop app does
+/// (`Ftu`: `change_working_directory`). Answers the folder Droid resolved.
+pub async fn change_working_directory(session: &str, directory: &str) -> Result<String, HarnessError> {
+    let result = store::call(
+        daemon_client::port(&Default::default()),
+        "daemon.change_working_directory",
+        json!({"sessionId": session, "workingDirectory": directory}),
+    )
+    .await?;
+    result["resolvedPath"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| HarnessError::Protocol("Invalid working directory.".into()))
+}
+
+/// A workstream's model picks, applied to its lead at once as Factory's
+/// Workstream settings does (R:1056486-1056505): the lead's model and effort
+/// with `update_session_settings`, and what its agents spawn on as the lead's
+/// tags (`W7r`). Unset agent picks follow the lead's model, as a run's do.
+pub async fn apply_workstream_models(
+    session: &str,
+    model: Option<&str>,
+    reasoning: Option<zeron_proto::ReasoningLevel>,
+    agent_model: Option<&str>,
+    agent_reasoning: Option<&str>,
+) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let tags = store::tags(port, session)
+        .ok_or_else(|| HarnessError::Protocol("the workstream's lead isn't loaded".into()))?;
+    let model = model.map(str::trim).filter(|m| !m.is_empty() && *m != "default");
+    let agents = mission_v2::AgentSettings {
+        model: agent_model.or(model).map(str::to_owned),
+        reasoning: agent_reasoning.map(str::to_owned),
+    };
+    let mut params = json!({"sessionId": session, "tags": mission_v2::lead_tags(&tags, session, &agents)});
+    if let Some(model) = model {
+        params["modelId"] = json!(model);
+    }
+    if let Some(effort) = catalog::effort(reasoning) {
+        params["reasoningEffort"] = json!(effort);
+    }
+    store::call(port, "daemon.update_session_settings", params).await.map(drop)
 }
 
 /// End one of a Droid session's background processes, as the TUI's

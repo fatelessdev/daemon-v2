@@ -184,6 +184,15 @@ impl Connection {
         self.id()
     }
 
+    /// Answer a request the daemon sent about `session`, as the desktop app
+    /// answers one (`sendResponse`).
+    pub fn answer(&self, id: &str, session: &str, mut result: Value) -> Result<(), HarnessError> {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("sessionId".into(), json!(session));
+        }
+        self.send(super::rpc::response_frame(id, result))
+    }
+
     /// [`Self::call`] under `id`.
     pub async fn call_as(&self, id: &str, method: &str, params: Value) -> Result<Result<Value, Failure>, HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -404,11 +413,15 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
                 }
                 tx
             };
-            // Unrouted, it stays unanswered: the daemon replays a pending
-            // request to the next listener of its session.
+            // A run's request goes to the run. One no run takes goes to the
+            // session's watchers ([`super::store`]), as the desktop app takes
+            // a question for a session it shows; unanswered, the daemon keeps
+            // it for the next listener of its session.
             if let Some(tx) = tx {
                 let method = frame["method"].as_str().unwrap_or_default().to_owned();
                 let _ = tx.send(Ok(Inbound::Request { id, method, params })).await;
+            } else {
+                let _ = events.send(frame);
             }
         }
         Some("notification") if frame["method"] == SESSION_NOTIFICATION => {

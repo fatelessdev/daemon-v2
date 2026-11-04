@@ -342,25 +342,14 @@ impl Shell {
         }
         if let Some(session) = agent {
             view.seen.insert(session.clone(), Utc::now().timestamp_millis());
-            let doc_id = zeron_proto::mission::worker_doc_id(&chat_id, &session);
+            // The agent's own session, read from Droid's daemon with all its
+            // history, as the desktop app opens an agent's session.
+            let _ = &chat_id;
+            let doc_id = zeron_proto::droid_session::session_transcript_id(&session);
             let transcript =
                 cx.new(|cx| Transcript::for_doc(self.state.clone(), doc_id.clone(), true, cx));
             self.state
                 .update(cx, |state, cx| state.watch_subagent_doc(doc_id.clone(), cx));
-            // What it said before this chat watched it, written once.
-            if let Some(engine) = self.state.read(cx).engine().cloned() {
-                let mut params = serde_json::json!({ "chatId": chat_id, "workerSessionId": session });
-                if let Some(target) = self.mission_v2_target(&chat_id, cx) {
-                    params["targetDeviceId"] = serde_json::Value::String(target);
-                }
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Err(err) = engine.client().call(methods::LOAD_WORKER_HISTORY, params).await {
-                            tracing::warn!(error = %err, "agent history load failed");
-                        }
-                    })
-                    .detach();
-            }
             if let Some(view) = self.mission_v2.as_mut() {
                 view.agent = Some(AgentView {
                     session,
@@ -379,6 +368,8 @@ impl Shell {
     pub(super) fn mission_tab_label(&self, cx: &App) -> &'static str {
         if self.mission_v2_chat(cx).is_some() {
             "Workstream"
+        } else if self.droid_subagents_tab(cx) {
+            crate::harness::subagents::TITLE
         } else {
             "Mission"
         }
@@ -408,6 +399,7 @@ impl Shell {
         });
         self.composer
             .update(cx, |composer, cx| composer.set_agent_target(target, cx));
+        self.offer_droid_subagents(cx);
     }
 
     /// Show the lead chat's Workstream tab in the right pane (Ctrl+T).
@@ -763,8 +755,14 @@ impl Shell {
     }
 
     /// The conversation column while an agent is picked: its transcript,
-    /// live, and where it stands; the composer below talks to it.
-    pub(super) fn render_mission_v2_agent(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// live, where it stands, and the composer, which talks to it and serves
+    /// its question, as Factory opens an agent as a session of its own with
+    /// its input and AskUser card (`FKi` mounts `sZt`, R:338483).
+    pub(super) fn render_mission_v2_agent(
+        &mut self,
+        main_content_width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
         let agent = view.agent.as_ref()?;
@@ -782,12 +780,21 @@ impl Shell {
         let confirm_stop = agent.confirm_stop;
         let confirm_archive = agent.confirm_archive;
         let working = matches!(status, Status::Working | Status::WaitingOnYou);
+        // Its own session holds its question (deviation 6), whatever the
+        // roster's attention came from.
+        let asks = crate::composer::pending_input_request(
+            self.state
+                .read(cx)
+                .sub_transcript(&zeron_proto::droid_session::session_transcript_id(&session)),
+        )
+        .is_some();
         let note = match status {
+            _ if asks && !confirm_stop && !confirm_archive => format!("{title} asked you a question: answer it below."),
             _ if confirm_archive => "Session is still running. Archiving it will stop the agent where it is. Changes it has already made stay on disk, but the turn will not finish.".to_owned(),
             // Factory's Stop confirmation (`stopAgent`, `theCurrentTurnWillEnd…`).
             _ if confirm_stop => "Stop agent? The current turn will end. Changes already made will be kept.".to_owned(),
             Status::WaitingOnYou if waiting_on == Some(AgentAttention::Question) => {
-                format!("{title} asked you a question: answer it in the card in the lead's chat.")
+                format!("{title} asked you a question: answer it below.")
             }
             Status::WaitingOnYou => format!("{title} waits for your approval in the lead's chat."),
             Status::Working => format!("{title} is working. Its progress streams here."),
@@ -878,7 +885,19 @@ impl Shell {
                 .flex_col()
                 .pt(px(Theme::TITLEBAR_HEIGHT))
                 .child(div().flex_1().min_h_0().child(transcript))
-                .child(div().px(px(24.0)).pb(px(16.0)).pt(px(8.0)).child(footer))
+                .child(div().px(px(24.0)).pt(px(8.0)).child(footer))
+                .child(
+                    div()
+                        .w(px(composer_target_width(
+                            main_content_width,
+                            settings::current(cx).transcript_width,
+                            true,
+                        )))
+                        .mx_auto()
+                        .pb(px(16.0))
+                        .pt(px(8.0))
+                        .child(self.composer.clone()),
+                )
                 .into_any_element(),
         )
     }

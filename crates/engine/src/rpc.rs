@@ -2274,7 +2274,6 @@ fn forwardable(method: &str) -> bool {
             | methods::AUTOMATION_HISTORY
             | methods::PREPARE_AUTOMATION_RUN
             | methods::LIST_MISSIONS_V2
-            | methods::LOAD_WORKER_HISTORY
             | methods::MISSION_ENTRY
             | methods::WATCH_DROID_SESSION
             | methods::DROID_SESSION_ACTION
@@ -3314,12 +3313,20 @@ impl RpcService for EngineRpc {
                     .ok()
                     .flatten()
                     .filter(crate::droid_transcript::is_droid_chat);
-                let stream = if let Some(chat) = droid {
+                let session = p.chat_id.strip_prefix(crate::droid_transcript::SESSION_PREFIX);
+                let stream = if let Some(session) = session {
+                    // A bare Droid session (a subagent's, a workstream agent's).
+                    crate::droid_transcript::watch_session(
+                        session,
+                        self.doc_host.device_id().to_string(),
+                        self.uploads.clone(),
+                    )
+                } else if let Some(chat) = droid {
                     let handle = self
                         .doc_host
                         .open(&p.chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
-                    crate::droid_transcript::watch(&chat, &handle, self.workspace.clone())
+                    crate::droid_transcript::watch(&chat, &handle, self.workspace.clone(), self.uploads.clone())
                 } else if opening_tail {
                     opening_doc_messages_stream(self.doc_host.clone(), p.chat_id).await?
                 } else {
@@ -3498,23 +3505,15 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&workstreams)
             }
-            methods::LOAD_WORKER_HISTORY => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Params {
-                    chat_id: String,
-                    worker_session_id: String,
-                }
-                let p: Params = parse_params(params)?;
-                self.sessions
-                    .hydrate_worker_history(&p.chat_id, &p.worker_session_id)
-                    .await;
-                RpcReply::value(&serde_json::json!({}))
-            }
             methods::WATCH_DROID_SESSION => {
                 Ok(RpcReply::Stream(crate::droid_session::watch(params).await?))
             }
-            methods::DROID_SESSION_ACTION => RpcReply::value(&crate::droid_session::act(params).await?),
+            methods::DROID_SESSION_ACTION => {
+                match crate::droid_session::change_directory(&params, &self.workspace, &self.sessions).await? {
+                    Some(moved) => RpcReply::value(&moved),
+                    None => RpcReply::value(&crate::droid_session::act(params).await?),
+                }
+            }
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
             methods::SEARCH_DROID_SESSIONS => RpcReply::value(&crate::droid_session::search(params).await?),
             methods::DROID_SESSION_CWD => RpcReply::value(&crate::droid_session::cwd(params).await?),

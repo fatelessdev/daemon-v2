@@ -31,6 +31,14 @@ fn envelope(kind: &str) -> Value {
     })
 }
 
+/// A response in Factory's envelope.
+pub(super) fn response_frame(id: &str, result: Value) -> Value {
+    let mut frame = envelope("response");
+    frame["id"] = json!(id);
+    frame["result"] = result;
+    frame
+}
+
 /// A request in Factory's envelope.
 pub(super) fn request_frame(id: &str, method: &str, params: Value) -> Value {
     let mut frame = envelope("request");

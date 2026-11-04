@@ -76,6 +76,7 @@ mod command_palette;
 mod file_mutations;
 mod files_panel;
 mod droid_session;
+mod droid_subagents;
 mod harness_archive;
 mod harness_updates;
 mod automations_page;
@@ -11913,7 +11914,7 @@ impl Shell {
         }
         self.prepare_mission_v2(cx);
         self.prepare_droid_session(cx);
-        if let Some(agent) = self.render_mission_v2_agent(cx) {
+        if let Some(agent) = self.render_mission_v2_agent(main_content_width, cx) {
             return agent;
         }
         if matches!(self.route, Route::PullRequests) {
@@ -13047,7 +13048,7 @@ impl Shell {
                     Some((mission, _, _)) => mission.clone().into_any_element(),
                     None => match self.render_workstream_roster(cx) {
                         Some(roster) => roster,
-                        None => self.render_surface_picker(cx),
+                        None => self.render_droid_subagents(cx).unwrap_or_else(|| self.render_surface_picker(cx)),
                     },
                 },
                 RightSurface::Subagent(id) if self.subagent_tabs.contains_key(&id) => {

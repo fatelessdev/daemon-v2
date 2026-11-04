@@ -1251,6 +1251,21 @@ impl Runner {
             _ => params,
         };
         let input = self.input.clone();
+        // A workstream agent's question is answered in the agent's own view,
+        // as the desktop app answers it (R:864345-864377): the agent's
+        // session holds it, and the roster says it waits on the person. It
+        // stays pending on the daemon until answered there.
+        if method == "daemon.ask_user"
+            && let Some(agent) = params["agentSessionId"].as_str()
+        {
+            super::store::take_question(
+                super::daemon_client::port(&self.request.env),
+                agent,
+                &id,
+                permission::ask_user_questions(params),
+            );
+            return Ok(());
+        }
         match method {
             "daemon.request_permission" if permission::mission_proposal(params).is_some() => {
                 let question = permission::mission_proposal(params).expect("checked");

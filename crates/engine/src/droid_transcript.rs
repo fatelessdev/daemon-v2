@@ -87,21 +87,36 @@ pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], devic
     let Some(view) = view.filter(|view| view.loaded) else {
         return doc.to_vec();
     };
+    // The person's messages show as Droid stored them, as the app draws them
+    // from the session (a command picked as a chip reads as its `/name`).
     let mut pieces = view.pieces.clone();
     for piece in &mut pieces {
-        if piece.user
-            && let Some(entry) = doc.iter().find(|e| e.id == piece.id && e.role == MessageRole::User)
-        {
-            // The message as typed: chips and images, which Droid has as text.
-            piece.parts = entry.parts.clone();
-        }
         for part in &mut piece.parts {
             take_chip(part, doc);
+            open_from_session(part, &view.subagents);
         }
     }
     let first = pieces.first().map(|p| p.created_at);
     let last = pieces.last().map_or(i64::MIN, |p| p.created_at);
     let holds_tool = |id: &str| pieces.iter().any(|p| p.parts.iter().any(|part| part.id() == id));
+    // A question the session answered shows from its `AskUser` call; the
+    // run's card for it gives way (Factory matches them by their questions,
+    // `BDn`).
+    let asked: Vec<Vec<&str>> = pieces
+        .iter()
+        .flat_map(|p| &p.parts)
+        .filter_map(|part| match part {
+            MessagePart::Input { questions, .. } => Some(questions.iter().map(|q| q.question.as_str()).collect()),
+            _ => None,
+        })
+        .collect();
+    let answered_in_session = |part: &MessagePart| match part {
+        MessagePart::Input { questions, resolved: true, .. } => {
+            let texts: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
+            asked.contains(&texts)
+        }
+        _ => false,
+    };
     let mut extra = Vec::new();
     for entry in doc {
         if pieces.iter().any(|p| p.id == entry.id) {
@@ -126,7 +141,7 @@ pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], devic
                 let parts: Vec<MessagePart> = entry
                     .parts
                     .iter()
-                    .filter(|part| doc_keeps(part) && !holds_tool(part.id()))
+                    .filter(|part| doc_keeps(part) && !holds_tool(part.id()) && !answered_in_session(part))
                     .cloned()
                     .collect();
                 if !parts.is_empty() {
@@ -141,6 +156,38 @@ pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], devic
             }
         }
     }
+    // A question Droid waits on that no run took (asked while nothing ran,
+    // or still open after a restart) shows as an open card at the end, where
+    // the composer's question panel finds it; a run's own card for it wins.
+    let open_in_doc: Vec<Vec<&str>> = doc
+        .iter()
+        .flat_map(|e| &e.parts)
+        .filter_map(|part| match part {
+            MessagePart::Input { questions, resolved: false, .. } => {
+                Some(questions.iter().map(|q| q.question.as_str()).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    for (request, questions) in &view.asked {
+        let texts: Vec<&str> = questions.iter().map(|q| q.question.as_str()).collect();
+        if open_in_doc.contains(&texts) {
+            continue;
+        }
+        extra.push(Item::Piece(Piece {
+            id: format!("asked@{request}"),
+            user: false,
+            created_at: last.saturating_add(1),
+            updated_at: last.saturating_add(1),
+            parts: vec![MessagePart::Input {
+                id: format!("asked@{request}"),
+                request_id: request.clone(),
+                questions: questions.clone(),
+                resolved: false,
+                answers: None,
+            }],
+        }));
+    }
     let mut items: Vec<Item> = pieces.into_iter().map(Item::Piece).collect();
     for item in extra {
         let at = items
@@ -150,6 +197,26 @@ pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], devic
         items.insert(at, item);
     }
     fold_turns(items, view, device)
+}
+
+/// A subagent's chip opens its own session on Droid's daemon, as the app's
+/// Subagents panel opens one (any the session started, a past run's too).
+fn open_from_session(part: &mut MessagePart, subagents: &[zeron_proto::droid_session::Subagent]) {
+    let MessagePart::Tool { id, call, subagent_ref, subagent_status, .. } = part else {
+        return;
+    };
+    if !call.is_subagent_spawn() {
+        return;
+    }
+    let Some(subagent) = subagents.iter().find(|s| s.tool_use_id.as_deref() == Some(id.as_str())) else {
+        return;
+    };
+    *subagent_ref = Some(zeron_proto::droid_session::session_transcript_id(&subagent.session_id));
+    *subagent_status = Some(match subagent.status.as_str() {
+        "failed" | "cancelled" => zeron_doc::SubagentStatus::Failed,
+        "completed" => zeron_doc::SubagentStatus::Done,
+        _ => zeron_doc::SubagentStatus::Running,
+    });
 }
 
 /// A subagent's ref, status and tail, which its chip in the doc keeps.
@@ -257,23 +324,44 @@ fn session_of(chat: &Chat) -> Option<String> {
         .filter(|_| owner.is_none_or(|o| o == HarnessId::Droid.as_str()))
 }
 
+/// What a watch shows: a Droid chat (its session and what its doc adds), or a
+/// bare session on Droid's daemon (a subagent's, a workstream agent's), as
+/// the desktop app opens any session from the daemon.
+enum Source {
+    Chat {
+        chat_id: String,
+        workspace: crate::workspace_host::WorkspaceHost,
+        doc: Arc<zeron_doc::SessionDoc>,
+        snapshots: tokio_watch::Receiver<TranscriptSnapshot>,
+    },
+    Session(String),
+}
+
+/// The transcript id a bare Droid session is watched under
+/// (`WatchDocMessages`), for the views that show one.
+pub(crate) const SESSION_PREFIX: &str = zeron_proto::droid_session::SESSION_TRANSCRIPT_PREFIX;
+
 struct Watch {
-    chat_id: String,
+    source: Source,
     device: String,
-    workspace: crate::workspace_host::WorkspaceHost,
-    doc: Arc<zeron_doc::SessionDoc>,
-    snapshots: tokio_watch::Receiver<TranscriptSnapshot>,
     session: Option<(String, ThreadWatch)>,
     previous: Option<Vec<SessionMessageEntry>>,
     usage: Option<zeron_proto::ContextUsage>,
     /// The chat's session could not be read; look again in a while.
     unread: bool,
+    /// Where a person's images from the session are kept as files.
+    uploads: crate::uploads::Uploads,
+    /// Each image's file once kept, by its part's id (`None`: refused).
+    images: std::collections::HashMap<String, Option<String>>,
 }
 
 impl Watch {
     /// Follow the session the chat is on now.
     async fn follow_session(&mut self) {
-        let wanted = self.workspace.chat(&self.chat_id).ok().flatten().as_ref().and_then(session_of);
+        let wanted = match &self.source {
+            Source::Chat { chat_id, workspace, .. } => workspace.chat(chat_id).ok().flatten().as_ref().and_then(session_of),
+            Source::Session(id) => Some(id.clone()),
+        };
         if self.session.as_ref().map(|(id, _)| id) == wanted.as_ref() && !self.unread {
             return;
         }
@@ -283,7 +371,7 @@ impl Watch {
             Some(id) => match zeron_harness::droid::watch_thread(&id).await {
                 Ok(watch) => Some((id, watch)),
                 Err(error) => {
-                    tracing::debug!(chat = %self.chat_id, session = %id, %error, "Droid session not readable yet");
+                    tracing::debug!(session = %id, %error, "Droid session not readable yet");
                     self.unread = true;
                     None
                 }
@@ -291,13 +379,73 @@ impl Watch {
         };
     }
 
-    fn entries(&self) -> Vec<SessionMessageEntry> {
+    fn entries(&mut self) -> Vec<SessionMessageEntry> {
         let view = self
             .session
             .as_ref()
             .and_then(|(id, _)| zeron_harness::droid::thread_view(id));
-        let doc = self.snapshots.borrow().entries.clone();
-        join(view.as_ref(), &doc, &self.device)
+        let doc = match &self.source {
+            Source::Chat { snapshots, .. } => snapshots.borrow().entries.clone(),
+            Source::Session(_) => Default::default(),
+        };
+        let mut entries = join(view.as_ref(), &doc, &self.device);
+        if let Some((session, _)) = &self.session {
+            let session = session.clone();
+            for entry in entries.iter_mut().filter(|e| e.role == MessageRole::User) {
+                self.attach_images(&session, entry);
+            }
+        }
+        entries
+    }
+
+    /// A person's images Droid holds only in the message (one sent from
+    /// Factory's app, say), kept as files and named in the message's
+    /// attachment trailer, which is how a Zeron transcript shows a person's
+    /// images. A message sent from Daemon names its files already.
+    fn attach_images(&mut self, session: &str, entry: &mut SessionMessageEntry) {
+        let images: Vec<(String, String)> = entry
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Image { id, path, name, .. } if path.is_empty() => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        if images.is_empty() {
+            return;
+        }
+        entry.parts.retain(|part| !matches!(part, MessagePart::Image { path, .. } if path.is_empty()));
+        let named = entry.parts.iter().any(
+            |part| matches!(part, MessagePart::Text { text, .. } if text.contains(crate::doc_host::ATTACHMENT_PROMPT_HEADER)),
+        );
+        if named {
+            return;
+        }
+        let paths: Vec<String> = images
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let uploads = &self.uploads;
+                self.images
+                    .entry(id.clone())
+                    .or_insert_with(|| keep_image(uploads, session, &id, &name))
+                    .clone()
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let refs: Vec<String> = paths.iter().map(|p| format!("- {p}")).collect();
+        let trailer = format!("{}\n{}", crate::doc_host::ATTACHMENT_PROMPT_HEADER, refs.join("\n"));
+        match entry.parts.iter_mut().rev().find_map(|part| match part {
+            MessagePart::Text { text, .. } => Some(text),
+            _ => None,
+        }) {
+            Some(text) => *text = format!("{text}\n\n{trailer}"),
+            None => entry.parts.push(MessagePart::Text {
+                id: format!("images@{}", entry.id),
+                text: format!("{}\n\n{trailer}", crate::doc_host::ATTACHMENT_ONLY_PROMPT),
+            }),
+        }
     }
 
     /// The next frame worth sending.
@@ -305,7 +453,10 @@ impl Watch {
         loop {
             self.follow_session().await;
             let entries = self.entries();
-            let usage = self.doc.context_usage();
+            let usage = match &self.source {
+                Source::Chat { doc, .. } => doc.context_usage(),
+                Source::Session(_) => None,
+            };
             let (frame, baseline) = match &self.previous {
                 None => (TranscriptFrame::reset(&entries), Some(TranscriptBaseline::capture(&entries))),
                 Some(previous) => (diff_transcript(previous, &entries), None),
@@ -330,8 +481,17 @@ impl Watch {
     async fn wait(&mut self) -> Option<()> {
         let poll = self.session.is_none() || self.unread;
         let revisions = self.session.as_mut().map(|(_, watch)| &mut watch.revisions);
+        let snapshots = match &mut self.source {
+            Source::Chat { snapshots, .. } => Some(snapshots),
+            Source::Session(_) => None,
+        };
         tokio::select! {
-            changed = self.snapshots.changed() => changed.ok()?,
+            changed = async {
+                match snapshots {
+                    Some(snapshots) => snapshots.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => changed.ok()?,
             _ = async {
                 match revisions {
                     // A session whose stream ended is looked for again.
@@ -346,6 +506,20 @@ impl Watch {
     }
 }
 
+/// A person's image from the session as a file in the uploads store.
+fn keep_image(uploads: &crate::uploads::Uploads, session: &str, part: &str, name: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (_, data) = zeron_harness::droid::thread_image(session, part)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).ok()?;
+    match uploads.store_shown_image(&format!("droid-{session}-{part}"), name, &bytes) {
+        Ok(image) => Some(image.path),
+        Err(error) => {
+            tracing::debug!(%session, %part, %error, "a Droid message's image isn't kept");
+            None
+        }
+    }
+}
+
 /// `WatchDocMessages` for a Droid chat: its transcript now, then each change.
 /// A session that goes away leaves the watch on the doc until it can be read
 /// again, and the session a chat moves to (its first run's, say) is followed.
@@ -353,17 +527,38 @@ pub(crate) fn watch(
     chat: &Chat,
     handle: &ChatDocHandle,
     workspace: crate::workspace_host::WorkspaceHost,
+    uploads: crate::uploads::Uploads,
 ) -> BoxStream<'static, serde_json::Value> {
-    let watch = Watch {
+    let source = Source::Chat {
         chat_id: chat.id.clone(),
-        device: chat.device_id.clone(),
         workspace,
         doc: handle.doc_arc(),
         snapshots: handle.watch_messages(),
+    };
+    stream(source, chat.device_id.clone(), uploads)
+}
+
+/// `WatchDocMessages` for a bare Droid session (`droid-session:{id}`): its
+/// conversation from the daemon alone, as the desktop app shows a subagent or
+/// a workstream agent's session.
+pub(crate) fn watch_session(
+    session: &str,
+    device: String,
+    uploads: crate::uploads::Uploads,
+) -> BoxStream<'static, serde_json::Value> {
+    stream(Source::Session(session.to_owned()), device, uploads)
+}
+
+fn stream(source: Source, device: String, uploads: crate::uploads::Uploads) -> BoxStream<'static, serde_json::Value> {
+    let watch = Watch {
+        source,
+        device,
         session: None,
         previous: None,
         usage: None,
         unread: false,
+        uploads,
+        images: Default::default(),
     };
     futures::stream::unfold(watch, |mut watch| async move {
         if watch.previous.is_some() {
@@ -390,7 +585,7 @@ mod tests {
     }
 
     fn view(pieces: Vec<Piece>) -> ThreadView {
-        ThreadView { pieces, working: false, loaded: true, stopped_at: None }
+        ThreadView { pieces, working: false, loaded: true, stopped_at: None, asked: Vec::new(), subagents: Vec::new() }
     }
 
     fn entry(id: &str, role: MessageRole, at: i64, parts: Vec<MessagePart>) -> SessionMessageEntry {
@@ -475,11 +670,70 @@ mod tests {
     }
 
     #[test]
-    fn the_message_as_typed_replaces_what_droid_has() {
-        let typed = text("t0", "@@cmd:foo@@ please");
-        let view = view(vec![piece("u1", true, 5, vec![text("t0@u1", "/foo please")])]);
-        let doc = [entry("u1", MessageRole::User, 5, vec![typed.clone()])];
-        assert_eq!(join(Some(&view), &doc, "d")[0].parts, [typed]);
+    fn the_message_shows_as_droid_stored_it() {
+        // As the app draws it from the session: a picked command is `/name`.
+        let stored = text("t0@u1", "/foo please");
+        let view = view(vec![piece("u1", true, 5, vec![stored.clone()])]);
+        let doc = [entry("u1", MessageRole::User, 5, vec![text("t0", "@@cmd:foo@@ please")])];
+        assert_eq!(join(Some(&view), &doc, "d")[0].parts, [stored]);
+    }
+
+    #[test]
+    fn a_question_the_session_answered_replaces_the_runs_card() {
+        let question = |text: &str| zeron_proto::UserInputQuestion {
+            id: "1".into(),
+            header: String::new(),
+            question: text.into(),
+            options: vec![],
+            multi_select: false,
+            prefill: None,
+            multiline: false,
+        };
+        let card = |id: &str, text: &str, resolved: bool| MessagePart::Input {
+            id: id.into(),
+            request_id: id.into(),
+            questions: vec![question(text)],
+            resolved,
+            answers: resolved.then(Vec::new),
+        };
+        let view = view(vec![
+            piece("u1", true, 5, vec![text("t", "go")]),
+            piece("a1", false, 6, vec![card("ask@t1", "Which db?", true)]),
+        ]);
+        let doc = [
+            entry("u1", MessageRole::User, 5, vec![text("t", "go")]),
+            entry("r1", MessageRole::Assistant, 6, vec![card("req-1", "Which db?", true), card("req-2", "Pick one", true)]),
+            entry("r2", MessageRole::Assistant, 7, vec![card("req-3", "Which db?", false)]),
+        ];
+        let ids: Vec<String> = join(Some(&view), &doc, "d")
+            .iter()
+            .flat_map(|e| &e.parts)
+            .filter(|p| matches!(p, MessagePart::Input { .. }))
+            .map(|p| p.id().to_owned())
+            .collect();
+        // The session's own, the run's for another question, and one still asked.
+        assert_eq!(ids, ["ask@t1", "req-2", "req-3"]);
+
+        // A question Droid waits on that no run took: an open card at the end,
+        // unless a run's card already asks it.
+        let mut waiting = view.clone();
+        waiting.asked = vec![("d-1".into(), vec![question("Ship it?")]), ("d-2".into(), vec![question("Which db?")])];
+        let joined = join(Some(&waiting), &doc, "d");
+        let last = joined.last().unwrap();
+        assert_eq!(last.role, MessageRole::Assistant);
+        assert!(matches!(
+            last.parts.last(),
+            Some(MessagePart::Input { request_id, resolved: false, .. }) if request_id == "d-1"
+        ));
+        let asked: Vec<&str> = joined
+            .iter()
+            .flat_map(|e| &e.parts)
+            .filter_map(|p| match p {
+                MessagePart::Input { request_id, .. } if request_id.starts_with("d-") => Some(request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["d-1"], "the run's card asks d-2's question already");
     }
 
     #[test]
@@ -546,7 +800,14 @@ mod tests {
     fn with_no_session_read_the_doc_shows_alone() {
         let doc = [entry("u1", MessageRole::User, 1, vec![text("t", "hi")])];
         assert_eq!(join(None, &doc, "d"), doc);
-        let unread = ThreadView { pieces: vec![], working: false, loaded: false, stopped_at: None };
+        let unread = ThreadView {
+            pieces: vec![],
+            working: false,
+            loaded: false,
+            stopped_at: None,
+            asked: vec![],
+            subagents: vec![],
+        };
         assert_eq!(join(Some(&unread), &doc, "d"), doc);
     }
 

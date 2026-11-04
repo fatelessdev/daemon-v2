@@ -1,9 +1,10 @@
 //! A workstream's settings dialog, opened from its Workstream tab, as the
 //! Factory desktop app's "Workstream settings" (decided in
 //! [`crate::harness::workstream_settings`]): the workstream's name (the
-//! lead's title) and its models. Model picks are the lead chat's own config,
-//! so they reach Droid with the lead's next turn, as Factory's descriptions
-//! say they apply.
+//! lead's title) and its models. A model pick is saved in the lead chat's
+//! config and applied to the lead's session at once, as Factory's dialog
+//! does (`updateSessionSettings`, R:1056486-1056505); while it saves the
+//! models wait, and a refusal shows under them (`modelsError`).
 use super::*;
 use crate::harness::workstream_settings::{self as ws, Choice};
 
@@ -21,6 +22,10 @@ pub(super) struct SettingsDialog {
     open: Option<Select>,
     /// The last rename was refused (`renameFailed`).
     rename_failed: bool,
+    /// A model change is on its way to Droid (`isSavingModels`).
+    saving: bool,
+    /// Why the last model change was refused (`modelsError`).
+    models_error: Option<String>,
 }
 
 impl Shell {
@@ -91,14 +96,19 @@ impl Shell {
     }
 
     fn toggle_settings_select(&mut self, select: Select, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.mission_v2.as_mut().and_then(|v| v.settings.as_mut()) {
+        if let Some(dialog) = self.mission_v2.as_mut().and_then(|v| v.settings.as_mut())
+            && !dialog.saving
+        {
             dialog.open = (dialog.open != Some(select)).then_some(select);
         }
         cx.notify();
     }
 
-    /// Save a pick into the lead chat's config.
+    /// Save a pick into the lead chat's config, then apply it to the lead.
     fn pick_workstream_setting(&mut self, select: Select, value: Option<String>, cx: &mut Context<Self>) {
+        if self.mission_v2.as_ref().and_then(|v| v.settings.as_ref()).is_some_and(|d| d.saving) {
+            return;
+        }
         self.composer.update(cx, |composer, cx| {
             composer.pickers().update(cx, |pickers, cx| {
                 pickers.update_chat_config(cx, |config| {
@@ -135,7 +145,63 @@ impl Shell {
         if let Some(dialog) = self.mission_v2.as_mut().and_then(|v| v.settings.as_mut()) {
             dialog.open = None;
         }
+        self.apply_workstream_models(cx);
         cx.notify();
+    }
+
+    /// Send the lead chat's model picks to its session now.
+    fn apply_workstream_models(&mut self, cx: &mut Context<Self>) {
+        let Some((chat_id, session, device)) = self.droid_session_target(cx) else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let Some(config) = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.config.clone())
+        else {
+            return;
+        };
+        let options = &config.model_options;
+        let action = zeron_proto::droid_session::DroidSessionAction::ApplyWorkstreamModels {
+            model: config.model.clone(),
+            reasoning: config.reasoning,
+            agent_model: zeron_proto::mission::workstream_agent_model(options).map(str::to_owned),
+            agent_reasoning: zeron_proto::mission::workstream_agent_reasoning(options).map(str::to_owned),
+        };
+        let mut params = serde_json::json!({ "sessionId": session, "action": action });
+        if let Some(device) = device {
+            params["targetDeviceId"] = serde_json::json!(device);
+        }
+        if let Some(dialog) = self.mission_v2.as_mut().and_then(|v| v.settings.as_mut()) {
+            dialog.saving = true;
+            dialog.models_error = None;
+        }
+        cx.spawn(async move |this, cx| {
+            let done = engine.client().call(methods::DROID_SESSION_ACTION, params).await;
+            this.update(cx, |this, cx| {
+                if let Some(dialog) = this.mission_v2.as_mut().and_then(|v| v.settings.as_mut()) {
+                    dialog.saving = false;
+                    // The daemon's reason when it gave one, else Factory's words.
+                    dialog.models_error = done.err().map(|error| {
+                        let error = error.to_string();
+                        error
+                            .split_once("Factory daemon: ")
+                            .map(|(_, reason)| reason.trim().to_owned())
+                            .filter(|reason| !reason.is_empty())
+                            .unwrap_or_else(|| ws::MODEL_SAVE_FAILED.to_owned())
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The dialog over the window, while open.
@@ -263,7 +329,17 @@ impl Shell {
             .child(section(ws::MODELS));
         for (select, title, description, choices, value) in selects {
             let control = self.render_settings_select(select, dialog.open == Some(select), &choices, value, &theme, cx);
+            let control = div().when(dialog.saving, |el| el.opacity(0.5)).child(control).into_any_element();
             body = body.child(setting(title, description, control));
+        }
+        if let Some(error) = dialog.models_error.clone() {
+            body = body.child(
+                div()
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .text_color(theme.danger)
+                    .whitespace_normal()
+                    .child(SharedString::from(error)),
+            );
         }
         let card = popover::popover_card(&theme)
             .id("workstream-settings")

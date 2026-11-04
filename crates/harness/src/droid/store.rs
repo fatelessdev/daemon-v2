@@ -23,11 +23,12 @@ use serde_json::Value;
 use tokio::sync::watch as tokio_watch;
 use zeron_proto::droid_session::{
     BackgroundProcess, DroidSessionSettings, DroidSessionState, HookExecution, LlmRetry,
-    QueuedMessage, ReturnedDraft, SessionLoop, ToolActivity, ToolStep,
+    QueuedMessage, ReturnedDraft, SessionLoop, Subagent, ToolActivity, ToolStep,
 };
 
 use super::{
     normalize::{OUTPUT_CAP, cap, string},
+    permission,
     thread::{Piece, Thread, hook_commands},
 };
 use crate::HarnessError;
@@ -57,6 +58,13 @@ pub struct Store {
     thread: Thread,
     /// Moves each time what the conversation draws may have changed.
     revision: u64,
+    /// The session's tags (`settings.tags`), as the app's store keeps them
+    /// (`setTags`): a workstream lead's settings change them in place.
+    tags: Value,
+    /// Questions Droid is waiting on that no run took, by request id: the
+    /// app's pending AskUser requests (`pendingAskUserRequests`, and those it
+    /// is sent as the session's listener).
+    asked: Vec<(String, Vec<zeron_proto::UserInputQuestion>)>,
 }
 
 impl Store {
@@ -65,11 +73,20 @@ impl Store {
             state: DroidSessionState::new(session),
             thread: Thread::default(),
             revision: 0,
+            tags: Value::Array(Vec::new()),
+            asked: Vec::new(),
         }
     }
 
     pub fn state(&self) -> &DroidSessionState {
         &self.state
+    }
+
+    /// Messages a stop paused. They live only here, so the session is kept
+    /// while it holds one, as Factory's store isn't evicted while it holds a
+    /// local queued message (`findEvictionTarget`, R:105466-105481).
+    fn paused(&self) -> Vec<QueuedMessage> {
+        self.state.queued_messages.iter().filter(|m| m.paused).cloned().collect()
     }
 
     /// What the conversation draws now.
@@ -79,6 +96,8 @@ impl Store {
             working: self.state.working(),
             loaded: self.state.loaded,
             stopped_at: self.thread.stopped_at().map(str::to_owned),
+            asked: self.asked.clone(),
+            subagents: self.state.subagents.clone(),
         }
     }
 
@@ -94,12 +113,48 @@ impl Store {
         state.background_work = count(&result["backgroundWork"]);
         state.background_processes = processes(&result["backgroundProcesses"]);
         // What a stop paused is the app's own, so a load doesn't touch it.
-        let paused: Vec<QueuedMessage> = state.queued_messages.iter().filter(|m| m.paused).cloned().collect();
+        let paused = self.paused();
+        let state = &mut self.state;
         state.queued_messages = paused
             .into_iter()
             .chain(result["queuedMessages"].as_array().into_iter().flatten().filter_map(queued))
             .collect();
         state.settings = settings(&result["settings"], &DroidSessionSettings::default());
+        // The subagents it started, as the app hydrates their summaries
+        // (`hydrateSubagentInvocationSummaries`); what this store learned of
+        // one live (its call, its state) stays.
+        let previous = std::mem::take(&mut self.state.subagents);
+        self.state.subagents = result["subagentInvocations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|summary| {
+                let id = optional(summary, "childSessionId")?;
+                let known = previous.iter().find(|s| s.session_id == id).cloned().unwrap_or_default();
+                Some(Subagent {
+                    session_id: id,
+                    status: string(summary, "status").to_owned(),
+                    subagent_type: string(summary, "subagentType").to_owned(),
+                    description: string(summary, "description").to_owned(),
+                    duration_ms: summary["durationMs"].as_u64(),
+                    ..known
+                })
+            })
+            .collect();
+        // The daemon's pending questions, beside the ones this store was
+        // handed and still holds (one already sent to a listener may not be
+        // in the load); `ask_user_resolved` clears them.
+        for request in result["pendingAskUserRequests"].as_array().into_iter().flatten() {
+            let Some(id) = request["requestId"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !self.asked.iter().any(|(held, _)| held == id) {
+                self.asked.push((id.to_owned(), permission::ask_user_questions(request)));
+            }
+        }
+        if result["settings"]["tags"].is_array() {
+            self.tags = result["settings"]["tags"].clone();
+        }
         let messages = result["session"]["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
         self.thread.load(messages);
         self.revision += 1;
@@ -135,8 +190,46 @@ impl Store {
             "session_compacted" => {
                 state.render_cutoff = n["visibleBoundaryMessageId"].as_str().map(str::to_owned);
             }
+            // Answered elsewhere, or withdrawn (`ask_user_resolved`).
+            // A subagent started (or a finished one was resumed).
+            "child_session_available" => {
+                let child = string(n, "childSessionId");
+                if !child.is_empty() {
+                    let at = n["timestamp"].as_i64().unwrap_or_default();
+                    let subagents = &mut state.subagents;
+                    let subagent = match subagents.iter().position(|s| s.session_id == child) {
+                        Some(at) => &mut subagents[at],
+                        None => {
+                            subagents.push(Subagent { session_id: child.to_owned(), ..Default::default() });
+                            subagents.last_mut().expect("just pushed")
+                        }
+                    };
+                    subagent.status = "running".into();
+                    subagent.changed_at_ms = at;
+                    if let Some(tool) = optional(n, "toolUseId") {
+                        subagent.tool_use_id = Some(tool);
+                    }
+                    if let Some(kind) = optional(n, "subagentType") {
+                        subagent.subagent_type = kind;
+                    }
+                    if let Some(description) = optional(n, "description") {
+                        subagent.description = description;
+                    }
+                }
+            }
+            "ask_user_resolved" => {
+                let resolved: Vec<&str> = n["requestIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let before = self.asked.len();
+                self.asked.retain(|(id, _)| !resolved.contains(&id.as_str()));
+                if self.asked.len() != before {
+                    self.revision += 1;
+                }
+            }
             "settings_updated" => {
                 state.settings = settings(&n["settings"], &state.settings);
+                if n["settings"]["tags"].is_array() {
+                    self.tags = n["settings"]["tags"].clone();
+                }
             }
             "tool_call" => {
                 let tool = &n["toolUse"];
@@ -478,6 +571,10 @@ pub struct ThreadView {
     pub loaded: bool,
     /// The last message of a turn that was stopped.
     pub stopped_at: Option<String>,
+    /// Questions Droid is waiting on that no run took: (request id, questions).
+    pub asked: Vec<(String, Vec<zeron_proto::UserInputQuestion>)>,
+    /// The subagents it started, each with the call that started it if known.
+    pub subagents: Vec<Subagent>,
 }
 
 /// A watch of a session's conversation; the session stays held while it lives.
@@ -490,6 +587,10 @@ pub struct ThreadWatch {
 type Registry = Mutex<HashMap<(u16, String), Watched>>;
 
 static WATCHED: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
+/// What a stop paused in sessions whose connection dropped, until they're
+/// watched again.
+static KEPT_PAUSED: std::sync::LazyLock<Mutex<HashMap<(u16, String), Vec<QueuedMessage>>>> =
+    std::sync::LazyLock::new(Default::default);
 /// The ports whose connection a feeder already follows.
 static FED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
@@ -509,7 +610,10 @@ pub async fn watch(
         let registry = registry();
         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
         let entry = watched.entry(key.clone()).or_insert_with(|| {
-            let store = Store::new(session);
+            let mut store = Store::new(session);
+            if let Some(paused) = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
+                store.state.queued_messages = paused;
+            }
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
             Watched { store, tx, revisions }
@@ -546,6 +650,16 @@ pub async fn watch(
         load_older(port, session).await;
     }
     refresh_loops(port, session).await;
+    let running: Vec<String> = rx
+        .borrow()
+        .subagents
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "running" | "pending"))
+        .map(|s| s.session_id.clone())
+        .collect();
+    for child in running {
+        tokio::spawn(follow_child(port, session.to_owned(), child));
+    }
     Ok(rx)
 }
 
@@ -598,6 +712,14 @@ pub async fn watch_thread(port: u16, session: &str) -> Result<ThreadWatch, Harne
     })
 }
 
+/// A person's image in a watched session, by its part's id: (media type,
+/// base64 data).
+pub fn thread_image(port: u16, session: &str, part: &str) -> Option<(String, String)> {
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    watched.get(&(port, session.to_owned()))?.store.thread.image(part).cloned()
+}
+
 /// What `session`'s conversation draws now, while it's watched.
 pub fn thread_view(port: u16, session: &str) -> Option<ThreadView> {
     let registry = registry();
@@ -645,6 +767,13 @@ pub async fn kill(port: u16, session: &str, process: &str) -> Result<(), Harness
     )
     .await
     .map(drop)
+}
+
+/// A watched session's tags, as the daemon last reported them.
+pub(super) fn tags(port: u16, session: &str) -> Option<Value> {
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    watched.get(&(port, session.to_owned())).map(|entry| entry.store.tags.clone())
 }
 
 /// A daemon call about one session on `port`, answered or refused.
@@ -802,6 +931,9 @@ fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
                         tokio::spawn(async move { refresh_loops(port, &session).await });
                     }
                 }
+                Ok(frame) if frame["type"] == "request" && frame["method"] == "daemon.ask_user" => {
+                    ask(&registry, port, &frame);
+                }
                 Ok(frame) => apply(&registry, port, &frame),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!(target: "zeron_harness::droid", missed, "session store fell behind the daemon");
@@ -811,12 +943,107 @@ fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
         }
         FED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != port);
         // The connection is gone: what was watched loads again on the next
-        // watch, from the daemon as it is then.
-        registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(p, _), _| *p != port);
+        // watch, from the daemon as it is then. What a stop paused is the
+        // app's own and outlives the connection, as Factory's store does.
+        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+        watched.retain(|key, entry| {
+            if key.0 != port {
+                return true;
+            }
+            let paused = entry.store.paused();
+            if !paused.is_empty() {
+                kept.insert(key.clone(), paused);
+            }
+            false
+        });
     });
+}
+
+/// A question no run took, for the session's watchers to show.
+fn ask(registry: &Registry, port: u16, frame: &Value) {
+    let params = &frame["params"];
+    let (Some(id), Some(session)) = (frame["id"].as_str(), params["sessionId"].as_str()) else {
+        return;
+    };
+    hold_question(registry, port, session, id, permission::ask_user_questions(params));
+}
+
+/// A question for `session` to show while it's watched (a workstream agent's,
+/// which its lead's run hands over). One it doesn't hold now comes with the
+/// session's load (`pendingAskUserRequests`).
+pub(super) fn take_question(port: u16, session: &str, id: &str, questions: Vec<zeron_proto::UserInputQuestion>) {
+    if hold_question(&registry(), port, session, id, questions.clone()) {
+        return;
+    }
+    // Nothing shows the session yet: open its store, which keeps the
+    // question until it's answered.
+    let (session, id) = (session.to_owned(), id.to_owned());
+    tokio::spawn(async move {
+        if let Ok(state) = watch(port, &session).await {
+            hold_question(&registry(), port, &session, &id, questions);
+            drop(state);
+        }
+    });
+}
+
+fn hold_question(
+    registry: &Registry,
+    port: u16,
+    session: &str,
+    id: &str,
+    questions: Vec<zeron_proto::UserInputQuestion>,
+) -> bool {
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = watched.get_mut(&(port, session.to_owned())) else {
+        return false;
+    };
+    let asked = &mut entry.store.asked;
+    asked.retain(|(held, _)| held != id);
+    asked.push((id.to_owned(), questions));
+    entry.store.revision += 1;
+    entry.publish_revision();
+    true
+}
+
+/// Answer a question no run took, as the desktop app answers one
+/// (`sendAskUserResponse`). False when the session isn't waiting on it.
+pub async fn answer(
+    port: u16,
+    session: &str,
+    request: &str,
+    answers: &[zeron_proto::UserInputAnswer],
+) -> Result<bool, HarnessError> {
+    // The chat's own session first, else the one that holds it (a
+    // workstream agent's, answered from the agent's view in its lead's chat).
+    let held = {
+        let registry = registry();
+        let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        let holds = |entry: &Watched| entry.store.asked.iter().find(|(id, _)| id == request).map(|(_, q)| q.clone());
+        watched
+            .get(&(port, session.to_owned()))
+            .and_then(|entry| holds(entry).map(|q| (session.to_owned(), q)))
+            .or_else(|| {
+                watched
+                    .iter()
+                    .filter(|((p, _), _)| *p == port)
+                    .find_map(|((_, s), entry)| holds(entry).map(|q| (s.clone(), q)))
+            })
+    };
+    let Some((session, questions)) = held else {
+        return Ok(false);
+    };
+    let session = session.as_str();
+    let connection = super::daemon_client::Connection::shared(port).await?;
+    connection.answer(request, session, permission::ask_user_result(&questions, answers))?;
+    let registry = registry();
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
+        entry.store.asked.retain(|(id, _)| id != request);
+        entry.store.revision += 1;
+        entry.publish_revision();
+    }
+    Ok(true)
 }
 
 fn apply(registry: &Registry, port: u16, frame: &Value) {
@@ -832,14 +1059,73 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
     let Some(entry) = watched.get_mut(&key) else {
         return;
     };
-    if entry.tx.receiver_count() == 0 {
+    // Nobody watches it any more: forgotten, unless it holds what a stop
+    // paused, which lives nowhere else (Factory's `findEvictionTarget` skips
+    // such a session, R:105466-105481).
+    // A session waiting on the person isn't idle, so it isn't evicted either.
+    if entry.tx.receiver_count() == 0 && entry.store.paused().is_empty() && entry.store.asked.is_empty() {
         watched.remove(&key);
         return;
     }
-    if entry.store.notification(&params["notification"]) {
+    let notification = &params["notification"];
+    if entry.store.notification(notification) {
         entry.tx.send_replace(entry.store.state().clone());
     }
     entry.publish_revision();
+    // A subagent started: follow its own session, as the app keeps a store
+    // for each child it shows (`handleChildSessionAvailable`).
+    if notification["type"] == "child_session_available"
+        && let Some(child) = notification["childSessionId"].as_str().filter(|c| !c.is_empty())
+    {
+        tokio::spawn(follow_child(port, session.to_owned(), child.to_owned()));
+    }
+}
+
+/// Mirror a subagent's own working state into its parent's list, until it
+/// settles: a turn that ends ends the invocation (`updateSubagentInvocationSummaryFromState`).
+fn follow_child(port: u16, parent: String, child: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    // Boxed and named Send: it watches a session, and a watch follows its
+    // children with this.
+    Box::pin(async move {
+        let Ok(mut rx) = watch(port, &child).await else {
+            return;
+        };
+        let mut worked = false;
+        loop {
+            let (working_state, failed) = {
+                let state = rx.borrow_and_update();
+                (state.working_state.clone(), state.retry.is_some())
+            };
+            worked |= working_state != "idle";
+            let settled = worked && working_state == "idle";
+            let now = chrono::Utc::now().timestamp_millis();
+            let registry = registry();
+            {
+                let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = watched.get_mut(&(port, parent.clone())) else {
+                    return;
+                };
+                let Some(subagent) = entry.store.state.subagents.iter_mut().find(|s| s.session_id == child) else {
+                    return;
+                };
+                if subagent.working_state.as_deref() != Some(working_state.as_str()) {
+                    if working_state != "idle" && subagent.started_at_ms.is_none() {
+                        subagent.started_at_ms = Some(now);
+                    }
+                    subagent.working_state = Some(working_state.clone());
+                    subagent.changed_at_ms = now;
+                    if settled && subagent.status == "running" {
+                        subagent.status = if failed { "failed" } else { "completed" }.into();
+                        subagent.duration_ms = subagent.started_at_ms.map(|at| (now - at).max(0) as u64);
+                    }
+                    entry.tx.send_replace(entry.store.state().clone());
+                }
+            }
+            if settled || rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -851,6 +1137,33 @@ mod tests {
         let mut store = Store::new("s");
         store.loaded(&json!({"settings": {"modelId": "m", "autonomyLevel": "low"}}));
         store
+    }
+
+    #[test]
+    fn an_unwatched_session_is_kept_while_it_holds_a_paused_message() {
+        let registry: Registry = Default::default();
+        let watched = |paused: bool| {
+            let mut store = store();
+            store.state.queued_messages.push(QueuedMessage {
+                request_id: "q".into(),
+                text: "later".into(),
+                image_paths: Vec::new(),
+                placement: "end_of_loop".into(),
+                paused,
+            });
+            let (tx, _) = tokio_watch::channel(store.state().clone());
+            let (revisions, _) = tokio_watch::channel(0);
+            Watched { store, tx, revisions }
+        };
+        registry.lock().unwrap().insert((1, "held".into()), watched(true));
+        registry.lock().unwrap().insert((1, "queued".into()), watched(false));
+        let note = |session: &str| {
+            json!({"method": "daemon.session_notification", "params": {"sessionId": session, "notification": {"type": "session_token_usage_changed"}}})
+        };
+        apply(&registry, 1, &note("held"));
+        apply(&registry, 1, &note("queued"));
+        let left: Vec<String> = registry.lock().unwrap().keys().map(|(_, s)| s.clone()).collect();
+        assert_eq!(left, ["held"], "Droid holds the other's queue; only a paused message keeps a session");
     }
 
     #[test]

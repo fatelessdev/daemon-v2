@@ -23,6 +23,9 @@ pub enum DroidCommand {
     /// `/create-skill [workflow]`: the Create Skill dialog, the field filled
     /// with the argument.
     CreateSkill(Option<String>),
+    /// `/cwd [path]`: move the session to a folder, picked when none is
+    /// given (`Utu`).
+    Cwd(Option<String>),
 }
 
 /// A row of the `/` popup: its name, Factory's description, and a hint for
@@ -47,6 +50,11 @@ pub const ROWS: &[CommandRow] = &[
         argument: None,
     },
     CommandRow { name: "context", description: "Show context window usage breakdown", argument: None },
+    CommandRow {
+        name: "cwd",
+        description: "Change the current session working directory",
+        argument: Some("path"),
+    },
     CommandRow {
         name: "create-skill",
         description: "Create a reusable skill from this session",
@@ -89,6 +97,7 @@ pub fn parse(text: &str) -> Option<DroidCommand> {
         "handoff" => bare(DroidCommand::Handoff),
         "context" => bare(DroidCommand::Context),
         "create-skill" => Some(DroidCommand::CreateSkill(argument)),
+        "cwd" => Some(DroidCommand::Cwd(argument)),
         _ => None,
     }
 }
@@ -120,7 +129,7 @@ mod tests {
     fn no_aliases_and_nothing_with_a_click_path() {
         for name in [
             "compact", "favorite", "clear", "pin", "cost", "model", "rewind-conversation", "rename", "fork", "new",
-            "settings", "help", "copy", "btw", "fast",
+            "settings", "help", "copy", "btw", "fast", "cd",
         ] {
             assert_eq!(parse(&format!("/{name}")), None, "{name}");
             assert!(!ROWS.iter().any(|row| row.name == name), "{name}");

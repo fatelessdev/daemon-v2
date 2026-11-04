@@ -330,6 +330,12 @@ pub struct SessionsEngine {
 }
 
 impl SessionsEngine {
+    /// A chat's harness session now works in `cwd` (Droid's `/cwd`), so its
+    /// next run resumes it there.
+    pub(crate) fn move_harness_session(&self, chat_id: &str, session_id: &str, cwd: &str, harness: HarnessId) {
+        self.inner.remember_harness_session(chat_id, session_id, cwd, harness);
+    }
+
     pub fn new(
         device_id: String,
         journal: Arc<RunJournal>,
@@ -550,26 +556,6 @@ impl SessionsEngine {
         for (worker, events) in workers {
             write(mission_worker_doc_id(chat_id, &worker), &events);
         }
-    }
-
-    /// A workstream agent opened in its lead's chat: write its transcript so
-    /// far from Droid's daemon into its worker doc (`mission_worker_doc_id`),
-    /// when the doc has nothing yet (an agent that ran before this chat
-    /// watched it). Live turns append after it.
-    pub async fn hydrate_worker_history(&self, chat_id: &str, worker_session_id: &str) {
-        let Some(host) = self.inner.doc_host() else {
-            return;
-        };
-        let doc_id = mission_worker_doc_id(chat_id, worker_session_id);
-        if let Ok(handle) = host.open(&doc_id)
-            && handle.doc().read_entries().is_ok_and(|entries| !entries.is_empty())
-        {
-            return;
-        }
-        let Some(history) = zeron_harness::droid::session_history(worker_session_id).await else {
-            return;
-        };
-        write_history(&host, &self.inner.device_id, doc_id, &history);
     }
 
     /// The tail of one background process's output; `None` when no live

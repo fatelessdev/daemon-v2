@@ -461,8 +461,8 @@ enum QueueSend {
     Interrupt,
 }
 
-const ATTACHMENT_ONLY_PROMPT: &str = "See the attached image(s).";
-const ATTACHMENT_PROMPT_HEADER: &str = "Attached images (local files — open them to view):";
+pub(crate) const ATTACHMENT_ONLY_PROMPT: &str = "See the attached image(s).";
+pub(crate) const ATTACHMENT_PROMPT_HEADER: &str = "Attached images (local files — open them to view):";
 
 /// Queue rows keep the user's editable text separate from attachment paths.
 /// Rebuild the transcript/harness transport only when the row is dispatched.
@@ -5725,6 +5725,23 @@ impl DocHost {
             } => {
                 if sessions.respond_input(chat_id, request_id, answers.clone())? {
                     return Ok((SessionCommandStatus::Applied, None));
+                }
+                // A question Droid waits on that no run took goes straight
+                // back to its daemon, as the desktop app answers one.
+                if let Some(session) = self
+                    .workspace()
+                    .and_then(|w| w.chat(chat_id).ok().flatten())
+                    .filter(crate::droid_transcript::is_droid_chat)
+                    .and_then(|chat| chat.harness_session_id)
+                    .filter(|s| !s.is_empty())
+                {
+                    match zeron_harness::droid::answer_question(&session, request_id, answers).await {
+                        Ok(true) => return Ok((SessionCommandStatus::Applied, None)),
+                        Ok(false) => {}
+                        Err(err) => {
+                            return Ok((SessionCommandStatus::Rejected, Some(err.to_string())));
+                        }
+                    }
                 }
                 // No live resolver. Only a request id the doc shows as an
                 // OPEN question on a SETTLED entry gets the orphan fallback:

@@ -15,6 +15,8 @@ pub const NAME: &str = "Name";
 pub const NAME_DESCRIPTION: &str = "Shown in the sidebar and above the workstream.";
 pub const RENAME_FAILED: &str = "Couldn't rename the workstream. Try again.";
 pub const MODELS: &str = "Models";
+/// `missionSettings.modelSaveFailed`, when the daemon gives no reason.
+pub const MODEL_SAVE_FAILED: &str = "Couldn't change the model. Try again.";
 pub const ORCHESTRATOR_MODEL: &str = "Orchestrator model";
 pub const ORCHESTRATOR_MODEL_DESCRIPTION: &str =
     "Plans the workstream and coordinates its agents. Applies from its next turn.";

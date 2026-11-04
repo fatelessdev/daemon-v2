@@ -55,6 +55,40 @@ pub struct DroidSessionState {
     /// (`isStale`, "Couldn't refresh").
     #[serde(default)]
     pub loops_stale: bool,
+    /// The subagents (`Task`) this session started, oldest first: what the
+    /// desktop app's Subagents panel lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<Subagent>,
+}
+
+/// A subagent a session started: its invocation summary
+/// (`subagentInvocations`, `child_session_available`) and its own session's
+/// working state while it's followed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subagent {
+    pub session_id: String,
+    /// The `Task` call that started it, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// Droid's `TaskInvocationStatus`: `running`, `completed`, `failed` or
+    /// `cancelled`.
+    pub status: String,
+    #[serde(default)]
+    pub subagent_type: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Its session's working state, while followed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_state: Option<String>,
+    /// When it last changed state, Unix ms (the Done group's order).
+    #[serde(default)]
+    pub changed_at_ms: i64,
+    /// When it started working, Unix ms, while followed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
 }
 
 /// One scheduled loop of a session (a `session_prompt` cron).
@@ -193,6 +227,16 @@ pub struct BackgroundProcess {
     pub output_file: Option<String>,
 }
 
+/// The transcript id (`WatchDocMessages`'s `chatId`) a bare Droid session is
+/// watched under: a subagent's or a workstream agent's own session, read from
+/// Droid's daemon as the desktop app opens one.
+pub const SESSION_TRANSCRIPT_PREFIX: &str = "droid-session:";
+
+/// [`SESSION_TRANSCRIPT_PREFIX`] for `session`.
+pub fn session_transcript_id(session: &str) -> String {
+    format!("{SESSION_TRANSCRIPT_PREFIX}{session}")
+}
+
 /// A message waiting in Droid's queue (`load_session`'s `queuedMessages`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,6 +359,24 @@ pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DroidSessionAction {
+    /// `/cwd`: move the session to another folder
+    /// (`change_working_directory`), and its chat with it. Answers
+    /// `{resolvedPath}`. Sent with the chat's id (`chatId`).
+    #[serde(rename_all = "camelCase")]
+    ChangeDirectory { working_directory: String },
+    /// A workstream lead's model picks, applied at once
+    /// (`update_session_settings`, the agents' as the lead's tags).
+    #[serde(rename_all = "camelCase")]
+    ApplyWorkstreamModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<crate::ReasoningLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_reasoning: Option<String>,
+    },
     /// End a background process (`kill_background_process`).
     #[serde(rename_all = "camelCase")]
     KillBackgroundProcess { process_id: String },

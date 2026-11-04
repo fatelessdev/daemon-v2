@@ -36,6 +36,8 @@ pub(super) struct DroidSessionWatch {
     pub(super) create_skill: Option<super::droid_create_skill::CreateSkillModal>,
     /// The last text a stop handed back that the composer took.
     returned_draft: u64,
+    /// The Subagents panel's folded groups (`klu`).
+    pub(super) subagent_groups_folded: std::collections::HashSet<crate::harness::subagents::Group>,
     _watch: Task<()>,
 }
 
@@ -172,6 +174,7 @@ impl Shell {
             rewind: None,
             create_skill: None,
             returned_draft: 0,
+            subagent_groups_folded: Default::default(),
             _watch: watch,
         });
     }
@@ -471,7 +474,70 @@ impl Shell {
             }
             DroidCommand::Context => self.open_droid_context(cx),
             DroidCommand::CreateSkill(description) => self.open_droid_create_skill(description, window, cx),
+            DroidCommand::Cwd(Some(path)) => self.droid_change_directory(path, cx),
+            // No folder named: pick one, as the app's local sessions do.
+            DroidCommand::Cwd(None) => {
+                let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Choose".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picked.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        this.update(cx, |this, cx| {
+                            this.droid_change_directory(path.to_string_lossy().into_owned(), cx)
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            }
         }
+    }
+
+    /// `/cwd`: the session moves to `path` on Droid's daemon and the chat
+    /// with it; Factory's toast says where it went (`activeSession.cwd`).
+    fn droid_change_directory(&mut self, path: String, cx: &mut Context<Self>) {
+        let path = path.trim().to_owned();
+        if path.is_empty() {
+            crate::toast::error(cx, "Working directory is required.");
+            return;
+        }
+        let Some((chat_id, session, device)) = self.droid_session_target(cx) else {
+            crate::toast::error(cx, "Session is not connected.");
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            crate::toast::error(cx, "Session is not connected.");
+            return;
+        };
+        let action = DroidSessionAction::ChangeDirectory { working_directory: path };
+        let mut params = serde_json::json!({ "sessionId": session, "chatId": chat_id, "action": action });
+        if let Some(device) = device {
+            params["targetDeviceId"] = serde_json::json!(device);
+        }
+        cx.spawn(async move |_, cx| {
+            let done = engine.client().call(methods::DROID_SESSION_ACTION, params).await;
+            cx.update(|cx| match done {
+                Ok(moved) => {
+                    let to = moved["resolvedPath"].as_str().unwrap_or_default().to_owned();
+                    crate::toast::success(cx, format!("Changed working directory to {to}"));
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    let reason = error
+                        .split_once("Factory daemon: ")
+                        .map(|(_, reason)| reason.trim().to_owned())
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or_else(|| "Failed to change directory.".to_owned());
+                    crate::toast::error(cx, reason);
+                }
+            });
+        })
+        .detach();
     }
 
     /// `/handoff`: Droid summarizes the session into a new one

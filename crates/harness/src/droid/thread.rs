@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 use zeron_doc::{MessagePart, fold_event_into_parts, sanitize_tool_call};
 use zeron_proto::{
-    AgentEvent, ToolCall,
+    AgentEvent, ToolCall, UserInputAnswer, UserInputQuestion,
     droid_session::{DroidSessionState, HookExecution, ToolActivity},
 };
 
@@ -68,6 +68,12 @@ pub struct Thread {
     cutoff: Option<String>,
     /// The last message of a turn that was stopped.
     stopped: Option<String>,
+    /// The message each `AskUser` call is in, by tool use id: its answers
+    /// show there once its result comes.
+    asks: HashMap<String, String>,
+    /// A person's images, as Droid keeps them in the message (base64), by
+    /// the id of the part that shows each: (media type, data).
+    images: HashMap<String, (String, String)>,
 }
 
 impl Thread {
@@ -130,6 +136,18 @@ impl Thread {
                 string(block, "id").to_owned(),
                 (string(block, "name").to_owned(), block["input"].clone()),
             );
+            if string(block, "name") == ASK_USER {
+                self.asks.insert(string(block, "id").to_owned(), id.to_owned());
+            }
+        }
+        if role == Role::User {
+            for (n, block) in blocks.iter().filter(|b| person_image(b)).enumerate() {
+                let source = &block["source"];
+                self.images.insert(
+                    image_part_id(n, id),
+                    (string(source, "mediaType").to_owned(), string(source, "data").to_owned()),
+                );
+            }
         }
         let hidden = message["hiddenFromUserViews"] == true || string(message, "visibility") == "llm_only";
         let parts = if hidden { Vec::new() } else { self.parts_of(id, role, message, blocks) };
@@ -167,6 +185,21 @@ impl Thread {
                         texts += 1;
                     }
                 }
+                // The person's images, as the app draws them from the message.
+                // Their bytes are kept here ([`Self::image`]); whoever shows
+                // the part gives it a file.
+                if role == Role::User {
+                    for (n, block) in blocks.iter().filter(|b| person_image(b)).enumerate() {
+                        let mime = string(&block["source"], "mediaType");
+                        let ext = mime.strip_prefix("image/").unwrap_or("png").replace("jpeg", "jpg");
+                        parts.push(MessagePart::Image {
+                            id: image_part_id(n, id),
+                            path: String::new(),
+                            name: format!("image-{}.{ext}", n + 1),
+                            mime_type: mime.to_owned(),
+                        });
+                    }
+                }
             }
             Role::Assistant => {
                 let (mut texts, mut thoughts) = (0, 0);
@@ -197,10 +230,14 @@ impl Thread {
 
     /// A call's card, with its result if that came first.
     fn fold_call(&self, parts: &mut Vec<MessagePart>, id: &str, name: &str, input: &Value) {
+        if name == ASK_USER {
+            parts.extend(self.results.get(id).and_then(|result| ask_part(id, result)));
+            return;
+        }
         let Some(call) = card(name, input) else {
             return;
         };
-        fold_event_into_parts(parts, &AgentEvent::ToolCall { id: id.to_owned(), call: sanitize_tool_call(&call) });
+        fold_event_into_parts(parts, &AgentEvent::ToolCall { id: id.to_owned(), call: shown(&call) });
         if let Some(result) = self.results.get(id) {
             fold_event_into_parts(parts, result);
         }
@@ -279,7 +316,7 @@ impl Thread {
         let Some(call) = card(name, input) else {
             return;
         };
-        let call = AgentEvent::ToolCall { id: id.to_owned(), call: sanitize_tool_call(&call) };
+        let call = AgentEvent::ToolCall { id: id.to_owned(), call: shown(&call) };
         if self.pending.as_ref().is_some_and(|p| !self.messages.contains_key(p)) {
             self.pending = None;
         }
@@ -328,6 +365,18 @@ impl Thread {
         }
         let (name, input) = self.calls.get(id).cloned().unwrap_or_default();
         let result = result_event(id, &name, &input, block["isError"] == true, &block["content"]);
+        if name == ASK_USER {
+            let part = ask_part(id, &result);
+            if let (Some(part), Some(message)) =
+                (part, self.asks.get(id).and_then(|holder| self.messages.get_mut(holder)))
+            {
+                message.parts.retain(|p| p.id() != part.id());
+                message.parts.push(part);
+                message.updated_at = now_ms();
+            }
+            self.results.insert(id.to_owned(), result);
+            return;
+        }
         for message in self.messages.values_mut() {
             if message.parts.iter().any(|p| matches!(p, MessagePart::Tool { id: t, .. } if t == id)) {
                 fold_event_into_parts(&mut message.parts, &result);
@@ -346,6 +395,11 @@ impl Thread {
     /// `agent_turn_completed`.
     pub fn turn_completed(&mut self, reason: &str) {
         self.stopped = (reason == "cancelled").then(|| self.order.last().cloned()).flatten();
+    }
+
+    /// A person's image by its part's id: (media type, base64 data).
+    pub fn image(&self, part: &str) -> Option<&(String, String)> {
+        self.images.get(part)
     }
 
     /// The turn holding the last message was stopped.
@@ -388,6 +442,124 @@ impl Thread {
         }
         pieces
     }
+}
+
+/// A lead's agent tools, and the input keys its transcript reads from them:
+/// the agent's title and session (Factory's `LFe` names a row by them, and
+/// `aLo` shows an in-flight spawn only once it has its title).
+const AGENT_TOOLS: [&str; 5] = ["SpawnAgent", "SendMessage", "InterruptAgent", "RenameAgent", "ArchiveAgent"];
+const AGENT_KEYS: [&str; 2] = ["title", "sessionId"];
+
+/// A call as the transcript holds it: Zeron's card, with no prompt or file
+/// contents (`sanitize_tool_call`), but keeping the agent a lead's agent
+/// tool names, which the roster and the agent rows read.
+fn shown(call: &zeron_proto::ToolCall) -> zeron_proto::ToolCall {
+    let mut shown = sanitize_tool_call(call);
+    if let (zeron_proto::ToolCall::Unknown { name, input: Some(full) }, zeron_proto::ToolCall::Unknown { input: kept, .. }) =
+        (call, &mut shown)
+        && AGENT_TOOLS.contains(&name.as_str())
+    {
+        for key in AGENT_KEYS {
+            if let Some(value) = full.get(key).and_then(Value::as_str) {
+                kept.get_or_insert_with(|| Value::Object(Default::default()))[key] = Value::from(value);
+            }
+        }
+    }
+    shown
+}
+
+/// An image the person attached (Droid's `image` block; one the model made
+/// is `generated`).
+fn person_image(block: &Value) -> bool {
+    string(block, "type") == "image" && block["generated"] != true && string(&block["source"], "type") == "base64"
+}
+
+fn image_part_id(n: usize, message: &str) -> String {
+    format!("i{n}@{message}")
+}
+
+const ASK_USER: &str = "AskUser";
+
+/// An answered `AskUser` as Factory's card shows it (`TGa`): its questions
+/// and answers from the result Droid saved (`N. [question] …` then
+/// `[answer] …`, read as `E1a`), drawn as Zeron's answered question card. A
+/// failed or dismissed one shows its result, else "AskUser failed". A call
+/// still waiting has no part: the run's own question card asks it.
+fn ask_part(id: &str, result: &AgentEvent) -> Option<MessagePart> {
+    let AgentEvent::ToolResult { is_error, output, .. } = result else {
+        return None;
+    };
+    let text = output.as_deref().unwrap_or_default().trim();
+    let part_id = format!("ask@{id}");
+    if *is_error {
+        let message = if text.is_empty() { "AskUser failed" } else { text };
+        return Some(MessagePart::Error { id: part_id, message: message.to_owned() });
+    }
+    let pairs = asked_and_answered(text);
+    if pairs.is_empty() {
+        return None;
+    }
+    let questions = pairs
+        .iter()
+        .enumerate()
+        .map(|(ix, (question, _))| UserInputQuestion {
+            id: (ix + 1).to_string(),
+            header: String::new(),
+            question: question.clone(),
+            options: Vec::new(),
+            multi_select: false,
+            prefill: None,
+            multiline: false,
+        })
+        .collect();
+    let answers = pairs
+        .iter()
+        .enumerate()
+        .map(|(ix, (_, answer))| UserInputAnswer { question_id: (ix + 1).to_string(), labels: vec![answer.clone()] })
+        .collect();
+    Some(MessagePart::Input { id: part_id, request_id: id.to_owned(), questions, resolved: true, answers: Some(answers) })
+}
+
+/// `E1a`: an `AskUser` result's question and answer pairs, each running on
+/// to the next tag line.
+fn asked_and_answered(text: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(Vec<&str>, Option<Vec<&str>>)> = Vec::new();
+    let mut in_answer = false;
+    for line in text.lines() {
+        let numbered = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let numbered = if numbered.len() < line.len() {
+            numbered.strip_prefix('.').map(str::trim_start).unwrap_or(line)
+        } else {
+            line
+        };
+        if let Some(question) = tag(numbered, "[question]") {
+            pairs.push((vec![question], None));
+            in_answer = false;
+        } else if let Some(answer) = tag(line, "[answer]") {
+            match pairs.last_mut() {
+                Some((_, slot @ None)) => *slot = Some(vec![answer]),
+                _ => pairs.push((Vec::new(), Some(vec![answer]))),
+            }
+            in_answer = true;
+        } else if let Some((question, answer)) = pairs.last_mut() {
+            match answer {
+                Some(answer) if in_answer => answer.push(line),
+                _ => question.push(line),
+            }
+        }
+    }
+    pairs
+        .into_iter()
+        .map(|(question, answer)| {
+            (question.join("\n").trim().to_owned(), answer.unwrap_or_default().join("\n").trim().to_owned())
+        })
+        .collect()
+}
+
+/// The rest of `line` after `name`, matched without case.
+fn tag<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let head = line.get(..name.len())?;
+    head.eq_ignore_ascii_case(name).then(|| line[name.len()..].trim_start_matches([' ', '\t']))
 }
 
 /// A prompt given as plain text, as the block it stands for.
@@ -693,6 +865,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_spawn_is_in_the_transcript_from_its_call() {
+        // The roster's in-flight "New agent" row (`aLo`) reads the lead's
+        // unresolved `SpawnAgent` part, so it must be there from `tool_call`,
+        // as Factory's spawn list has it from `TOOL_CALL` (R:100368-100410).
+        let mut thread = Thread::default();
+        thread.upsert(&text("u1", "user", "split the work"));
+        thread.tool_call(&json!({"id": "t1", "name": "SpawnAgent", "input": {"title": "Scout"}}));
+        let pieces = thread.pieces(&state());
+        let spawn = pieces.iter().flat_map(|p| &p.parts).find_map(|p| match p {
+            MessagePart::Tool { id, call: zeron_proto::ToolCall::Unknown { name, input }, resolved, .. } if id == "t1" => {
+                Some((name.clone(), input.clone(), *resolved))
+            }
+            _ => None,
+        });
+        assert_eq!(spawn, Some(("SpawnAgent".into(), Some(json!({"title": "Scout"})), false)));
+    }
+
+    #[test]
     fn a_streaming_call_shows_on_the_reply_or_its_own_stand_in() {
         let mut thread = Thread::default();
         thread.upsert(&text("u1", "user", "go"));
@@ -724,6 +914,68 @@ mod tests {
             {"type": "tool_use", "id": "t1", "name": "AskUser", "input": {}},
         ]}));
         assert!(thread.pieces(&state()).is_empty());
+    }
+
+    #[test]
+    fn an_answered_question_shows_from_its_result_live_and_after_a_reopen() {
+        let call = json!({"id": "a1", "role": "assistant", "createdAt": 1, "content": [
+            {"type": "tool_use", "id": "t1", "name": "AskUser", "input": {"questionnaire": "1. [question] Which db?\n[option] pg\n[option] sqlite"}},
+        ]});
+        let answered = json!({"id": "r1", "role": "tool", "createdAt": 2, "content": [
+            {"type": "tool_result", "toolUseId": "t1", "content": "1. [question] Which db?\n[answer] pg\n\n2. [question] Why\nso?\n[answer] speed\nand size"},
+        ]});
+        let card = |thread: &Thread| match &thread.pieces(&state())[..] {
+            [piece] => piece.parts.clone(),
+            other => panic!("{other:?}"),
+        };
+        let expected = vec![MessagePart::Input {
+            id: "ask@t1".into(),
+            request_id: "t1".into(),
+            questions: vec![
+                UserInputQuestion {
+                    id: "1".into(),
+                    header: String::new(),
+                    question: "Which db?".into(),
+                    options: vec![],
+                    multi_select: false,
+                    prefill: None,
+                    multiline: false,
+                },
+                UserInputQuestion {
+                    id: "2".into(),
+                    header: String::new(),
+                    question: "Why\nso?".into(),
+                    options: vec![],
+                    multi_select: false,
+                    prefill: None,
+                    multiline: false,
+                },
+            ],
+            resolved: true,
+            answers: Some(vec![
+                UserInputAnswer { question_id: "1".into(), labels: vec!["pg".into()] },
+                UserInputAnswer { question_id: "2".into(), labels: vec!["speed\nand size".into()] },
+            ]),
+        }];
+        // Live: the call, then its result.
+        let mut live = Thread::default();
+        live.upsert(&call);
+        assert!(live.pieces(&state()).is_empty(), "a waiting question is the run's card");
+        live.upsert(&answered);
+        assert_eq!(card(&live), expected);
+        // Reopened: both from `load_session`.
+        let mut reopened = Thread::default();
+        reopened.load(&[call.clone(), answered]);
+        assert_eq!(card(&reopened), expected);
+        // Dismissed: Droid saves an error result.
+        let mut dismissed = Thread::default();
+        dismissed.load(&[call, json!({"id": "r1", "role": "tool", "content": [
+            {"type": "tool_result", "toolUseId": "t1", "isError": true, "content": "User cancelled AskUser"},
+        ]})]);
+        assert_eq!(
+            card(&dismissed),
+            [MessagePart::Error { id: "ask@t1".into(), message: "User cancelled AskUser".into() }]
+        );
     }
 
     #[test]

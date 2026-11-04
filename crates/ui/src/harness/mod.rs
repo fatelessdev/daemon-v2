@@ -13,6 +13,7 @@ pub mod lead_cards;
 pub mod loops;
 pub mod queue;
 pub mod roster;
+pub mod subagents;
 pub mod status_line;
 pub use zeron_harness::droid::system_blocks;
 pub mod workstream_prs;

@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeron_harness::{
     CancellationToken, DroidHarness, Harness, RunControls, SteerMessage, TurnControl,
 };
+use zeron_harness::droid::store;
 use zeron_proto::{
     AccessMode, AgentEvent, DoneStatus, HarnessId, RunRequest, SandboxLevel, ToolCall,
     UserInputAnswer, UserInputQuestion,
@@ -850,21 +851,95 @@ async fn workstream_agent_questions_reach_the_person(backend: Backend) {
         zeron_proto::mission::MISSION_MODE_OPTION.into(),
         zeron_proto::mission::MISSION_V2.into(),
     );
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
     let mut stream = s.harness.run(request, run).await.unwrap();
     let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    // The agent's view: its own session, where its question waits (Factory's
+    // agent view, R:864345-864377), answered from there.
+    let mut agent: Option<(String, store::ThreadWatch)> = None;
+    let mut answered = false;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out; agent {:?}, its questions {:?}, the lead's {:?}",
+            agent.as_ref().map(|(s, _)| s),
+            agent.as_ref().and_then(|(s, _)| store::thread_view(port, s)).map(|v| v.asked),
+            controls.asked.try_recv().ok(),
+        );
+        // While the agent waits on the person nothing streams: look again
+        // every second.
+        let event = match tokio::time::timeout(Duration::from_secs(1), stream.next()).await {
+            Ok(event) => Some(event.expect("stream ended early").unwrap()),
+            Err(_) => None,
+        };
+        if agent.is_none()
+            && let Some(AgentEvent::MissionWorker { worker_session_id, .. }) = &event
+            && let Ok(watch) = store::watch_thread(port, worker_session_id).await
+        {
+            agent = Some((worker_session_id.clone(), watch));
+        }
+        if !answered
+            && let Some((session, _)) = &agent
+            && let Some((request, questions)) = store::thread_view(port, session).and_then(|v| v.asked.first().cloned())
+        {
+            assert!(questions[0].question.to_lowercase().contains("colo"), "{questions:?}");
+            let answer = zeron_proto::UserInputAnswer { question_id: questions[0].id.clone(), labels: vec!["Blue".into()] };
+            assert!(store::answer(port, session, &request, &[answer]).await.unwrap());
+            answered = true;
+        }
+        if matches!(event, Some(AgentEvent::Done { .. })) && s.work.join("colour.txt").exists() {
+            break;
+        }
+    }
+    assert!(answered, "the agent's question waited in its own session");
+    assert!(controls.asked.try_recv().is_err(), "the lead's chat didn't ask it");
+    s.assert_file("colour.txt", |c| c.is_some_and(|c| c.contains("Blue")));
+    ends(stream, controls).await;
+}
+
+/// `/readiness-report` goes to Droid as typed; in a repository with no
+/// remote, Droid saves its "No git remote found" notice (`persistNotices`,
+/// `resolveGitRepoUrl.ts`), which the session's transcript shows. Live only.
+async fn readiness_report_says_when_there_is_no_remote(backend: Backend) {
+    let s = setup(backend, "readiness");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).current_dir(&s.work).output().expect("git runs")
+    };
+    git(&["init", "-q"]);
+    let port: u16 = s
+        .env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a live scenario has its own daemon");
+    let (run, controls) = answering(PROCEED);
+    let mut stream = s.harness.run(s.request("/readiness-report", AccessMode::FullAccess), run).await.unwrap();
+    let mut session = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         let event = tokio::time::timeout_at(deadline, stream.next())
             .await
             .expect("timed out")
             .expect("stream ended early")
             .unwrap();
-        if matches!(event, AgentEvent::Done { .. }) && s.work.join("colour.txt").exists() {
-            break;
+        match event {
+            AgentEvent::SessionStarted { session_id, .. } => session = Some(session_id),
+            AgentEvent::Done { .. } => break,
+            _ => {}
         }
     }
-    let asked = controls.asked.try_recv().expect("the agent's question reached the person");
-    assert!(asked[0].header.starts_with("Picker"), "{:?}", asked[0].header);
-    s.assert_file("colour.txt", |c| c.is_some_and(|c| c.contains("Blue")));
+    let session = session.expect("the session started");
+    let _watch = store::watch_thread(port, &session).await.unwrap();
+    let view = store::thread_view(port, &session).expect("watched");
+    let said = view.pieces.iter().flat_map(|p| &p.parts).any(|part| {
+        matches!(part, zeron_doc::MessagePart::Text { text, .. } if text.contains("No git remote found"))
+    });
+    assert!(said, "{:#?}", view.pieces);
     ends(stream, controls).await;
 }
 
@@ -1434,6 +1509,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_a_stop_pauses_the_queue() {
         super::a_stop_pauses_the_queue(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME"]
+    async fn live_readiness_report_says_when_there_is_no_remote() {
+        super::readiness_report_says_when_there_is_no_remote(super::Backend::Live).await;
     }
 
     #[tokio::test]

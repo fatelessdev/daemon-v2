@@ -8906,7 +8906,7 @@ impl Composer {
             let s = self.state.read(cx);
             (
                 s.selected_chat.clone().unwrap_or_default(),
-                pending_input_request(&s.transcript),
+                pending_input_request(self.question_transcript(s)),
                 editing_id
                     .as_ref()
                     .is_none_or(|id| s.queue.iter().any(|item| item.id == *id)),
@@ -9202,6 +9202,18 @@ impl Composer {
 
     /// Point sends at a workstream agent (`None`: back to the chat). The
     /// placeholder says who will get the message.
+    /// Where the question panel looks: the chat's transcript, or the
+    /// workstream agent's own session while one is on show (its questions
+    /// are answered there, as in Factory's agent view).
+    fn question_transcript<'a>(&self, state: &'a AppState) -> &'a [SessionMessageEntry] {
+        match &self.agent_target {
+            Some(target) => {
+                state.sub_transcript(&zeron_proto::droid_session::session_transcript_id(&target.session_id))
+            }
+            None => &state.transcript,
+        }
+    }
+
     pub(crate) fn set_agent_target(&mut self, target: Option<AgentTarget>, cx: &mut Context<Self>) {
         if self.agent_target == target {
             return;
@@ -10473,7 +10485,7 @@ impl Composer {
             // un-hide the panel instead of leaving the question unanswerable.
             cx.background_executor().timer(Duration::from_secs(2)).await;
             this.update(cx, |composer, cx| {
-                let transcript = composer.state.read(cx).transcript.clone();
+                let transcript = composer.question_transcript(composer.state.read(cx)).to_vec();
                 let still_pending = pending_input_request(&transcript)
                     .is_some_and(|(pending_id, _)| pending_id == request_id);
                 if still_pending && composer.answered_requests.remove(&request_id) {

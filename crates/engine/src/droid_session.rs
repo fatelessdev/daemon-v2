@@ -47,6 +47,20 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
     }
     let Params { session_id, action } = zeron_rpc::parse_params(params)?;
     let done = match action {
+        DroidSessionAction::ChangeDirectory { .. } => {
+            return Err(RpcError::BadParams("changing a session's folder needs its chat".into()));
+        }
+        DroidSessionAction::ApplyWorkstreamModels { model, reasoning, agent_model, agent_reasoning } => {
+            zeron_harness::droid::apply_workstream_models(
+                &session_id,
+                model.as_deref(),
+                reasoning,
+                agent_model.as_deref(),
+                agent_reasoning.as_deref(),
+            )
+            .await
+            .map(|()| serde_json::json!({}))
+        }
         DroidSessionAction::KillBackgroundProcess { process_id } => {
             zeron_harness::droid::kill_background_process(&session_id, &process_id)
                 .await
@@ -113,6 +127,38 @@ pub(crate) async fn search(params: serde_json::Value) -> Result<serde_json::Valu
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))?;
     serde_json::to_value(hits).map_err(|e| RpcError::Failed(e.to_string()))
+}
+
+/// `/cwd` (`DroidSessionAction::ChangeDirectory`): the session moves on
+/// Droid's daemon, then its chat follows, folder and stored session alike, so
+/// its runs keep resuming the session there instead of pinning it back.
+/// `None` for any other action.
+pub(crate) async fn change_directory(
+    params: &serde_json::Value,
+    workspace: &crate::workspace_host::WorkspaceHost,
+    sessions: &crate::sessions::SessionsEngine,
+) -> Result<Option<serde_json::Value>, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        session_id: String,
+        chat_id: Option<String>,
+        action: DroidSessionAction,
+    }
+    let Ok(Params { session_id, chat_id, action: DroidSessionAction::ChangeDirectory { working_directory } }) =
+        serde_json::from_value(params.clone())
+    else {
+        return Ok(None);
+    };
+    let chat_id = chat_id.ok_or_else(|| RpcError::BadParams("chatId is required".into()))?;
+    let resolved = zeron_harness::droid::change_working_directory(&session_id, &working_directory)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    workspace
+        .set_chat_cwd(&chat_id, &resolved)
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    sessions.move_harness_session(&chat_id, &session_id, &resolved, zeron_proto::HarnessId::Droid);
+    Ok(Some(serde_json::json!({ "resolvedPath": resolved })))
 }
 
 /// `DroidSessionCwd`: where a Droid session works.
