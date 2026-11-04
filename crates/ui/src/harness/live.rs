@@ -32,7 +32,7 @@ pub struct DroidLive {
     /// Cards for calls whose message isn't saved yet, in order.
     pub pending: Vec<MessagePart>,
     /// Live output by tool call id.
-    pub outputs: HashMap<String, String>,
+    pub outputs: HashMap<String, LiveOutput>,
     /// Hook rows, each after the call it ran around (if any).
     pub hooks: Vec<(Option<String>, MessagePart)>,
 }
@@ -45,7 +45,7 @@ impl DroidLive {
             .filter(|tool| tool.unsaved)
             .filter_map(|tool| Some(tool_part(&tool.tool_use_id, tool.call.clone()?, output(tool))))
             .collect();
-        let outputs: HashMap<String, String> = state
+        let outputs: HashMap<String, LiveOutput> = state
             .tools
             .iter()
             .filter_map(|tool| Some((tool.tool_use_id.clone(), output(tool)?)))
@@ -99,10 +99,21 @@ impl DroidLive {
         }
         let mut entry = entry.clone();
         for part in &mut entry.parts {
-            if let MessagePart::Tool { id, resolved: false, output, .. } = part
+            if let MessagePart::Tool {
+                id,
+                resolved: false,
+                output,
+                output_bytes,
+                output_truncated,
+                output_lines,
+                ..
+            } = part
                 && let Some(live) = self.outputs.get(id)
             {
-                *output = Some(live.clone());
+                *output = Some(live.text.clone());
+                *output_truncated = live.truncated;
+                *output_bytes = live.truncated.then_some(live.bytes);
+                *output_lines = live.truncated.then_some(live.lines);
             }
         }
         if takes_pending {
@@ -164,22 +175,38 @@ impl DroidLive {
     }
 }
 
-fn tool_part(id: &str, call: ToolCall, output: Option<String>) -> MessagePart {
+fn tool_part(id: &str, call: ToolCall, output: Option<LiveOutput>) -> MessagePart {
+    let truncated = output.as_ref().is_some_and(|o| o.truncated);
     MessagePart::Tool {
         id: id.to_owned(),
         call,
         is_error: false,
         resolved: false,
-        output,
+        output_bytes: output.as_ref().filter(|_| truncated).map(|o| o.bytes),
+        output_lines: output.as_ref().filter(|_| truncated).map(|o| o.lines),
+        output: output.map(|o| o.text),
         diff: None,
         output_ref: None,
-        output_bytes: None,
         diff_ref: None,
         diff_stats: None,
         subagent_ref: None,
         subagent_status: None,
         subagent_tail: None,
+        exit_code: None,
+        output_truncated: truncated,
     }
+}
+
+/// A running tool's output as its card shows it. A command's is cut and
+/// redacted as Zeron keeps a finished command's tail
+/// ([`zeron_doc::command_output_tail`]), so the card reads the same while
+/// it runs and once it ends; a subagent's steps show whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveOutput {
+    pub text: String,
+    pub truncated: bool,
+    pub bytes: u64,
+    pub lines: u64,
 }
 
 /// A hook run as a "Hooks" row: Droid's TUI header (`getHookContextLabel`,
@@ -233,7 +260,7 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
             name: "Hooks".into(),
             input: Some(serde_json::Value::String(label)),
         },
-        (!lines.is_empty()).then(|| lines.join("\n")),
+        (!lines.is_empty()).then(|| whole(lines.join("\n"))),
     );
     if let MessagePart::Tool { is_error, resolved, .. } = &mut part {
         *is_error = failed > 0 || hook.prevented_action;
@@ -244,9 +271,13 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
 
 /// What a running tool shows so far: an Execute's output, else its steps
 /// (a subagent's), one per line as the TUI's panel lists them.
-fn output(tool: &ToolActivity) -> Option<String> {
+fn output(tool: &ToolActivity) -> Option<LiveOutput> {
     if let Some(output) = tool.output.as_ref().filter(|o| !o.trim().is_empty()) {
-        return Some(output.clone());
+        if let Some(ToolCall::Exec { command }) = &tool.call {
+            let tail = zeron_doc::command_output_tail(command, output)?;
+            return Some(LiveOutput { text: tail.text, truncated: tail.truncated, bytes: tail.bytes, lines: tail.lines });
+        }
+        return Some(whole(output.clone()));
     }
     (!tool.steps.is_empty()).then(|| {
         tool.steps
@@ -258,6 +289,12 @@ fn output(tool: &ToolActivity) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n")
     })
+    .map(whole)
+}
+
+fn whole(text: String) -> LiveOutput {
+    let lines = text.lines().count() as u64;
+    LiveOutput { bytes: text.len() as u64, text, truncated: false, lines }
 }
 
 #[cfg(test)]
@@ -353,5 +390,17 @@ mod tests {
     #[test]
     fn nothing_from_the_store_draws_nothing() {
         assert_eq!(DroidLive::of("c", &DroidSessionState::new("s")), None);
+    }
+
+    #[test]
+    fn a_running_command_shows_the_tail_a_finished_one_keeps() {
+        let printed: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+        let mut tool = activity("t", false, Some(&printed));
+        tool.call = Some(ToolCall::Exec { command: "cargo test".into() });
+        let live = output(&tool).expect("output");
+        let tail = zeron_doc::command_output_tail("cargo test", &printed).expect("tail");
+        assert_eq!(live.text, tail.text);
+        assert!(live.truncated && live.lines == 80 && live.bytes == printed.len() as u64);
+        assert!(live.text.ends_with("line 80") && !live.text.contains("line 1\n"));
     }
 }
