@@ -461,15 +461,19 @@ fn is_loopback(host: &str) -> bool {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// No console window, and not in Zeron's process group: the proxy outlives
-/// Zeron.
+/// A hidden console, and not in Zeron's process group: the process outlives
+/// Zeron. The console is there but has no window, as the Factory desktop
+/// app starts its daemon (`windowsHide`, which Node turns into
+/// `CREATE_NO_WINDOW`): what the process starts shares that console, so a
+/// console program it runs without asking to be hidden (Droid's ripgrep
+/// for Glob and Grep, `grep-utils.ts`) opens no window. `DETACHED_PROCESS`
+/// would leave it no console at all, and each such program a visible one.
 pub(super) fn detach(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {
