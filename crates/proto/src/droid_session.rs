@@ -237,6 +237,69 @@ pub fn session_transcript_id(session: &str) -> String {
     format!("{SESSION_TRANSCRIPT_PREFIX}{session}")
 }
 
+/// Who sent a message from another session of a workstream, as Droid's
+/// daemon tags it (`sender`: `{kind: "agent", sessionId, title}` or
+/// `{kind: "orchestrator", sessionId}`; Factory's `A_i`, R:79599). The
+/// transcript shows it the way Zeron shows a message from another chat, keyed
+/// by [`DroidSender::chat_key`] in Zeron's routing header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroidSender {
+    Agent { session_id: String, title: String },
+    Orchestrator { session_id: String },
+}
+
+const SENDER_AGENT: &str = "droid-agent:";
+const SENDER_ORCHESTRATOR: &str = "droid-orchestrator:";
+
+impl DroidSender {
+    /// The `sender` of a Droid message; `None` for one the person sent.
+    pub fn of(message: &Value) -> Option<Self> {
+        let sender = &message["sender"];
+        let session_id = sender["sessionId"].as_str().filter(|s| !s.is_empty())?.to_owned();
+        match sender["kind"].as_str()? {
+            "agent" => Some(Self::Agent {
+                session_id,
+                title: sender["title"].as_str().unwrap_or_default().trim().to_owned(),
+            }),
+            "orchestrator" => Some(Self::Orchestrator { session_id }),
+            _ => None,
+        }
+    }
+
+    /// The chat key the routing header carries for it.
+    pub fn chat_key(&self) -> String {
+        match self {
+            Self::Agent { session_id, .. } => format!("{SENDER_AGENT}{session_id}"),
+            Self::Orchestrator { session_id } => format!("{SENDER_ORCHESTRATOR}{session_id}"),
+        }
+    }
+
+    /// Its name as Factory names it (`X5i`): the agent's title, or
+    /// "orchestrator".
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Agent { title, .. } if !title.is_empty() => title,
+            Self::Agent { .. } => "agent",
+            Self::Orchestrator { .. } => "orchestrator",
+        }
+    }
+
+    /// The sender a routing header's chat key names, with its label.
+    pub fn from_chat_key(key: &str, label: &str) -> Option<Self> {
+        if let Some(session_id) = key.strip_prefix(SENDER_AGENT) {
+            return Some(Self::Agent { session_id: session_id.to_owned(), title: label.to_owned() });
+        }
+        key.strip_prefix(SENDER_ORCHESTRATOR)
+            .map(|session_id| Self::Orchestrator { session_id: session_id.to_owned() })
+    }
+
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Agent { session_id, .. } | Self::Orchestrator { session_id } => session_id,
+        }
+    }
+}
+
 /// A message waiting in Droid's queue (`load_session`'s `queuedMessages`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -533,4 +596,27 @@ pub struct DroidSessionSettings {
     pub spec_mode_model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_mode_reasoning_effort: Option<String>,
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    #[test]
+    fn a_senders_key_survives_zerons_routing_header() {
+        let agent = DroidSender::of(&serde_json::json!({
+            "sender": {"kind": "agent", "sessionId": "s-1", "title": "Question Asker"}
+        }))
+        .expect("agent");
+        let text = crate::agent_messages::agent_message(agent.label(), &agent.chat_key(), "Coffee.");
+        let (sender, body) = crate::agent_messages::agent_message_sender(&text).expect("header");
+        assert_eq!(body, "Coffee.");
+        assert_eq!(DroidSender::from_chat_key(&sender.chat_id, &sender.title), Some(agent));
+        let lead = DroidSender::of(&serde_json::json!({"sender": {"kind": "orchestrator", "sessionId": "s-0"}}))
+            .expect("lead");
+        assert_eq!(lead.label(), "orchestrator");
+        assert_eq!(DroidSender::from_chat_key(&lead.chat_key(), "orchestrator"), Some(lead));
+        assert!(DroidSender::of(&serde_json::json!({"role": "user"})).is_none());
+        assert!(DroidSender::from_chat_key("chat-1", "x").is_none());
+    }
 }

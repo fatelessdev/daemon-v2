@@ -120,7 +120,7 @@ impl Shell {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|surface| *surface != RightSurface::Mission),
+                .filter(|surface| !matches!(surface, RightSurface::Harness(_))),
         );
         if fallback == RightSurface::Picker {
             self.set_surfaces_open(false, cx);
@@ -139,8 +139,9 @@ impl Shell {
         self.ensure_mission_tab(chat_id, cx);
         self.set_surfaces_open(true, cx);
         let key = self.panel_key(cx);
-        push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
-        self.set_right_active(RightSurface::Mission, cx);
+        let mission = RightSurface::Harness(crate::harness::tabs::HarnessTab::Mission);
+        push_unique_right_surface(self.right_tabs.entry(key).or_default(), mission);
+        self.set_right_active(mission, cx);
     }
 
     fn mission_snapshot(&self, chat_id: &str, cx: &App) -> Option<MissionSnapshot> {

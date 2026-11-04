@@ -20,7 +20,6 @@ pub mod appshots;
 mod asset_http;
 pub mod attachments;
 pub mod automations_page;
-pub mod workstreams_page;
 pub mod badges;
 pub mod browser;
 pub mod change_requests;

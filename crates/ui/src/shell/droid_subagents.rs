@@ -8,6 +8,9 @@ use super::*;
 use crate::harness::subagents::{self as panel, Group};
 use zeron_proto::droid_session::{DroidSessionState, Subagent};
 
+/// The Subagents tab ([`crate::harness::tabs`]).
+const SUBAGENTS: RightSurface = RightSurface::Harness(crate::harness::tabs::HarnessTab::Subagents);
+
 /// The parent's subagents while one of them is the chat on show: the
 /// parent's session, watched for its list.
 pub(super) struct SubagentHost {
@@ -111,8 +114,8 @@ impl Shell {
         if on_show && self.missions_opened.insert(self.active_chat.clone()) {
             self.set_surfaces_open(true, cx);
             let key = self.panel_key(cx);
-            push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
-            self.set_right_active(RightSurface::Mission, cx);
+            push_unique_right_surface(self.right_tabs.entry(key).or_default(), SUBAGENTS);
+            self.set_right_active(SUBAGENTS, cx);
             return;
         }
         let started = on_show || self.droid_session_state().is_some_and(|s| !s.subagents.is_empty());
@@ -121,8 +124,8 @@ impl Shell {
         }
         let key = self.panel_key(cx);
         let tabs = self.right_tabs.entry(key).or_default();
-        if !tabs.contains(&RightSurface::Mission) {
-            push_unique_right_surface(tabs, RightSurface::Mission);
+        if !tabs.contains(&SUBAGENTS) {
+            push_unique_right_surface(tabs, SUBAGENTS);
             cx.notify();
         }
     }

@@ -136,17 +136,6 @@ impl Shell {
             this.settings_focus_pending = false;
             this.open_missions(cx);
         }));
-        let workstreams = Self::harness_nav_row(
-            "harness-nav-workstreams",
-            "Workstreams",
-            icons::USERS_GROUP_ROUNDED,
-            matches!(self.route, Route::Workstreams),
-            theme,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.settings_focus_pending = false;
-            this.open_workstreams(cx);
-        }));
         let automations = Self::harness_nav_row(
             "harness-nav-automations",
             "Automations",
@@ -166,7 +155,6 @@ impl Shell {
                 .px(px(Theme::SPACE_SM))
                 .pb(px(4.0))
                 .child(missions)
-                .child(workstreams)
                 .child(automations)
                 .into_any_element(),
         )

@@ -98,4 +98,26 @@ impl Shell {
         self.composer
             .update(cx, |composer, cx| composer.set_harness_prompt(prompt, cx));
     }
+
+    /// A Droid message's sender clicked (its routing header's key): open the
+    /// session that sent it. False for a key that isn't a Droid sender's.
+    pub(super) fn open_droid_sender(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        use zeron_proto::droid_session::DroidSender;
+        let Some(sender) = DroidSender::from_chat_key(key, "") else {
+            return false;
+        };
+        let known = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .find(|c| c.harness_session_id.as_deref() == Some(sender.session_id()))
+            .map(|c| c.id.clone());
+        match (known, sender) {
+            (Some(chat_id), _) => self.open_chat(chat_id, cx),
+            (None, DroidSender::Agent { session_id, .. }) => self.open_mission_v2_agent(session_id, cx),
+            (None, DroidSender::Orchestrator { .. }) => {}
+        }
+        true
+    }
 }

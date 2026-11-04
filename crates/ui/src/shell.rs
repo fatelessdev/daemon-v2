@@ -81,7 +81,7 @@ mod droid_children;
 mod harness_archive;
 mod harness_updates;
 mod automations_page;
-mod workstreams_page;
+mod workstreams_section;
 mod mission_v2_view;
 mod composer_banners;
 mod droid_loops;
@@ -247,6 +247,7 @@ const CHAT_MENU_ROW_ARCHIVE: u8 = 2;
 const CHAT_MENU_ROW_COPY: u8 = 3;
 const CHAT_MENU_ROW_DELETE: u8 = 4;
 const CHAT_MENU_ROW_TAB: u8 = 5;
+const CHAT_MENU_ROW_WORKSTREAM: u8 = 6;
 
 #[derive(Clone, Copy)]
 enum TabCloseAction {
@@ -333,7 +334,7 @@ fn composer_target_width(panel_width: f32, content_width: f32, docked: bool) -> 
 fn titlebar_new_session_alpha(route: &Route, has_selected_chat: bool) -> f32 {
     if matches!(
         route,
-        Route::PullRequests | Route::Missions | Route::Workstreams | Route::Automations
+        Route::PullRequests | Route::Missions | Route::Automations
     )
         || (matches!(route, Route::Chat) && has_selected_chat)
     {
@@ -868,8 +869,6 @@ pub enum Route {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
-    /// Harness mode's Workstreams page (Missions 2.0).
-    Workstreams,
     /// Harness mode's Automations page.
     Automations,
     Settings(SettingsSection),
@@ -905,9 +904,10 @@ pub enum RightSurface {
     SideChat(u64),
     /// A pull request opened from the chat — keys [`Shell::chat_pull_requests`].
     PullRequest(u64),
-    /// Daemon: a Droid mission's Mission Control, one per mission chat —
-    /// keyed by the chat in [`Shell::mission_tabs`].
-    Mission,
+    /// Daemon: a tab a Droid session's kind brings (a mission's Mission
+    /// Control, a workstream's Agents and PRs, a session's Subagents; see
+    /// [`crate::harness::tabs`]).
+    Harness(crate::harness::tabs::HarnessTab),
 }
 
 fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {
@@ -1033,8 +1033,6 @@ pub enum NavEntry {
     PullRequests,
     /// Harness mode's Missions page.
     Missions,
-    /// Harness mode's Workstreams page (Missions 2.0).
-    Workstreams,
     /// Harness mode's Automations page.
     Automations,
     /// One pull request's detail view over the board, and the device whose
@@ -2292,18 +2290,13 @@ pub struct Shell {
         Entity<crate::mission_control::page::MissionsPage>,
         gpui::Subscription,
     )>,
-    /// Harness mode's Workstreams page, made on first visit.
-    workstreams_page: Option<(
-        Entity<crate::workstreams_page::WorkstreamsPage>,
-        gpui::Subscription,
-    )>,
     /// Harness mode's Automations page, made on first visit.
     automations_page: Option<(
         Entity<crate::automations_page::AutomationsPage>,
         gpui::Subscription,
     )>,
     /// Droid's Mission Control per mission chat, shown as the chat's Mission
-    /// tab in the right pane ([`RightSurface::Mission`]).
+    /// tab in the right pane (`RightSurface::Harness(HarnessTab::Mission)`).
     mission_tabs: std::collections::HashMap<
         String,
         (
@@ -2315,6 +2308,8 @@ pub struct Shell {
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
     droid_session: Option<droid_session::DroidSessionWatch>,
+    /// The sidebar's Workstreams section (`workstreams_section`).
+    workstreams_section: Option<workstreams_section::WorkstreamsSection>,
     /// The parent's subagents while one of them is on show
     /// (`droid_subagents`).
     droid_subagent_host: Option<droid_subagents::SubagentHost>,
@@ -2840,7 +2835,6 @@ impl Shell {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::PullRequests => NavEntry::PullRequests,
             Route::Missions => NavEntry::Missions,
-            Route::Workstreams => NavEntry::Workstreams,
             Route::Automations => NavEntry::Automations,
             Route::Settings(section) => NavEntry::Settings(section),
         });
@@ -2939,7 +2933,7 @@ impl Shell {
             missions_opened: std::collections::HashSet::new(),
             missions_page: None,
             automations_page: None,
-            workstreams_page: None,
+            workstreams_section: None,
             mission_onboarding: None,
             _mission_requests: None,
             pull_request_pane: Default::default(),
@@ -3887,9 +3881,7 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .chat_pull_request_title(*id, cx)
                     .map(|(title, detail)| (*surface, title, false, Some(detail))),
-                RightSurface::Mission => {
-                    Some((*surface, self.mission_tab_label(cx).into(), false, None))
-                }
+                RightSurface::Harness(tab) => Some((*surface, tab.label().into(), false, None)),
                 RightSurface::Picker => None,
             })
             .collect()
@@ -3944,7 +3936,7 @@ impl Shell {
             | RightSurface::Subagent(_)
             | RightSurface::Browser(_)
             | RightSurface::PullRequest(_)
-            | RightSurface::Mission => {
+            | RightSurface::Harness(_) => {
                 return None;
             }
         };
@@ -4088,7 +4080,7 @@ impl Shell {
             RightSurface::Subagent(_)
             | RightSurface::Browser(_)
             | RightSurface::PullRequest(_)
-            | RightSurface::Mission => {}
+            | RightSurface::Harness(_) => {}
             RightSurface::Picker => {}
         }
         self.sync_explorer_selection(cx);
@@ -4782,7 +4774,11 @@ impl Shell {
                 );
             }
             TranscriptEvent::SignIn { chat_id } => self.sign_in_for_chat(chat_id, cx),
-            TranscriptEvent::OpenChat { chat_id } => self.open_chat(chat_id.clone(), cx),
+            TranscriptEvent::OpenChat { chat_id } => {
+                if !self.open_droid_sender(chat_id, cx) {
+                    self.open_chat(chat_id.clone(), cx);
+                }
+            }
             TranscriptEvent::Rewind { message_id } => self.open_droid_rewind_at(Some(message_id.clone()), cx),
         }
     }
@@ -5066,9 +5062,10 @@ impl Shell {
                         .update(cx, |s, _| s.unwatch_subagent_doc(&tab.doc_id));
                 }
             }
-            RightSurface::Mission => {
+            RightSurface::Harness(crate::harness::tabs::HarnessTab::Mission) => {
                 self.mission_tabs.remove(&key);
             }
+            RightSurface::Harness(_) => {}
             RightSurface::Picker => {}
         }
         self.close_empty_right_pane(&key, cx);
@@ -6083,7 +6080,6 @@ impl Shell {
                 self.dismiss_pull_request_detail(cx);
             }
             NavEntry::Missions => self.enter_missions_route(cx),
-            NavEntry::Workstreams => self.enter_workstreams_route(cx),
             NavEntry::Automations => self.enter_automations_route(cx),
             NavEntry::PullRequest { url, device } => {
                 self.enter_pull_requests_route(cx);
@@ -10417,6 +10413,7 @@ impl Shell {
         // rode the previous frame's offset, so the last frame of a content
         // shrink (row archived while scrolled) left a phantom fade stuck
         // over an unscrollable list (user report).
+        let workstreams_section = self.render_workstreams_section(theme, cx);
         let sidebar_lists = crate::edge_fade::edge_faded(
             SIDEBAR_GLASS_FADE_BAND,
             true,
@@ -10474,6 +10471,7 @@ impl Shell {
                     // No "Sessions" header (user request) — the list
                     // is the whole column; a little air stands in.
                     .pt(px(SIDEBAR_LIST_PAD_TOP))
+                    .children(workstreams_section)
                     .child(active_list)
                     .children(archived_section)
                     .children(moving_row)
@@ -11549,7 +11547,13 @@ impl Shell {
                     .read(cx)
                     .chats
                     .iter()
-                    .any(|chat| chat.id == chat_id && chat.parent_chat_id.is_some());
+                    // A Droid child (an agent, a subagent, a worker) is a
+                    // session of its own, with the whole menu.
+                    .any(|chat| {
+                        chat.id == chat_id
+                            && chat.parent_chat_id.is_some()
+                            && crate::harness::children::lists_in_lanes(chat)
+                    });
             let is_pinned = self.active_sidebar_pins(cx).contains(&chat_id);
             let rename_id = chat_id.clone();
             let pin_id = chat_id.clone();
@@ -11583,6 +11587,27 @@ impl Shell {
                     .child(icon(icons::PEN).size(px(16.0)).text_color(theme.text_muted))
                     .child(SharedString::from("Rename"));
                 let menu = menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_RENAME, rename, cx));
+                // A workstream lead's settings, from its menu as in Factory
+                // (the row menu's Settings, `workstreamSettings`).
+                let lead = self
+                    .state
+                    .read(cx)
+                    .chats
+                    .iter()
+                    .any(|chat| chat.id == chat_id && crate::harness_mode::is_mission_v2(chat));
+                let menu = if lead && self.mission_v2.as_ref().is_some_and(|v| v.chat_id == chat_id) {
+                    let settings = popover::menu_row(&theme, false, format!("chat-menu-workstream-{chat_id}"))
+                        .id("chat-menu-workstream-settings")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_chat_menu(cx);
+                            this.open_workstream_settings(cx);
+                        }))
+                        .child(icon(icons::SETTINGS_MINIMALISTIC).size(px(16.0)).text_color(theme.text_muted))
+                        .child(SharedString::from(format!("{}…", crate::harness::workstream_settings::TITLE)));
+                    menu.child(self.chat_menu_hover_row(CHAT_MENU_ROW_WORKSTREAM, settings, cx))
+                } else {
+                    menu
+                };
                 let menu = if is_side_chat {
                     menu
                 } else {
@@ -11921,9 +11946,6 @@ impl Shell {
 
         if matches!(self.route, Route::Missions) {
             return self.render_missions_page(window, cx);
-        }
-        if matches!(self.route, Route::Workstreams) {
-            return self.render_workstreams_page(window, cx);
         }
         if matches!(self.route, Route::Automations) {
             return self.render_automations_page(window, cx);
@@ -12616,7 +12638,7 @@ impl Shell {
         let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
             return;
         };
-        if self.resolved_right_active(cx) == RightSurface::Mission && self.right_pane_open(cx) {
+        if matches!(self.resolved_right_active(cx), RightSurface::Harness(_)) && self.right_pane_open(cx) {
             self.close_mission_control(window, cx);
             return;
         }
@@ -12649,8 +12671,9 @@ impl Shell {
         self.ensure_mission_tab(&chat_id, cx);
         self.set_surfaces_open(true, cx);
         let key = self.panel_key(cx);
-        push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
-        self.set_right_active(RightSurface::Mission, cx);
+        let mission = RightSurface::Harness(crate::harness::tabs::HarnessTab::Mission);
+        push_unique_right_surface(self.right_tabs.entry(key).or_default(), mission);
+        self.set_right_active(mission, cx);
         if let Some((mc, _, _)) = self.mission_tabs.get(&chat_id) {
             window.focus(&mc.focus_handle(cx), cx);
         }
@@ -12669,7 +12692,7 @@ impl Shell {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|surface| *surface != RightSurface::Mission),
+                .filter(|surface| !matches!(surface, RightSurface::Harness(_))),
         );
         if fallback == RightSurface::Picker {
             self.set_surfaces_open(false, cx);
@@ -13064,17 +13087,20 @@ impl Shell {
                 RightSurface::PullRequest(id) => self
                     .render_chat_pull_request(id, cx)
                     .unwrap_or_else(|| self.render_surface_picker(cx)),
-                // A worker's chat shows its orchestrator's Mission Control.
-                RightSurface::Mission => match self
-                    .mission_chat(cx)
-                    .and_then(|orchestrator| self.mission_tabs.get(&orchestrator))
-                {
-                    Some((mission, _, _)) => mission.clone().into_any_element(),
-                    None => match self.render_workstream_roster(cx) {
-                        Some(roster) => roster,
-                        None => self.render_droid_subagents(cx).unwrap_or_else(|| self.render_surface_picker(cx)),
-                    },
-                },
+                RightSurface::Harness(tab) => {
+                    use crate::harness::tabs::HarnessTab;
+                    let shown = match tab {
+                        // A worker's chat shows its orchestrator's Mission Control.
+                        HarnessTab::Mission => self
+                            .mission_chat(cx)
+                            .and_then(|orchestrator| self.mission_tabs.get(&orchestrator))
+                            .map(|(mission, _, _)| mission.clone().into_any_element()),
+                        HarnessTab::Agents => self.render_workstream_roster(cx),
+                        HarnessTab::Prs => self.render_workstream_prs_tab(cx),
+                        HarnessTab::Subagents => self.render_droid_subagents(cx),
+                    };
+                    shown.unwrap_or_else(|| self.render_surface_picker(cx))
+                }
                 RightSurface::Subagent(id) if self.subagent_tabs.contains_key(&id) => {
                     let transcript = self
                         .subagent_tabs
@@ -13447,7 +13473,7 @@ impl Shell {
                 RightSurface::Terminal(_) => icons::TERMINAL,
                 RightSurface::Browser(_) => icons::GLOBE,
                 RightSurface::PullRequest(_) => icons::PULL_REQUEST,
-                RightSurface::Mission => icons::CHECKLIST,
+                RightSurface::Harness(tab) => tab.icon(),
                 RightSurface::Picker => icons::PLUS,
             };
             // Working chats and subagents swap their harness icon for the

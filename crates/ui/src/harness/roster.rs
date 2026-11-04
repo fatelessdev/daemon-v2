@@ -357,6 +357,21 @@ fn epoch_ms(rfc3339: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+/// A roster row's second line and whether it shimmers, as Factory's `kYd`
+/// decides it (R:864571-864605): what the agent waits on, else "Starting"
+/// for a spawn in flight, else "Working" while it works; nothing when idle.
+/// Factory names a working agent's latest step instead ("Running 2
+/// commands", `Nkt`), which needs the agent's own messages (deviation 52).
+pub fn activity_line(agent: &Agent) -> Option<(String, bool)> {
+    if agent.pending_spawn == Some(true) {
+        return Some(("Starting".to_owned(), true));
+    }
+    if let Some(attention) = &agent.attention {
+        return Some((attention.clone(), false));
+    }
+    (agent.status == Status::Working).then(|| ("Working".to_owned(), true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +623,30 @@ mod tests {
     fn names_sort_numerically_and_without_case() {
         assert!(by_name("agent 9", "Agent 10").is_lt());
         assert!(by_name("Beta", "alpha").is_gt());
+    }
+
+    #[test]
+    fn a_rows_second_line_is_factorys() {
+        let agent = |status, attention: Option<&str>, pending: Option<bool>| Agent {
+            session: "s".into(),
+            name: "A".into(),
+            status,
+            attention: attention.map(Into::into),
+            waiting_on: None,
+            attention_since_ms: None,
+            live: true,
+            changed_at_ms: 0,
+            spawn_index: 0,
+            unread: false,
+            pending_spawn: pending,
+            updated_at: None,
+        };
+        assert_eq!(activity_line(&agent(Status::Working, None, Some(true))), Some(("Starting".into(), true)));
+        assert_eq!(
+            activity_line(&agent(Status::WaitingOnYou, Some("Has 1 question for you"), None)),
+            Some(("Has 1 question for you".into(), false))
+        );
+        assert_eq!(activity_line(&agent(Status::Working, None, None)), Some(("Working".into(), true)));
+        assert_eq!(activity_line(&agent(Status::Idle, None, None)), None);
     }
 }

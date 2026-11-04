@@ -20,6 +20,12 @@ use super::*;
 use crate::harness::roster::{self, Status};
 use zeron_proto::mission::{MissionSnapshot, MissionV2Listing};
 
+/// Factory's roster words (`missionV2AgentsPanel`, I:3211-3219).
+const SEARCH_AGENTS: &str = "Search agents…";
+const NO_MATCHING_AGENTS: &str = "No agents match your search";
+const NO_AGENTS_YET: &str = "No agents yet";
+const AGENTS_SHOW_UP: &str = "Agents show up here as the orchestrator delegates work.";
+
 /// How often the team is read from Droid's files besides the live triggers.
 const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 /// After a rename, when the files are read again for the new title.
@@ -39,8 +45,9 @@ pub(super) struct MissionV2View {
     pub(super) models: Vec<zeron_proto::Model>,
     /// The workstream settings dialog, while open.
     pub(super) settings: Option<super::workstream_settings::SettingsDialog>,
-    /// The PRs tab is on show instead of the agents.
-    pub(super) prs_tab: bool,
+    /// The Agents tab's search ("Search agents…").
+    search: Entity<ComposerInput>,
+    _search_edits: gpui::Subscription,
     /// The PRs tab's provider reads and folds ([`super::workstream_prs`]).
     pub(super) prs: super::workstream_prs::PrsView,
     /// Titles the person just gave agents, shown until the files have them
@@ -203,6 +210,12 @@ impl Shell {
             }
         });
         let models = self.load_mission_v2_models(chat_id, cx);
+        let search = cx.new(|cx| ComposerInput::with_context(SEARCH_AGENTS, "PaletteSearch", cx));
+        let search_edits = cx.subscribe(&search, |_, _, event, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                cx.notify();
+            }
+        });
         self.mission_v2 = Some(MissionV2View {
             chat_id: chat_id.to_owned(),
             snapshot: None,
@@ -210,7 +223,8 @@ impl Shell {
             reading: false,
             models: Vec::new(),
             settings: None,
-            prs_tab: false,
+            search,
+            _search_edits: search_edits,
             prs: Default::default(),
             renamed: Default::default(),
             seen: Default::default(),
@@ -343,19 +357,6 @@ impl Shell {
         })
     }
 
-    /// Show `agent` in the conversation column (`None`: the lead's chat).
-    /// The tab's name in the right pane: Mission Control for a mission, the
-    /// roster for a workstream.
-    pub(super) fn mission_tab_label(&self, cx: &App) -> &'static str {
-        if self.mission_v2_chat(cx).is_some() {
-            "Workstream"
-        } else if self.droid_subagents_tab(cx) {
-            crate::harness::subagents::TITLE
-        } else {
-            "Mission"
-        }
-    }
-
     /// Each render of the main column: keep the lead's team watched, and put
     /// the Workstream tab on show the first time the lead or one of its
     /// agents opens in this run (as a mission's first open shows Mission
@@ -371,16 +372,29 @@ impl Shell {
         self.offer_droid_subagents(cx);
     }
 
-    /// Show the lead chat's Workstream tab in the right pane (Ctrl+T).
+    /// Show the workstream's Agents tab in the right pane (Ctrl+T), with its
+    /// PRs tab beside it, in Factory's launcher order.
     pub(super) fn open_workstream_roster(&mut self, cx: &mut Context<Self>) {
+        use crate::harness::tabs::HarnessTab;
         if let Some(chat_id) = self.mission_v2_chat(cx) {
             self.ensure_mission_v2(&chat_id, cx);
         }
         self.set_surfaces_open(true, cx);
         let key = self.panel_key(cx);
-        push_unique_right_surface(self.right_tabs.entry(key).or_default(), RightSurface::Mission);
-        self.set_right_active(RightSurface::Mission, cx);
+        let tabs = self.right_tabs.entry(key).or_default();
+        for tab in HarnessTab::WORKSTREAM {
+            push_unique_right_surface(tabs, RightSurface::Harness(tab));
+        }
+        self.set_right_active(RightSurface::Harness(HarnessTab::Agents), cx);
         cx.notify();
+    }
+
+    /// The workstream's PRs tab.
+    pub(super) fn render_workstream_prs_tab(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat_id = self.mission_v2_chat(cx)?;
+        self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+        let theme = Theme::of(cx).clone();
+        Some(self.render_workstream_prs(&theme, cx))
     }
 
     /// Ask the lead's live run to act on one of its agents.
@@ -459,7 +473,6 @@ impl Shell {
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
         let theme = Theme::of(cx).clone();
         let selected = self.mission_v2_agent_on_show(cx);
-        let lead_updated = view.listing.as_ref().and_then(|l| l.updated_at.clone());
         let team = {
             let state = self.state.read(cx);
             let lead_working = state
@@ -503,23 +516,15 @@ impl Shell {
                 .text_color(theme.text_muted)
                 .child(text)
         };
-        if view.prs_tab {
-            let tabs = self.render_workstream_tabs(&theme, cx);
-            return Some(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(tabs)
-                    .child(self.render_workstream_prs(&theme, cx))
-                    .into_any_element(),
-            );
-        }
-        let summary = match team.len() {
-            0 => "No agents yet: the lead spawns them as it goes.".to_string(),
-            1 => "1 agent".to_string(),
-            n => format!("{n} agents"),
-        };
+        // Factory's search matches agents by name (`missionV2AgentsPanel`).
+        let query = view.search.read(cx).text().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let empty = team.is_empty();
+        let team: Vec<roster::Agent> = team
+            .into_iter()
+            .filter(|agent| !searching || agent.name.to_lowercase().contains(&query))
+            .collect();
+        let search = view.search.clone();
         let mut list = div()
             .id("workstream-roster")
             .flex_1()
@@ -528,46 +533,36 @@ impl Shell {
             .flex()
             .flex_col()
             .px(px(8.0))
-            .pb(px(12.0))
-            .child(
+            .pb(px(12.0));
+        if team.is_empty() {
+            let (title, detail) = if empty {
+                (NO_AGENTS_YET, Some(AGENTS_SHOW_UP))
+            } else {
+                (NO_MATCHING_AGENTS, None)
+            };
+            list = list.child(
                 div()
-                    .px(px(10.0))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
-                    .text_size(crate::typography::ui_rems(12.0))
-                    .text_color(theme.text_faint)
-                    .child(SharedString::from(summary)),
-            )
-            .child(
-                row("workstream-roster-lead".into(), selected.is_none())
+                    .pt(px(48.0))
+                    .px(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_center()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(crate::typography::ui_rems(13.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child("Lead"),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(crate::typography::ui_rems(11.5))
-                                    .text_color(theme.text_faint)
-                                    .child(age(lead_updated.as_deref())),
-                            ),
+                            .text_size(crate::typography::ui_rems(13.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(title),
                     )
-                    .on_click(cx.listener({
-                        let lead = chat_id.clone();
-                        move |this, _, _, cx| this.open_chat(lead.clone(), cx)
+                    .children(detail.map(|detail| {
+                        div()
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_color(theme.text_muted)
+                            .child(detail)
                     })),
             );
+        }
         for (status, group) in roster::groups(team) {
             let dot = match status {
                 Status::WaitingOnYou => theme.warning,
@@ -583,7 +578,7 @@ impl Shell {
                     .then(|| self.rename_input_for(&member.session, ChatRenameSurface::WorkstreamAgent))
                     .flatten();
                 let waiting = member.attention.is_some();
-                let detail = member.attention.clone().or_else(|| pending.then(|| "Starting".to_owned()));
+                let detail = roster::activity_line(&member).map(|(line, _)| line);
                 list = list.child(
                     row(format!("workstream-roster-{}", member.session).into(), active)
                         .child(
@@ -645,25 +640,21 @@ impl Shell {
                 );
             }
         }
-        list = list.child(
-            row("workstream-settings-open".into(), false)
-                .mt(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(icon(icons::SETTINGS_MINIMALISTIC).size(px(14.0)).text_color(theme.text_muted))
-                        .child(
-                            div()
-                                .text_size(crate::typography::ui_rems(13.0))
-                                .text_color(theme.text)
-                                .child(crate::harness::workstream_settings::TITLE),
-                        ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.open_workstream_settings(cx))),
-        );
-        let tabs = self.render_workstream_tabs(&theme, cx);
-        Some(div().size_full().flex().flex_col().child(tabs).child(list).into_any_element())
+        let field = div()
+            .mx(px(16.0))
+            .mt(px(10.0))
+            .mb(px(2.0))
+            .h(px(32.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(Theme::CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme.border)
+            .text_size(crate::typography::ui_rems(12.5))
+            .child(icon(icons::MAGNIFER).size(px(13.0)).text_color(theme.text_faint))
+            .child(div().flex_1().min_w_0().child(search));
+        Some(div().size_full().flex().flex_col().child(field).child(list).into_any_element())
     }
 }

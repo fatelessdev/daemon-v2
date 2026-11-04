@@ -34,7 +34,8 @@ impl Shell {
             .droid_session_state()
             .map_or("idle", |s| s.working_state.as_str())
             .to_owned();
-        let focused = self.right_pane_open(cx) && self.resolved_right_active(cx) == RightSurface::Mission;
+        let focused = self.right_pane_open(cx) && self.resolved_right_active(cx)
+            == RightSurface::Harness(crate::harness::tabs::HarnessTab::Agents);
         let card = AttentionCard::of(&team);
         let line = ActivityLine::of(
             &team,

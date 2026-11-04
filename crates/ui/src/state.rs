@@ -3313,6 +3313,8 @@ impl AppState {
     pub fn overview_chats(&self, now: DateTime<Utc>) -> Vec<(ChatIndicator, &Chat)> {
         let mut rows: Vec<(ChatIndicator, &Chat)> = self
             .visible_chats()
+            // A workstream's lead lists in the Workstreams section instead.
+            .filter(|c| !(self.mode.is_harness() && crate::harness_mode::is_mission_v2(c)))
             .filter(|c| match c.space_id.as_deref() {
                 // Project-less sessions are first-class rows.
                 None => true,

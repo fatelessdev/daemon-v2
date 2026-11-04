@@ -1,4 +1,4 @@
-//! The Workstream tab's Agents and PRs tabs, and the PRs tab itself
+//! A workstream's PRs tab in the right pane
 //! (decided in [`crate::harness::workstream_prs`]): every pull request the
 //! workstream's sessions recorded, in Factory's groups. Each one's state is
 //! read once from the provider through Zeron's change request; a row opens
@@ -18,51 +18,6 @@ pub(super) struct PrsView {
 }
 
 impl Shell {
-    pub(super) fn render_workstream_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(view) = self.mission_v2.as_ref() else {
-            return div().into_any_element();
-        };
-        let open = view
-            .listing
-            .as_ref()
-            .map(|l| {
-                prs::open_count(&prs::groups(&l.pull_requests, |url| {
-                    view.prs.metadata.get(url).cloned().flatten()
-                }))
-            })
-            .unwrap_or_default();
-        let tab = |id: &'static str, label: String, active: bool, show_prs: bool| {
-            div()
-                .id(id)
-                .px(px(10.0))
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .text_size(crate::typography::ui_rems(12.5))
-                .text_color(if active { theme.text } else { theme.text_muted })
-                .when(active, |el| el.bg(theme.glass_hover()))
-                .hover(|style| style.bg(theme.glass_hover()))
-                .child(SharedString::from(label))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(view) = this.mission_v2.as_mut() {
-                        view.prs_tab = show_prs;
-                    }
-                    cx.notify();
-                }))
-        };
-        let prs_label = if open > 0 { format!("{} {open}", prs::TAB) } else { prs::TAB.to_owned() };
-        div()
-            .flex()
-            .gap(px(4.0))
-            .px(px(16.0))
-            .pt(px(8.0))
-            .child(tab("workstream-tab-agents", prs::AGENTS_TAB.to_owned(), !view.prs_tab, false))
-            .child(tab("workstream-tab-prs", prs_label, view.prs_tab, true))
-            .into_any_element()
-    }
-
     /// Read what the provider says of the pull requests not read yet.
     fn read_workstream_prs(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.mission_v2.as_ref() else {

@@ -6982,6 +6982,65 @@ impl Transcript {
             .into_any_element()
     }
 
+    /// A message from another session of a Droid workstream, as Factory's
+    /// mission message row shows it (`nHa`, `iHa`, R:390330-390420): who
+    /// sent it ("Received message from Question Asker", or "From workstream
+    /// orchestrator" in an agent), then the message, left-ruled. The name
+    /// opens the sender's session.
+    #[allow(clippy::too_many_arguments)]
+    fn render_droid_sender_message(
+        &mut self,
+        row_id: &SharedString,
+        row_ix: usize,
+        sender: &zeron_proto::droid_session::DroidSender,
+        text: SharedString,
+        mentions: Arc<Vec<crate::composer::SentMentionSpan>>,
+        markdown: Option<UserMarkdown>,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use zeron_proto::droid_session::DroidSender;
+        let (lead, name) = match sender {
+            DroidSender::Agent { .. } => ("Received message from", Some(sender.label().to_owned())),
+            DroidSender::Orchestrator { .. } => ("From workstream orchestrator", None),
+        };
+        let key = sender.chat_key();
+        let (path, tint) = crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid);
+        let caption = user_caption(theme)
+            .id(SharedString::from(format!("{row_id}-droid-sender")))
+            .text_size(crate::typography::ui_rems(12.0))
+            .child(crate::icons::icon(path).size(px(12.0)).flex_none().text_color(tint.unwrap_or(theme.text_muted)))
+            .child(div().flex_none().child(lead))
+            .when_some(name, |el, name| {
+                el.child(div().min_w_0().truncate().text_color(theme.text).child(name))
+            })
+            .role(gpui::Role::Link)
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme.text))
+            .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                cx.emit(TranscriptEvent::OpenChat { chat_id: key.clone() });
+            }));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(caption)
+            .child(
+                div()
+                    .min_w_0()
+                    .border_l_2()
+                    .border_color(theme.accent.opacity(0.5))
+                    .pl(px(14.0))
+                    .text_size(crate::typography::ui_rems(14.0))
+                    .line_height(crate::typography::ui_rems(USER_LINE_HEIGHT))
+                    .text_color(theme.text)
+                    .child(self.render_user_body(row_id, row_ix, text, mentions, markdown, theme, window, cx)),
+            )
+            .into_any_element()
+    }
+
     /// `{lead} [logo] Chat` over a message between chats: chat `chat_id`'s
     /// provider mark and live title, `fallback` for one this workspace doesn't
     /// list. A listed chat opens on click. `end` aligns it over a user bubble;
@@ -8096,6 +8155,16 @@ impl Transcript {
                 // Attachment thumbnails ride ABOVE the bubble, right-aligned
                 // (chat-view.tsx RowView: UserAttachmentStrip then the text
                 // HStack); image-only sends show no bubble at all.
+                // A message from another session of a Droid workstream reads
+                // as that session's, never as the person's bubble.
+                let droid = sender.as_ref().and_then(|sender| {
+                    zeron_proto::droid_session::DroidSender::from_chat_key(&sender.chat_id, &sender.title)
+                });
+                if let Some(droid) = droid {
+                    self.render_droid_sender_message(
+                        &row.id, ix, &droid, text.clone(), mentions.clone(), markdown.clone(), &theme, window, cx,
+                    )
+                } else {
                 let mut column = div().w_full().flex().flex_col();
                 if let Some(sender) = sender {
                     column = column.child(self.render_agent_sender(&row.id, sender, &theme, cx));
@@ -8157,6 +8226,7 @@ impl Transcript {
                     );
                 }
                 column.into_any_element()
+                }
             }
             RowKind::SentMessage {
                 to,

@@ -185,6 +185,16 @@ impl Thread {
                         texts += 1;
                     }
                 }
+                // A message from another session of the workstream (an agent's
+                // report, the lead's assignment) names its sender as Zeron
+                // names a message from another chat: in the routing header
+                // the transcript lifts off (`DroidSender`, Factory's `sender`).
+                if role == Role::User
+                    && let Some(sender) = zeron_proto::droid_session::DroidSender::of(message)
+                    && let Some(MessagePart::Text { text, .. }) = parts.first_mut()
+                {
+                    *text = zeron_proto::agent_messages::agent_message(sender.label(), &sender.chat_key(), text);
+                }
                 // The person's images, as the app draws them from the message.
                 // Their bytes are kept here ([`Self::image`]); whoever shows
                 // the part gives it a file.
@@ -1075,4 +1085,27 @@ mod tests {
         assert!(!pieces[0].user);
         assert_eq!(pieces[0].parts[0].id(), "hook-h1");
     }
+
+    #[test]
+    fn a_message_from_another_session_names_its_sender() {
+        let mut thread = Thread::default();
+        let mut report = text("m1", "user", "Coffee.");
+        report["sender"] = json!({"kind": "agent", "sessionId": "s-agent", "title": "Question Asker"});
+        thread.upsert(&report);
+        thread.upsert(&text("m2", "user", "Thanks"));
+        let pieces = thread.pieces(&state());
+        let MessagePart::Text { text: first, .. } = &pieces[0].parts[0] else { panic!("text") };
+        let (sender, body) = zeron_proto::agent_messages::agent_message_sender(first).expect("header");
+        assert_eq!(body, "Coffee.");
+        assert_eq!(
+            zeron_proto::droid_session::DroidSender::from_chat_key(&sender.chat_id, &sender.title),
+            Some(zeron_proto::droid_session::DroidSender::Agent {
+                session_id: "s-agent".into(),
+                title: "Question Asker".into()
+            })
+        );
+        let MessagePart::Text { text: plain, .. } = &pieces[1].parts[0] else { panic!("text") };
+        assert_eq!(plain, "Thanks");
+    }
 }
+
