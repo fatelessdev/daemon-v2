@@ -42,7 +42,7 @@ Workstreams, missions, Software Factory and automations must feel like first-cla
 
 ## Overlaps: best of both
 
-The common case: to bring a Factory feature to life, Daemon built its own piece (a UI component, a primitive, a store, a driver path), and later upstream Zeron ships its own version of that same piece. Check every upstream merge for this, and whenever you notice it, merge the two before keeping either:
+The common case: to bring a Factory feature to life, Daemon built its own piece (a UI component, a primitive, a store, a driver path), and later upstream Zeron ships its own version of that same piece, in the GPUI app or in zgx, Zeron's next interface (`apps/zgx`). Harness mode being separate from Zeron mode changes nothing: it is built from Zeron's code and design language, so the rule holds there too. Check every upstream merge for this, and whenever you notice it, merge the two before keeping either:
 
 1. Read both side by side: behaviour, states, edge cases, wording, look, and code shape (which module is deeper, which edits less upstream code, which Zeron will keep improving).
 2. Think through what each does better and why, and what the Factory feature needs from the piece.
