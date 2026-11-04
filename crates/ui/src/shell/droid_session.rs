@@ -32,6 +32,8 @@ pub(super) struct DroidSessionWatch {
     pub(super) pending_loops: Vec<String>,
     /// `/rewind-conversation`'s modal, while open.
     pub(super) rewind: Option<super::droid_rewind::RewindModal>,
+    /// `/create-skill`'s dialog, while open.
+    pub(super) create_skill: Option<super::droid_create_skill::CreateSkillModal>,
     _watch: Task<()>,
 }
 
@@ -141,6 +143,7 @@ impl Shell {
             loops_open: false,
             pending_loops: Vec::new(),
             rewind: None,
+            create_skill: None,
             _watch: watch,
         });
     }
@@ -500,6 +503,11 @@ impl Shell {
                 }
             }
             DroidCommand::Context => self.open_droid_context(cx),
+            // Factory's Session Details (`N6l`): Zeron's session card holds
+            // the same details and Droid's token usage; Factory's credits
+            // section has no counterpart here (deviation 33).
+            DroidCommand::Cost => self.show_session_info(cx),
+            DroidCommand::CreateSkill(description) => self.open_droid_create_skill(description, window, cx),
         }
     }
 
@@ -654,15 +662,8 @@ impl Shell {
                             .child(div().text_color(theme.text_muted).child(SharedString::from(name)))
                             .child(SharedString::from(format!("{} tokens ({})", tokens(n), percent(n))))
                     }))
-                    .child(
-                        div()
-                            .pt(px(4.0))
-                            .text_size(crate::typography::ui_rems(11.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(
-                                "Token counts reflect raw LLM tokens and not Factory Standard Credits.",
-                            )),
-                    )
+                    // Factory's closing line ("…not Factory Standard Credits")
+                    // is left out: Daemon has no Factory credits (deviation 33).
                     .into_any_element()
             }
         };

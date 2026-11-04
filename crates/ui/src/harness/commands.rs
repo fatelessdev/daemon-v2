@@ -36,6 +36,11 @@ pub enum DroidCommand {
     Pin,
     /// `/btw [question]`: a side chat, asked without interrupting.
     Btw(Option<String>),
+    /// `/cost`: the session's details and token usage.
+    Cost,
+    /// `/create-skill [workflow]`: the Create Skill dialog, the field filled
+    /// with the argument.
+    CreateSkill(Option<String>),
 }
 
 /// A row of the `/` popup: its name, Factory's description, and a hint for
@@ -80,6 +85,14 @@ pub const ROWS: &[CommandRow] = &[
     CommandRow { name: "pin", description: "Toggle pin on the current session (alias: favorite)", argument: None },
     CommandRow { name: "favorite", description: "Alias for /pin", argument: None },
     CommandRow { name: "btw", description: "Ask a question without interrupting", argument: Some("question") },
+    // Factory's "Show token usage and cost details": Daemon has no Factory
+    // credits, so `/cost` shows token usage only (deviation 33).
+    CommandRow { name: "cost", description: "Show token usage", argument: None },
+    CommandRow {
+        name: "create-skill",
+        description: "Create a reusable skill from this session",
+        argument: Some("workflow"),
+    },
     // Droid runs these itself: the draft goes to it as Factory sends it (`HOo`).
     CommandRow {
         name: "readiness-report",
@@ -123,6 +136,8 @@ pub fn parse(text: &str) -> Option<DroidCommand> {
         "rewind-conversation" => bare(DroidCommand::Rewind),
         "pin" | "favorite" => bare(DroidCommand::Pin),
         "btw" => Some(DroidCommand::Btw(argument)),
+        "cost" => bare(DroidCommand::Cost),
+        "create-skill" => Some(DroidCommand::CreateSkill(argument)),
         _ => None,
     }
 }
@@ -140,6 +155,12 @@ mod tests {
         );
         assert_eq!(parse("/rename Release prep"), Some(DroidCommand::Rename(Some("Release prep".into()))));
         assert_eq!(parse("/clear"), Some(DroidCommand::New));
+        assert_eq!(parse("/cost"), Some(DroidCommand::Cost));
+        assert_eq!(
+            parse("/create-skill Triage CI"),
+            Some(DroidCommand::CreateSkill(Some("Triage CI".into())))
+        );
+        assert_eq!(parse("/fast"), None, "Factory's models only: not offered");
         assert_eq!(parse("/fork now"), None, "a command without an argument takes none");
         assert_eq!(parse("/deploy"), None, "Droid's own commands go to Droid");
         assert_eq!(parse("compress"), None);

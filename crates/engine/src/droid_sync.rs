@@ -25,7 +25,7 @@ pub(crate) async fn fork(
     else {
         return Ok(None);
     };
-    zeron_harness::droid::fork_session(session).await.map(Some)
+    zeron_harness::droid::fork_session(session, None).await.map(Some)
 }
 
 /// The chat follows the model its Droid session reports running on: its

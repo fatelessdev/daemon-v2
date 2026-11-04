@@ -73,6 +73,12 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
                 .await
                 .map(|id| serde_json::json!({ "newSessionId": id }))
         }
+        DroidSessionAction::Fork { title } => zeron_harness::droid::fork_session(&session_id, Some(&title))
+            .await
+            .map(|id| serde_json::json!({ "newSessionId": id })),
+        DroidSessionAction::Skills => zeron_harness::droid::skill_files(&session_id)
+            .await
+            .map(|files| serde_json::json!(files)),
     };
     done.map_err(|e| RpcError::Failed(e.to_string()))
 }

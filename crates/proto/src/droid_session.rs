@@ -341,6 +341,13 @@ pub enum DroidSessionAction {
     /// `{newSessionId}`.
     #[serde(rename_all = "camelCase")]
     Rewind { message_id: String, fork_title: String },
+    /// Fork the session under `title` (`fork_session`); answers
+    /// `{newSessionId}`.
+    #[serde(rename_all = "camelCase")]
+    Fork { title: String },
+    /// The skill files the session can use (`list_skills`, each skill's
+    /// `filePath`).
+    Skills,
 }
 
 /// A message of the person's a session can rewind to.

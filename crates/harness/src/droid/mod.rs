@@ -159,11 +159,16 @@ pub async fn follow_chat(session: &str, change: ChatChange) -> Result<(), Harnes
 
 /// Fork a Droid session as the desktop app's Fork Session does
 /// (`daemon.fork_session`): a new, independent session carrying the
-/// conversation so far. Returns its id.
-pub async fn fork_session(session: &str) -> Result<String, HarnessError> {
+/// conversation so far, under `title` when given (`/create-skill`'s fork).
+/// Returns its id.
+pub async fn fork_session(session: &str, title: Option<&str>) -> Result<String, HarnessError> {
     let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    let mut params = json!({"sessionId": session});
+    if let Some(title) = title {
+        params["title"] = json!(title);
+    }
     let forked = connection
-        .call("daemon.fork_session", json!({"sessionId": session}))
+        .call("daemon.fork_session", params)
         .await?
         .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))?;
     forked["newSessionId"]
@@ -405,6 +410,24 @@ pub async fn rewind(session: &str, message: &str, title: &str) -> Result<String,
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| HarnessError::Protocol("Factory daemon: rewind made no session".into()))
+}
+
+/// The skill files a session can use (`daemon.list_skills`, each skill's
+/// `filePath`), as the desktop app lists them for `/create-skill`.
+pub async fn skill_files(session: &str) -> Result<Vec<String>, HarnessError> {
+    let result = store::call(
+        daemon_client::port(&Default::default()),
+        "daemon.list_skills",
+        json!({"sessionId": session}),
+    )
+    .await?;
+    Ok(result["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|skill| skill["filePath"].as_str())
+        .map(str::to_owned)
+        .collect())
 }
 
 use std::path::{Path, PathBuf};

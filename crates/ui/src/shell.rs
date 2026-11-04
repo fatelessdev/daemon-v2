@@ -87,6 +87,7 @@ mod workstream_banners;
 mod workstream_settings;
 mod workstream_prs;
 mod droid_search;
+mod droid_create_skill;
 mod droid_rewind;
 mod mission_view;
 mod missions_page;
@@ -12353,6 +12354,7 @@ impl Shell {
             .children(self.droid_trust_overlay(window.viewport_size(), cx))
             .children(self.workstream_settings_overlay(window.viewport_size(), cx))
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
+            .children(self.droid_create_skill_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
 

@@ -1427,6 +1427,9 @@ pub fn rows_for_entry(
         // Lifted before the mention projection, so a comment body's own
         // Markdown never lands in the bubble.
         let (body, badges) = crate::badges::split(&parsed.text);
+        // Blocks meant for the model, not the person, as Factory hides them
+        // (Droid's automation and skill-creation prompts carry them).
+        let body = crate::harness::system_blocks::visible(&body).into_owned();
         let (sender, body) = match agent_message_sender(&body) {
             Some((sender, body)) => (Some(sender), body.to_owned()),
             None => (None, body),
