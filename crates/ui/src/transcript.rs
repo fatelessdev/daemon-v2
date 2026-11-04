@@ -3390,6 +3390,9 @@ pub struct Transcript {
     /// keyed by row id. Render-local like `folds` — never part of the row
     /// fingerprint, so toggling one costs a repaint, not a rebuild.
     user_folds: HashMap<SharedString, FoldState>,
+    /// Agents' reports in a lead's chat the person has opened (Factory folds
+    /// them, `nHa`).
+    droid_reports_open: HashSet<SharedString>,
     /// Full laid-out text heights for long user bubbles. The text's paint
     /// canvas writes these cells without notifying or mutating the transcript;
     /// click handlers read them as exact endpoints for the RESIZE tween. This
@@ -3855,6 +3858,7 @@ impl Transcript {
             historical_markdown: HashMap::new(),
             tool_details: HashMap::new(),
             user_folds: HashMap::new(),
+            droid_reports_open: HashSet::new(),
             user_heights: HashMap::new(),
             user_hold_task: None,
             user_hold_token: 0,
@@ -7015,9 +7019,62 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use zeron_proto::droid_session::DroidSender;
-        let (lead, name) = match sender {
-            DroidSender::Agent { .. } => ("Received message from", Some(sender.label().to_owned())),
-            // A mission worker's assignment, else a workstream lead's word.
+        let (path, tint) = crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid);
+        let mark = || crate::icons::icon(path).size(px(12.0)).flex_none().text_color(tint.unwrap_or(theme.text_muted));
+        let body = |this: &mut Self, window: &Window, cx: &mut Context<Self>| {
+            div()
+                .min_w_0()
+                .border_l_2()
+                .border_color(theme.accent.opacity(0.5))
+                .pl(px(14.0))
+                .text_size(crate::typography::ui_rems(14.0))
+                .line_height(crate::typography::ui_rems(USER_LINE_HEIGHT))
+                .text_color(theme.text)
+                .child(this.render_user_body(row_id, row_ix, text.clone(), mentions.clone(), markdown.clone(), theme, window, cx))
+        };
+        match sender {
+            // An agent's report to its lead, as Factory's `nHa` (R:390320):
+            // a folded row, "Received message from" and the agent, closed
+            // until opened; its header only opens and closes it.
+            DroidSender::Agent { .. } => {
+                let open = self.droid_reports_open.contains(row_id);
+                let key = row_id.clone();
+                let header = user_caption(theme)
+                    .id(SharedString::from(format!("{row_id}-droid-report")))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Received message from {}", sender.label()))
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.text))
+                    .child(
+                        crate::icons::icon(if open { crate::icons::ALT_ARROW_DOWN } else { crate::icons::ALT_ARROW_RIGHT })
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().flex_none().child("Received message from"))
+                    .child(mark())
+                    .child(div().min_w_0().truncate().text_color(theme.text).child(sender.label().to_owned()))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                        if !this.droid_reports_open.remove(&key) {
+                            this.droid_reports_open.insert(key.clone());
+                        }
+                        this.list.remeasure_items(row_ix..row_ix + 1);
+                        cx.notify();
+                    }));
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(header)
+                    .when(open, |el| el.child(body(self, window, cx)))
+                    .into_any_element()
+            }
+            // The orchestrator's word to an agent or a mission worker, as
+            // Factory's `iHa`: a label that opens the sender, then the
+            // message, never folded.
             DroidSender::Orchestrator { .. } => {
                 let worker = self
                     .state
@@ -7025,43 +7082,29 @@ impl Transcript {
                     .selected_chat_row()
                     .and_then(crate::harness::children::kind)
                     == Some(crate::harness::children::Kind::Worker);
-                (if worker { "From orchestrator" } else { "From workstream orchestrator" }, None)
-            }
-        };
-        let key = sender.chat_key();
-        let (path, tint) = crate::pickers::harness_brand_icon(zeron_proto::HarnessId::Droid);
-        let caption = user_caption(theme)
-            .id(SharedString::from(format!("{row_id}-droid-sender")))
-            .text_size(crate::typography::ui_rems(12.0))
-            .child(crate::icons::icon(path).size(px(12.0)).flex_none().text_color(tint.unwrap_or(theme.text_muted)))
-            .child(div().flex_none().child(lead))
-            .when_some(name, |el, name| {
-                el.child(div().min_w_0().truncate().text_color(theme.text).child(name))
-            })
-            .role(gpui::Role::Link)
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme.text))
-            .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
-                cx.emit(TranscriptEvent::OpenChat { chat_id: key.clone() });
-            }));
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(caption)
-            .child(
+                let lead = if worker { "From orchestrator" } else { "From workstream orchestrator" };
+                let key = sender.chat_key();
+                let caption = user_caption(theme)
+                    .id(SharedString::from(format!("{row_id}-droid-sender")))
+                    .text_size(crate::typography::ui_rems(12.0))
+                    .child(mark())
+                    .child(div().flex_none().child(lead))
+                    .role(gpui::Role::Link)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.text))
+                    .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                        cx.emit(TranscriptEvent::OpenChat { chat_id: key.clone() });
+                    }));
                 div()
-                    .min_w_0()
-                    .border_l_2()
-                    .border_color(theme.accent.opacity(0.5))
-                    .pl(px(14.0))
-                    .text_size(crate::typography::ui_rems(14.0))
-                    .line_height(crate::typography::ui_rems(USER_LINE_HEIGHT))
-                    .text_color(theme.text)
-                    .child(self.render_user_body(row_id, row_ix, text, mentions, markdown, theme, window, cx)),
-            )
-            .into_any_element()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(caption)
+                    .child(body(self, window, cx))
+                    .into_any_element()
+            }
+        }
     }
 
     /// `{lead} [logo] Chat` over a message between chats: chat `chat_id`'s

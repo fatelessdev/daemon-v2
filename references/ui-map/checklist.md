@@ -40,7 +40,7 @@ They spend tokens. The ones these phases depend on:
 4. Start: the steps show, then the new lead opens, listed in the section, placeholder "Message the orchestrator…". Its Droid session starts with your first message.
 5. The lead's right pane has **Agents** and **PRs** tabs. Agents: search (by name or id), groups Waiting on you / Working / Idle / Archived that fold (Archived folded at first), Idle's "Last activity" window, each row's line ("Has 1 question for you", "Starting", "Working"), unread dot, time since its state changed, and its PR badge (`#12 +1`) which opens the PR.
 6. The lead's `···` holds **Workstream settings…** (name, models).
-7. In the lead's chat, an agent's report reads "Received message from <agent>" with the message under it, not as your bubble; clicking the name opens the agent. In the agent's chat, its assignment reads "From workstream orchestrator".
+7. In the lead's chat, an agent's report is one folded line, "› Received message from <agent>"; clicking it opens the message under it, clicking again folds it. It never reads as your bubble. In the agent's chat, its assignment reads "From workstream orchestrator".
 8. The old Workstreams page and its sidebar entry are gone.
 
 ## Phase 4: Mission Control
