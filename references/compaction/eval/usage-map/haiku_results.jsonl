@@ -1,0 +1,18 @@
+{"i": 0, "secs": 9.4, "input": 40529, "cache_write": 0, "cache_read": 0, "output": 369, "cost_usd": 0.0042374000000000005, "error": null}
+{"i": 1, "secs": 11.8, "input": 39586, "cache_write": 0, "cache_read": 0, "output": 899, "cost_usd": 0.004408100000000001, "error": null}
+{"i": 2, "secs": 13.3, "input": 39530, "cache_write": 0, "cache_read": 0, "output": 1013, "cost_usd": 0.004459500000000001, "error": null}
+{"i": 3, "secs": 11.7, "input": 44224, "cache_write": 0, "cache_read": 0, "output": 824, "cost_usd": 0.0048344, "error": null}
+{"i": 4, "secs": 10.7, "input": 37383, "cache_write": 0, "cache_read": 0, "output": 538, "cost_usd": 0.0040073, "error": null}
+{"i": 5, "secs": 8.5, "input": 42642, "cache_write": 0, "cache_read": 0, "output": 291, "cost_usd": 0.0044097, "error": null}
+{"i": 100, "secs": 13.2, "input": 38509, "output": 537, "cost_usd": 0.0041194000000000005, "error": false}
+{"i": 101, "secs": 11.0, "input": 43730, "output": 772, "cost_usd": 0.004759, "error": false}
+{"i": 102, "secs": 9.1, "input": 49791, "output": 448, "cost_usd": 0.0052031, "error": false}
+{"i": 103, "secs": 12.9, "input": 41458, "output": 930, "cost_usd": 0.004610800000000001, "error": false}
+{"i": 104, "secs": 12.4, "input": 41055, "output": 825, "cost_usd": 0.004518, "error": false}
+{"i": 105, "secs": 9.8, "input": 44954, "output": 757, "cost_usd": 0.0048739000000000005, "error": false}
+{"i": 106, "secs": 16.1, "input": 49485, "output": 775, "cost_usd": 0.0053360000000000005, "error": false}
+{"i": 107, "secs": 12.1, "input": 40737, "output": 939, "cost_usd": 0.004543200000000001, "error": false}
+{"i": 108, "secs": 9.0, "input": 38397, "output": 354, "cost_usd": 0.0040167, "error": false}
+{"i": 109, "secs": 8.0, "input": 47209, "output": 375, "cost_usd": 0.0049084, "error": false}
+{"i": 110, "secs": 10.2, "input": 50311, "output": 824, "cost_usd": 0.0054431, "error": false}
+{"i": 111, "secs": 10.3, "input": 38853, "output": 499, "cost_usd": 0.0041348, "error": false}

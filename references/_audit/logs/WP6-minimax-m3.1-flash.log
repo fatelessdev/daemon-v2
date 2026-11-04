@@ -1,0 +1,2955 @@
+[0m
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead _audit/brief.md 
+> plan · minimax-m3.1-flash-free
+[0m⚙ [0mexecute {"code":"const r = await tools.shell({command: \"ls -la; echo '---'; ls _audit/; echo '---CONTEXT---'; ls _audit/context/ 2>/dev/null | head -50\"});\ntext(r);\n"} 
+> plan · minimax-m3.1-flash-free
+[0m⚙ [0mexecute {"code":"const s = search({query: \"read file directory glob grep shell command\"});\ntext(JSON.stringify(s, null, 2));\n"} 
+> plan · minimax-m3.1-flash-free
+[0m⚙ [0mexecute {"code":"const s = search({query: \"read file directory glob grep shell command\"});\nreturn JSON.stringify(s, null, 2);\n"} 
+> plan · minimax-m3.1-flash-free
+[0m$ [0mls -la && echo "=== _audit ===" && ls -R _audit | head -60
+total 20
+drwxr-xr-x 1 dashi 197609 0 Oct 21 05:22 .
+drwxr-xr-x 1 dashi 197609 0 Oct 19 10:07 ..
+drwxr-xr-x 1 dashi 197609 0 Oct 21 05:25 _audit
+drwxr-xr-x 1 dashi 197609 0 Oct 21 05:17 diri
+drwxr-xr-x 1 dashi 197609 0 Oct 21 05:17 waku
+drwxr-xr-x 1 dashi 197609 0 Oct 21 05:17 zeron
+=== _audit ===
+_audit:
+brief.md
+context
+logs
+make-wp.js
+reports
+run-agent.sh
+wp
+
+_audit/context:
+base-comparison.md
+diri-audit.md
+fork-carryover.md
+waku-audit.md
+zeron-audit.md
+
+_audit/logs:
+summary.txt
+WP10-haiku-5.5.log
+WP1-gpt-6.1-sol.log
+WP2-gpt-6.1-sol.log
+WP3-sonnet-5.5.log
+WP4-sonnet-5.5.log
+WP5-deepseek-v4.1-flash.log
+WP6-minimax-m3.1-flash.log
+WP7-deepseek-v4.1-flash.log
+WP8-haiku-5.5.log
+WP9-gemini-3.8-flash.log
+
+_audit/reports:
+WP10-haiku-5.5.md
+WP3-sonnet-5.5.md
+WP4-sonnet-5.5.md
+WP5-deepseek-v4.1-flash.md
+WP6-minimax-m3.1-flash.md
+WP7-deepseek-v4.1-flash.md
+WP8-haiku-5.5.md
+WP9-gemini-3.8-flash.md
+
+_audit/wp:
+WP1.md
+WP10.md
+WP2.md
+WP3.md
+WP4.md
+WP5.md
+WP6.md
+WP7.md
+WP8.md
+WP9.md
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead _audit/wp/WP6.md 
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && git log --oneline -3 && echo "=== sizes ===" && wc -l src/app/sidebar.rs src/app/command_palette.rs src/app/task_switcher.rs src/app/project_picker.rs src/app/sessions.rs src/app/right_panel.rs src/app/file_search.rs src/app/window_chrome.rs src/app.rs 2>&1
+10bcd72 bump
+4e9a48b Support OpenCode 2.0, which now installs as opencode (#249)
+433ed58 Make the project picker searchable and scrollable
+=== sizes ===
+  2637 src/app/sidebar.rs
+  2242 src/app/command_palette.rs
+   803 src/app/task_switcher.rs
+   554 src/app/project_picker.rs
+  1744 src/app/sessions.rs
+  4786 src/app/right_panel.rs
+  1356 src/app/file_search.rs
+   406 src/app/window_chrome.rs
+  3092 src/app.rs
+ 17620 total
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && git log --oneline -3 && echo "=== dirs ===" && ls diri/crates/diri-app/src/ && echo "=== sidebar ===" && wc -l diri/crates/diri-app/src/sidebar/* diri/crates/diri-app/src/navigation/* diri/crates/diri-app/src/surface_shell/* diri/crates/diri-app/src/root/* 2>&1
+4b3584f Merge pull request #811 from cristicretu/phone/terminal-ui
+dd7213d Merge pull request #810 from cristicretu/phone/terminal-stream
+046f9f2 Merge branch 'main' into phone/terminal-stream
+=== dirs ===
+agent_catalog.rs
+agent_setup.rs
+alerts.rs
+api_client
+app_theme
+app_theme.rs
+application_notifications.rs
+clipboard_transfer.rs
+code_editor
+code_intelligence.rs
+code_viewer.rs
+commands.rs
+composer.rs
+daemon_launch.rs
+default_terminal.rs
+delegation.rs
+details_ui.rs
+dev_build.rs
+diagnostics.rs
+diff.rs
+empty_workbench.rs
+entry.rs
+external_drop.rs
+file_links.rs
+file_tree.rs
+floating.rs
+fonts.rs
+fuzzy.rs
+gesture_delivery.rs
+git_review.rs
+git_ui
+gpui_view_cache_tests.rs
+haptics.rs
+held_hints.rs
+herdr_import.rs
+history.rs
+i18n.rs
+icons.rs
+imported_themes.rs
+inspector.rs
+launch_recipe.rs
+launcher
+launcher.rs
+login_item.rs
+macos
+main.rs
+markdown.rs
+markdown_view.rs
+menu_inbox.rs
+native_notifications.rs
+navigation
+navigation.rs
+notes
+notification_feed.rs
+notification_panel.rs
+notification_panel_tests.rs
+notifications.rs
+number_flow.rs
+open_handler.rs
+overview_calm.rs
+overview_fixture.rs
+overview_zoom.rs
+overview_zoom_surface.rs
+palette.rs
+palette_chrome.rs
+palette_workspace.rs
+path_picker.rs
+peek_settle.rs
+perf_overlay.rs
+phone_access.rs
+platform.rs
+pr_card.rs
+progress_mark.rs
+project_hue.rs
+query_editor.rs
+quick_open.rs
+quote.rs
+recovery.rs
+review_prompt.rs
+right_panel.rs
+root
+root.rs
+schedules_page.rs
+seam.rs
+secure_input.rs
+session_links.rs
+session_presentation.rs
+session_surfaces.rs
+settings.rs
+sidebar
+skills_catalog.rs
+skills_page.rs
+sounds.rs
+stall_stack.rs
+status_debug.rs
+store
+surface_shell
+surface_shell.rs
+switcher.rs
+tab_navigation.rs
+tab_peek.rs
+tab_peek_surface.rs
+tab_preview.rs
+telemetry.rs
+terminal_pane
+terminal_pane.rs
+text_input.rs
+toast.rs
+tooltip_warmth.rs
+transcript.rs
+updates.rs
+usage
+usage_activity.rs
+usage_chart.rs
+usage_page.rs
+usage_share.rs
+voice.rs
+whats_new.rs
+window_chrome.rs
+window_restore.rs
+windows_notifications.rs
+workbench.rs
+workspace_fixture.rs
+workspace_follow.rs
+workspace_geometry.rs
+workspace_peek_surface.rs
+workspace_preview.rs
+workspace_preview_source.rs
+workspace_workbench
+workspace_workbench.rs
+worktrees.rs
+=== sidebar ===
+    146 diri/crates/diri-app/src/sidebar/disclosure.rs
+    124 diri/crates/diri-app/src/sidebar/filter.rs
+wc: diri/crates/diri-app/src/sidebar/fixture: Is a directory
+      0 diri/crates/diri-app/src/sidebar/fixture
+    791 diri/crates/diri-app/src/sidebar/fixture.rs
+     24 diri/crates/diri-app/src/sidebar/mod.rs
+    663 diri/crates/diri-app/src/sidebar/row_motion.rs
+    364 diri/crates/diri-app/src/sidebar/row_window.rs
+    456 diri/crates/diri-app/src/sidebar/state.rs
+    566 diri/crates/diri-app/src/sidebar/title_settle.rs
+wc: diri/crates/diri-app/src/sidebar/view: Is a directory
+      0 diri/crates/diri-app/src/sidebar/view
+  14116 diri/crates/diri-app/src/sidebar/view.rs
+    315 diri/crates/diri-app/src/navigation/history_page.rs
+    473 diri/crates/diri-app/src/navigation/notes_page.rs
+   1332 diri/crates/diri-app/src/navigation/page_tests.rs
+   2180 diri/crates/diri-app/src/surface_shell/account_settings.rs
+    497 diri/crates/diri-app/src/surface_shell/computer_settings.rs
+     70 diri/crates/diri-app/src/surface_shell/import_settings.rs
+    342 diri/crates/diri-app/src/surface_shell/privacy_settings.rs
+    306 diri/crates/diri-app/src/surface_shell/voice_settings.rs
+    470 diri/crates/diri-app/src/surface_shell/worktree_settings.rs
+    420 diri/crates/diri-app/src/root/gesture_acceptance_tests.rs
+    140 diri/crates/diri-app/src/root/gesture_schedule_profile.rs
+    223 diri/crates/diri-app/src/root/held_hint_frames.rs
+    158 diri/crates/diri-app/src/root/held_hint_tests.rs
+    189 diri/crates/diri-app/src/root/peek_profile.rs
+    305 diri/crates/diri-app/src/root/perf_overlay_tests.rs
+    242 diri/crates/diri-app/src/root/progress_frames.rs
+    268 diri/crates/diri-app/src/root/project_agent_tests.rs
+    159 diri/crates/diri-app/src/root/row_motion_frames.rs
+    503 diri/crates/diri-app/src/root/session_end.rs
+    711 diri/crates/diri-app/src/root/session_focus_tests.rs
+   1037 diri/crates/diri-app/src/root/site_clips.rs
+    293 diri/crates/diri-app/src/root/split_pane_tests.rs
+    326 diri/crates/diri-app/src/root/theme_fade_frames.rs
+    178 diri/crates/diri-app/src/root/title_settle_frames.rs
+    766 diri/crates/diri-app/src/root/whats_new_clips.rs
+    140 diri/crates/diri-app/src/root/whats_new_tests.rs
+    468 diri/crates/diri-app/src/root/window_navigation_tests.rs
+    364 diri/crates/diri-app/src/root/workspace_launches.rs
+    265 diri/crates/diri-app/src/root/workspace_palette_tests.rs
+  30390 total
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && git log --oneline -3 && echo "=== ui src ===" && ls crates/ui/src/ && echo "=== shell ===" && wc -l crates/ui/src/shell.rs crates/ui/src/shell/* crates/ui/src/files/* crates/ui/src/workspace_links.rs crates/ui/src/project_actions.rs crates/ui/src/app_menus.rs crates/ui/src/rail.rs 2>&1
+911ec56e ACP: order advertised effort levels from lowest to highest (#953)
+c526d6f7 iOS: adapt to iPhone Duo (fold/unfold, uneven safe areas) (#942)
+2e8f02ec Bump version to v0.2.114
+=== ui src ===
+account_usage.rs
+app_menus.rs
+app_update.rs
+appearance.rs
+appshots
+appshots.rs
+asset_http.rs
+attachments.rs
+badges.rs
+browser
+change_requests.rs
+changes.rs
+comment_ui.rs
+comments.rs
+composer
+composer.rs
+composer_dictation_tests.rs
+composer_dock
+composer_dock.rs
+composer_markdown.rs
+context_usage.rs
+dictation
+dictation.rs
+edge_fade.rs
+file_icons.rs
+file-icons.json
+files
+frost.rs
+glass.rs
+haptics.rs
+history.rs
+icons.rs
+image_media.rs
+image_viewer.rs
+lib.rs
+links.rs
+loaders.rs
+markdown
+motion
+motion.rs
+new_thread_background_effects.rs
+new_thread_background_image.rs
+new_thread_background_mask.rs
+notice.rs
+notify.rs
+orb
+overscroll.rs
+pickers
+pickers.rs
+popover
+popover.rs
+project_actions.rs
+pull_request_code.rs
+pull_request_detail.rs
+pull_request_handoff.rs
+pull_request_interactions.rs
+pull_request_media.rs
+pull_request_skeleton.rs
+pull_request_test_support.rs
+pull_requests.rs
+queue.rs
+rail.rs
+roll_text.rs
+rounded_clip.rs
+running_pill.rs
+settings
+settings.rs
+shell
+shell.rs
+sound.rs
+state.rs
+surface_chrome.rs
+syntax_cache.rs
+terminal
+theme.rs
+theme_library.rs
+toast.rs
+todo_panel.rs
+tool_images.rs
+transcript.rs
+typography.rs
+visuals.rs
+voice
+voice.rs
+workspace_links.rs
+=== shell ===
+  19240 crates/ui/src/shell.rs
+    745 crates/ui/src/shell/actions_ui.rs
+    104 crates/ui/src/shell/chat_dropzone.rs
+    445 crates/ui/src/shell/chat_dropzone_tests.rs
+    133 crates/ui/src/shell/chat_pull_requests.rs
+    403 crates/ui/src/shell/chat_rename_tests.rs
+   2810 crates/ui/src/shell/command_palette.rs
+    419 crates/ui/src/shell/file_mutations.rs
+    742 crates/ui/src/shell/files_panel.rs
+    553 crates/ui/src/shell/files_panel_workspace_tests.rs
+   1048 crates/ui/src/shell/harness_updates.rs
+    178 crates/ui/src/shell/navigation_focus.rs
+    608 crates/ui/src/shell/navigation_tests.rs
+    528 crates/ui/src/shell/panel_interaction_tests.rs
+    651 crates/ui/src/shell/panel_layout.rs
+    458 crates/ui/src/shell/project_icon.rs
+    988 crates/ui/src/shell/pull_request_pane.rs
+    174 crates/ui/src/shell/search_warm.rs
+    729 crates/ui/src/shell/session_hover_card.rs
+    619 crates/ui/src/shell/session_info.rs
+    920 crates/ui/src/shell/session_lanes.rs
+    678 crates/ui/src/shell/side_chats.rs
+    221 crates/ui/src/shell/sidebar_pins.rs
+   1648 crates/ui/src/shell/sidebar_sections.rs
+   8522 crates/ui/src/shell/spaces.rs
+    804 crates/ui/src/shell/tabs.rs
+    166 crates/ui/src/shell/thread_search.rs
+   1120 crates/ui/src/shell/voice_stage.rs
+    980 crates/ui/src/files/client.rs
+    439 crates/ui/src/files/context_menu.rs
+    592 crates/ui/src/files/document.rs
+    634 crates/ui/src/files/drag.rs
+    240 crates/ui/src/files/editor.rs
+    348 crates/ui/src/files/editor_adapter.rs
+    496 crates/ui/src/files/git_status.rs
+    567 crates/ui/src/files/image_preview.rs
+     67 crates/ui/src/files/markdown_media.rs
+   2100 crates/ui/src/files/markdown_preview.rs
+   1403 crates/ui/src/files/mod.rs
+   1564 crates/ui/src/files/model.rs
+    514 crates/ui/src/files/mutations.rs
+   5217 crates/ui/src/files/preview.rs
+    595 crates/ui/src/files/rename.rs
+    917 crates/ui/src/files/search.rs
+     95 crates/ui/src/files/test_support.rs
+    900 crates/ui/src/files/tree.rs
+    324 crates/ui/src/files/watch.rs
+   1104 crates/ui/src/workspace_links.rs
+    468 crates/ui/src/project_actions.rs
+    487 crates/ui/src/app_menus.rs
+    805 crates/ui/src/rail.rs
+  66510 total
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd _audit/context && wc -l *.md && echo "=== base-comparison head ===" && head -60 base-comparison.md
+133 base-comparison.md
+   366 diri-audit.md
+    74 fork-carryover.md
+   244 waku-audit.md
+   186 zeron-audit.md
+  1003 total
+=== base-comparison head ===
+# Base selection and accepted feature map
+
+## Decision
+
+Use Zeron as daemon-v2's Base. Zeron now occupies the repository root. Preserve untouched Zeron on `main` and tag `comet-base-3518cc4`; perform all implementation on `workspace-harness`. Use the intact ignored repositories under `references/waku/` and `references/diri/` as Donors.
+
+Final Base-fitness ranking for a transcript-first personal ADE:
+
+| Candidate | Score | Best fit |
+| --- | ---: | --- |
+| Zeron | **8.6/10** | Structured conversation, composer, canonical Harness events, motion/theme, attachments, settings, tabs |
+| Waku | **8.4/10** | Local full Workspace, checkpoints, editor/browser, persistence, performance/accessibility |
+| Diri | **8.3/10** | Terminal-native workbench, Git review, attention, native operations, fixtures |
+
+The detailed source evidence is in `zeron-audit.md`, `waku-audit.md`, and `diri-audit.md` beside this file.
+
+## Updated product direction
+
+The active branch is not a gradual preservation of every Zeron subsystem. It is a clean Windows-first product branch:
+
+- Purge active multi-device/cloud infrastructure.
+- Purge active macOS-specific implementation.
+- Purge semantics for supervising unrelated agents, hosts, devices, organizations, and fleets.
+- Retain or adapt anything that creates, inspects, controls, explains, or recovers work performed by the personal Harness.
+- Ignore implementation overhead when classifying feature value.
+- Use deterministic Mock execution and a replaceable Scaffolding store to make Windows and feature ports testable before the personal Harness exists.
+
+Removed capabilities remain recoverable from the Preserved Base. They do not remain compiled as speculative compatibility code.
+
+## Keep from Zeron
+
+### Canonical ADE experience
+
+- Structured transcript and in-house Markdown: `crates/ui/src/transcript.rs`, `crates/ui/src/markdown/`.
+- Composer, requested-input QuestionPanel, attachments, optimistic echo, and Send/Steer/Stop behavior: `crates/ui/src/composer.rs`, `pickers.rs`, `attachments.rs`.
+- Tabs, local Workspace/project shell, terminal and Changes surfaces, settings, shortcuts, archive flows, theme, motion, frost/effects, loaders, message rail, and streaming veil.
+- Stable IDs, transcript deltas, virtualization, bounded queues/replay, mimalloc, image/doc eviction, lazy mirrors, and other landed memory work.
+- Repository/worktree/diff-capture behavior and run-journal/recovery concepts.
+
+### Retained execution primitives
+
+- Canonical `RunRequest`, `AgentEvent`, `ToolCall`, requested input, steering, interruption, and completion vocabulary: `crates/proto/src/agent.rs`.
+- Harness interface and Mock adapter: `crates/harness/src/lib.rs`, `mock.rs`.
+- ACP protocol/normalization capability when it serves the personal Harness or future workers: `crates/harness/src/acp/`.
+- Generic background/headless subprocess execution, PTY lifecycle, streaming, cancellation escalation, recovery, and journals.
+
+These primitives survive because they are useful to the target. Provider or orchestration assumptions surrounding them do not.
+
+## Purge from the active branch
+
+- Cloudflare Worker/Durable Objects, R2, Loro CRDT room sync, workspace/session rooms, compaction, presence, and nudges.
+- Device registry, device switcher/targeting, device-room relay, virtual sockets, remote command routing, and remote attachment ownership.
+- WorkOS authentication, organizations, account gates, and cloud onboarding.
+- Remote-controlled headless daemon behavior intended to host multi-device sessions.
+- macOS-specific window, menus, packaging, notification, updater, native framework, and platform implementation.
+- Product concepts whose only purpose is supervising unrelated external agents, hosts, devices, organizations, or fleets.
+- Legacy Harness/provider adapters not used by the personal Harness after cutover.
+
+The remotely controlled daemon and generic headless execution are different. The former is purged; the latter remains a Harness primitive. A new local persistent worker is future work only if runs must survive the desktop process.
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead _audit/context/waku-audit.md 
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit waku sidebar + sessions [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit waku palette and switchers [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit waku right panel + layout [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit diri sidebar [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit diri navigation palette switcher [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit diri overview zoom peek hints [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit diri layout workspace file tree [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit zeron shell tabs palette rail [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mAudit zeron files tree and layout [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead _audit/context/diri-audit.md 
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && echo "=== ctrl-tab / switcher ===" && grep -rn "ctrl-tab\|ctrl_tab\|CtrlTab\|ControlTab\|task_switcher\|TaskSwitcher\|app_switcher" --include=*.rs crates/ apps/ | head -30; echo "=== overview/zoom ===" && grep -rln "overview\|Overview" --include=*.rs crates/ | head -20; echo "=== peek ===" && grep -rn "peek\|Peek" --include=*.rs crates/ui/src | head -30
+=== ctrl-tab / switcher ===
+crates/ui/src/browser/model.rs:21:            ("\t", "ctrl-", "ctrl-tab"),
+crates/ui/src/settings.rs:1430:            // Off macOS "ctrl-tab" and "mod-tab" resolve to the same keystroke
+crates/ui/src/settings.rs:1435:            ShortcutId::NextSession if mac => "ctrl-tab",
+crates/ui/src/settings.rs:4161:        assert_eq!(badge_combo_on(true, "ctrl-tab"), "⌃Tab");
+crates/ui/src/shell.rs:16698:        for (key, expected) in [("ctrl-tab", 0), ("ctrl-tab", 1), ("ctrl-shift-tab", 0)] {
+=== overview/zoom ===
+crates/engine/src/repos.rs
+crates/proto/src/entities.rs
+crates/ui/examples/browser-fixture.rs
+crates/ui/src/history.rs
+crates/ui/src/pull_request_detail.rs
+crates/ui/src/pull_request_handoff.rs
+crates/ui/src/shell/spaces.rs
+crates/ui/src/shell/tabs.rs
+crates/ui/src/state.rs
+=== peek ===
+crates/ui/src/markdown/mermaid.rs:146:        .peekable();
+crates/ui/src/toast.rs:7://! - Collapsed, the newest toast sits in front and up to two older ones peek
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && echo "=== NextSession ===" && grep -rn "NextSession\|PrevSession" --include=*.rs crates/ | head -40
+=== NextSession ===
+crates/ui/src/settings/shortcuts.rs:274:                        matches!(id, ShortcutId::NextSession | ShortcutId::PrevSession),
+crates/ui/src/settings/shortcuts.rs:713:        | ShortcutId::NextSession
+crates/ui/src/settings/shortcuts.rs:714:        | ShortcutId::PrevSession
+crates/ui/src/settings.rs:1342:    NextSession,
+crates/ui/src/settings.rs:1343:    PrevSession,
+crates/ui/src/settings.rs:1362:        ShortcutId::NextSession,
+crates/ui/src/settings.rs:1363:        ShortcutId::PrevSession,
+crates/ui/src/settings.rs:1395:            ShortcutId::NextSession => "Next session or right pane tab",
+crates/ui/src/settings.rs:1396:            ShortcutId::PrevSession => "Previous session or right pane tab",
+crates/ui/src/settings.rs:1435:            ShortcutId::NextSession if mac => "ctrl-tab",
+crates/ui/src/settings.rs:1436:            ShortcutId::NextSession => "mod-tab",
+crates/ui/src/settings.rs:1437:            ShortcutId::PrevSession if mac => "ctrl-shift-tab",
+crates/ui/src/settings.rs:1438:            ShortcutId::PrevSession => "mod-shift-tab",
+crates/ui/src/settings.rs:1539:            next_session: ShortcutId::NextSession.default_combo().into(),
+crates/ui/src/settings.rs:1540:            prev_session: ShortcutId::PrevSession.default_combo().into(),
+crates/ui/src/settings.rs:1562:            ShortcutId::NextSession => &self.next_session,
+crates/ui/src/settings.rs:1563:            ShortcutId::PrevSession => &self.prev_session,
+crates/ui/src/settings.rs:1587:            ShortcutId::NextSession => self.next_session = combo,
+crates/ui/src/settings.rs:1588:            ShortcutId::PrevSession => self.prev_session = combo,
+crates/ui/src/settings.rs:3852:        assert_eq!(keymap.get(ShortcutId::NextSession), format!("{ctrl}-tab"));
+crates/ui/src/settings.rs:3854:            keymap.get(ShortcutId::PrevSession),
+crates/ui/src/settings.rs:4215:            keymap.get(ShortcutId::NextSession),
+crates/ui/src/settings.rs:4216:            ShortcutId::NextSession.default_combo()
+crates/ui/src/shell/navigation_tests.rs:29:                .on_action(cx.listener(|shell, _: &NextSession, window, cx| {
+crates/ui/src/shell/navigation_tests.rs:32:                .on_action(cx.listener(|shell, _: &PrevSession, window, cx| {
+crates/ui/src/shell/navigation_tests.rs:131:        ShortcutId::NextSession
+crates/ui/src/shell/navigation_tests.rs:133:        ShortcutId::PrevSession
+crates/ui/src/shell.rs:129:        NextSession,
+crates/ui/src/shell.rs:130:        PrevSession,
+crates/ui/src/shell.rs:474:                crate::settings::ShortcutId::NextSession.default_combo(),
+crates/ui/src/shell.rs:476:            NextSession,
+crates/ui/src/shell.rs:482:                crate::settings::ShortcutId::PrevSession.default_combo(),
+crates/ui/src/shell.rs:484:            PrevSession,
+crates/ui/src/shell.rs:13761:            .on_action(cx.listener(|this, _: &NextSession, window, cx| {
+crates/ui/src/shell.rs:13764:            .on_action(cx.listener(|this, _: &PrevSession, window, cx| {
+crates/ui/src/shell.rs:16632:            window.dispatch_action(Box::new(NextSession), cx);
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[offset=13740, limit=80][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn cycle_navigation" -A 60 crates/ui/src/shell.rs | head -80
+(no output)
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "cycle_navigation" --include=*.rs crates/ | head
+crates/ui/src/shell/navigation_tests.rs:30:                    shell.cycle_navigation(true, window, cx);
+crates/ui/src/shell/navigation_tests.rs:33:                    shell.cycle_navigation(false, window, cx);
+crates/ui/src/shell/tabs.rs:86:    pub(super) fn cycle_navigation(
+crates/ui/src/shell.rs:13762:                this.cycle_navigation(true, window, cx)
+crates/ui/src/shell.rs:13765:                this.cycle_navigation(false, window, cx)
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell/tabs.rs 
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "^pub\|^    pub fn\|^fn \|^impl\|enum \|struct " crates/ui/src/shell/command_palette.rs | head -80
+13:pub(super) const KEY_CONTEXT: &str = "CommandPalette";
+32:pub(super) struct CommandPalette {
+60:struct WorkspaceQuery<T> {
+71:impl<T: Default> WorkspaceQuery<T> {
+142:fn palette_workspace(shell: &Shell, cx: &App) -> Option<WorkspaceFilesClient> {
+152:fn search_error_message(error: &FilesClientError, what: &str) -> SharedString {
+173:struct EnterPress {
+177:impl EnterPress {
+189:pub(super) enum Tab {
+197:impl Tab {
+226:enum Section {
+236:impl Section {
+251:enum Command {
+259:impl Command {
+284:enum RowKind {
+297:struct PaletteRow {
+304:struct RowKey(Section, String);
+306:impl PaletteRow {
+326:struct PaletteSection {
+333:impl PaletteSection {
+355:fn matches_query(query: &str, text: &str) -> bool {
+361:fn commands_for(query: &str, is_dark: bool, can_archive: bool) -> Vec<Command> {
+379:fn split_path(path: &str) -> (&str, &str) {
+389:fn child_index(sections: &[PaletteSection], row_ix: usize) -> usize {
+402:fn scroll_child_index(sections: &[PaletteSection], row_ix: usize) -> usize {
+415:fn flat_rows(sections: &[PaletteSection]) -> Vec<&PaletteRow> {
+421:fn row_position(active: Option<&RowKey>, fallback: usize, rows: &[&PaletteRow]) -> usize {
+427:impl CommandPalette {
+443:impl Shell {
+1298:fn palette_section_header(
+1319:pub(super) fn palette_results_height(viewport: gpui::Size<Pixels>) -> f32 {
+1324:pub(super) fn palette_results_fade(
+1331:pub(super) fn palette_empty(
+1350:pub(super) fn palette_card(
+1370:pub(super) fn palette_header(theme: &Theme, search: AnyElement, hint: gpui::Div) -> gpui::Div {
+1392:pub(super) fn palette_footer() -> gpui::Div {
+1406:pub(super) fn palette_overlay(
+1437:pub(super) fn command_key_hint(theme: &Theme, keys: &str, label: &'static str) -> gpui::Div {
+1765:    struct FakeEngine {
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell/command_palette.rs [90m[limit=200, offset=189][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && echo "=== panel layout struct ===" && sed -n '1,120p' crates/ui/src/shell/panel_layout.rs
+=== panel layout struct ===
+//! Panel layout policy: which columns fit the window, how the open ones
+//! share its width, and the motion between arrangements.
+use super::*;
+
+/// A panel's content tween for a mask running `from → to`, given the content
+/// width laid out now. Opening from closed lays out at the destination and
+/// closing keeps the current layout, so the mask never reflows what it
+/// uncovers; a reversal between two open widths eases the layout to the
+/// destination instead of snapping to it on the last frame.
+pub(super) fn panel_content_tween(current: f32, from: f32, to: f32) -> (f32, f32) {
+    if from < 0.5 {
+        (to, to)
+    } else if to < 0.5 {
+        let width = current.max(from);
+        (width, width)
+    } else {
+        (current.max(from), to)
+    }
+}
+
+/// The surface host's half of `available`, the width the tools leave for
+/// the conversation and the host. When halves would break a minimum, the
+/// host keeps its own and the conversation keeps as much of its own as fits.
+pub(super) fn content_split(available: f32) -> f32 {
+    (available / 2.0)
+        .max(RIGHT_PANE_MIN)
+        .min((available - CHAT_PANEL_MIN).max(RIGHT_PANE_MIN))
+}
+
+/// What the Files and surface host columns paint, read before an action
+/// changes anything so the panels that stay open can ease from there.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PaintedPanels {
+    pub(super) files: f32,
+    pub(super) right: f32,
+    /// The width the surface host's content lays out at.
+    pub(super) right_content: f32,
+    /// The width Files' content lays out at.
+    pub(super) files_content: f32,
+    /// The width the conversation's content lays out at.
+    pub(super) conversation_content: f32,
+}
+
+/// The columns beside the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuxiliaryPanel {
+    Sidebar,
+    Right,
+    Files,
+}
+
+/// Responsive visibility is separate from each panel's open flag. A hidden
+/// panel keeps its tabs and width preference and returns when space permits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct HorizontalPanelFit {
+    pub(super) sidebar: bool,
+    pub(super) right: bool,
+    pub(super) files: bool,
+    pub(super) sidebar_limit: f32,
+}
+
+/// Everything [`horizontal_panel_fit`] reads, in its argument order.
+pub(super) type FitInputs = (f32, f32, (bool, u64), (bool, u64), (bool, u64), bool);
+
+pub(super) fn horizontal_panel_fit(
+    viewport: f32,
+    sidebar_width: f32,
+    sidebar: (bool, u64),
+    right: (bool, u64),
+    files: (bool, u64),
+    expanded: bool,
+) -> HorizontalPanelFit {
+    let mut visible = [
+        (AuxiliaryPanel::Sidebar, sidebar.0, sidebar.1),
+        (AuxiliaryPanel::Right, right.0, right.1),
+        (AuxiliaryPanel::Files, files.0, files.1),
+    ];
+    let viewport = viewport.max(0.0);
+    // Takeover only spends the conversation's width on the right pane. Keep
+    // the ordinary fit for the other columns so expansion cannot resurrect a
+    // hidden panel or widen a sidebar whose preferred width was squeezed.
+    // Below the chat + right minima, the right pane alone may still take over.
+    let narrow_takeover = expanded && right.0 && viewport < CHAT_PANEL_MIN + RIGHT_PANE_MIN;
+    if narrow_takeover {
+        visible[0].1 = false;
+        visible[2].1 = false;
+    }
+    loop {
+        let sidebar_open = visible[0].1;
+        let right_open = visible[1].1;
+        let files_open = visible[2].1;
+        let chat_floor = if right_open && narrow_takeover {
+            0.0
+        } else {
+            CHAT_PANEL_MIN
+        };
+        let minimum = chat_floor
+            + if sidebar_open { SIDEBAR_MIN } else { 0.0 }
+            + if right_open { RIGHT_PANE_MIN } else { 0.0 }
+            + if files_open { FILES_PANEL_MIN } else { 0.0 };
+        if minimum <= viewport {
+            return HorizontalPanelFit {
+                sidebar: sidebar_open,
+                right: right_open,
+                files: files_open,
+                sidebar_limit: if sidebar_open {
+                    (viewport
+                        - chat_floor
+                        - if right_open { RIGHT_PANE_MIN } else { 0.0 }
+                        - if files_open { FILES_PANEL_MIN } else { 0.0 })
+                    .min(sidebar_width)
+                } else {
+                    0.0
+                },
+            };
+        }
+        // Takeover is the user's explicit choice to give the surface the
+        // conversation's space. Evict the other columns before that surface.
+        let victim = visible
+            .iter()
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "sidebar_width\|right_pane_width\|files_panel_width\|panel_widths" --include=*.rs crates/ | grep -v test | head -40
+crates/ui/examples/sidebar-fixture.rs:20:        settings.sidebar_width = 310.0;
+crates/ui/src/settings/appearance.rs:111:    sidebar_width: f32,
+crates/ui/src/settings/appearance.rs:118:            sidebar_width
+crates/ui/src/settings/appearance.rs:2752:            background_preview_size(viewport, settings.sidebar_width, settings.sidebar_collapsed);
+crates/ui/src/settings/widgets.rs:18:pub fn set_sidebar_width(width: f32, cx: &mut gpui::App) {
+crates/ui/src/settings/widgets.rs:24:fn sidebar_width(cx: &gpui::App) -> f32 {
+crates/ui/src/settings/widgets.rs:30:pub fn pane_bounds(viewport: gpui::Size<Pixels>, sidebar_width: f32) -> gpui::Bounds<Pixels> {
+crates/ui/src/settings/widgets.rs:31:    let left = px(sidebar_width).min(viewport.width);
+crates/ui/src/settings/widgets.rs:43:        pane_bounds(window.viewport_size(), sidebar_width(cx))
+crates/ui/src/settings/widgets.rs:77:        let limits = dropdown_limits(window.viewport_size(), sidebar_width(cx));
+crates/ui/src/settings/widgets.rs:89:fn dropdown_limits(viewport: gpui::Size<Pixels>, sidebar_width: f32) -> gpui::Bounds<Pixels> {
+crates/ui/src/settings/widgets.rs:90:    let pane = pane_bounds(viewport, sidebar_width);
+crates/ui/src/settings.rs:1003:    pub sidebar_width: f32,
+crates/ui/src/settings.rs:1073:    pub files_panel_width: f32,
+crates/ui/src/settings.rs:1077:    pub right_pane_width: f32,
+crates/ui/src/settings.rs:1208:            sidebar_width: SIDEBAR_DEFAULT,
+crates/ui/src/settings.rs:1236:            files_panel_width: FILES_PANEL_DEFAULT,
+crates/ui/src/settings.rs:1238:            right_pane_width: RIGHT_PANE_DEFAULT,
+crates/ui/src/settings.rs:1864:            sidebar_width,
+crates/ui/src/settings.rs:1892:            files_panel_width,
+crates/ui/src/settings.rs:1894:            right_pane_width,
+crates/ui/src/settings.rs:1957:        self.sidebar_width = clamp_or(
+crates/ui/src/settings.rs:1958:            self.sidebar_width,
+crates/ui/src/settings.rs:1965:        self.files_panel_width = clamp_or(
+crates/ui/src/settings.rs:1966:            self.files_panel_width,
+crates/ui/src/settings.rs:1971:        self.right_pane_width = min_or(self.right_pane_width, RIGHT_PANE_MIN, RIGHT_PANE_DEFAULT);
+crates/ui/src/settings.rs:2245:            assert_eq!(loaded.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2268:        assert_eq!(loaded.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2299:        assert_eq!(legacy.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2359:        assert_eq!(legacy.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2370:            assert_eq!(loaded.sidebar_width, 300.0, "{raw}");
+crates/ui/src/settings.rs:2471:                sidebar_width: 300.0,
+crates/ui/src/settings.rs:2476:            assert_eq!(settings.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2540:        assert_eq!(loaded.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2886:        assert_eq!(loaded.sidebar_width, 300.0);
+crates/ui/src/settings.rs:2905:            sidebar_width: 300.0,
+crates/ui/src/settings.rs:2948:            files_panel_width: 310.0,
+crates/ui/src/settings.rs:2950:            right_pane_width: 700.0,
+crates/ui/src/settings.rs:3075:        store.current.sidebar_width = 300.0;
+crates/ui/src/settings.rs:3088:        assert_eq!(reloaded.sidebar_width, 300.0);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "struct PanelState\|panels:" --include=*.rs crates/ui/src/ | head -20; echo "---"; grep -rn "fn panel_key" -A 12 crates/ui/src/shell.rs | head -20
+crates/ui/src/composer.rs:6075:    pub(crate) todo_panels: HashMap<String, crate::todo_panel::TodoPanelState>,
+crates/ui/src/composer.rs:6367:            todo_panels: HashMap::new(),
+crates/ui/src/shell.rs:2230:    panels: SessionPanels,
+crates/ui/src/shell.rs:2704:            panels: SessionPanels::default(),
+---
+3274:    fn panel_key(&self, cx: &App) -> String {
+3275-        if self.active_chat.is_empty() {
+3276-            crate::state::canvas_panel_key(self.state.read(cx).selected_space.as_deref())
+3277-        } else {
+3278-            self.active_chat.clone()
+3279-        }
+3280-    }
+3281-
+3282-    /// Whether the right pane shows. NOT gated on git any more: the pane is
+3283-    /// a surface HOST now (terminals work in any space), so only the Git
+3284-    /// surface rows check `space_git_detected`. Still hidden on the
+3285-    /// new-session canvas, where the titlebar carries no toggle to close it
+3286-    /// again (an earlier user request).
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "struct SessionPanels" -A 40 --include=*.rs crates/ui/src/ | head -60
+crates/ui/src/shell.rs:774:pub struct SessionPanels {
+crates/ui/src/shell.rs-775-    map: std::collections::HashMap<String, ChatPanels>,
+crates/ui/src/shell.rs-776-    /// Unique surface visits, oldest first, independent of the strip order.
+crates/ui/src/shell.rs-777-    right_tab_history: std::collections::HashMap<String, Vec<RightSurface>>,
+crates/ui/src/shell.rs-778-}
+crates/ui/src/shell.rs-779-
+crates/ui/src/shell.rs-780-impl SessionPanels {
+crates/ui/src/shell.rs-781-    pub fn get(&self, key: &str) -> ChatPanels {
+crates/ui/src/shell.rs-782-        self.map.get(key).copied().unwrap_or_default()
+crates/ui/src/shell.rs-783-    }
+crates/ui/src/shell.rs-784-
+crates/ui/src/shell.rs-785-    /// Flip the terminal flag for `key`; returns the new value.
+crates/ui/src/shell.rs-786-    pub fn toggle_terminal(&mut self, key: &str) -> bool {
+crates/ui/src/shell.rs-787-        let entry = self.map.entry(key.to_string()).or_default();
+crates/ui/src/shell.rs-788-        entry.terminal_open = !entry.terminal_open;
+crates/ui/src/shell.rs-789-        entry.terminal_open
+crates/ui/src/shell.rs-790-    }
+crates/ui/src/shell.rs-791-
+crates/ui/src/shell.rs-792-    /// Flip the changes flag for `key`; returns the new value.
+crates/ui/src/shell.rs-793-    pub fn toggle_changes(&mut self, key: &str) -> bool {
+crates/ui/src/shell.rs-794-        let entry = self.map.entry(key.to_string()).or_default();
+crates/ui/src/shell.rs-795-        entry.changes_open = !entry.changes_open;
+crates/ui/src/shell.rs-796-        entry.changes_open
+crates/ui/src/shell.rs-797-    }
+crates/ui/src/shell.rs-798-
+crates/ui/src/shell.rs-799-    /// Mutate `key`'s flags in place (right-pane surface bookkeeping).
+crates/ui/src/shell.rs-800-    pub fn update(&mut self, key: &str, f: impl FnOnce(&mut ChatPanels)) {
+crates/ui/src/shell.rs-801-        let panel = self.map.entry(key.to_string()).or_default();
+crates/ui/src/shell.rs-802-        let previous = panel.right_active;
+crates/ui/src/shell.rs-803-        f(panel);
+crates/ui/src/shell.rs-804-        let surface = panel.right_active;
+crates/ui/src/shell.rs-805-        if surface != previous && surface != RightSurface::Picker {
+crates/ui/src/shell.rs-806-            let history = self.right_tab_history.entry(key.to_string()).or_default();
+crates/ui/src/shell.rs-807-            history.retain(|visited| *visited != surface);
+crates/ui/src/shell.rs-808-            history.push(surface);
+crates/ui/src/shell.rs-809-        }
+crates/ui/src/shell.rs-810-    }
+crates/ui/src/shell.rs-811-
+crates/ui/src/shell.rs-812-    fn forget_right_surface(&mut self, key: &str, surface: RightSurface) {
+crates/ui/src/shell.rs-813-        if let Some(history) = self.right_tab_history.get_mut(key) {
+crates/ui/src/shell.rs-814-            history.retain(|visited| *visited != surface);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "enum RightSurface" -A 40 --include=*.rs crates/ui/src/ | head -50
+crates/ui/src/shell.rs:715:pub enum RightSurface {
+crates/ui/src/shell.rs-716-    #[default]
+crates/ui/src/shell.rs-717-    Picker,
+crates/ui/src/shell.rs-718-    File(u64),
+crates/ui/src/shell.rs-719-    Browser(u64),
+crates/ui/src/shell.rs-720-    Diff(u64),
+crates/ui/src/shell.rs-721-    Terminal(u64),
+crates/ui/src/shell.rs-722-    /// A subagent's transcript, read-only (per-subagent viz) — the handle
+crates/ui/src/shell.rs-723-    /// keys [`Shell::subagent_tabs`].
+crates/ui/src/shell.rs-724-    Subagent(u64),
+crates/ui/src/shell.rs-725-    SideChat(u64),
+crates/ui/src/shell.rs-726-    /// A pull request opened from the chat — keys [`Shell::chat_pull_requests`].
+crates/ui/src/shell.rs-727-    PullRequest(u64),
+crates/ui/src/shell.rs-728-}
+crates/ui/src/shell.rs-729-
+crates/ui/src/shell.rs-730-fn push_unique_right_surface(tabs: &mut Vec<RightSurface>, surface: RightSurface) -> bool {
+crates/ui/src/shell.rs-731-    if tabs.contains(&surface) {
+crates/ui/src/shell.rs-732-        false
+crates/ui/src/shell.rs-733-    } else {
+crates/ui/src/shell.rs-734-        tabs.push(surface);
+crates/ui/src/shell.rs-735-        true
+crates/ui/src/shell.rs-736-    }
+crates/ui/src/shell.rs-737-}
+crates/ui/src/shell.rs-738-
+crates/ui/src/shell.rs-739-fn workspace_file_title(path: &str) -> SharedString {
+crates/ui/src/shell.rs-740-    path.rsplit('/').next().unwrap_or(path).to_string().into()
+crates/ui/src/shell.rs-741-}
+crates/ui/src/shell.rs-742-
+crates/ui/src/shell.rs-743-/// Per-chat panel open flags (zeron parity: `sessionPanels` — the terminal and
+crates/ui/src/shell.rs-744-/// changes panels open *per session*, in memory only; heights and every other
+crates/ui/src/shell.rs-745-/// persisted setting stay global).
+crates/ui/src/shell.rs-746-///
+crates/ui/src/shell.rs-747-/// Everything defaults CLOSED — the right pane included (user request,
+crates/ui/src/shell.rs-748-/// revising the earlier default-open: it popped open on every session you
+crates/ui/src/shell.rs-749-/// visited). Opening is an explicit act, remembered per chat for the rest of
+crates/ui/src/shell.rs-750-/// the app run; a fresh open with no surface tabs lands on the picker.
+crates/ui/src/shell.rs-751-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+crates/ui/src/shell.rs-752-pub struct ChatPanels {
+crates/ui/src/shell.rs-753-    /// The explorer portion of the right pane is docked.
+crates/ui/src/shell.rs-754-    pub files_open: bool,
+crates/ui/src/shell.rs-755-    files_opened_at: u64,
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && sed -n '1,120p' src/app/task_switcher.rs
+//! Ctrl-Tab switching across Waku tasks.
+//!
+//! The task order is snapshotted when Control-Tab opens the overlay. Repeated
+//! presses move only the highlight; releasing Control commits once, so a
+//! switch never hydrates intermediate transcripts or reshuffles the cards
+//! underneath the pointer. The snapshot is capped at ten visited tasks and
+//! laid out in no more than two rows.
+
+use super::*;
+
+const CARD_WIDTH: f32 = 194.0;
+const CARD_HEIGHT: f32 = 169.0;
+const CARD_INSET: f32 = 9.0;
+const CARD_BOTTOM_INSET: f32 = 14.0;
+const PREVIEW_WIDTH: f32 = 176.0;
+const PREVIEW_HEIGHT: f32 = 119.0;
+const PREVIEW_TITLE_GAP: f32 = 9.0;
+const GRID_INSET: f32 = 8.0;
+const CONTAINER_RADIUS: f32 = 26.0;
+const MAX_COLUMNS: usize = 5;
+const MAX_ROWS: usize = 2;
+const MAX_TASKS: usize = MAX_COLUMNS * MAX_ROWS;
+const WINDOW_MARGIN: f32 = 44.0;
+
+/// Runtime-only switcher state. Restoration deliberately seeds only the
+/// selected task: opening old windows must not masquerade as user recency.
+pub(super) struct TaskSwitcherUi {
+    open: bool,
+    ordered_session_ids: Vec<Uuid>,
+    highlighted_session_id: Option<Uuid>,
+    original_session_id: Option<Uuid>,
+    recent_session_ids: Vec<Uuid>,
+    focus: FocusHandle,
+    previous_focus: Option<FocusHandle>,
+    list: ListState,
+    columns: usize,
+    generation: u64,
+}
+
+impl TaskSwitcherUi {
+    pub(super) fn new(focus: FocusHandle) -> Self {
+        Self {
+            open: false,
+            ordered_session_ids: Vec::new(),
+            highlighted_session_id: None,
+            original_session_id: None,
+            recent_session_ids: Vec::new(),
+            focus,
+            previous_focus: None,
+            list: ListState::new(0, ListAlignment::Top, px(CARD_HEIGHT * 2.0))
+                .with_uniform_item_height(px(CARD_HEIGHT)),
+            columns: 1,
+            generation: 0,
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn record_access(&mut self, session_id: Uuid) {
+        self.recent_session_ids
+            .retain(|recent| *recent != session_id);
+        self.recent_session_ids.insert(0, session_id);
+    }
+
+    pub(super) fn remove(&mut self, session_id: Uuid) {
+        self.recent_session_ids
+            .retain(|recent| *recent != session_id);
+        let highlighted_index = self
+            .ordered_session_ids
+            .iter()
+            .position(|candidate| *candidate == session_id);
+        self.ordered_session_ids
+            .retain(|candidate| *candidate != session_id);
+        if self.highlighted_session_id == Some(session_id) {
+            self.highlighted_session_id = highlighted_index.and_then(|index| {
+                self.ordered_session_ids
+                    .get(index.min(self.ordered_session_ids.len().saturating_sub(1)))
+                    .copied()
+            });
+        }
+        self.reset_list();
+    }
+
+    fn reset_list(&self) {
+        let rows = self.ordered_session_ids.len().div_ceil(self.columns.max(1));
+        self.list.reset_with_uniform_height(rows, px(CARD_HEIGHT));
+    }
+
+    fn reveal_highlight(&self) {
+        let Some(index) = self.highlighted_session_id.and_then(|highlighted| {
+            self.ordered_session_ids
+                .iter()
+                .position(|candidate| *candidate == highlighted)
+        }) else {
+            return;
+        };
+        self.list.scroll_to_reveal_item(index / self.columns.max(1));
+    }
+
+    fn configure_columns(&mut self, viewport_width: f32) {
+        let columns = task_switcher_column_count(self.ordered_session_ids.len(), viewport_width);
+        if columns != self.columns {
+            self.columns = columns;
+            self.reset_list();
+            self.reveal_highlight();
+        }
+    }
+
+    fn dismiss(&mut self) -> Option<FocusHandle> {
+        self.open = false;
+        self.ordered_session_ids.clear();
+        self.highlighted_session_id = None;
+        self.original_session_id = None;
+        self.columns = 1;
+        self.list.reset(0);
+        self.generation = self.generation.wrapping_add(1);
+        self.previous_focus.take()
+    }
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && echo "=== pickers ===" && ls crates/ui/src/pickers/ && grep -n "pub" crates/ui/src/pickers.rs | head -30
+=== pickers ===
+compact.rs
+78:pub struct HarnessCatalogChanged;
+85:pub fn bump_harness_catalog(cx: &mut App) {
+97:pub struct DraftConfig {
+98:    pub harness: Option<HarnessId>,
+99:    pub model: Option<String>,
+100:    pub reasoning: Option<ReasoningLevel>,
+103:    pub branch: Option<String>,
+105:    pub checkout: CheckoutKind,
+112:pub enum CheckoutKind {
+123:pub enum CheckoutPlan {
+140:pub struct ResolvedRunConfig {
+141:    pub harness: Option<HarnessId>,
+142:    pub model: Option<String>,
+143:    pub reasoning: Option<ReasoningLevel>,
+144:    pub model_options: serde_json::Map<String, serde_json::Value>,
+149:    pub fn chat_config(&self) -> Option<ChatConfig> {
+167:pub fn default_model(models: &[Model]) -> Option<&Model> {
+182:pub fn default_reasoning(ladder: &[ReasoningLevel]) -> Option<ReasoningLevel> {
+197:pub fn clamp_reasoning(
+211:pub fn reasoning_label(level: ReasoningLevel) -> &'static str {
+228:pub fn offered_options(
+333:pub fn folder_path_key(path: &str) -> String {
+399:pub fn same_folder_path(left: &str, right: &str) -> bool {
+404:pub fn parent_path(path: &str) -> Option<String> {
+425:pub fn child_path(base: &str, name: &str) -> String {
+439:pub fn completion_prefix_len(name: &str, query: &str) -> Option<usize> {
+456:pub fn segment_target(names: &[&str], query: &str) -> Option<usize> {
+476:pub fn is_typed_path(query: &str) -> bool {
+485:pub fn typed_path_target(query: &str, home: Option<&str>) -> Option<String> {
+533:pub fn breadcrumbs(path: &str) -> Vec<(String, String)> {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && sed -n '427,560p' crates/ui/src/shell/command_palette.rs
+impl CommandPalette {
+    fn active_position(&self, rows: &[&PaletteRow]) -> usize {
+        row_position(self.active.as_ref(), self.active_index, rows)
+    }
+
+    fn set_active(&mut self, rows: &[&PaletteRow], index: usize) {
+        self.active_index = index;
+        self.active = rows.get(index).map(|row| row.key());
+    }
+
+    fn reset_active(&mut self) {
+        self.active = None;
+        self.active_index = 0;
+    }
+}
+
+impl Shell {
+    pub(super) fn reset_command_palette_key_state(&mut self) {
+        if let Some(palette) = self.command_palette.as_mut() {
+            palette.enter_press.release();
+        }
+    }
+
+    pub(super) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            self.close_command_palette(window, cx);
+            return;
+        }
+        self.close_add_space(cx);
+        let search = cx.new(|cx| {
+            ComposerInput::with_context("Search threads, commands and files…", "PaletteSearch", cx)
+        });
+        let events = cx.subscribe(&search, |this, _, event, cx| {
+            if matches!(event, ComposerInputEvent::Edited) {
+                if let Some(palette) = this.command_palette.as_mut() {
+                    palette.reset_active();
+                    palette.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                }
+                this.search_palette_workspace(cx);
+                cx.notify();
+            }
+        });
+        let previous_focus = window.focused(cx);
+        self.command_palette = Some(CommandPalette {
+            search,
+            focus: cx.focus_handle(),
+            previous_focus,
+            tab: Tab::All,
+            active: None,
+            active_index: 0,
+            enter_press: EnterPress::default(),
+            focus_pending: true,
+            scroll: gpui::ScrollHandle::new(),
+            files: WorkspaceQuery::default(),
+            files_ready: None,
+            content: WorkspaceQuery::default(),
+            _search_events: events,
+        });
+        // Load the default Files list (recently changed files) right away.
+        self.search_palette_workspace(cx);
+        cx.notify();
+    }
+
+    pub(super) fn select_palette_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let Some(palette) = self.command_palette.as_mut() else {
+            return;
+        };
+        if palette.tab != tab {
+            palette.tab = tab;
+            palette.reset_active();
+            palette.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = self.command_palette.take() {
+            if let Some(focus) = palette.previous_focus {
+                window.focus(&focus, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Look the query up in the focused workspace: file names at once,
+    /// contents once typing pauses.
+    fn search_palette_workspace(&mut self, cx: &mut Context<Self>) {
+        let workspace = palette_workspace(self, cx);
+        let Some(palette) = self.command_palette.as_mut() else {
+            return;
+        };
+        let query = palette.search.read(cx).text().trim().to_owned();
+        // An empty query lists the workspace's recent files (the default
+        // Files list); a single character is too broad to search.
+        let Some(client) =
+            workspace.filter(|_| query.is_empty() || query.chars().count() >= MIN_WORKSPACE_QUERY_CHARS)
+        else {
+            palette.files.clear();
+            palette.content.clear();
+            return;
+        };
+
+        let generation = palette.files.begin();
+        let request = SearchWorkspaceFilesRequest {
+            target: client.target().clone(),
+            query: query.clone(),
+            include_ignored: false,
+            limit: Some(FILES_TAB_LIMIT as u16),
+        };
+        let names = client.clone();
+        let target = client.target().clone();
+        // The default list is a plain request: readiness is probed for typed
+        // queries, whose partial answers are worth retrying.
+        let mut probe = !request.query.is_empty() && palette.files_ready.as_ref() != Some(&target);
+        palette.files.task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let mut ready = false;
+                let result = async {
+                    // SearchWorkspaceFiles keeps its list-shaped wire response.
+                    // Check readiness BEFORE searching: a scan finishing after
+                    // a partial answer must still trigger one final search.
+                    // Once ready, the index stays built while in use, so later
+                    // keystrokes go straight to the search.
+                    let indexing = if probe {
+                        match names.warm_search().await {
+                            Ok(warm) => warm.state == WorkspaceSearchIndexState::Building,
+                            // Older hosts search without the new index/warm method.
+                            Err(FilesClientError::Unsupported(_)) => false,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        false
+                    };
+                    ready = probe && !indexing;
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "fn palette_footer" -A 20 crates/ui/src/shell/command_palette.rs | head -30; echo "=== key hint ==="; grep -rn "command_key_hint" crates/ui/src/shell/command_palette.rs | head
+1392:pub(super) fn palette_footer() -> gpui::Div {
+1393-    div()
+1394-        .flex_none()
+1395-        .px(px(16.0))
+1396-        .py(px(7.0))
+1397-        .border_t_1()
+1398-        .border_color(crate::theme::hairline(0.06))
+1399-        .flex()
+1400-        .flex_wrap()
+1401-        .items_center()
+1402-        .gap(px(12.0))
+1403-}
+1404-
+1405-/// Mount a palette card over the scrimmed window, frosted like the composer.
+1406-pub(super) fn palette_overlay(
+1407-    viewport: gpui::Size<Pixels>,
+1408-    card: gpui::Stateful<gpui::Div>,
+1409-) -> AnyElement {
+1410-    // Match the composer's 16px backdrop blur, including its opaque fallback.
+1411-    let card = crate::frost::frosted(16.0, crate::frost::MENU_BLUR, card);
+1412-    gpui::deferred(
+=== key hint ===
+1288:                    .child(command_key_hint(&theme, "↑ ↓", "Navigate"))
+1289:                    .child(command_key_hint(&theme, "↵", "Open"))
+1290:                    .child(command_key_hint(&theme, "Esc", "Close")),
+1437:pub(super) fn command_key_hint(theme: &Theme, keys: &str, label: &'static str) -> gpui::Div {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn \|struct \|enum \|impl " crates/ui/src/files/tree.rs | head -50
+26:pub(super) fn with_indent_guides(
+52:pub(super) fn sync_list_rows(
+105:fn tree_rail_geometry(
+117:fn tree_scroll_overflow(list: &gpui::ListState) -> (bool, bool) {
+127:impl popover::ScrollRailHost for FilesSurface {
+128:    fn rail_bar(&mut self) -> &mut popover::MenuScrollbarState {
+132:    fn rail_metrics(&mut self) -> Option<popover::MenuScrollbarMetrics> {
+139:    fn rail_press(&mut self, pointer_y: gpui::Pixels) -> bool {
+148:    fn rail_drag_to(&mut self, pointer_y: gpui::Pixels) -> bool {
+156:impl FilesSurface {
+160:    fn apply_tree_rail_target(
+175:    pub(super) fn on_tree_scrolled(&mut self, cx: &mut Context<Self>) {
+181:    fn on_tree_hovered(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+187:    pub(super) fn render_tree(&mut self, cx: &mut Context<Self>) -> AnyElement {
+250:    fn render_tree_row(
+505:    pub(super) fn activate_tree_path(&mut self, path: String, cx: &mut Context<Self>) {
+520:    fn toggle_tree_directory(&mut self, path: String, cx: &mut Context<Self>) {
+537:    fn on_tree_key_down(
+650:    pub(super) fn reveal_tree_selection(&self) {
+665:fn status_row(
+694:    fn rows(paths: &[&str]) -> Vec<VisibleTreeRow> {
+706:    fn tree_fades_only_at_edges_with_hidden_rows(cx: &mut gpui::TestAppContext) {
+707:        struct TestTree(ListState);
+708:        impl gpui::Render for TestTree {
+709:            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+757:    fn modifier_clicks_build_a_selection_without_opening(cx: &mut gpui::TestAppContext) {
+826:    fn plain_click_on_empty_space_clears_the_selection(cx: &mut gpui::TestAppContext) {
+862:    fn directory_load_keeps_the_viewport_on_the_same_path() {
+883:    fn removed_anchor_falls_back_to_parent_then_neighbor() {
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/files/tree.rs [90m[offset=537, limit=120][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "enum \|fn render_\|struct " crates/ui/src/shell/sidebar_sections.rs | head -40; echo "=== state.rs sidebar ==="; grep -n "fn sidebar_\|fn overview_chats\|fn spaces\|Space\b" crates/ui/src/state.rs | head -40
+27:pub(super) struct SectionDialog {
+271:    pub(super) fn render_custom_sidebar_section(
+713:    pub(super) fn render_lifted_sidebar_section(
+758:    pub(super) fn render_section_overlays(
+=== state.rs sidebar ===
+35:    EngineInfo, HarnessId, Session, SidebarPreferencesState, Space, WorkspaceScope,
+773:    pub spaces: Vec<Space>,
+1222:    pub fn apply_spaces(&mut self, mut spaces: Vec<Space>) -> bool {
+1968:    pub fn selected_space_row(&self) -> Option<&Space> {
+2012:    pub fn space_row(&self, space_id: &str) -> Option<&Space> {
+2019:    pub fn spaces_sorted(&self) -> Vec<&Space> {
+2020:        let mut spaces: Vec<&Space> = self.spaces.iter().collect();
+2025:    pub fn space_for_chat(&self, chat: &Chat) -> Option<&Space> {
+2031:    pub fn representative_space<'a>(&'a self, space: &'a Space) -> &'a Space {
+2037:    pub fn project_members(&self, space: &Space) -> Vec<&Space> {
+2040:        let mut members: Vec<&Space> = self
+2094:    pub fn space_device_tag(&self, space: &Space, now: DateTime<Utc>) -> (String, bool) {
+2121:    pub fn overview_chats(&self, now: DateTime<Utc>) -> Vec<(ChatIndicator, &Chat)> {
+2139:    pub fn sidebar_chats(
+2180:    pub fn projects(&self) -> Vec<Vec<&Space>> {
+2182:        let mut projects: Vec<Vec<&Space>> = self
+2200:    pub fn project_device_tag(&self, members: &[&Space], now: DateTime<Utc>) -> (String, bool) {
+4064:    fn space(id: &str, device_id: &str, path: &str, created_min: i64) -> Space {
+4068:        Space {
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/state.rs [90m[limit=80, offset=2121][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "overview" crates/ui/src/shell/spaces.rs | head -20; echo "=== state overview ==="; grep -n "overview" crates/ui/src/state.rs | head -20
+3621:            .overview_chats(Utc::now())
+=== state overview ===
+2121:    pub fn overview_chats(&self, now: DateTime<Utc>) -> Vec<(ChatIndicator, &Chat)> {
+2135:    /// The sidebar's active list exactly as it is drawn: [`Self::overview_chats`]
+2145:        self.overview_chats(now)
+4970:        // The overview shows every live-space chat (idle included) PLUS
+4975:        let overview: Vec<&str> = state
+4976:            .overview_chats(now)
+4980:        assert_eq!(overview, ["old", "new", "dangling"]);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && echo "=== target deps ===" && grep -n "target_os\|macos" Cargo.toml | head -30; echo "=== platform.rs ==="; grep -n "cfg(target_os" src/platform.rs | head -20
+=== target deps ===
+76:[target.'cfg(target_os = "macos")'.dependencies]
+147:[target.'cfg(target_os = "linux")'.dependencies]
+156:[target.'cfg(target_os = "windows")'.build-dependencies]
+159:[target.'cfg(target_os = "windows")'.dependencies]
+=== platform.rs ===
+3:#[cfg(target_os = "macos")]
+22:#[cfg(target_os = "macos")]
+68:#[cfg(target_os = "macos")]
+75:#[cfg(target_os = "linux")]
+96:#[cfg(target_os = "linux")]
+112:#[cfg(target_os = "windows")]
+135:#[cfg(target_os = "linux")]
+147:#[cfg(target_os = "macos")]
+203:#[cfg(target_os = "macos")]
+234:#[cfg(target_os = "macos")]
+266:#[cfg(target_os = "macos")]
+269:#[cfg(target_os = "macos")]
+290:#[cfg(target_os = "macos")]
+321:#[cfg(target_os = "macos")]
+350:#[cfg(target_os = "macos")]
+375:#[cfg(target_os = "linux")]
+397:#[cfg(target_os = "macos")]
+408:#[cfg(target_os = "macos")]
+439:#[cfg(target_os = "macos")]
+445:#[cfg(target_os = "macos")]
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && sed -n '100,135p' src/platform.rs; echo "=== windows deps ==="; sed -n '147,170p' Cargo.toml
+.output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|value| parse_boolean_setting(&value))
+        .is_some_and(|animations_enabled| !animations_enabled)
+}
+
+/// Ease of Access → "Show animations in Windows" clears
+/// `SPI_GETCLIENTAREAANIMATION`. GPUI has no Windows implementation of its
+/// own, and the call only reads a cached user setting, so startup can ask
+/// directly.
+#[cfg(target_os = "windows")]
+pub fn init_reduce_motion(cx: &mut gpui::App) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+
+    let mut animations_enabled: i32 = 1;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            std::ptr::from_mut(&mut animations_enabled).cast(),
+            0,
+        )
+    };
+    if read != 0 {
+        cx.set_reduce_motion(animations_enabled == 0);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+pub fn init_reduce_motion(_: &mut gpui::App) {}
+
+#[cfg(target_os = "linux")]
+=== windows deps ===
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux verifies the release archive with the same key as Sparkle and unpacks
+# it into a sibling staging prefix before the handoff helper swaps it in.
+ed25519-dalek = "2"
+flate2 = "1"
+# Matches the version GPUI exposes through `WindowOptions::icon`.
+image = { version = "0.25", default-features = false, features = ["png"] }
+tar = "0.4"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+# The browser surface. WebView2 is evergreen on Windows 10 and in-box on 11.
+# Waku drives it through `webview2-com` rather than wry because it needs the
+# *composition* controller, which renders into a DirectComposition visual
+# instead of a child HWND — see `browser::host` for why, and note that only
+# the environment can create one, so it cannot be reached from wry's
+# `WebViewExtWindows` after the fact.
+webview2-com = "0.38"
+# Same version GPUI is built against, so the portal's `IDCompositionVisual`
+# hands straight to `SetRootVisualTarget` with no ABI bridging. `windows-sys`
+# stays for the plain Win32 calls that do not need COM.
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -rn "target_os" diri/crates/diri-app/src/sidebar/view.rs | head -10; echo "=== app cargo ==="; grep -n "target_os" diri/crates/diri-app/Cargo.toml | head -20; echo "=== root.rs cfg ==="; grep -n "cfg(target_os" diri/crates/diri-app/src/root.rs | head -20; echo "=== workspace ==="; grep -n "members" -A 20 diri/Cargo.toml | head -30
+18:#[cfg(all(test, target_os = "macos"))]
+7164:    #[cfg(all(test, target_os = "macos"))]
+7172:    #[cfg(all(test, target_os = "macos"))]
+7180:    #[cfg(all(test, target_os = "macos"))]
+8489:    #[cfg(all(test, target_os = "macos"))]
+10156:    #[cfg(target_os = "macos")]
+10159:    #[cfg(target_os = "macos")]
+10543:    #[cfg(target_os = "macos")]
+12173:    #[cfg(target_os = "macos")]
+12295:    #[cfg(target_os = "macos")]
+=== app cargo ===
+88:[target.'cfg(target_os = "macos")'.dependencies]
+201:[target.'cfg(target_os = "macos")'.dev-dependencies]
+=== root.rs cfg ===
+77:#[cfg(target_os = "macos")]
+173:#[cfg(target_os = "macos")]
+307:    #[cfg(target_os = "macos")]
+401:    #[cfg(target_os = "macos")]
+415:    #[cfg(target_os = "macos")]
+1005:                        #[cfg(target_os = "macos")]
+1038:                        #[cfg(target_os = "macos")]
+1063:                        #[cfg(target_os = "macos")]
+1103:        #[cfg(target_os = "macos")]
+1106:        #[cfg(target_os = "macos")]
+1111:        #[cfg(target_os = "macos")]
+1207:                            #[cfg(target_os = "macos")]
+1433:        #[cfg(target_os = "macos")]
+1435:        #[cfg(target_os = "macos")]
+1437:        #[cfg(target_os = "macos")]
+1443:        #[cfg(target_os = "macos")]
+1527:            #[cfg(target_os = "macos")]
+1590:            #[cfg(target_os = "macos")]
+1606:            #[cfg(target_os = "macos")]
+4213:    #[cfg(target_os = "macos")]
+=== workspace ===
+2:members = [
+3-    "crates/diri-app",
+4-    "crates/diri-client",
+5-    "crates/diri-engine",
+6-    "crates/diri-i18n",
+7-    "crates/diri-node",
+8-    "crates/diri-notes",
+9-    "crates/dirijor-mcp",
+10-    "crates/diri-proto",
+11-    "crates/diri-platform",
+12-    "crates/diri-pty",
+13-    "crates/diri-remote",
+14-    "crates/diri-terminal-state",
+15-    "crates/diri-telemetry",
+16-    "crates/diri-term",
+17-    "crates/diri-ui",
+18-    "crates/diri-usage",
+19-    "crates/diri-updater",
+20-    "crates/diri-web",
+21-]
+22-exclude = ["vendor/alacritty_terminal"]
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && ls diri/crates/diri-platform/src/ 2>/dev/null && grep -rn "windows" diri/crates/diri-platform/src/*.rs | head -20; echo "=== pty ==="; ls diri/crates/diri-pty/src/
+child.rs
+directory.rs
+ipc
+ipc.rs
+job.rs
+launch.rs
+lib.rs
+pipe.rs
+poll.rs
+process.rs
+security
+security.rs
+signals.rs
+diri/crates/diri-platform/src/child.rs:10:#[cfg(windows)]
+diri/crates/diri-platform/src/child.rs:13:    job: std::os::windows::io::OwnedHandle,
+diri/crates/diri-platform/src/child.rs:15:#[cfg(windows)]
+diri/crates/diri-platform/src/child.rs:22:#[cfg(windows)]
+diri/crates/diri-platform/src/child.rs:28:#[cfg(windows)]
+diri/crates/diri-platform/src/child.rs:31:        use std::os::windows::io::AsRawHandle;
+diri/crates/diri-platform/src/child.rs:33:            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.as_raw_handle(), 1)
+diri/crates/diri-platform/src/child.rs:41:#[cfg(windows)]
+diri/crates/diri-platform/src/child.rs:45:        os::windows::{
+diri/crates/diri-platform/src/child.rs:50:    use windows_sys::Win32::{
+diri/crates/diri-platform/src/child.rs:99:#[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:2:#[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:17:    #[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:19:    #[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:40:        #[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:42:            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+diri/crates/diri-platform/src/directory.rs:43:            use windows_sys::Win32::Storage::FileSystem::*;
+diri/crates/diri-platform/src/directory.rs:114:        #[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:129:        #[cfg(windows)]
+diri/crates/diri-platform/src/directory.rs:155:        #[cfg(windows)]
+=== pty ===
+checkpoint.rs
+detached.rs
+foreground.rs
+lib.rs
+line_wait.rs
+process_facts
+process_facts.rs
+process_facts_windows.rs
+process_identity.rs
+unix.rs
+unix_socket.rs
+windows.rs
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn render_sidebar\|fn render_active_rows\|fn render_project\|fn render_sessions_section\|fn render_recent\|fn render_archived\|fn render_pinned" crates/ui/src/shell.rs crates/ui/src/shell/*.rs | head -30
+crates/ui/src/shell.rs:7367:    fn render_sidebar_options_titlebar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+crates/ui/src/shell.rs:7735:    fn render_sidebar(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+crates/ui/src/shell.rs:8870:    fn render_pinned_session_group(
+crates/ui/src/shell.rs:9846:    fn render_sidebar_footer_row(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+crates/ui/src/shell.rs:9910:    fn render_sidebar_footer(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+crates/ui/src/shell/actions_ui.rs:508:    pub(super) fn render_project_action_overlay(
+crates/ui/src/shell/project_icon.rs:282:    pub(super) fn render_project_icon(
+crates/ui/src/shell/project_icon.rs:307:    pub(super) fn render_project_group_icon(
+crates/ui/src/shell/spaces.rs:2704:    pub(super) fn render_sidebar_disclosure_body(
+crates/ui/src/shell/spaces.rs:2869:    fn render_sidebar_gap_row(
+crates/ui/src/shell/spaces.rs:4015:    fn render_sidebar_view_menu(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+crates/ui/src/shell/spaces.rs:4507:    pub(super) fn render_sidebar_view_trigger(
+crates/ui/src/shell/spaces.rs:5104:    pub(super) fn render_active_rows(
+crates/ui/src/shell/spaces.rs:5698:    pub(super) fn render_pinned_section(
+crates/ui/src/shell/spaces.rs:5770:    pub(super) fn render_sessions_section(
+crates/ui/src/shell/spaces.rs:5870:    pub(super) fn render_archived_section(
+crates/ui/src/shell/spaces.rs:6854:    fn render_project_crumb_menu(
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn \|MenuItem\|submenu" crates/ui/src/app_menus.rs | head -40
+6://! gpui_macos/src/platform.rs `fn set_menus`). Structure ported from zed's
+15:use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
+41:pub fn init(cx: &mut App) {
+69:fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+76:fn quit(_: &Quit, cx: &mut App) {
+80:pub(crate) fn request_quit(cx: &mut App) {
+86:fn prepare_quit(cx: &mut App) {
+100:pub(crate) fn quit_after_save(cx: &mut App) {
+106:fn close_window(_: &CloseWindow, cx: &mut App) {
+110:fn close_active_window(cx: &mut App) {
+139:pub fn bind_keys(cx: &mut App) {
+145:fn app_key_bindings(macos: bool) -> Vec<KeyBinding> {
+165:pub fn app_menus() -> Vec<Menu> {
+172:        MenuItem::action("About Zeron", About).disabled(!macos),
+175:        MenuItem::action("Check for Updates…", CheckForUpdates),
+176:        MenuItem::separator(),
+177:        MenuItem::action("Settings", shell::OpenSettings),
+178:        MenuItem::separator(),
+182:            MenuItem::os_submenu("Services", SystemMenuType::Services),
+183:            MenuItem::separator(),
+184:            MenuItem::action("Hide Zeron", Hide),
+185:            MenuItem::action("Hide Others", HideOthers),
+186:            MenuItem::action("Show All", ShowAll),
+187:            MenuItem::separator(),
+190:    app_items.push(MenuItem::action("Quit Zeron", Quit));
+202:            MenuItem::action("Undo", composer::Undo),
+203:            MenuItem::action("Redo", composer::Redo),
+204:            MenuItem::separator(),
+205:            MenuItem::os_action("Cut", composer::Cut, OsAction::Cut),
+206:            MenuItem::os_action("Copy", composer::Copy, OsAction::Copy),
+207:            MenuItem::os_action("Paste", composer::Paste, OsAction::Paste),
+208:            MenuItem::separator(),
+209:            MenuItem::os_action("Select All", composer::SelectAll, OsAction::SelectAll),
+215:        MenuItem::action("Appearance: System", AppearanceSystem),
+216:        MenuItem::action("Appearance: Light", AppearanceLight),
+217:        MenuItem::action("Appearance: Dark", AppearanceDark),
+222:            MenuItem::action("Minimize", Minimize),
+223:            MenuItem::action("Zoom", Zoom),
+224:            MenuItem::separator(),
+225:            MenuItem::action("Close Window", CloseWindow),
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "fn score\|fn fuzzy\|fn rank\|fn message_search\|session_message_search\|generation\|fn build_results\|enum PaletteItem\|enum Result" src/app/command_palette.rs | head -40
+355:    focus_generation: u64,
+369:    provider_session_generation: u64,
+380:            focus_generation: 0,
+394:            provider_session_generation: 0,
+452:        self.command_palette.focus_generation =
+453:            self.command_palette.focus_generation.wrapping_add(1);
+463:        self.command_palette.provider_session_generation = self
+465:            .provider_session_generation
+467:        let focus_generation = self.command_palette.focus_generation;
+492:                        && this.command_palette.focus_generation == focus_generation;
+507:        self.command_palette.focus_generation =
+508:            self.command_palette.focus_generation.wrapping_add(1);
+513:        self.command_palette.provider_session_generation = self
+515:            .provider_session_generation
+529:        self.command_palette.provider_session_generation = self
+531:            .provider_session_generation
+627:            .session_message_search(query.clone(), MESSAGE_SEARCH_LIMIT);
+1332:        self.command_palette.provider_session_generation = self
+1334:            .provider_session_generation
+1336:        let generation = self.command_palette.provider_session_generation;
+1351:                    || waku.command_palette.provider_session_generation != generation
+1481:        self.command_palette.provider_session_generation = self
+1483:            .provider_session_generation
+1485:        let generation = self.command_palette.provider_session_generation;
+1498:                    || waku.command_palette.provider_session_generation != generation
+1526:                        && waku.command_palette.provider_session_generation == generation
+2069:    fn score(query: &str, candidate: &str) -> Option<u32> {
+2077:    fn fuzzy_search_matches_command_words_and_initials() {
+2230:            "session_message_search(",
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/command_palette.rs [90m[limit=70, offset=2020][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "enum PaletteSection\|enum PaletteItem\|struct Palette\|fn palette_items\|fn build_items\|Recent\|Messages\|Actions\|Settings" src/app/command_palette.rs | head -40
+70:enum PaletteSection {
+76:    Settings,
+87:            Self::Settings => "command_palette.settings",
+95:            Self::Settings => 2,
+162:    OpenSettings(SettingsPage),
+813:                SettingsPage::General,
+819:                SettingsPage::Appearance,
+825:                SettingsPage::Providers,
+831:                SettingsPage::Skills,
+837:                SettingsPage::Usage,
+843:                SettingsPage::Daemon,
+849:                SettingsPage::ComputerUse,
+859:                PaletteSection::Settings,
+862:                (page == SettingsPage::General)
+864:                PaletteAction::OpenSettings(page),
+1589:            PaletteAction::OpenSettings(page) => {
+1590:                self.open_settings_action(&OpenSettings, window, cx);
+1601:                // came from Settings, reveal one normal app frame first so its
+2132:            PaletteSection::Settings,
+2165:        assert!(PaletteSection::Tasks.query_rank() < PaletteSection::Settings.query_rank());
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/command_palette.rs [90m[limit=60, offset=66][0m
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/command_palette.rs [90m[limit=90, offset=590][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "zoom\|Zoom" --include=*.rs crates/ui/src/ | grep -vi "browser\|viewport\|scale_factor" | head -20
+crates/ui/src/app_menus.rs:31:        Zoom,
+crates/ui/src/app_menus.rs:58:    // (crates/zed/src/zed.rs `register_action(Minimize/Zoom)`).
+crates/ui/src/app_menus.rs:60:    cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window| window.zoom_window()));
+crates/ui/src/app_menus.rs:223:            MenuItem::action("Zoom", Zoom),
+crates/ui/src/attachments.rs:1162:/// dragging and zoom controls are consumed by the viewer.
+crates/ui/src/files/image_preview.rs:430:    fn rendered_workspace_image_click_keeps_zoom_in_the_file_panel() {
+crates/ui/src/files/image_preview.rs:559:                        "zoom still targets the file panel after clicking the image"
+crates/ui/src/files/markdown_preview.rs:206:    zoom_source: Option<crate::image_media::MediaImage>,
+crates/ui/src/files/markdown_preview.rs:207:    zoom_render: Option<crate::image_media::MediaImage>,
+crates/ui/src/files/markdown_preview.rs:219:                .zoom_source
+crates/ui/src/files/markdown_preview.rs:226:        self.zoom_source = None;
+crates/ui/src/files/markdown_preview.rs:227:        self.zoom_render = None;
+crates/ui/src/files/markdown_preview.rs:271:        if let (Some(source), Some(preview)) = (&self.zoom_source, &mut self.preview_image) {
+crates/ui/src/files/markdown_preview.rs:286:                self.zoom_render.as_ref(),
+crates/ui/src/files/markdown_preview.rs:295:            self.zoom_render = Some(next);
+crates/ui/src/files/markdown_preview.rs:437:            zoom_source: None,
+crates/ui/src/files/markdown_preview.rs:438:            zoom_render: None,
+crates/ui/src/files/markdown_preview.rs:995:                view.zoom_source = Some(source.clone());
+crates/ui/src/files/markdown_preview.rs:1421:                .zoom_source
+crates/ui/src/files/markdown_preview.rs:1883:            assert!(view.read(cx).zoom_source.is_none());
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "enum SessionGroup\|Today\|Yesterday\|Previous 7\|Previous 30\|Older\|fn group" src/app/sidebar.rs | head -30
+23:    Today,
+24:    Yesterday,
+33:        Self::Today,
+34:        Self::Yesterday,
+43:            Self::Today => 0,
+44:            Self::Yesterday => 1,
+54:            Self::Today => tr!("sidebar.today"),
+55:            Self::Yesterday => tr!("sidebar.yesterday"),
+117:        return SessionDateGroup::Today;
+121:        return SessionDateGroup::Yesterday;
+1305:                SidebarGrouping::Updated => SidebarGroup::Updated(SessionDateGroup::Today),
+2368:    fn groups_sessions_by_calendar_period() {
+2371:            ((2026, 8, 12), SessionDateGroup::Today),
+2372:            ((2026, 8, 11), SessionDateGroup::Yesterday),
+2391:            SessionDateGroup::Today
+2398:        let group = SidebarGroup::Updated(SessionDateGroup::Today);
+2617:        let group = SidebarGroup::Updated(SessionDateGroup::Today);
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/sidebar.rs [90m[limit=70, offset=14][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "Today\|Yesterday\|ThisWeek\|date_group\|group_by" --include=*.rs crates/ui/src/shell/ crates/ui/src/state.rs | head -20
+crates/ui/src/shell/sidebar_sections.rs:1322:                input.update(cx, |input, cx| input.set_text("Today", cx));
+crates/ui/src/shell/sidebar_sections.rs:1326:                    "Today"
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "list()\|ListState\|uniform_item_height" crates/ui/src/shell/spaces.rs | head -20; echo "=== shell sidebar list ==="; grep -n "list()\|ListState\|uniform_item_height" crates/ui/src/shell.rs | head -20
+=== shell sidebar list ===
+15492:    fn file_surface_is_single_instance_per_tab_list() {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "uniform_item_height\|ListState::new\|list()" --include=*.rs crates/ui/src/ | grep -v "test" | head -30
+crates/ui/src/changes.rs:10://! - virtualized with gpui `list()` at LINE granularity — every file header,
+crates/ui/src/changes.rs:1765:            list: ListState::new(0, ListAlignment::Top, px(1024.0)),
+crates/ui/src/files/drag.rs:328:                    self.sync_tree_list();
+crates/ui/src/files/markdown_preview.rs:449:            list: ListState::new(0, ListAlignment::Top, px(400.0)),
+crates/ui/src/files/mod.rs:656:        let tree_list = ListState::new(0, ListAlignment::Top, px(560.0));
+crates/ui/src/files/mod.rs:694:            search_list: ListState::new(0, ListAlignment::Top, px(420.0)),
+crates/ui/src/files/mod.rs:1010:            self.sync_tree_list();
+crates/ui/src/files/mod.rs:1045:        self.sync_tree_list();
+crates/ui/src/files/mod.rs:1053:            self.sync_tree_list();
+crates/ui/src/files/mod.rs:1100:                surface.sync_tree_list();
+crates/ui/src/files/mod.rs:1192:        self.sync_tree_list();
+crates/ui/src/files/mutations.rs:343:        self.sync_tree_list();
+crates/ui/src/files/preview.rs:133:            list: ListState::new(0, ListAlignment::Top, px(520.0)),
+crates/ui/src/files/preview.rs:1166:            self.sync_preview_list();
+crates/ui/src/files/preview.rs:1227:                        surface.sync_preview_list();
+crates/ui/src/files/preview.rs:1235:                        surface.sync_preview_list();
+crates/ui/src/files/preview.rs:1247:        self.sync_preview_list();
+crates/ui/src/files/preview.rs:2040:        self.sync_preview_list();
+crates/ui/src/files/preview.rs:4172:                surface.sync_preview_list();
+crates/ui/src/files/preview.rs:4295:                surface.sync_preview_list();
+crates/ui/src/files/preview.rs:4445:                surface.sync_preview_list();
+crates/ui/src/files/search.rs:514:                surface.sync_tree_list();
+crates/ui/src/files/tree.rs:90:    list.clone().with_uniform_item_height(px(TREE_ROW_HEIGHT));
+crates/ui/src/files/tree.rs:524:        self.sync_tree_list();
+crates/ui/src/files/tree.rs:611:                        self.sync_tree_list();
+crates/ui/src/files/tree.rs:719:        let state = ListState::new(10, ListAlignment::Top, px(0.0)).measure_all();
+crates/ui/src/files/tree.rs:866:        let list = ListState::new(old.len(), ListAlignment::Top, px(100.0))
+crates/ui/src/files/tree.rs:867:            .with_uniform_item_height(px(TREE_ROW_HEIGHT));
+crates/ui/src/files/tree.rs:887:        let list = ListState::new(old.len(), ListAlignment::Top, px(100.0));
+crates/ui/src/files/watch.rs:191:        self.sync_tree_list();
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "list()\|uniform_item_height\|ListState" src/app/sidebar.rs | head -20; echo "=== app.rs ==="; grep -n "list()\|uniform_item_height" src/app.rs | head -20
+382:fn reveal_sidebar_list_row(list: &ListState, rows: &[SidebarRow], index: usize) {
+1053:        // Restored selection exists before ListState knows the viewport size.
+1359:                .with_uniform_item_height(px(SIDEBAR_SESSION_ROW_HEIGHT));
+=== app.rs ===
+2933:                    .with_uniform_item_height(px(30.0)),
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/sidebar.rs [90m[limit=80, offset=1330][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "NavEntry\|nav.push\|nav.pop\|fn nav_\|NavStack" --include=*.rs crates/ui/src/ | grep -v test | head -25
+crates/ui/src/shell/pull_request_pane.rs:231:    pub(super) fn pull_request_pane_entry(&self) -> NavEntry {
+crates/ui/src/shell/pull_request_pane.rs:235:                NavEntry::PullRequest {
+crates/ui/src/shell/pull_request_pane.rs:240:            _ => NavEntry::PullRequests,
+crates/ui/src/shell/pull_request_pane.rs:318:        let entry = NavEntry::PullRequest {
+crates/ui/src/shell/pull_request_pane.rs:323:            self.nav.push(entry);
+crates/ui/src/shell/spaces.rs:2839:        self.nav.push(NavEntry::Chat(String::new()));
+crates/ui/src/shell/tabs.rs:225:        self.nav.push(NavEntry::Chat(chat_id.clone()));
+crates/ui/src/shell/tabs.rs:260:        self.nav.push(NavEntry::Chat(String::new()));
+crates/ui/src/shell.rs:847:pub enum NavEntry {
+crates/ui/src/shell.rs:866:    entries: Vec<NavEntry>,
+crates/ui/src/shell.rs:871:    pub fn new(initial: NavEntry) -> Self {
+crates/ui/src/shell.rs:878:    pub fn current(&self) -> &NavEntry {
+crates/ui/src/shell.rs:885:    pub fn push(&mut self, entry: NavEntry) {
+crates/ui/src/shell.rs:897:    pub fn replace(&mut self, entry: NavEntry) {
+crates/ui/src/shell.rs:906:    pub fn previous(&self) -> Option<&NavEntry> {
+crates/ui/src/shell.rs:916:    pub fn back(&mut self) -> Option<NavEntry> {
+crates/ui/src/shell.rs:924:    pub fn forward(&mut self) -> Option<NavEntry> {
+crates/ui/src/shell.rs:2531:            Route::Chat => NavEntry::Chat(String::new()),
+crates/ui/src/shell.rs:2532:            Route::PullRequests => NavEntry::PullRequests,
+crates/ui/src/shell.rs:2533:            Route::Settings(section) => NavEntry::Settings(section),
+crates/ui/src/shell.rs:3194:                let entry = NavEntry::Chat(self.active_chat.clone());
+crates/ui/src/shell.rs:3195:                if self.nav.len() == 1 && *self.nav.current() == NavEntry::Chat(String::new()) {
+crates/ui/src/shell.rs:3198:                    self.nav.push(entry);
+crates/ui/src/shell.rs:4731:                self.apply_nav(NavEntry::Chat(key), cx);
+crates/ui/src/shell.rs:4737:                self.apply_nav(NavEntry::Chat(key), cx);
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=100, offset=845][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "sidebar_search\|search_query\|fn filter_chats\|sidebar_filter" --include=*.rs crates/ui/src/shell/spaces.rs crates/ui/src/shell.rs | head -20
+crates/ui/src/shell.rs:8058:        search_query: Option<&str>,
+crates/ui/src/shell.rs:8070:        let row_id = if search_query.is_some() {
+crates/ui/src/shell.rs:8082:        let compact = search_query.is_none() && self.settings.sidebar_compact;
+crates/ui/src/shell.rs:8083:        let pr_surface = if search_query.is_some() {
+crates/ui/src/shell.rs:8088:        let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
+crates/ui/src/shell.rs:8098:        let project_icon = (project_icon && search_query.is_none())
+crates/ui/src/shell.rs:8101:        let archived_muted = archived && search_query.is_none() && !selected && !corner_hovered;
+crates/ui/src/shell.rs:8389:        let subline = if search_query.is_some() {
+crates/ui/src/shell.rs:8396:        let search_query_none = search_query.is_none();
+crates/ui/src/shell.rs:8397:        let rename_input = (search_query_none && !preview)
+crates/ui/src/shell.rs:8402:        let hover_card = (search_query_none
+crates/ui/src/shell.rs:8428:        let rest_text = if selected || search_query.is_some() {
+crates/ui/src/shell.rs:8451:            .rounded(px(if search_query.is_some() {
+crates/ui/src/shell.rs:8472:                        if search_query_none {
+crates/ui/src/shell.rs:8497:                    if event.click_count() >= 2 && search_query_none {
+crates/ui/src/shell.rs:8585:                    && search_query_none
+crates/ui/src/shell.rs:8631:                                .child(popover::search_highlight(space_name, search_query, theme)),
+crates/ui/src/shell.rs:8680:                                .child(popover::search_highlight(title, search_query, theme)),
+crates/ui/src/shell.rs:8840:                                    .child(popover::search_highlight(branch, search_query, theme)),
+crates/ui/src/shell.rs:8859:                                    search_query,
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "history\|back\|forward" src/app/sessions.rs | head -40
+79:                    || self.session_navigation.back_target() != Some(session_id)
+83:                let _ = self.session_navigation.go_back(from);
+87:                    || self.session_navigation.forward_target() != Some(session_id)
+91:                let _ = self.session_navigation.go_forward(from);
+114:                .background_executor()
+241:    /// moved — coming back to the window, or a turn finishing.
+329:        self.background_work.remove(&session_id);
+363:            cx.background_executor()
+399:        cx.background_executor()
+457:        self.ensure_usage_history(false, cx);
+680:    pub(super) fn navigate_back_action(
+696:        if let Some(target) = self.session_navigation.back_target() {
+706:    pub(super) fn navigate_forward_action(
+719:        if let Some(target) = self.session_navigation.forward_target() {
+738:                self.navigate_back_action(&NavigateBack, window, cx);
+742:                self.navigate_forward_action(&NavigateForward, window, cx);
+792:                    cx.background_executor()
+844:        // sessions, so they stay cached — switching back to a recent session
+886:            self.mark_background_work_lost(session_id);
+1220:            let needs_fallback = !self.turn_has_assistant_message(session_id);
+1223:                if needs_fallback {
+1636:                .background_executor()
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && git log --oneline -15 -- src/app/project_picker.rs src/app/task_switcher.rs src/app/command_palette.rs src/app/sidebar.rs src/app/right_panel.rs src/app/file_search.rs
+4e9a48b Support OpenCode 2.0, which now installs as opencode (#249)
+433ed58 Make the project picker searchable and scrollable
+968d42d fix Cursor model discovery and model options
+75183fb Integrate Cua Driver across desktop platforms and providers
+01235cd markdown: add katex support
+59fbe8e add opencode2 support and fix reasoning
+763fd56 mobile: refactor
+b4b5018 Hold Claude's turn open while it waits on background work
+d2f0f7c Scroll selected task in sidebar into view
+17b5252 expand /resume support to other providers
+7622cfd implement Resume for Codex and Claude Code
+b01cec5 Add task and agent thread ID copy actions
+4167534 Normalize multiline labels to single lines
+fb44a13 Fix file link parsing and platform-independent tests
+33a66dc Keep panel titles on one line with truncation
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && git log --oneline -25 -- diri/crates/diri-app/src/sidebar/ diri/crates/diri-app/src/navigation.rs diri/crates/diri-app/src/switcher.rs diri/crates/diri-app/src/palette.rs diri/crates/diri-app/src/quick_open.rs diri/crates/diri-app/src/overview_zoom.rs diri/crates/diri-app/src/tab_peek.rs diri/crates/diri-app/src/held_hints.rs diri/crates/diri-app/src/root.rs 2>&1 | head -30
+e476408 Lead the landing page with what only diri does (#802)
+1ef2893 Show the session ⌘K selects on Enter (#798)
+1795ffc Settings cleanup: regroup pages, split Appearance/Terminal, Voice page, fix Phone (#799)
+2724ba8 Talk with your agent: read finished turns aloud and answer by voice (#785)
+b292534 Agents use your Mac's apps in the background (computer tool) (#788)
+58307ff feat: native Windows desktop, ConPTY sessions, WSL hosts and signed updates (#605)
+c15fa6d Links popover: ⌘K-style list with readable titles (#774)
+cccdf34 Per-agent launch arguments (e.g. --dangerously-skip-permissions) (#772)
+745994b File remote worktree sessions under their checkout (#764)
+3aef80b Add interface styles and pane density (#750)
+ab3fb51 Show every account's email, plan and limits in Settings, and point out the one with room (#733)
+33b2278 Make the ⌘K palette compact: inset search field, solid ember selection (#754)
+9fd4f38 Grow the terminal theme catalog to 764 and import/export themes (#759)
+ea079cf Let diri be the default terminal for ssh://, man page links and .command files (#757)
+33dc941 Let the sidebar rename accept Chinese, Japanese and Korean input (#720) (#726)
+c344bfc Keep renamed conversations findable in History, open or closed (#725)
+5cca745 Build diri-app on Linux again (unblocks 0.9.4) (#718)
+03a7b2d Fix the flaky tests behind main's required CI failures (#714)
+338df57 Sidebar: put every row on one leading, title, and trailing column (#715)
+0d05097 Hold PTY resizes during seam drags so TUIs stop flashing (#702)
+41b7fa1 Give each agent its own coalition (no extra memory); bring interrupted sessions back (#693)
+4439e05 Interface localization: Simplified Chinese and Spanish (#695)
+e8e7320 Ely polish: performance overlay and render counters (#690)
+a89570c Ely polish: note backlinks, graph view, block handle, and agents that link notes (#683)
+843c019 Right panel: one toggle, close-last-tab closes, terminal background (#677)
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -rn "pane_density\|PaneDensity\|density" --include=*.rs diri/crates/diri-app/src/ | grep -v test | head -20
+diri/crates/diri-app/src/app_theme.rs:113:/// preview included): hue source, window material and glass density.
+diri/crates/diri-app/src/commands.rs:837:        "comfortable-density",
+diri/crates/diri-app/src/commands.rs:841:        "command.comfortable_density.palette_title",
+diri/crates/diri-app/src/commands.rs:843:        "density islands spacing comfortable panes layout appearance"
+diri/crates/diri-app/src/commands.rs:847:        "compact-density",
+diri/crates/diri-app/src/commands.rs:851:        "command.compact_density.palette_title",
+diri/crates/diri-app/src/commands.rs:853:        "density compact border panes layout appearance"
+diri/crates/diri-app/src/commands.rs:2047:                title: t("command.density.title"),
+diri/crates/diri-app/src/commands.rs:2048:                description: t("command.density.description"),
+diri/crates/diri-app/src/inspector.rs:356:    /// Comfortable density: the panel is a rounded island, and its title
+diri/crates/diri-app/src/inspector.rs:601:    /// gap above it in comfortable density.
+diri/crates/diri-app/src/navigation.rs:1116:            let density = store.preferences().pane_density;
+diri/crates/diri-app/src/navigation.rs:1125:                        if density == crate::store::PaneDensity::Comfortable =>
+diri/crates/diri-app/src/navigation.rs:1130:                        if density == crate::store::PaneDensity::Compact =>
+diri/crates/diri-app/src/palette.rs:1349:                "comfortable-density",
+diri/crates/diri-app/src/palette.rs:1350:                "compact-density",
+diri/crates/diri-app/src/root.rs:2679:                let density = if command == CommandId::ComfortableDensity {
+diri/crates/diri-app/src/root.rs:2680:                    crate::store::PaneDensity::Comfortable
+diri/crates/diri-app/src/root.rs:2682:                    crate::store::PaneDensity::Compact
+diri/crates/diri-app/src/root.rs:2688:                    .update_preferences(|prefs| prefs.pane_density = density);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -n "pane_density\|enum PaneDensity" -B2 -A6 diri/crates/diri-app/src/store/prefs.rs | head -40
+169-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+170-#[serde(rename_all = "camelCase")]
+171:pub enum PaneDensity {
+172-    /// Panes fill the window edge to edge, split by single hairlines.
+173-    Compact,
+174-    /// Each pane is a rounded island with a gap of window chrome around it.
+175-    /// Last because serde only takes `other` on the final variant.
+176-    #[default]
+177-    #[serde(other)]
+--
+547-    /// Islands (comfortable) or flush panes (compact).
+548-    #[serde(default)]
+549:    pub pane_density: PaneDensity,
+550-    /// Last size, position, and presentation mode of the key window.
+551-    pub window_placement: Option<WindowPlacement>,
+552-    /// The other windows open at the last quit, in no particular order. They
+553-    /// come back only when macOS keeps windows across a quit.
+554-    #[serde(default)]
+555-    pub additional_windows: Vec<SavedWindow>,
+--
+668-            window_transparency: window_transparency_default(),
+669-            interface_style: None,
+670:            pane_density: PaneDensity::Comfortable,
+671-            window_placement: None,
+672-            additional_windows: Vec::new(),
+673-            sidebar_visible: false,
+674-            sidebar_width: 248.0,
+675-            sidebar_grouping: SidebarGrouping::Project,
+676-            sidebar_lineage_highlights: true,
+--
+897-        let glass: Prefs = serde_json::from_str("{}").unwrap();
+898-        assert_eq!(glass.interface_style(), InterfaceStyle::Blended);
+899:        assert_eq!(glass.pane_density, PaneDensity::Comfortable);
+900-        let opaque: Prefs = serde_json::from_str(r#"{"windowMaterial":"opaque"}"#).unwrap();
+901-        assert_eq!(opaque.interface_style(), InterfaceStyle::Themed);
+902-    }
+903-
+904-    #[test]
+905-    fn a_chosen_style_round_trips_and_carries_its_material() {
+--
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn shortcut_overrides\|ShortcutOverrides\|custom_shortcuts\|fn keymap_for\|shortcut_recorder\|fn resolve_shortcut" --include=*.rs -r crates/ui/src/ | head -20; echo "=== shortcuts.rs ==="; grep -n "pub fn \|pub struct \|pub enum " crates/ui/src/settings/shortcuts.rs | head -40
+crates/ui/src/settings.rs:3766:    fn legacy_panel_defaults_migrate_and_custom_shortcuts_survive() {
+=== shortcuts.rs ===
+26:pub enum RecordOutcome {
+35:pub fn record_key(key: &str, ctrl: bool, alt: bool, shift: bool, cmd: bool) -> RecordOutcome {
+46:pub enum ShortcutsEvent {
+60:pub struct ShortcutsPage {
+94:    pub fn new(
+137:    pub fn show_appshots(&mut self, appshots: bool) {
+141:    pub fn show_section(&mut self, appshots: bool, general: bool) {
+372:pub struct ShortcutField {
+381:    pub fn new(id: ShortcutId, cx: &mut Context<Self>) -> Self {
+667:pub fn conflict_owner(keymap: &KeymapConfig, id: ShortcutId, combo: &str) -> Option<ShortcutId> {
+673:pub fn send_combo_is_reserved(_behavior: ComposerSendBehavior, combo: &str) -> bool {
+677:pub fn modifier_send_label(is_macos: bool) -> &'static str {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && sed -n '1,40p' crates/ui/src/rail.rs
+//! MessageRail (feature-inventory §1.8): a left vertical minimap of the user's
+//! prompts. The active tick brightens, hover grows the tick and shows a preview
+//! card (prompt + reply opening), click smooth-scrolls the transcript to that
+//! row. Hidden below a 48rem container width.
+//!
+//! Pure logic (tick extraction, active detection, width gate, previews) lives
+//! in free functions with unit tests; rendering is an `impl Transcript`
+//! extension since the rail shares the transcript's rows and `ListState`.
+
+use gpui::{AnyElement, Context, ListOffset, SharedString, div, prelude::*, px};
+use std::time::{Duration, Instant};
+
+use zeron_doc::{MessagePart, MessageRole, SessionMessageEntry};
+
+use crate::motion;
+use crate::popover;
+use crate::theme::Theme;
+use crate::transcript::Transcript;
+
+/// 48rem — the container width below which the rail (and wide gutters) collapse.
+pub const RAIL_MIN_CONTAINER_WIDTH: f32 = 768.0;
+
+pub fn rail_visible(container_width: f32) -> bool {
+    container_width >= RAIL_MIN_CONTAINER_WIDTH
+}
+
+/// Preview text caps (grapheme-unaware char cut is fine for a preview card).
+pub const PREVIEW_PROMPT_CHARS: usize = 160;
+pub const PREVIEW_REPLY_CHARS: usize = 200;
+
+/// One rail tick: a user prompt and the opening of the reply that followed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RailTick {
+    /// Message id — equals the user row's id in the transcript row model.
+    pub message_id: String,
+    pub prompt: String,
+    pub reply: Option<String>,
+}
+
+fn user_text(entry: &SessionMessageEntry) -> String {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && sed -n '1,60p' crates/ui/src/files/watch.rs
+use std::{collections::HashSet, time::Duration};
+
+use gpui::Context;
+use zeron_proto::{WorkspaceFileChangeKind, WorkspaceFileChanges};
+
+use super::{FilesEvent, FilesSurface, client::WorkspaceFilesClient, model::parent_path};
+
+impl FilesSurface {
+    pub(super) fn ensure_watch(&mut self, cx: &mut Context<Self>) {
+        if self.watch_task.is_some() {
+            return;
+        }
+        let Some(context) = self.request_context.clone() else {
+            return;
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let client = WorkspaceFilesClient::new(engine, context);
+        self.watch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                match client.watch().await {
+                    Ok(mut receiver) => {
+                        let _ = this.update(cx, |surface, cx| {
+                            surface.watch_error = None;
+                            cx.notify();
+                        });
+                        while let Some(value) = receiver.recv().await {
+                            let frame = serde_json::from_value::<WorkspaceFileChanges>(value);
+                            if this
+                                .update(cx, |surface, cx| match frame {
+                                    Ok(frame) => surface.apply_workspace_changes(frame, cx),
+                                    Err(error) => {
+                                        surface.watch_error = Some(
+                                            format!("File updates could not be decoded: {error}")
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if this
+                            .update(cx, |surface, cx| {
+                                surface.watch_error =
+                                    Some("File updates interrupted — retrying".into());
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        if this
+                            .update(cx, |surface, cx| {
+                                surface.watch_error = Some(error.to_string().into());
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "held_hint\|HeldHint\|modifiers_changed\|on_modifiers_changed" --include=*.rs crates/ui/src/ | head -20
+crates/ui/src/composer.rs:5295:            .on_modifiers_changed(cx.listener(Self::on_dictation_modifiers))
+crates/ui/src/shell.rs:6293:    fn on_modifiers_changed(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
+crates/ui/src/shell.rs:13811:            .on_modifiers_changed(
+crates/ui/src/shell.rs:13812:                cx.listener(|this, event, _, cx| this.on_modifiers_changed(event, cx)),
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=40, offset=6288][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "jump_hints\|jump_hints_visible" --include=*.rs crates/ui/src/ | head -20
+crates/ui/src/settings.rs:1717:pub fn jump_hints_visible(keymap: &KeymapConfig, primary: bool, alt: bool, shift: bool) -> bool {
+crates/ui/src/settings.rs:4119:    fn jump_hints_need_an_exact_modifier_match() {
+crates/ui/src/settings.rs:4122:        assert!(jump_hints_visible(&keymap, true, false, false));
+crates/ui/src/settings.rs:4124:        assert!(!jump_hints_visible(&keymap, true, false, true));
+crates/ui/src/settings.rs:4125:        assert!(!jump_hints_visible(&keymap, true, true, false));
+crates/ui/src/settings.rs:4127:        assert!(!jump_hints_visible(&keymap, false, false, false));
+crates/ui/src/settings.rs:4129:        assert!(!jump_hints_visible(&keymap, false, true, false));
+crates/ui/src/settings.rs:4136:        assert!(!jump_hints_visible(&rebound, true, false, false));
+crates/ui/src/settings.rs:4137:        assert!(jump_hints_visible(&rebound, true, true, false));
+crates/ui/src/settings.rs:4142:        assert!(!jump_hints_visible(&bare, false, false, false));
+crates/ui/src/shell/spaces.rs:5334:        let jump_hints = self.jump_hints && !self.overlay_owns_keyboard(cx);
+crates/ui/src/shell/spaces.rs:5394:                let jump_label: Option<SharedString> = if jump_hints && let Some(slot) = jump_slot {
+crates/ui/src/shell.rs:55:    TERMINAL_MIN_HEIGHT, UiSettings, badge_combo, jump_hints_visible, modifier_send_hint_visible,
+crates/ui/src/shell.rs:2023:    pub(super) jump_hints: bool,
+crates/ui/src/shell.rs:2575:            jump_hints: false,
+crates/ui/src/shell.rs:6294:        self.update_jump_hints(&event.modifiers, cx);
+crates/ui/src/shell.rs:6297:    fn update_jump_hints(&mut self, mods: &gpui::Modifiers, cx: &mut Context<Self>) {
+crates/ui/src/shell.rs:6307:            && jump_hints_visible(&self.settings.keymap, primary, mods.alt, mods.shift);
+crates/ui/src/shell.rs:6308:        self.set_jump_hints(visible, cx);
+crates/ui/src/shell.rs:6317:    pub(super) fn set_jump_hints(&mut self, visible: bool, cx: &mut Context<Self>) {
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell/spaces.rs [90m[limit=70, offset=5380][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && sed -n '1,80p' diri/crates/diri-app/src/held_hints.rs
+//! Hold ⌘ to see the shortcuts where they apply.
+//!
+//! Holding Command on its own for a moment fades small shortcut labels onto
+//! the controls they operate -- `⌘3` on the third session row, `⌘B` under the
+//! sidebar toggle -- and releasing it fades them out. It is the Mac version of
+//! the iPadOS hold-⌘ sheet, placed on the controls instead of in a cheat sheet.
+//!
+//! The behavior is a small pure state machine, [`HeldHints`], fed modifier,
+//! key, pointer and activation events with explicit instants so the timing is
+//! testable. `RootView` owns one per window and publishes it through the
+//! [`HeldHintsState`] global; each view that paints a hint reads it at render
+//! time with [`opacity`]. Nothing here runs at rest: the only timer is the
+//! one-shot hold delay, and frames are requested only while a fade is moving.
+
+use std::time::{Duration, Instant};
+
+use diri_ui::{Motion, SemanticColors, Typo};
+use gpui::{
+    AnyElement, App, Global, InteractiveElement, IntoElement, Modifiers, ParentElement, Styled,
+    Window, WindowId, div, px,
+};
+
+#[cfg(test)]
+use crate::commands::ShortcutOverrides;
+use crate::commands::{self, CommandId};
+
+/// How long ⌘ must be held alone before the hints appear.
+///
+/// A ⌘ chord's lead -- Command down to the letter down -- is well under half
+/// a second even when the hand has to travel to ⌘, or ⌘9. Anything with a
+/// second modifier (⌥⌘T, ⇧⌘D) cancels as soon as that modifier lands, so the
+/// delay only has to outlast the slowest single-letter chord. 700 ms clears
+/// that with margin while still arriving before a deliberate hold starts to
+/// feel like waiting.
+pub(crate) const HOLD_DELAY: Duration = Duration::from_millis(700);
+/// Appearing uses the shared overlay fade.
+pub(crate) const FADE_IN: Duration = Duration::from_millis((Motion::OVERLAY_FADE * 1000.0) as u64);
+/// Leaving is quicker than arriving: the hand has already moved on.
+pub(crate) const FADE_OUT: Duration =
+    Duration::from_millis((Motion::OVERLAY_FADE_OUT * 1000.0) as u64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Visibility {
+    Hidden,
+    /// Fading in (or fully shown once `FADE_IN` has passed).
+    Shown {
+        since: Instant,
+    },
+    /// Fading out from `from` opacity.
+    Hiding {
+        since: Instant,
+        from: f32,
+    },
+}
+
+/// The hold-⌘ state machine.
+///
+/// `idle` -> `armed` when ⌘ goes down alone -> `shown` once the hold delay
+/// passes -> `hidden` when ⌘ is released. Any other key, a second modifier or
+/// a click while ⌘ is down turns the hold into a chord: the hints never
+/// appear (or leave at once) and stay away until ⌘ is released. Losing
+/// window activation resets everything instantly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HeldHints {
+    command_down: bool,
+    /// This ⌘ press has been used for a chord or a ⌘-click.
+    chorded: bool,
+    /// Set while waiting out the hold delay. The generation lets a stale
+    /// timer from an earlier press fall on the floor.
+    armed: Option<(u64, Instant)>,
+    generation: u64,
+    visibility: Visibility,
+}
+
+impl Default for HeldHints {
+    fn default() -> Self {
+        Self {
+            command_down: false,
+            chorded: false,
+            armed: None,
+> plan · minimax-m3.1-flash-free
+[0m✓ [0mRe-send waku palette report part 1 [90mExplore Agent[0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "on_key_down\|on_key_up" crates/ui/src/shell.rs crates/ui/src/shell/spaces.rs | head -20
+crates/ui/src/shell.rs:6268:    /// underneath one: gpui runs a matched binding before any `on_key_down`,
+crates/ui/src/shell.rs:7828:            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+crates/ui/src/shell.rs:7987:                                    .on_key_down(cx.listener(
+crates/ui/src/shell.rs:10654:    fn on_key_down_capture(
+crates/ui/src/shell.rs:10684:    fn on_key_down(
+crates/ui/src/shell.rs:11383:            .on_key_down(|event, _, cx| navigation_focus::copy_transcript_selection(event, cx))
+crates/ui/src/shell.rs:11971:            .on_key_down(|event, _, cx| navigation_focus::copy_transcript_selection(event, cx))
+crates/ui/src/shell.rs:13638:            .capture_key_down(cx.listener(Self::on_key_down_capture))
+crates/ui/src/shell.rs:13639:            .on_key_down(cx.listener(Self::on_key_down))
+crates/ui/src/shell/spaces.rs:4347:            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+crates/ui/src/shell/spaces.rs:4555:            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+crates/ui/src/shell/spaces.rs:4745:            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+crates/ui/src/shell/spaces.rs:7454:                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+crates/ui/src/shell/spaces.rs:7605:                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=60, offset=7820][0m
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=80, offset=8460][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "fn render_sidebar_search\|sidebar_search\|fn sidebar_rows\|SidebarRow::" src/app/sidebar.rs | head -30
+164:    rows.push(SidebarRow::Header(group));
+166:        rows.extend(sessions.iter().copied().map(SidebarRow::Session));
+168:            rows.push(SidebarRow::ShowMore(group));
+171:    rows.push(SidebarRow::GroupSpacer);
+352:        .position(|row| *row == SidebarRow::Session(session_id))
+357:        SidebarRow::Search => SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP,
+358:        SidebarRow::Header(_) => SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP,
+359:        SidebarRow::Session(_) => SIDEBAR_SESSION_ROW_HEIGHT,
+360:        SidebarRow::ShowMore(_) => SIDEBAR_SHOW_MORE_ROW_HEIGHT,
+361:        SidebarRow::GroupSpacer => SIDEBAR_GROUP_SPACER_HEIGHT,
+766:    fn render_sidebar_search(&self, cx: &mut Context<Self>) -> Div {
+1160:    fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<Vec<SidebarRow>> {
+1229:    fn sidebar_rows(&self, today: NaiveDate, now: u64) -> Vec<SidebarRow> {
+1238:        let mut rows = vec![SidebarRow::Search];
+1328:            rows.push(SidebarRow::Header(group));
+1368:            SidebarRow::Search => self.render_sidebar_search(cx).into_any_element(),
+1369:            SidebarRow::Header(group) => {
+1371:                    matches!(row, SidebarRow::Session(_) | SidebarRow::ShowMore(_))
+1376:            SidebarRow::Session(session_id) => self
+1379:            SidebarRow::ShowMore(group) => {
+1382:            SidebarRow::GroupSpacer => div()
+1657:                SidebarRow::Header(group) => Some(*group),
+2404:                SidebarRow::Header(group),
+2405:                SidebarRow::Session(sessions[0]),
+2406:                SidebarRow::Session(sessions[1]),
+2407:                SidebarRow::GroupSpacer,
+2415:            vec![SidebarRow::Header(group), SidebarRow::GroupSpacer,]
+2427:                SidebarRow::Header(group),
+2428:                SidebarRow::ShowMore(group),
+2429:                SidebarRow::GroupSpacer,
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "sidebar_list_state\|\.list(" src/app/sidebar.rs src/app.rs | head -20
+src/app/sidebar.rs:1055:        if self.sidebar_list_state.viewport_bounds().size.height <= Pixels::ZERO
+src/app/sidebar.rs:1076:            self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5);
+src/app/sidebar.rs:1106:                                self.sidebar_list_state.clone(),
+src/app/sidebar.rs:1122:                        &self.sidebar_list_state,
+src/app/sidebar.rs:1146:            reveal_sidebar_list_row(&self.sidebar_list_state, &rows, index);
+src/app/sidebar.rs:1350:            self.sidebar_list_state
+src/app/sidebar.rs:1353:            self.sidebar_list_state
+src/app/sidebar.rs:1357:            self.sidebar_list_state
+src/app/sidebar.rs:1699:        self.sidebar_list_state.scroll_to(ListOffset {
+src/app/sidebar.rs:1713:        self.sidebar_list_state.scroll_to(ListOffset {
+src/app.rs:1485:    sidebar_list_state: ListState,
+src/app.rs:2261:        let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(256.0));
+src/app.rs:3002:                sidebar_list_state,
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/sidebar.rs [90m[limit=60, offset=1090][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "SidebarGrouping\|SidebarOrdering\|grouping\|ordering" src/app/sidebar.rs | head -30; echo "=== persistence ==="; grep -n "SidebarGrouping\|SidebarOrdering" crates/waku-client/src/persistence.rs | head -20
+66:/// between Project and Updated grouping.
+92:fn sidebar_grouping_label(grouping: SidebarGrouping) -> String {
+93:    match grouping {
+94:        SidebarGrouping::Project => tr!("sidebar.grouping_project"),
+95:        SidebarGrouping::Updated => tr!("sidebar.grouping_updated"),
+99:fn sidebar_ordering_label(ordering: SidebarOrdering) -> String {
+100:    match ordering {
+101:        SidebarOrdering::Newest => tr!("sidebar.ordering_newest"),
+102:        SidebarOrdering::Oldest => tr!("sidebar.ordering_oldest"),
+245:/// Recency for sidebar ordering and date groups. A submitted turn promotes the
+252:fn sort_sidebar_sessions(sessions: &mut Vec<&AgentSession>, ordering: SidebarOrdering) {
+253:    match ordering {
+254:        SidebarOrdering::Newest => {
+257:        SidebarOrdering::Oldest => {
+599:        let grouping = self.state.sidebar_grouping;
+600:        let ordering = self.state.sidebar_ordering;
+621:                let grouping_weak = weak.clone();
+622:                let ordering_weak = weak.clone();
+625:                        tr!("sidebar.grouping"),
+626:                        sidebar_grouping_label(grouping),
+628:                            let project_weak = grouping_weak.clone();
+629:                            let updated_weak = grouping_weak.clone();
+631:                                MenuItem::new(tr!("sidebar.grouping_project"), move |_, cx| {
+633:                                        this.set_sidebar_grouping(SidebarGrouping::Project, cx);
+636:                                .selected(grouping == SidebarGrouping::Project),
+637:                                MenuItem::new(tr!("sidebar.grouping_updated"), move |_, cx| {
+639:                                        this.set_sidebar_grouping(SidebarGrouping::Updated, cx);
+642:                                .selected(grouping == SidebarGrouping::Updated),
+647:                        tr!("sidebar.ordering"),
+648:                        sidebar_ordering_label(ordering),
+=== persistence ===
+41:pub enum SidebarGrouping {
+50:pub enum SidebarOrdering {
+333:    sidebar_grouping: SidebarGrouping,
+335:    sidebar_ordering: SidebarOrdering,
+393:    pub sidebar_grouping: SidebarGrouping,
+395:    pub sidebar_ordering: SidebarOrdering,
+461:            sidebar_grouping: SidebarGrouping::Updated,
+462:            sidebar_ordering: SidebarOrdering::Newest,
+1191:        assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
+1192:        assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead waku/src/app/sidebar.rs [90m[limit=60, offset=760][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "sidebar_filter\|filter_open\|sidebar_search_text\|fn render_sidebar_search" --include=*.rs crates/ui/src/ | head -20
+crates/ui/src/shell.rs:17223:    fn projectless_new_session_restores_opt_out_and_clears_sidebar_filter(cx: &mut TestAppContext) {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "search_query" --include=*.rs crates/ui/src/shell/spaces.rs | head -10; echo "---"; grep -rn "fn sidebar_search_query\|sidebar_search" --include=*.rs crates/ui/src/ | head -20
+---
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "search_query" --include=*.rs crates/ui/src/shell.rs | head -20; echo "=== spaces ==="; grep -rn "search" --include=*.rs crates/ui/src/shell/spaces.rs | grep -i "sidebar\|filter\|query" | head -20
+8058:        search_query: Option<&str>,
+8070:        let row_id = if search_query.is_some() {
+8082:        let compact = search_query.is_none() && self.settings.sidebar_compact;
+8083:        let pr_surface = if search_query.is_some() {
+8088:        let show_label = search_query.is_some() || self.settings.sidebar_show_project_label;
+8098:        let project_icon = (project_icon && search_query.is_none())
+8101:        let archived_muted = archived && search_query.is_none() && !selected && !corner_hovered;
+8389:        let subline = if search_query.is_some() {
+8396:        let search_query_none = search_query.is_none();
+8397:        let rename_input = (search_query_none && !preview)
+8402:        let hover_card = (search_query_none
+8428:        let rest_text = if selected || search_query.is_some() {
+8451:            .rounded(px(if search_query.is_some() {
+8472:                        if search_query_none {
+8497:                    if event.click_count() >= 2 && search_query_none {
+8585:                    && search_query_none
+8631:                                .child(popover::search_highlight(space_name, search_query, theme)),
+8680:                                .child(popover::search_highlight(title, search_query, theme)),
+8840:                                    .child(popover::search_highlight(branch, search_query, theme)),
+8859:                                    search_query,
+=== spaces ===
+1://! Spaces sidebar: the space-filter dropdown (searchable, with "All projects"),
+2088:/// The space-filter dropdown, `Some` while open. The same searchable-menu
+3643:    /// the search (ranked — `popover::filter_indices`) — one row per
+3645:    /// only shows on an empty query (searching means hunting a project). The
+6128:        let query = flow.search.read(cx).text().trim().to_owned();
+6136:        let Some(engine) = engine.filter(|_| in_home && !search.unsupported) else {
+6293:        popover::filter_indices(flow.search.read(cx).text(), &names)
+6313:        popover::filter_indices(flow.search.read(cx).text(), &names)
+6363:    /// The current listing's folder rows filtered by the search query
+6376:        let query = flow.search.read(cx).text().to_string();
+6546:        let query = flow.search.read(cx).text().to_string();
+6937:        let query = search.read(cx).text().to_string();
+8085:                search.update(cx, |input, cx| input.set_text(query, cx));
+8326:        assert_eq!(search[0]["params"]["query"], "co");
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "overflow_y_scroll\|track_scroll\|scroll_handle" crates/ui/src/shell/spaces.rs | head -20; echo "=== shell ==="; grep -n "overflow_y_scroll" crates/ui/src/shell.rs | head -10
+6882:            .overflow_y_scroll()
+7081:            .overflow_y_scroll()
+7082:            .track_scroll(&scroll)
+7336:            .track_scroll(&crumb_scroll)
+=== shell ===
+7935:                .overflow_y_scroll()
+9412:                    .overflow_y_scroll()
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=30, offset=9395][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "pub fn filter_indices" -A 40 crates/ui/src/popover.rs | head -60
+258:pub fn filter_indices<S: AsRef<str>>(query: &str, labels: &[S]) -> Vec<usize> {
+259-    let mut ranked: Vec<(usize, usize)> = labels
+260-        .iter()
+261-        .enumerate()
+262-        .filter_map(|(ix, label)| match_rank(query, label.as_ref()).map(|rank| (rank, ix)))
+263-        .collect();
+264-    ranked.sort_by_key(|&(rank, ix)| (rank, ix));
+265-    ranked.into_iter().map(|(_, ix)| ix).collect()
+266-}
+267-
+268-/// Keys the pickers care about, classified from a raw keystroke.
+269-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+270-pub enum MenuKey {
+271-    Up,
+272-    Down,
+273-    /// Plain Enter — activate the highlighted row.
+274-    Enter,
+275-    /// Cmd/Ctrl+Enter — the "pick this folder" accelerator in the browser.
+276-    ModEnter,
+277-    Escape,
+278-    Backspace,
+279-    Other,
+280-}
+281-
+282-pub fn classify_key(key: &str, cmd: bool, ctrl: bool) -> MenuKey {
+283-    match key {
+284-        "up" => MenuKey::Up,
+285-        "down" => MenuKey::Down,
+286-        // Readline/emacs motion: ctrl-n/ctrl-p mirror ↓/↑ in every picker.
+287-        // Safe to claim frame-wide — neither chord is a text-editing binding
+288-        // in the palette keymaps, so they always bubble here unconsumed.
+289-        "n" if ctrl => MenuKey::Down,
+290-        "p" if ctrl => MenuKey::Up,
+291-        "enter" if cmd || ctrl => MenuKey::ModEnter,
+292-        "enter" => MenuKey::Enter,
+293-        "escape" => MenuKey::Escape,
+294-        "backspace" => MenuKey::Backspace,
+295-        _ => MenuKey::Other,
+296-    }
+297-}
+298-
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn match_rank" -A 45 crates/ui/src/popover.rs | head -60
+241:pub fn match_rank(query: &str, label: &str) -> Option<usize> {
+242-    let query = query.trim().to_lowercase();
+243-    if query.is_empty() {
+244-        return Some(1);
+245-    }
+246-    let label = label.to_lowercase();
+247-    if label.starts_with(&query) {
+248-        Some(0)
+249-    } else if label.contains(&query) {
+250-        Some(1)
+251-    } else {
+252-        None
+253-    }
+254-}
+255-
+256-/// Filter + rank labels for a search query: prefix matches first, then
+257-/// substring matches, stable within each rank. Returns indices into `labels`.
+258-pub fn filter_indices<S: AsRef<str>>(query: &str, labels: &[S]) -> Vec<usize> {
+259-    let mut ranked: Vec<(usize, usize)> = labels
+260-        .iter()
+261-        .enumerate()
+262-        .filter_map(|(ix, label)| match_rank(query, label.as_ref()).map(|rank| (rank, ix)))
+263-        .collect();
+264-    ranked.sort_by_key(|&(rank, ix)| (rank, ix));
+265-    ranked.into_iter().map(|(_, ix)| ix).collect()
+266-}
+267-
+268-/// Keys the pickers care about, classified from a raw keystroke.
+269-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+270-pub enum MenuKey {
+271-    Up,
+272-    Down,
+273-    /// Plain Enter — activate the highlighted row.
+274-    Enter,
+275-    /// Cmd/Ctrl+Enter — the "pick this folder" accelerator in the browser.
+276-    ModEnter,
+277-    Escape,
+278-    Backspace,
+279-    Other,
+280-}
+281-
+282-pub fn classify_key(key: &str, cmd: bool, ctrl: bool) -> MenuKey {
+283-    match key {
+284-        "up" => MenuKey::Up,
+285-        "down" => MenuKey::Down,
+286-        // Readline/emacs motion: ctrl-n/ctrl-p mirror ↓/↑ in every picker.
+--
+2313:    fn match_rank_kinds() {
+2314-        assert_eq!(match_rank("re", "release"), Some(0));
+2315-        assert_eq!(match_rank("lease", "release"), Some(1));
+2316-        assert_eq!(match_rank("x", "release"), None);
+2317-        assert_eq!(match_rank("", "anything"), Some(1));
+2318-    }
+2319-
+2320-    #[test]
+2321-    fn key_classification() {
+2322-        assert_eq!(classify_key("up", false, false), MenuKey::Up);
+2323-        assert_eq!(classify_key("down", false, false), MenuKey::Down);
+2324-        assert_eq!(classify_key("enter", false, false), MenuKey::Enter);
+2325-        assert_eq!(classify_key("enter", true, false), MenuKey::ModEnter);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "find\|Find\|replace_all\|Replace" --include=*.rs crates/ui/src/files/ | grep -iv "findings" | head -20
+crates/ui/src/files/client.rs:28:        let chat = state.chats.iter().find(|chat| chat.id == chat_id)?;
+crates/ui/src/files/editor_adapter.rs:265:    KINDS.into_iter().find(|kind| name_for_kind(*kind) == name)
+crates/ui/src/files/editor_adapter.rs:280:        let string_start = source.find('"').unwrap();
+crates/ui/src/files/git_status.rs:306:        let Some(chat) = state.chats.iter().find(|chat| chat.id == self.chat_id) else {
+crates/ui/src/files/markdown_preview.rs:1758:                let start = current.find("[X]").unwrap();
+crates/ui/src/files/mod.rs:394:                .find(|chat| chat.id == self.chat_id && chat.space_id.is_none())
+crates/ui/src/files/model.rs:1140:            .find(|row| row.path == "src/lib.rs")
+crates/ui/src/files/mutations.rs:213:            .find(|change| change.operation_id.as_deref() == Some(&intent.operation_id))
+crates/ui/src/files/mutations.rs:327:                            .find(|r| {
+crates/ui/src/files/preview.rs:249:                .find(|path| self.document_is_evictable(path, protected_paths))
+crates/ui/src/files/preview.rs:254:                        .find(|path| self.document_is_evictable(path, protected_paths))
+crates/ui/src/files/preview.rs:917:                .find(|(id, _)| draft.editing_id.as_ref() == Some(id))
+crates/ui/src/files/preview.rs:983:            .find(|comment| comment.id == id && comment.is_file())
+crates/ui/src/files/preview.rs:1059:            .find(|comment| comment.id == id && comment.is_file())
+crates/ui/src/files/preview.rs:2942:            .and_then(|id| comments.iter().find(|comment| comment.id == id))
+crates/ui/src/files/preview.rs:3276:    let row = layout.rows.iter().find(|row| row.line == line)?;
+crates/ui/src/files/preview.rs:4080:                        source.find("needle").unwrap(),
+crates/ui/src/files/preview.rs:4097:                        source.find("needle").unwrap(),
+crates/ui/src/files/rename.rs:28:        name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len())
+crates/ui/src/files/test_support.rs:59:/// Replace the root listing, e.g. to give multi-selection tests more rows.
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -rn "shortcut\|keybinding\|key_binding" --include=*.rs src/app/settings.rs | head -20; echo "=== rebind ==="; grep -rln "rebind\|custom_keybinding\|user_keymap" --include=*.rs src/ | head
+=== rebind ===
+src/browser.rs
+src/input.rs
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -rn "rebind\|custom_keybinding\|user_keymap" --include=*.rs src/input.rs src/browser.rs | head -10; echo "=== settings pages ==="; grep -n "enum SettingsPage" -A 20 src/app/settings.rs | head -30
+src/input.rs:853:    /// [`submit_on_enter`](Self::submit_on_enter) rebinds it, and pasted
+src/browser.rs:403:    //! rebinding the visual after GPU device loss are not implemented.
+=== settings pages ===
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -rn "SettingsPage" --include=*.rs src/ | head -10
+src/app/command_palette.rs:162:    OpenSettings(SettingsPage),
+src/app/command_palette.rs:813:                SettingsPage::General,
+src/app/command_palette.rs:819:                SettingsPage::Appearance,
+src/app/command_palette.rs:825:                SettingsPage::Providers,
+src/app/command_palette.rs:831:                SettingsPage::Skills,
+src/app/command_palette.rs:837:                SettingsPage::Usage,
+src/app/command_palette.rs:843:                SettingsPage::Daemon,
+src/app/command_palette.rs:849:                SettingsPage::ComputerUse,
+src/app/command_palette.rs:862:                (page == SettingsPage::General)
+src/app/composer.rs:3829:        this.open_settings_page(SettingsPage::Providers, cx);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -rn "pub enum SettingsPage" -A 20 src/ | head -25
+(no output)
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -rn "SettingsPage" --include=*.rs src/model.rs src/app.rs src/app/settings.rs 2>/dev/null | head; echo "---"; grep -rn "SettingsPage" --include=*.rs . | grep "enum" | head
+src/app.rs:214:enum SettingsPage {
+src/app.rs:224:impl SettingsPage {
+src/app.rs:1428:    settings_page: Option<SettingsPage>,
+src/app.rs:2376:                    if this.settings_page == Some(SettingsPage::ComputerUse) {
+src/app.rs:2381:                    if this.settings_page == Some(SettingsPage::Skills) {
+src/app/settings.rs:22:const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 7] = [
+src/app/settings.rs:24:        SettingsPage::General,
+src/app/settings.rs:30:        SettingsPage::Appearance,
+src/app/settings.rs:36:        SettingsPage::Providers,
+src/app/settings.rs:42:        SettingsPage::Skills,
+---
+./src/app.rs:214:enum SettingsPage {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && wc -l diri/crates/diri-app/src/file_tree.rs && grep -n "pub fn \|pub(crate) fn \|struct \|enum \|impl " diri/crates/diri-app/src/file_tree.rs | head -50
+728 diri/crates/diri-app/src/file_tree.rs
+20:pub enum GitStatus {
+29:impl GitStatus {
+30:    pub fn letter(self) -> &'static str {
+41:    pub fn word(self) -> &'static str {
+69:pub struct GitSnapshot {
+78:impl GitSnapshot {
+79:    pub fn parse(output: &[u8]) -> Self {
+125:    pub fn status(&self, path: &Path, is_dir: bool) -> Option<GitStatus> {
+140:    pub fn is_ignored(&self, path: &Path) -> bool {
+150:pub struct TreeRow {
+166:pub struct FilterResults {
+173:pub enum Move {
+181:pub struct FileTree {
+195:impl FileTree {
+200:    pub fn clear(&mut self) {
+208:    pub fn forget_loaded(&mut self) {
+215:    pub fn is_loading(&self, path: &Path) -> bool {
+219:    pub fn has_loaded_anything(&self) -> bool {
+223:    pub fn root_error(&self) -> Option<&str> {
+228:    pub fn begin_load(&mut self, path: &Path) -> bool {
+237:    pub fn finish_load(&mut self, path: PathBuf, result: Result<Vec<DirectoryEntry>, String>) {
+250:    pub fn expanded(&self) -> impl Iterator<Item = &PathBuf> {
+254:    pub fn is_expanded(&self, path: &Path) -> bool {
+260:    pub fn set_expanded(&mut self, path: &Path, open: bool) -> bool {
+273:    pub fn collapse_all(&mut self) {
+278:    pub fn selected(&self) -> Option<&Path> {
+282:    pub fn select(&mut self, path: Option<PathBuf>) {
+291:    pub fn reveal(&mut self, path: &Path) -> Vec<PathBuf> {
+308:    pub fn set_git(&mut self, git: Option<GitSnapshot>) {
+315:    pub fn show_ignored(&self) -> bool {
+319:    pub fn set_show_ignored(&mut self, show: bool) {
+324:    pub fn set_dirty(&mut self, dirty: HashSet<PathBuf>) {
+331:    pub fn is_dirty(&self, path: &Path) -> bool {
+335:    pub fn filter(&self) -> Option<&FilterResults> {
+339:    pub fn set_filter(&mut self, filter: Option<FilterResults>) {
+356:    pub fn rows(&self) -> Rc<Vec<TreeRow>> {
+409:        struct Folder {
+459:pub fn fuzzy_positions(query: &str, name: &str) -> Vec<Range<usize>> {
+492:pub fn step(rows: &[TreeRow], at: usize, key: &str, page: usize) -> Option<Move> {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -rn "file_tree" --include=*.rs diri/crates/diri-app/src/ | grep -v "^diri/crates/diri-app/src/file_tree.rs" | head -20
+diri/crates/diri-app/src/code_intelligence.rs:486:    pub fn git_snapshot(&self) -> Option<crate::file_tree::GitSnapshot> {
+diri/crates/diri-app/src/code_intelligence.rs:502:        Some(crate::file_tree::GitSnapshot::parse(&output.stdout))
+diri/crates/diri-app/src/code_intelligence.rs:1683:        use crate::file_tree::GitStatus;
+diri/crates/diri-app/src/code_viewer.rs:5://! saving; `file_tree` the tree model; `code_editor` the editor. This module
+diri/crates/diri-app/src/code_viewer.rs:31:use crate::file_tree::{FileTree, FilterResults, Move, TreeRow};
+diri/crates/diri-app/src/code_viewer.rs:529:        let Some(step) = crate::file_tree::step(&rows, at, key, page) else {
+diri/crates/diri-app/src/code_viewer.rs:1954:            crate::file_tree::GitStatus::Added | crate::file_tree::GitStatus::Untracked => {
+diri/crates/diri-app/src/code_viewer.rs:1957:            crate::file_tree::GitStatus::Modified | crate::file_tree::GitStatus::Renamed => {
+diri/crates/diri-app/src/code_viewer.rs:1960:            crate::file_tree::GitStatus::Deleted | crate::file_tree::GitStatus::Conflicted => {
+diri/crates/diri-app/src/main.rs:23:mod file_tree;
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd waku && grep -n "hover_card\|hovercard\|on_hover" src/app/sidebar.rs | head -10
+834:                    .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+835:                        this.set_updater_button_hovered(*hovering, cx);
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && wc -l diri/crates/diri-app/src/tab_peek.rs diri/crates/diri-app/src/tab_peek_surface.rs diri/crates/diri-app/src/overview_zoom.rs diri/crates/diri-app/src/overview_zoom_surface.rs diri/crates/diri-app/src/overview_calm.rs && sed -n '1,50p' diri/crates/diri-app/src/tab_peek.rs
+758 diri/crates/diri-app/src/tab_peek.rs
+   819 diri/crates/diri-app/src/tab_peek_surface.rs
+   932 diri/crates/diri-app/src/overview_zoom.rs
+   924 diri/crates/diri-app/src/overview_zoom_surface.rs
+  1008 diri/crates/diri-app/src/overview_calm.rs
+  4441 total
+//! Presentation-only tab peek state. It never owns a terminal or issues effects.
+use crate::peek_settle::Settle;
+use diri_proto::SessionId;
+use std::time::Instant;
+
+pub(crate) const PEEK_DISTANCE: f32 = 140.0;
+const OVERVIEW_DISTANCE: f32 = 380.0;
+const PEEK_CONTENT_OFFSET: f32 = 176.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum GestureFrame {
+    #[default]
+    Cancelled,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    Tracking(f32),
+    // Only the swipe recognizer releases a stroke now that the pinch drives
+    // the overview zoom instead of this peek.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Released(f32),
+}
+
+pub(crate) struct TabPeek<T = SessionId> {
+    pub(crate) sessions: Vec<T>,
+    pub(crate) focused: usize,
+    distance: f32,
+    settle: Option<Settle>,
+    gesture_origin: f32,
+    closing: bool,
+    pub(crate) tracking: bool,
+}
+
+impl<T> Default for TabPeek<T> {
+    fn default() -> Self {
+        Self {
+            sessions: Vec::new(),
+            focused: 0,
+            distance: 0.0,
+            settle: None,
+            gesture_origin: 0.0,
+            closing: false,
+            tracking: false,
+        }
+    }
+}
+
+impl<T: Clone + PartialEq> TabPeek<T> {
+    pub(crate) fn visible(&self) -> bool {
+        !self.closing && self.paint_visible()
+    }
+    pub(crate) fn paint_visible(&self) -> bool {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && sed -n '1,60p' diri/crates/diri-app/src/overview_zoom.rs
+//! Safari's pinch into Tab Overview, as presentation state only.
+//!
+//! One number describes the whole transition: `progress`, 0 with the session
+//! filling the workbench and 1 with it sitting in its overview card.
+//! While fingers are down the page scale is the truth -- it is the product of
+//! every magnification delta, so the page tracks the fingers 1:1 -- and
+//! progress is derived from it against the card's size. After release,
+//! progress itself travels on the shared settle curve. Nothing here schedules
+//! frames, reads a clock, or touches the store; the surface owns all of that.
+use diri_ui::Motion;
+use std::time::{Duration, Instant};
+
+/// Where a release lands when the fingers carry no velocity. Safari commits
+/// at roughly half way; so does this.
+pub(crate) const COMMIT: f32 = 0.5;
+/// How far (in seconds of travel) a flick is projected before deciding.
+const FLICK_PROJECTION: f32 = 0.12;
+/// The most a pinch-in past the card may shrink it, as progress.
+const RUBBER_BAND: f32 = 0.06;
+/// Thumbnail-to-page width. Never 1, or progress would divide by zero.
+const MIN_SLOT_SCALE: f32 = 0.02;
+const MAX_SLOT_SCALE: f32 = 0.95;
+/// Reduce Motion replaces the flight with a cross-fade of overlay length.
+const FADE: Duration = Duration::from_millis((Motion::OVERLAY_FADE * 1000.0) as u64);
+/// How long a released pinch (or ⇧⌘O, Esc, Return, a click) takes to land,
+/// on the shared settle curve. Safari's zoom is quick; `Motion::SETTLE`'s
+/// 550 ms read as sluggish here, so the zoom keeps its own, shorter length.
+pub(crate) const FLIGHT: Duration = Duration::from_millis(380);
+/// The miniatures' font ladder: every card font is a multiple of this.
+pub(crate) const FONT_STEP: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Landing {
+    Page,
+    Overview,
+}
+
+impl Landing {
+    fn progress(self) -> f32 {
+        match self {
+            Self::Page => 0.0,
+            Self::Overview => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Tracking {
+    /// Page width over workbench width, straight from the fingers.
+    scale: f32,
+    started_from: Landing,
+    velocity: f32,
+    last_progress: f32,
+    last_at: Instant,
+    ticked: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    from: f32,
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -n "fn sort_active" -A 25 crates/ui/src/state.rs | head -35
+(no output)
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "fn sort_active" -A 25 --include=*.rs crates/ | head -35
+crates/proto/src/view.rs:106:pub fn sort_active(rows: &mut Vec<(ChatIndicator, &Chat)>) {
+crates/proto/src/view.rs-107-    rows.sort_by(|(_, a), (_, b)| {
+crates/proto/src/view.rs-108-        let ka = a.last_message_at.unwrap_or(a.created_at);
+crates/proto/src/view.rs-109-        let kb = b.last_message_at.unwrap_or(b.created_at);
+crates/proto/src/view.rs-110-        kb.cmp(&ka).then_with(|| a.id.cmp(&b.id))
+crates/proto/src/view.rs-111-    });
+crates/proto/src/view.rs-112-}
+crates/proto/src/view.rs-113-
+crates/proto/src/view.rs-114-/// Session-tab order for a space: creation order (activity never reorders
+crates/proto/src/view.rs-115-/// tabs), id tiebreak. Pure.
+crates/proto/src/view.rs-116-pub fn sort_tabs(chats: &mut [&Chat]) {
+crates/proto/src/view.rs-117-    chats.sort_by(|a, b| {
+crates/proto/src/view.rs-118-        a.created_at
+crates/proto/src/view.rs-119-            .cmp(&b.created_at)
+crates/proto/src/view.rs-120-            .then_with(|| a.id.cmp(&b.id))
+crates/proto/src/view.rs-121-    });
+crates/proto/src/view.rs-122-}
+crates/proto/src/view.rs-123-
+crates/proto/src/view.rs-124-/// Spaces list order: creation order, id tiebreak — total and stable across
+crates/proto/src/view.rs-125-/// devices. Pure.
+crates/proto/src/view.rs-126-pub fn sort_spaces(spaces: &mut [Space]) {
+crates/proto/src/view.rs-127-    spaces.sort_by(|a, b| {
+crates/proto/src/view.rs-128-        a.created_at
+crates/proto/src/view.rs-129-            .cmp(&b.created_at)
+crates/proto/src/view.rs-130-            .then_with(|| a.id.cmp(&b.id))
+crates/proto/src/view.rs-131-    });
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd _audit/reports && head -40 WP6-minimax-m3.1-flash.md && echo "..." && wc -l WP6-minimax-m3.1-flash.md
+I'll start by reading the audit brief to understand the required steps, evidence rules, and report format.
+Now let me dispatch parallel exploration agents across the three repos while I read the old audit context.
+I've launched 8 parallel read-only explorers across waku, diri, and zeron. While they work, let me read the diri context audit.
+...
+3 WP6-minimax-m3.1-flash.md
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd _audit && cat run-agent.sh | head -60; echo "=== summary ==="; cat logs/summary.txt | head -40
+#!/usr/bin/env bash
+# Usage: _audit/run-agent.sh <WP id> <cli> <model> <label>
+# Runs one read-only audit agent from references/ and writes
+# _audit/reports/<WP>-<label>.md (the report) and _audit/logs/<WP>-<label>.log.
+set -u
+wp=$1 cli=$2 model=$3 label=$4
+cd "$(dirname "$0")/.." || exit 1
+mkdir -p _audit/reports _audit/logs
+out="_audit/reports/$wp-$label.md"
+log="_audit/logs/$wp-$label.log"
+prompt=$(cat "_audit/wp/$wp.md")
+
+# waku/ and diri/ are owned by SYSTEM; trust them for this process only.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+
+start=$(date +%s)
+case $cli in
+  codex)
+    # The read-only sandbox's restricted token cannot start the Store-installed
+    # pwsh, so shell commands fail; the JavaScript tool still reads files.
+    prompt="Environment note: shell commands fail in this sandbox (CreateProcessAsUserW access denied). Read and search files with the node_repl JavaScript tool (Node's fs module: readFileSync, readdirSync, and a small recursive search you write yourself). Do this from the start rather than retrying the shell.
+
+$prompt"
+    codex exec -C "$(pwd -W)" -s read-only -m "$model" \
+      -c model_reasoning_effort=high --skip-git-repo-check --ephemeral \
+      -o "$out" "$prompt" > "$log" 2>&1 ;;
+  claude)
+    # The tool-list flags are variadic, so the prompt goes in on stdin.
+    printf '%s' "$prompt" | claude -p --model "$model" --effort high \
+      --allowedTools "Read Grep Glob Bash(git:*) Bash(ls:*) Bash(wc:*) Bash(find:*) Bash(rg:*) Bash(head:*) Bash(sed:*)" \
+      --disallowedTools "Edit Write NotebookEdit" \
+      > "$out" 2> "$log" ;;
+  opencode)
+    opencode run --agent plan -m "$model" "$prompt" > "$out" 2> "$log" ;;
+  agy)
+    agy --model "$model" --mode plan --dangerously-skip-permissions \
+      -p="$prompt" > "$out" 2> "$log" ;;
+  *) echo "unknown cli $cli" >&2; exit 2 ;;
+esac
+status=$?
+echo "$wp $label exit=$status $(( $(date +%s) - start ))s $(wc -c < "$out" 2>/dev/null || echo 0) bytes" | tee -a _audit/logs/summary.txt
+exit $status
+=== summary ===
+WP3 sonnet-5.5 exit=127 156s 0 bytes
+WP4 sonnet-5.5 exit=127 155s 0 bytes
+WP3 gpt-6-luna exit=0 118s 13842 bytes
+WP2 gpt-6-luna exit=0 223s 14083 bytes
+R-WP2 gpt-6.1-sol exit=0 37s 378 bytes
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "message_search\|search_messages\|transcript_search\|search_conversations" --include=*.rs crates/ | head -20
+(no output)
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd zeron && grep -rn "SEARCH_WORKSPACE_CONTENT\|search_content" --include=*.rs crates/ | head -10; echo "=== history ==="; grep -n "fn \|struct " crates/ui/src/history.rs | head -20
+crates/engine/examples/workspace_search_bench.rs:88:                .search_content(&root, query, 100, 3)
+crates/engine/src/rpc.rs:1540:            | methods::SEARCH_WORKSPACE_CONTENT
+crates/engine/src/rpc.rs:3329:            methods::SEARCH_WORKSPACE_CONTENT => {
+crates/engine/src/rpc.rs:3333:                    self.workspace_files.search_content(request),
+crates/engine/src/rpc.rs:4373:        assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
+crates/engine/src/rpc.rs:4374:        assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
+crates/engine/src/workspace_files.rs:451:    pub async fn search_content(
+crates/engine/src/workspace_files.rs:459:            search_content_blocking(&search, &workspace.root, &request)
+crates/engine/src/workspace_files.rs:1443:fn search_content_blocking(
+crates/engine/src/workspace_files.rs:1458:        .search_content(root, &request.query, limit, per_file)
+=== history ===
+85:struct GraphSegment {
+93:struct GraphRow {
+102:struct GraphLayout {
+108:struct GraphGeometry {
+117:struct GraphGeometryMorph {
+124:    fn natural(lane_count: usize) -> Self {
+138:    fn fitted(lane_count: usize, width: f32) -> Self {
+156:    fn compact(lane_count: usize) -> Self {
+164:    fn lane_x(self, lane: usize) -> f32 {
+170:fn interpolate_graph_geometry(
+194:struct GraphFocus {
+213:struct HistoryViewTransition {
+221:struct HistoryScrollAnchor {
+226:fn resolve_history_scroll_anchor(
+253:fn history_list_splice(
+294:fn history_transition_rows(
+350:fn branch_ref_key(reference: &GitHistoryRef) -> Option<String> {
+359:struct HistoryColumnPreferences {
+377:struct HistoryColumnDragAnchor {
+385:struct HistoryColumnResize;
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -n "SessionOverviewState\|OverviewLane\|fn render_overview" diri/crates/diri-app/src/session_surfaces.rs | head -20
+10:    OverviewArrow, OverviewFilter, OverviewLane, OverviewMode, SwitcherKey, display_title,
+697:    fn render_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+826:        for lane in OverviewLane::ALL {
+829:                .filter(|session| OverviewLane::for_session(session) == lane)
+1056:        state: &crate::switcher::SessionOverviewState,
+1133:        state: &crate::switcher::SessionOverviewState,
+1179:        state: &crate::switcher::SessionOverviewState,
+1213:        state: &crate::switcher::SessionOverviewState,
+1399:                            .child(OverviewLane::for_session(session).label()),
+1408:        state: &crate::switcher::SessionOverviewState,
+1513:                    .child(OverviewLane::for_session(session).label()),
+2626:    fn render_overview_screenshot() {
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && grep -n "fn opacity\|fn observe\|fn handle\|pub(crate) fn " diri/crates/diri-app/src/held_hints.rs | head -30; echo "=== frames ==="; sed -n '1,50p' diri/crates/diri-app/src/root/held_hint_frames.rs
+100:    pub(crate) fn modifiers_changed(&mut self, modifiers: Modifiers, now: Instant) -> HintEffect {
+128:    pub(crate) fn key_down(&mut self, now: Instant) -> HintEffect {
+134:    pub(crate) fn pointer_down(&mut self, now: Instant) -> HintEffect {
+140:    pub(crate) fn deactivated(&mut self) -> HintEffect {
+154:    pub(crate) fn delay_elapsed(&mut self, generation: u64, now: Instant) -> HintEffect {
+168:    pub(crate) fn armed(&self) -> Option<(u64, Instant)> {
+174:    pub(crate) fn deadline(&self) -> Option<Instant> {
+180:    pub(crate) fn opacity(&self, now: Instant, reduce_motion: bool) -> f32 {
+202:    pub(crate) fn animating(&self, now: Instant, reduce_motion: bool) -> bool {
+256:    pub(crate) fn publish(window: WindowId, hints: HeldHints, cx: &mut App) {
+269:    pub(crate) fn freeze_clock(now: Option<Instant>, cx: &mut App) {
+284:pub(crate) fn now(cx: &App) -> Instant {
+292:pub(crate) fn opacity(window: &mut Window, cx: &App) -> f32 {
+309:pub(crate) fn label(id: CommandId) -> Option<String> {
+326:pub(crate) fn session_command(rank: usize) -> Option<CommandId> {
+342:pub(crate) fn session_label(rank: usize) -> Option<String> {
+348:pub(crate) fn session_label_for(rank: usize, overrides: &ShortcutOverrides) -> Option<String> {
+354:pub(crate) fn text(
+417:pub(crate) fn below(
+457:pub(crate) fn in_slot(
+469:pub(crate) fn in_leading_slot(
+=== frames ===
+//! Renders hold-⌘ shortcut hints headlessly, because an agent session cannot
+//! record the screen. `docs/screenshots/held-command-hints` was made with it.
+//!
+//! ```sh
+//! DIRI_VISUAL_OUTPUT=/tmp/hints DIRI_HINTS_SCRIPT=hold \
+//!   cargo test -p diri-app --bin diri -- --ignored render_held_hint_frames
+//! ```
+//!
+//! `DIRI_HINTS_SCRIPT` picks what happens on a stepped clock:
+//! - `still` (default): one capture with ⌘ held and the hints settled, plus
+//!   `rest.png` before ⌘ goes down.
+//! - `hold`: hold ⌘, the hints fade in, press 3, session 3 is selected and the
+//!   hints leave, then ⌘ is released.
+//! - `chord`: a quick ⌘T with ⌘ held on past the delay; nothing may flash.
+//!
+//! `DIRI_HINTS_ORIENTATION=horizontal` uses the tab strip,
+//! `DIRI_VISUAL_THEME=<id>` picks the theme, `DIRI_HINTS_FPS` the frame rate,
+//! and `DIRI_HINTS_STYLE` one of the rejected label treatments.
+
+use std::time::{Duration, Instant};
+
+use gpui::{HeadlessAppContext, Modifiers, size};
+
+use super::tests::test_services;
+use super::*;
+use crate::SidebarPreviewFixture;
+use crate::held_hints::{HOLD_DELAY, HeldHintsState};
+
+#[test]
+#[ignore = "writes hold-⌘ hint captures to the DIRI_VISUAL_OUTPUT directory"]
+fn render_held_hint_frames() {
+    let output = std::path::PathBuf::from(std::env::var("DIRI_VISUAL_OUTPUT").unwrap());
+    std::fs::create_dir_all(&output).unwrap();
+    let script = std::env::var("DIRI_HINTS_SCRIPT").unwrap_or_else(|_| "still".into());
+    let horizontal = std::env::var("DIRI_HINTS_ORIENTATION").as_deref() == Ok("horizontal");
+    let fps: u64 = std::env::var("DIRI_HINTS_FPS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(30);
+    let frame = Duration::from_micros(1_000_000 / fps);
+
+    let platform = gpui_platform::current_platform(true);
+    let mut cx = HeadlessAppContext::with_platform(
+        platform.text_system(),
+        Arc::new(diri_ui::IconAssets),
+        gpui_platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        crate::fonts::init(cx);
+        crate::commands::bind_keys(cx, &Default::default());
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/settings.rs [90m[limit=30, offset=1706][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && sed -n '1,40p' diri/crates/diri-app/src/overview_zoom_surface.rs; echo "=== tab_peek_surface ==="; sed -n '1,40p' diri/crates/diri-app/src/tab_peek_surface.rs
+//! Painting and input for the Safari-style zoom between the workbench page
+//! and its card in the calm Session Overview. The state machine lives in
+//! `crate::overview_zoom`; this file only maps it onto the store and onto
+//! elements.
+//!
+//! The flight is a picture, not a layout: when it starts, the page (or, on
+//! the way back, the resting card) is captured as a bitmap from the last
+//! drawn frame, and only that bitmap flies, scaled by one factor about the
+//! terminal grid, so no text re-shapes and no row appears or disappears on
+//! the way. The card's own rendering cross-fades in over the last part of
+//! the flight, so at progress 1 the screen is the resting card itself.
+use super::overview_calm::miniature_box;
+use super::*;
+use crate::overview_zoom::{
+    GridAnchor, Grip, Landing, OverviewZoom, ZoomRect, card_fade, card_snap, chrome_fade,
+    chrome_pose, grid_alpha, live_fade, mip_blend, page_frame, snap_frame, snapshot_rect,
+};
+use crate::terminal_pane::TerminalViewport;
+use diri_term::metrics::CellMetrics;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// The pane's grid inset below its title bar: `render_grid_and_overlays`
+/// pads the grid 12 pt sideways, 2 pt on top and 10 pt below.
+const PAGE_GRID_LEFT: f32 = 12.0;
+const PAGE_GRID_TOP: f32 = 2.0;
+const PAGE_GRID_BOTTOM: f32 = 10.0;
+/// Mip levels captured with a snapshot: enough for the page to shrink 8x
+/// with every painted level at most 2x minified.
+const SNAPSHOT_LEVELS: usize = 4;
+
+/// What the page's picture was taken of, so a later flight home can tell
+/// whether it still shows the page as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PageKey {
+    page: ZoomRect,
+    header: f32,
+    scale: f32,
+    /// The mirrored screen's buffer and its generation.
+    screen: Option<(usize, u64)>,
+=== tab_peek_surface ===
+use super::*;
+use crate::i18n::t;
+use crate::tab_peek::{
+    GestureFrame, card_rect, preview_reveal_offset, preview_scroll_anchor, terminal_offset,
+    visible_card_indices,
+};
+use gpui::App;
+
+/// A local preview connection is not proof that the remote Holder is reachable.
+fn preview_caption(
+    session: &SessionRecord,
+    source: Option<crate::tab_preview::PreviewState>,
+) -> Option<&'static str> {
+    use crate::tab_preview::PreviewState;
+    use diri_proto::{RemoteConnectionState, SessionStatus};
+    let remote = session
+        .host
+        .as_ref()
+        .and(session.remote_connection.as_ref())
+        .map(|connection| connection.state);
+    if matches!(session.status, SessionStatus::Exited(_))
+        || remote == Some(RemoteConnectionState::Exited)
+    {
+        return Some(t("nav.peek.exited"));
+    }
+    if session.hibernation.is_some() {
+        return Some(t("nav.peek.paused"));
+    }
+    if source == Some(PreviewState::Disconnected) {
+        return Some(t("nav.peek.disconnected"));
+    }
+    session.host.as_ref()?;
+    Some(t(match remote {
+        Some(RemoteConnectionState::Connecting) => "nav.peek.connecting",
+        Some(RemoteConnectionState::Connected) => "nav.peek.connected",
+        Some(RemoteConnectionState::Reconnecting) => "nav.peek.reconnecting",
+        Some(RemoteConnectionState::Failed) => "nav.peek.connection_failed",
+        Some(RemoteConnectionState::Exited) => "nav.peek.exited",
+        Some(RemoteConnectionState::Unknown) | None => "nav.peek.last_received",
+    }))
+> plan · minimax-m3.1-flash-free
+[0m→ [0mRead zeron/crates/ui/src/shell.rs [90m[limit=20, offset=765][0m
+> plan · minimax-m3.1-flash-free
+[0m$ [0mcd diri && git show --stat 58307ff | head -20; echo "=== windows in app ==="; grep -rn "cfg(windows)\|cfg(target_os = \"windows\")" --include=*.rs diri/crates/diri-app/src/ | head -10
+commit 58307ff14f7f3428ca4619007bad4b4ce8932ccb
+Author: Apăvăloaiei Alexandru <140257965+alexapvl@users.noreply.github.com>
+Date:   Wed Oct 14 11:59:23 2026 +0300
+
+    feat: native Windows desktop, ConPTY sessions, WSL hosts and signed updates (#605)
+    
+    * feat: add native Windows ConPTY sessions and WSL hosts
+    
+    * fix: let ConPTY initialize child console handles
+    
+    * fix: encode native Windows Claude transcript paths
+    
+    * fix: preserve completed storage validation errors
+    
+    * fix: launch Windows release app without a console window
+    
+    * fix: isolate Windows subsystem attribute from app harnesses
+    
+    * test: compile and run platform crate tests on Windows
+    
+=== windows in app ===
+diri/crates/diri-app/src/application_notifications.rs:13:#[cfg(windows)]
+diri/crates/diri-app/src/daemon_launch.rs:548:#[cfg(windows)]
+diri/crates/diri-app/src/daemon_launch.rs:744:    #[cfg(windows)]
+diri/crates/diri-app/src/dev_build.rs:2:#[cfg(windows)]
+diri/crates/diri-app/src/dev_build.rs:7:#[cfg(windows)]
+diri/crates/diri-app/src/fonts.rs:275:#[cfg(windows)]
+diri/crates/diri-app/src/fonts.rs:279:#[cfg(windows)]
+diri/crates/diri-app/src/fonts.rs:283:#[cfg(windows)]
+diri/crates/diri-app/src/fonts.rs:290:#[cfg(windows)]
+diri/crates/diri-app/src/fonts.rs:297:#[cfg(windows)]
+> plan · minimax-m3.1-flash-free

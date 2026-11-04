@@ -1,0 +1,9 @@
+You are auditing work package WP8: settings, usage, notifications, updater, browser, MCP, voice and notes.
+
+First read `_audit/brief.md` and follow it exactly; it sets the steps, evidence rules and report format. Paths below are relative to your working directory.
+
+Starting modules (follow the code beyond them wherever the behavior lives):
+
+- waku: waku/src/app/settings.rs, waku/src/app/usage_page.rs, waku/src/app/usage_meter.rs, waku/src/app/skills_page.rs, waku/src/updater.rs, waku/src/updater/, waku/src/browser.rs, waku/src/computer_use.rs (list only), waku/src/analytics.rs, waku/locales
+- diri: diri/diri/crates/diri-app/src/usage/, diri/diri/crates/diri-app/src/usage_page.rs, diri/diri/crates/diri-app/src/usage_share.rs, diri/diri/crates/diri-app/src/usage_activity.rs, diri/diri/crates/diri-app/src/notifications.rs, diri/diri/crates/diri-app/src/notification_panel.rs, diri/diri/crates/diri-app/src/notification_feed.rs, diri/diri/crates/diri-app/src/toast.rs, diri/diri/crates/diri-app/src/updates.rs, diri/diri/crates/diri-app/src/schedules_page.rs, diri/diri/crates/diri-app/src/voice.rs, diri/diri/crates/diri-app/src/notes/, diri/diri/crates/diri-app/src/telemetry.rs, diri/diri/crates/diri-app/src/herdr_import.rs, diri/diri/crates/diri-usage, diri/diri/crates/diri-updater, diri/diri/crates/diri-notes, diri/diri/crates/dirijor-mcp, diri/diri/crates/diri-web, diri/diri/crates/diri-i18n
+- zeron: zeron/crates/ui/src/settings/, zeron/crates/ui/src/settings.rs, zeron/crates/ui/src/account_usage.rs, zeron/crates/ui/src/context_usage.rs, zeron/crates/ui/src/notify.rs, zeron/crates/ui/src/toast.rs, zeron/crates/ui/src/app_update.rs, zeron/crates/ui/src/browser/, zeron/crates/ui/src/voice.rs, zeron/crates/ui/src/dictation.rs, zeron/crates/update, zeron/crates/mcp, zeron/crates/engine/src/agent_accounts.rs, zeron/crates/engine/src/agent_accounts/, zeron/crates/harness/src/skills.rs

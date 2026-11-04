@@ -8,8 +8,8 @@ Whenever Daemon shows or drives a Droid feature (missions, workstreams, Software
 
 Two Factory sources, in this order:
 
-1. **The Factory desktop app**, reverse-engineered in `C:\Users\dashi\Documents\Reverse Engineer\factory-re` (start with `notes/01-SYNTHESIS.md`; prettified bundles and English strings in `extracted/pretty/`). Daemon is a desktop app, so where the desktop app and the Droid CLI disagree, the desktop app wins.
-2. **Droid itself** in `droid/`: `src` (the CLI and its terminal UI) and `packages/daemon-core` (the daemon the desktop app talks to).
+1. **The Factory desktop app**, reverse-engineered in `references/re/factory-re.zip`. Unzip it in place first (`references/re/factory-re/`, ignored by git). Start with `notes/01-SYNTHESIS.md`; the prettified bundles, English strings and stylesheet are in `extracted/`. Daemon is a desktop app, so where the desktop app and the Droid CLI disagree, the desktop app wins. Its UI, mapped with screenshots: `references/ui-map/`.
+2. **Droid itself** in `droid/`: `src` (the CLI and its terminal UI) and `packages/daemon-core` (the daemon the desktop app talks to). The study notes on Droid's behaviour are in `references/re/droid-re.zip` (`notes/`), unzipped the same way.
 
 For each behaviour you write:
 

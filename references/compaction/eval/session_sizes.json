@@ -1,0 +1,800 @@
+[
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\24b7b759-181c-4878-b539-b88318021283.jsonl",
+  "tok": 2252086,
+  "events": 7940,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\f291c84d-bc3e-4e37-9146-44e0569514b3.jsonl",
+  "tok": 1344635,
+  "events": 4300,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\276f51d4-3a6a-43d3-be2d-f6c9116aec9b.jsonl",
+  "tok": 1060009,
+  "events": 2894,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\0a8a242d-09cb-4d4d-b706-739ab6df420d.jsonl",
+  "tok": 554229,
+  "events": 1631,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\c229376f-c6ae-4e0c-8d2c-c6b521ac97bb.jsonl",
+  "tok": 517048,
+  "events": 966,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Alignerr-ermis-hindi-labelling\\860d3fed-7ea8-4a6a-acbd-74ff43148873.jsonl",
+  "tok": 510458,
+  "events": 1442,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Alignerr-ermis-hindi-labelling",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\899bea61-fde0-4f4f-804b-aa49f28c2b35.jsonl",
+  "tok": 444390,
+  "events": 1803,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\9807c31b-37f9-48e9-ad80-5cc0a89bad00.jsonl",
+  "tok": 354314,
+  "events": 1206,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-harness\\c061e608-b5be-4f7c-9779-a7360632f5f3.jsonl",
+  "tok": 344323,
+  "events": 869,
+  "proj": "C--Users-dashi-Documents-harness",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\9fbc088a-1527-46cc-bc5c-294d2bf33f70.jsonl",
+  "tok": 344085,
+  "events": 1073,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\5ffb9996-cc7f-4553-8917-656014d93209.jsonl",
+  "tok": 330234,
+  "events": 295,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\9d8e7c1f-1353-48ff-9d2f-7e096aa9f71d.jsonl",
+  "tok": 327920,
+  "events": 1035,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-vendor-promotion\\5a815703-857c-4dab-a9c1-3e4b509c06b1.jsonl",
+  "tok": 318085,
+  "events": 1471,
+  "proj": "C--Users-dashi-Documents-vendor-promotion",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-harness\\9c34e947-dad1-41c4-ac92-37c30923324d.jsonl",
+  "tok": 313572,
+  "events": 741,
+  "proj": "C--Users-dashi-Documents-harness",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\f0790dab-1073-4ae2-89d2-0217e54a4e6d.jsonl",
+  "tok": 312742,
+  "events": 884,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\34cf3597-14a5-4030-931e-fdb732ec925a.jsonl",
+  "tok": 308443,
+  "events": 1094,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\2058641a-661e-4d65-bd73-3d43529148be.jsonl",
+  "tok": 300685,
+  "events": 832,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\296ce255-2917-4cb9-825e-8cb5dc8db3d5.jsonl",
+  "tok": 266855,
+  "events": 700,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\296ce255-2917-4cb9-825e-8cb5dc8db3d5.jsonl",
+  "tok": 266206,
+  "events": 700,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-vendor-promotion\\38938b5c-1979-4e79-b0ea-f05ecc1fe7c9.jsonl",
+  "tok": 264707,
+  "events": 1253,
+  "proj": "C--Users-dashi-Documents-vendor-promotion",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\8e3b98aa-b5a1-4433-8491-9b3c5f282920.jsonl",
+  "tok": 262529,
+  "events": 267,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\8e3b98aa-b5a1-4433-8491-9b3c5f282920.jsonl",
+  "tok": 262183,
+  "events": 267,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\62db328e-283b-42a7-acb4-ebc9a7690c1e.jsonl",
+  "tok": 252121,
+  "events": 237,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\ad509b71-4e9b-4a5d-82d2-d24a91d772d3.jsonl",
+  "tok": 232139,
+  "events": 248,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-council-of-cats\\57a71476-7cc9-4df5-a1c1-fd9859ce595c.jsonl",
+  "tok": 225927,
+  "events": 909,
+  "proj": "C--Users-dashi-Documents-council-of-cats",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\9fd07382-aaed-4050-ad92-bd2a134a5654.jsonl",
+  "tok": 223494,
+  "events": 540,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\420b9b65-c9b9-41ac-86a2-dfaa4360789d.jsonl",
+  "tok": 219198,
+  "events": 613,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\e7e4784a-c67d-46b3-8cf7-ab21d437adbe.jsonl",
+  "tok": 208640,
+  "events": 422,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\7229c0bf-0bab-4b09-997a-579a0a6f3824.jsonl",
+  "tok": 195529,
+  "events": 293,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\7229c0bf-0bab-4b09-997a-579a0a6f3824.jsonl",
+  "tok": 194558,
+  "events": 293,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\afa80ed2-734a-4046-8302-6e9813eed53f.jsonl",
+  "tok": 192501,
+  "events": 838,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\dbc81f28-bbfa-4d3d-ad45-3385da11fd72.jsonl",
+  "tok": 184589,
+  "events": 441,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\c148ad95-fce4-41e5-8668-c2a70699cde2.jsonl",
+  "tok": 181552,
+  "events": 282,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer\\0a55cfb6-b5f1-446a-8bb7-a79453bda4d4.jsonl",
+  "tok": 166834,
+  "events": 413,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\5ad60624-4724-4807-bfa7-62075777f550.jsonl",
+  "tok": 159872,
+  "events": 264,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\5ad60624-4724-4807-bfa7-62075777f550.jsonl",
+  "tok": 159436,
+  "events": 264,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\de6d1cd1-0a4b-4a9b-aa46-542efca4c7c9.jsonl",
+  "tok": 149218,
+  "events": 231,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\de6d1cd1-0a4b-4a9b-aa46-542efca4c7c9.jsonl",
+  "tok": 149133,
+  "events": 231,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\7ee33cb9-219a-4510-804b-e946bc390176.jsonl",
+  "tok": 146590,
+  "events": 383,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\73cd0864-00be-46a4-b2a6-d36cc6d55c19.jsonl",
+  "tok": 142547,
+  "events": 244,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\e27148d7-9f7f-4e05-9dbf-e0d7ca9c23d6.jsonl",
+  "tok": 141631,
+  "events": 378,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\d8e71510-c00d-4fd3-bdf3-3dc7ac5421bf.jsonl",
+  "tok": 139721,
+  "events": 469,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\51239b95-052e-4e46-9e36-a463abe58183.jsonl",
+  "tok": 134088,
+  "events": 252,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-pi-plugin\\d1fb659b-a88c-4e63-a9e1-5fb81c1fc92b.jsonl",
+  "tok": 132923,
+  "events": 354,
+  "proj": "C--Users-dashi-Documents-pi-plugin",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\14df21c6-5f34-4d8f-ac86-9c64c11ce25f.jsonl",
+  "tok": 130447,
+  "events": 390,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\8cb479e5-9714-4290-8757-d8947940a74d.jsonl",
+  "tok": 117649,
+  "events": 199,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer\\c6441764-eae9-4429-bb72-731d61f48d8f.jsonl",
+  "tok": 110567,
+  "events": 259,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-CA2-Financial-Ratio-Analysis\\833efcb1-92ba-455b-bd71-cc4060df8649.jsonl",
+  "tok": 109083,
+  "events": 454,
+  "proj": "C--Users-dashi-Documents-CA2-Financial-Ratio-Analysis",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\bc40fe8e-3f4f-49ea-960b-faba9ed9efde.jsonl",
+  "tok": 107978,
+  "events": 101,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\387e65e1-7d3b-49e1-a91b-8ab78c4b909e.jsonl",
+  "tok": 104935,
+  "events": 221,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\d5437cd4-a469-44aa-8e3f-e71597236edc.jsonl",
+  "tok": 103396,
+  "events": 94,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\afa080f5-a6e8-4821-9bb4-a4b37f0004d9.jsonl",
+  "tok": 101457,
+  "events": 187,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\afa080f5-a6e8-4821-9bb4-a4b37f0004d9.jsonl",
+  "tok": 101124,
+  "events": 187,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-7ff4b8dc-903f-403c-ad08-ea56a0b74175-3cb1bc8b-793a-42b5-bc52-da78d7610b83-scratch-2026-10-27-79be76\\31ebebf8-9cda-4abb-9d82-d10efa6164cf.jsonl",
+  "tok": 97985,
+  "events": 263,
+  "proj": "C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-7ff4b8dc-903f-403c-ad08-ea56a0b74175-3cb1bc8b-793a-42b5-bc52-da78d7610b83-scratch-2026-10-27-79be76",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\accd5352-786e-40a1-abdb-9fa0faa05314.jsonl",
+  "tok": 95196,
+  "events": 160,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\a76a9c88-47a5-4fff-a1b4-2b779f3970ad.jsonl",
+  "tok": 85639,
+  "events": 156,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\a76a9c88-47a5-4fff-a1b4-2b779f3970ad.jsonl",
+  "tok": 85433,
+  "events": 156,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\eff14c7b-dc03-4fb9-92b4-bd40b9bc5c06.jsonl",
+  "tok": 67193,
+  "events": 216,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-7ff4b8dc-903f-403c-ad08-ea56a0b74175-3cb1bc8b-793a-42b5-bc52-da78d7610b83-scratch-2026-10-28-413d3d\\2dc9d194-19c7-4d79-9186-c7e57bc42aca.jsonl",
+  "tok": 64822,
+  "events": 206,
+  "proj": "C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-7ff4b8dc-903f-403c-ad08-ea56a0b74175-3cb1bc8b-793a-42b5-bc52-da78d7610b83-scratch-2026-10-28-413d3d",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\869790ad-14a9-4e87-b066-3142c2f818ca.jsonl",
+  "tok": 63163,
+  "events": 190,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\fad8e9ae-32be-49c0-9b3f-b0569d9c9ff5.jsonl",
+  "tok": 61710,
+  "events": 141,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\fdfba45b-b120-4334-8a68-0ef808cf1cf4.jsonl",
+  "tok": 55056,
+  "events": 134,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Marrow\\51a1f1ba-2980-47f3-ad97-e48474557cdf.jsonl",
+  "tok": 53953,
+  "events": 58,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Marrow",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\efc02008-7331-4e84-bebf-ebddf317bcb4.jsonl",
+  "tok": 50153,
+  "events": 514,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Downloads\\413f89b5-b81b-49bf-ba8b-a3133f0aa300.jsonl",
+  "tok": 49429,
+  "events": 385,
+  "proj": "C--Users-dashi-Downloads",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\a15d9daf-6588-4a09-a335-147bb03e31d0.jsonl",
+  "tok": 48330,
+  "events": 765,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\81976796-6a4f-467a-a623-a84881781bf2.jsonl",
+  "tok": 47491,
+  "events": 41,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\20dbfa88-252e-4241-bea6-49eb859659e8.jsonl",
+  "tok": 42591,
+  "events": 94,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\382165f1-5c62-4e8f-b516-cd469e51be9a.jsonl",
+  "tok": 41978,
+  "events": 114,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\aad9fb5e-9968-49a3-a718-31aa0a141734.jsonl",
+  "tok": 40962,
+  "events": 148,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\92202714-72f9-4397-b24c-78887804a18f.jsonl",
+  "tok": 40763,
+  "events": 112,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\92202714-72f9-4397-b24c-78887804a18f.jsonl",
+  "tok": 40708,
+  "events": 112,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-cbb494a3-2e8b-4d8b-8e56-84de51640433-b62c1639-0524-4ef6-9926-77cce469cc10-scratch-2026-10-21-c57243\\d479d2f4-1e7b-4102-a976-1dff3f67110a.jsonl",
+  "tok": 39241,
+  "events": 82,
+  "proj": "C--Users-dashi-AppData-Local-Claude-Data-claude-pzs8sxrjxfjjc-scratch-workspaces-cbb494a3-2e8b-4d8b-8e56-84de51640433-b62c1639-0524-4ef6-9926-77cce469cc10-scratch-2026-10-21-c57243",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\f80b74ce-fe0a-442f-a6e5-d47774fca3b5.jsonl",
+  "tok": 37984,
+  "events": 27,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references\\1f43ed5d-e50f-4aa2-9c04-2877b021d64a.jsonl",
+  "tok": 37145,
+  "events": 94,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\49e9fc33-6748-46c3-acb7-a5422ecf81df.jsonl",
+  "tok": 34896,
+  "events": 88,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\03f1055d-7e0c-42b4-8e1d-e73f6bf1a777.jsonl",
+  "tok": 32304,
+  "events": 36,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\d2e8b06a-f0c6-4e8a-9bf1-697b84a32c4e.jsonl",
+  "tok": 31529,
+  "events": 84,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\96f93341-9461-4ccb-9a0f-5cd589b49d04.jsonl",
+  "tok": 30835,
+  "events": 123,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\23336abc-bd9b-4f7f-8240-214da74654e0.jsonl",
+  "tok": 28432,
+  "events": 30,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\15fc3a8e-b831-4f3b-8f5a-229eb6be3d23.jsonl",
+  "tok": 26912,
+  "events": 21,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\47ce2763-fe94-45f2-9048-9881f4d213a9.jsonl",
+  "tok": 26178,
+  "events": 73,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer\\8f85c2d8-a444-49df-8b9a-c12d6958717a.jsonl",
+  "tok": 25180,
+  "events": 43,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Projects-MK-Autotyper\\582a177c-9207-4cbb-ba53-ef608adb4f11.jsonl",
+  "tok": 22173,
+  "events": 32,
+  "proj": "C--Users-dashi-Documents-Projects-MK-Autotyper",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\f1bf1202-d358-4426-8f1a-d18623a526b0.jsonl",
+  "tok": 22089,
+  "events": 62,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\8cf08b27-28ae-4a1b-8a9d-6f05f52915bf.jsonl",
+  "tok": 21648,
+  "events": 85,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\420de2a1-1b5d-43cc-9633-13ac0a2facfd.jsonl",
+  "tok": 20691,
+  "events": 47,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\c2b015ad-0563-4e1d-b20b-903bec3a80fb.jsonl",
+  "tok": 19289,
+  "events": 17,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\a914864a-ee5c-476c-b070-1ea5e2214dab.jsonl",
+  "tok": 19249,
+  "events": 34,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\f6a0393b-7239-4568-a2e1-c3f48fd45c51.jsonl",
+  "tok": 15111,
+  "events": 36,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\2e3722c8-3aee-4cd6-bcae-47e9fed2a692.jsonl",
+  "tok": 14728,
+  "events": 55,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\ce83ef34-fbbe-4519-8ed5-529146bd50d1.jsonl",
+  "tok": 14155,
+  "events": 82,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Lisbon\\80c490b1-59a3-423e-8864-fc223cd22d4d.jsonl",
+  "tok": 14155,
+  "events": 82,
+  "proj": "C--Users-dashi-Documents-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\e7769fb8-430a-4560-b1f8-e3783c851444.jsonl",
+  "tok": 10795,
+  "events": 44,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\99dfe1b0-c52b-4908-a19b-8bc27eca8761.jsonl",
+  "tok": 10137,
+  "events": 29,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-droid-re\\53cf78dd-51bb-410b-8d53-a0c912f59e97.jsonl",
+  "tok": 9436,
+  "events": 15,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-droid-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\798e6161-331c-4fac-a009-84e8b71b5e28.jsonl",
+  "tok": 8806,
+  "events": 14,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\b43cec83-49f5-4855-a083-bb3ccd66888d.jsonl",
+  "tok": 8375,
+  "events": 46,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\b43cec83-49f5-4855-a083-bb3ccd66888d.jsonl",
+  "tok": 8100,
+  "events": 46,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon\\cc355235-0425-4f9f-87eb-16428f793cb2.jsonl",
+  "tok": 7728,
+  "events": 10,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Lisbon",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\0e035f76-9acd-490d-873c-b93d048d0843.jsonl",
+  "tok": 7061,
+  "events": 19,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\b746b010-cef2-4a0b-a79c-7b0e793ed9cd.jsonl",
+  "tok": 6621,
+  "events": 10,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\b67f1880-1807-4600-a117-a245149e099a.jsonl",
+  "tok": 5927,
+  "events": 12,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION\\cd3bf890-9cbb-493e-91cf-9bdfc4747ed7.jsonl",
+  "tok": 5791,
+  "events": 27,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\4637ea0d-36d4-4101-b078-e95f31c4992c.jsonl",
+  "tok": 4477,
+  "events": 9,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\3fa884af-c8f5-4246-a75b-0f6f133a62b7.jsonl",
+  "tok": 2767,
+  "events": 13,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\3fa884af-c8f5-4246-a75b-0f6f133a62b7.jsonl",
+  "tok": 2728,
+  "events": 13,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-Reverse-Engineer-capy-re\\36a2e7e8-8235-4ebe-bffd-7b0cd6b2c6a8.jsonl",
+  "tok": 1508,
+  "events": 5,
+  "proj": "C--Users-dashi-Documents-Reverse-Engineer-capy-re",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-capy-re.bak\\36a2e7e8-8235-4ebe-bffd-7b0cd6b2c6a8.jsonl",
+  "tok": 1450,
+  "events": 5,
+  "proj": "C--Users-dashi-Documents-capy-re.bak",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto\\be42161c-3d7b-4776-8a40-b58ae096d3bc.jsonl",
+  "tok": 95,
+  "events": 2,
+  "proj": "C--Users-dashi-Documents-AI-ANNOTATION-Sovrano-Project-Porto",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-AppData-Local-Temp\\a2de9dd8-38a2-40cc-96d5-4f6aff114574.jsonl",
+  "tok": 31,
+  "events": 2,
+  "proj": "C--Users-dashi-AppData-Local-Temp",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2\\63c054e3-8c15-4acd-9af4-2c059dd5c46a.jsonl",
+  "tok": 31,
+  "events": 2,
+  "proj": "C--Users-dashi-Documents-daemon-v2",
+  "taint": true
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-AppData-Local-Temp\\52c86535-afe1-4e55-acbd-4d07e5a8a6f9.jsonl",
+  "tok": 30,
+  "events": 2,
+  "proj": "C--Users-dashi-AppData-Local-Temp",
+  "taint": false
+ },
+ {
+  "f": "C:\\Users\\dashi/.claude/projects\\C--Users-dashi-Documents-daemon-v2-references--audit\\a49ab26f-9712-468e-8eb2-17d7f58bb5bb.jsonl",
+  "tok": 18,
+  "events": 2,
+  "proj": "C--Users-dashi-Documents-daemon-v2-references--audit",
+  "taint": false
+ }
+]

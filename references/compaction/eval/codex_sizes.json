@@ -1,0 +1,632 @@
+[
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\19\\rollout-2026-08-19T15-28-52-01a01975-981d-7b52-9f61-094b799c91bf.jsonl",
+  "tok": 9060507,
+  "events": 15683,
+  "user": 103
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\09\\rollout-2026-10-09T04-08-59-01a11dab-7a79-7982-8b15-2005699abacf.jsonl",
+  "tok": 2900225,
+  "events": 4662,
+  "user": 128
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\25\\rollout-2026-09-25T03-28-36-01a0d56d-7ab0-7a91-9182-288f6e63bc13.jsonl",
+  "tok": 2368456,
+  "events": 4877,
+  "user": 28
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\24\\rollout-2026-10-24T02-48-00-01a16aa0-b69a-7673-a8db-c88d56bebf25.jsonl",
+  "tok": 1998850,
+  "events": 1981,
+  "user": 112
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\15\\rollout-2026-10-15T05-39-24-01a13ce4-67cd-77e1-9e99-468547fc5ad1.jsonl",
+  "tok": 1762623,
+  "events": 4698,
+  "user": 107
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\11\\rollout-2026-10-11T06-13-23-01a1286a-174b-7901-9994-53767b9f2de5.jsonl",
+  "tok": 1408302,
+  "events": 1678,
+  "user": 42
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\04\\rollout-2026-09-04T16-28-24-01a069f4-1ece-7160-83db-8c3739557adc_01a06c11-db22-7bb1-9e6e-76793b10fdb9.jsonl",
+  "tok": 1286985,
+  "events": 1685,
+  "user": 94
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\17\\rollout-2026-10-17T19-50-42-01a14a3c-83a8-7c10-822d-6a2c9df9a0bf.jsonl",
+  "tok": 1002144,
+  "events": 4382,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\13\\rollout-2026-10-13T03-22-25-01a1321a-471a-76a2-b076-9f41966fbeaa.jsonl",
+  "tok": 817895,
+  "events": 958,
+  "user": 60
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\05\\rollout-2026-10-05T02-45-51-01a108c5-ee25-7b13-8de2-e912e852e5ed.jsonl",
+  "tok": 800867,
+  "events": 936,
+  "user": 17
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\03\\rollout-2026-10-03T12-03-28-01a10077-b775-7d23-be3e-4e5e64ceb8bb.jsonl",
+  "tok": 601519,
+  "events": 540,
+  "user": 23
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\09\\rollout-2026-10-09T05-20-16-01a11dec-bd74-7a10-9a34-6b18d00cb15b.jsonl",
+  "tok": 551256,
+  "events": 626,
+  "user": 12
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\12\\rollout-2026-09-12T15-31-07-01a069f4-1ece-7160-83db-8c3739557adc_01a09510-4a7b-7920-9643-db8e99339f4b.jsonl",
+  "tok": 548148,
+  "events": 426,
+  "user": 25
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\15\\rollout-2026-10-15T06-13-43-01a13d03-d2e1-7ac3-86f8-ba700c7ccd89.jsonl",
+  "tok": 360935,
+  "events": 3170,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\05\\rollout-2026-10-05T00-15-21-01a1083c-2513-7b12-b443-93ebcbf14f65.jsonl",
+  "tok": 286634,
+  "events": 546,
+  "user": 3
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\22\\rollout-2026-08-22T21-27-27-01a029d8-4de9-7ba3-9011-d5d4963c7d96_01a02a30-f887-7d52-84af-bd79958d1189.jsonl",
+  "tok": 270533,
+  "events": 661,
+  "user": 22
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\04\\rollout-2026-09-04T06-36-41-01a069f4-1ece-7160-83db-8c3739557adc.jsonl",
+  "tok": 251924,
+  "events": 309,
+  "user": 28
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\12\\rollout-2026-10-12T04-01-52-01a12d18-0721-7363-a9f1-f216a6396ff1.jsonl",
+  "tok": 228086,
+  "events": 182,
+  "user": 6
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\23\\rollout-2026-08-23T18-34-13-01a029d8-4de9-7ba3-9011-d5d4963c7d96_01a02eb8-bb6a-7472-b82d-d9c11e1482e6.jsonl",
+  "tok": 225937,
+  "events": 615,
+  "user": 4
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\25\\rollout-2026-09-25T14-08-58-01a0d7b7-bd4d-70e1-ad9b-1a012e5a4978.jsonl",
+  "tok": 210199,
+  "events": 340,
+  "user": 11
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\16\\rollout-2026-08-16T20-16-10-01a00b09-8b9c-7ef0-8c59-db2d8d26dc4c.jsonl",
+  "tok": 210018,
+  "events": 390,
+  "user": 23
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\08\\rollout-2026-10-08T14-20-49-01a11ab5-43f6-7b33-ba3c-c9df0133f104.jsonl",
+  "tok": 198188,
+  "events": 169,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\05\\rollout-2026-10-05T11-00-23-01a10a8a-b03f-7d10-9607-0a77a80ccfed.jsonl",
+  "tok": 190245,
+  "events": 365,
+  "user": 3
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\05\\rollout-2026-10-05T10-12-16-01a10a5e-a07a-7912-83d5-39f8d7d65331.jsonl",
+  "tok": 182228,
+  "events": 252,
+  "user": 2
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\04\\rollout-2026-10-04T18-58-39-01a1071a-32dc-7bc1-9b4e-abdd2f2edea7.jsonl",
+  "tok": 175121,
+  "events": 173,
+  "user": 2
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\22\\rollout-2026-08-22T19-50-36-01a029d8-4de9-7ba3-9011-d5d4963c7d96.jsonl",
+  "tok": 169826,
+  "events": 367,
+  "user": 7
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\04\\rollout-2026-10-04T22-18-21-01a107d1-04f7-7fd0-8784-74ab46903215.jsonl",
+  "tok": 155794,
+  "events": 306,
+  "user": 3
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\23\\rollout-2026-10-23T03-11-27-01a1658f-d461-73a2-aafe-fdc323967a07.jsonl",
+  "tok": 148634,
+  "events": 252,
+  "user": 2
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\17\\rollout-2026-08-17T14-00-54-01a00ed8-58fb-7f81-8f36-4fef8865d5ce.jsonl",
+  "tok": 111348,
+  "events": 231,
+  "user": 7
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\20\\rollout-2026-08-20T15-45-22-01a01eab-0f58-7bd2-9cb8-94e9ac73e053.jsonl",
+  "tok": 100016,
+  "events": 266,
+  "user": 21
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\23\\rollout-2026-08-23T19-51-54-01a02eff-d878-7060-9d4e-710c5fb7393b.jsonl",
+  "tok": 86575,
+  "events": 211,
+  "user": 5
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\04\\rollout-2026-10-04T18-16-05-01a106f3-3795-70f0-a997-f2b2d7b62424.jsonl",
+  "tok": 72628,
+  "events": 74,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\04\\rollout-2026-10-04T16-28-43-01a10690-ec2a-76b1-84f8-7df4beef74da.jsonl",
+  "tok": 72026,
+  "events": 55,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\05\\rollout-2026-10-05T02-49-41-01a108c9-7086-70f3-8a57-9c9a1fb655a3.jsonl",
+  "tok": 51651,
+  "events": 63,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\17\\rollout-2026-08-17T02-22-51-01a00c59-42f3-7b10-b973-c9f09eebc411.jsonl",
+  "tok": 49798,
+  "events": 71,
+  "user": 9
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\17\\rollout-2026-08-17T02-22-43-01a00c59-2110-74b2-824d-78f72f0f6f4f.jsonl",
+  "tok": 44218,
+  "events": 78,
+  "user": 9
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\04\\rollout-2026-10-04T17-28-07-01a106c7-4d63-7b70-8118-cde1f0fd53ab.jsonl",
+  "tok": 40799,
+  "events": 60,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\23\\rollout-2026-10-23T05-10-57-01a165fd-3dc2-7521-bda4-4bd395ef710c.jsonl",
+  "tok": 31643,
+  "events": 70,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\22\\rollout-2026-10-22T22-40-58-01a16498-311d-7531-84c8-fcc99d80bca2.jsonl",
+  "tok": 28463,
+  "events": 81,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\23\\rollout-2026-10-23T02-39-39-01a16572-b735-7861-ae9d-669505426fb4.jsonl",
+  "tok": 23977,
+  "events": 32,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\23\\rollout-2026-10-23T02-39-38-01a16572-b51d-7860-b33c-ccce75f130c3.jsonl",
+  "tok": 23058,
+  "events": 68,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T20-56-12-01a062ba-50ea-7333-a535-eb08264406a3.jsonl",
+  "tok": 17140,
+  "events": 71,
+  "user": 11
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T20-37-55-01a062a9-911c-7941-8885-349bacbdd563.jsonl",
+  "tok": 15695,
+  "events": 77,
+  "user": 10
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-56-13-01a156ea-851d-7b72-883e-47400e52ad22.jsonl",
+  "tok": 14132,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\21\\rollout-2026-08-21T00-45-40-01a02099-ba23-72f3-853e-50337ec5d43f.jsonl",
+  "tok": 13432,
+  "events": 21,
+  "user": 3
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\23\\rollout-2026-10-23T09-06-19-01a166d4-b876-7132-a035-770b954a649b.jsonl",
+  "tok": 13192,
+  "events": 57,
+  "user": 5
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T19-03-27-01a0622f-6eae-7890-b3f7-5070e167dbe4_01a06253-1485-7662-80ee-2de69e4a00c5.jsonl",
+  "tok": 13103,
+  "events": 78,
+  "user": 10
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-30-06-01a15709-8c4f-79e3-968a-50a81202a8eb.jsonl",
+  "tok": 11438,
+  "events": 18,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-30-06-01a15709-8c4f-7d91-ba90-20d6490e8ba7.jsonl",
+  "tok": 11401,
+  "events": 16,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-06-52-01a156bd-588e-7f73-b9e5-4736910f7572.jsonl",
+  "tok": 11373,
+  "events": 13,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-30-06-01a15709-8c4f-7ed0-b99b-915be22f22dd.jsonl",
+  "tok": 11068,
+  "events": 16,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-57-47-01a156eb-f5cb-7721-af86-d0f461db853c.jsonl",
+  "tok": 10728,
+  "events": 18,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-00-03-01a156b7-18c2-7ba1-b757-f7db9a9f2f8c.jsonl",
+  "tok": 10650,
+  "events": 18,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-26-53-01a156cf-ada7-7932-b562-720addb25654.jsonl",
+  "tok": 10596,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T15-16-08-01a158b4-3518-75e0-9f3c-a49807f58816.jsonl",
+  "tok": 10588,
+  "events": 16,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-07-56-01a156f5-4027-7693-aea1-55372b1f7875.jsonl",
+  "tok": 10520,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-59-43-01a156ed-bc8f-7331-9440-1217b7995234.jsonl",
+  "tok": 10504,
+  "events": 18,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-00-44-01a156ee-a9da-71c0-809c-c85b201e9169.jsonl",
+  "tok": 10504,
+  "events": 18,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T07-03-53-01a156f1-8b9f-7dd0-8085-34ed3c6e3001.jsonl",
+  "tok": 10463,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-56-13-01a156ea-850f-7a52-8067-edb0cc4592ca.jsonl",
+  "tok": 10452,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\26\\rollout-2026-10-26T22-48-44-01a17938-bd93-7ea0-99d3-7f9a4779e92c.jsonl",
+  "tok": 10349,
+  "events": 25,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-11-14-01a156c1-5768-7ff0-a5c6-e0205d7d0fc6.jsonl",
+  "tok": 10299,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T05-35-27-01a156a0-9431-7b13-8787-2c829a63d469.jsonl",
+  "tok": 10279,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-58-21-01a156ec-7bc1-73c2-be3a-7a028ddb5dcc.jsonl",
+  "tok": 10276,
+  "events": 13,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-54-42-01a156e9-236e-7b32-b6cd-51a37a19a497.jsonl",
+  "tok": 10230,
+  "events": 15,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-54-42-01a156e9-236e-7f82-8e9f-eace4f8343d0.jsonl",
+  "tok": 10106,
+  "events": 13,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-39-12-01a17c9e-ec96-7102-b8d3-5e7fbd9a875e.jsonl",
+  "tok": 7324,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T23-13-23-01a17e75-ad55-7ae2-b916-c782ca6bca90.jsonl",
+  "tok": 6610,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-42-05-01a17ca1-8eb6-7541-8376-15a072dae4b1.jsonl",
+  "tok": 6455,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T15-29-55-01a17ccd-596d-71d0-b8d6-a14e1738f31f.jsonl",
+  "tok": 6154,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-05-23-01a156bb-fdfe-7e61-9b59-5c4b6d1d50a9.jsonl",
+  "tok": 6073,
+  "events": 20,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-38-31-01a17d7a-0403-7e21-9244-a9a9941c6776.jsonl",
+  "tok": 6034,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-25-37-01a17c92-7d47-7393-8507-3546709fa985.jsonl",
+  "tok": 6000,
+  "events": 11,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-46-22-01a17d81-34a1-7702-996d-c32744718338.jsonl",
+  "tok": 5985,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\08\\20\\rollout-2026-08-20T17-18-36-01a01f00-6b5c-7970-ab4f-ce87c4b2f3ac.jsonl",
+  "tok": 5796,
+  "events": 22,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-41-54-01a17ca1-63fa-7461-ba73-179fec20b4ad.jsonl",
+  "tok": 5713,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T19-01-05-01a17d8e-ae5b-72d0-93b2-75cbceae3483.jsonl",
+  "tok": 5686,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\20\\rollout-2026-10-20T06-03-31-01a156ba-461d-7d20-8b2d-83d133a50dcb.jsonl",
+  "tok": 5666,
+  "events": 20,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-39-15-01a17c9e-f6a9-7981-b2d3-4fdc87f06bdf.jsonl",
+  "tok": 5463,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T17-19-46-01a17d31-eb5d-7a83-af7d-dc32def00eba.jsonl",
+  "tok": 4810,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T17-19-53-01a17d32-06e1-7290-a0fc-5dde223d99c1.jsonl",
+  "tok": 4810,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\28\\rollout-2026-10-28T02-45-46-01a17f38-1c44-7f71-bd63-f9c28cb9730b.jsonl",
+  "tok": 4761,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\28\\rollout-2026-10-28T02-45-52-01a17f38-32a4-7241-a44f-cd3af8cfeb26.jsonl",
+  "tok": 4761,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T16-25-47-01a17d00-8028-7430-8470-40ddf7378971.jsonl",
+  "tok": 4709,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T16-25-54-01a17d00-9af4-7c13-bea3-72c6f64237c3.jsonl",
+  "tok": 4709,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\28\\rollout-2026-10-28T02-51-47-01a17f3d-9de2-71f2-a9e3-da5373382adb.jsonl",
+  "tok": 4706,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\28\\rollout-2026-10-28T02-51-53-01a17f3d-b506-7c41-8d56-7e37605a81ae.jsonl",
+  "tok": 4706,
+  "events": 1,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T14-26-04-01a17c92-e3fa-7541-914c-7ae3afecfc0f.jsonl",
+  "tok": 4679,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-39-41-01a17d7b-1711-7221-98aa-1bf104d7e148.jsonl",
+  "tok": 3142,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T23-28-00-01a17e83-0cf9-70b1-a41a-72ce2e410d18.jsonl",
+  "tok": 2822,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-41-13-01a17d7c-7d18-70d3-afbb-4f1a6edd4d2f.jsonl",
+  "tok": 2766,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-43-04-01a17d7e-2e40-7e80-9f36-64b0102f1de7.jsonl",
+  "tok": 2744,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-41-04-01a17d7c-5aa5-7242-8954-b35fb8e33f7a.jsonl",
+  "tok": 2731,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T18-13-11-01a06224-ede7-77b0-a4a6-716228b11ba9_01a06225-1065-76b0-9b5f-a12b1f8596f3.jsonl",
+  "tok": 2651,
+  "events": 18,
+  "user": 3
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-39-41-01a17d7b-1714-7771-85ea-9519c1a498e0.jsonl",
+  "tok": 2618,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T18-15-42-01a06224-ede7-77b0-a4a6-716228b11ba9_01a06227-5fa8-7972-ad3d-45e4a5358ed2.jsonl",
+  "tok": 2592,
+  "events": 18,
+  "user": 4
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-39-41-01a17d7b-16d6-7292-bcb7-a0ac35386db8.jsonl",
+  "tok": 2509,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T18-41-46-01a17d7c-ff3b-78d2-bb40-49afeb1ec71c.jsonl",
+  "tok": 2407,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\10\\27\\rollout-2026-10-27T23-27-12-01a17e82-5107-7ab2-b927-81de2ac30042.jsonl",
+  "tok": 2308,
+  "events": 2,
+  "user": 1
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T00-12-59-01a05e48-1c8a-7e32-a4dd-123d19b4ebcc.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T00-13-06-01a05e48-38c2-72c0-9290-117e06c721cc.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\02\\rollout-2026-09-02T13-13-06-01a06112-5449-7331-9a44-edab7d242328.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\04\\rollout-2026-09-04T21-06-56-01a06d10-d98c-7c50-9957-ffd8e681a61d.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\04\\rollout-2026-09-04T21-07-07-01a06d11-06dc-7322-9513-d7fc65879fcc.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ },
+ {
+  "f": "C:\\Users\\dashi/.codex/sessions\\2026\\09\\04\\rollout-2026-09-04T21-07-21-01a06d11-3b94-7242-aba3-40dd29f14473.jsonl",
+  "tok": 0,
+  "events": 0,
+  "user": 0
+ }
+]
