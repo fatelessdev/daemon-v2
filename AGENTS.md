@@ -42,10 +42,10 @@ Workstreams, missions, Software Factory and automations must feel like first-cla
 
 ## Overlaps: best of both
 
-New work often overlaps something Daemon already has: an upstream Zeron commit ships a feature harness mode built its own way, a Factory feature matches a Zeron one, or a request asks for a feature that partly exists. Before keeping either, merge them:
+The common case: to bring a Factory feature to life, Daemon built its own piece (a UI component, a primitive, a store, a driver path), and later upstream Zeron ships its own version of that same piece. Check every upstream merge for this, and whenever you notice it, merge the two before keeping either:
 
-1. Read both implementations side by side: behaviour, states, edge cases, wording, and code shape (which module is deeper, which edits less upstream code).
-2. List what each does better.
-3. Build one implementation that keeps the better part of each, and retire the other code path in harness mode.
+1. Read both side by side: behaviour, states, edge cases, wording, look, and code shape (which module is deeper, which edits less upstream code, which Zeron will keep improving).
+2. Think through what each does better and why, and what the Factory feature needs from the piece.
+3. Build one version that keeps the better part of each, and retire the other code path in harness mode.
 
-Done when one implementation remains and each of its parts is the better of the two or the user's call. Behaviour still traces to Factory: where the merged version departs from Factory, ask the user first and add the row to `references/factory-deviations.md`.
+Done when one version remains and each of its parts is the better of the two, with the reason. When the better choice isn't clear, or the merge would change what the Factory feature does, stop and ask the user, setting both versions side by side. Where the merged version departs from Factory, add the row to `references/factory-deviations.md`.
