@@ -54,7 +54,10 @@ pub fn fork_title(session_title: Option<&str>) -> String {
 pub fn first_message(description: &str, home: Option<&str>, existing: &[String]) -> String {
     let home = home.map(|h| h.trim_end_matches(['/', '\\'])).unwrap_or("~");
     let personal = format!("{home}/{FACTORY_DIR}");
+    // A checkout may give the files Windows line ends; Factory's are `\n`.
+    let reference = REFERENCE.replace("\r\n", "\n");
     let task = TASK
+        .replace("\r\n", "\n")
         .replace("{description}", description)
         .replace("{project}", &format!("{FACTORY_DIR}/skills"))
         .replace("{personal}", &format!("{personal}/skills"))
@@ -66,7 +69,7 @@ pub fn first_message(description: &str, home: Option<&str>, existing: &[String])
     };
     format!(
         "<system-notification>\n{task}\n</system-notification>\n\
-         <system-reminder>\n{REFERENCE}\n</system-reminder>\n\
+         <system-reminder>\n{reference}\n</system-reminder>\n\
          <system-reminder>\n## Existing Skills\n{existing}\n</system-reminder>\n\
          Create a reusable skill: {description}"
     )
