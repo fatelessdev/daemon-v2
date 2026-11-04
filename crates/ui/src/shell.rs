@@ -12424,12 +12424,15 @@ impl Shell {
                 .ok()
                 .and_then(|v| serde_json::from_value(v).ok());
             let _ = window_handle.update(cx, |_, window, cx| {
-                this.update(cx, |shell, cx| match entry {
-                    Some(entry) if entry.first_time || entry.gate.is_some() => {
-                        shell.open_mission_onboarding(entry, engine, params, window, cx)
+                this.update(cx, |shell, cx| {
+                    let first_time = !crate::settings::has_seen_mission_onboarding(cx);
+                    let gate = entry.and_then(|entry| entry.gate);
+                    if first_time || gate.is_some() {
+                        shell.open_mission_onboarding(first_time, gate, engine, params, window, cx)
+                    } else {
+                        // Nothing to show: Droid goes straight in.
+                        shell.set_mission_mode(true, cx)
                     }
-                    // Nothing to show (or no answer): Droid goes straight in.
-                    _ => shell.set_mission_mode(true, cx),
                 })
                 .ok();
             });
@@ -12439,16 +12442,19 @@ impl Shell {
 
     fn open_mission_onboarding(
         &mut self,
-        entry: zeron_harness::droid::readiness::MissionEntry,
+        first_time: bool,
+        gate: Option<zeron_harness::droid::readiness::Gate>,
         engine: crate::state::EngineHandle,
         mut params: serde_json::Value,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modal = cx.new(|cx| crate::mission_control::onboarding::MissionOnboarding::new(entry, cx));
+        let modal = cx.new(|cx| crate::mission_control::onboarding::MissionOnboarding::new(first_time, gate, cx));
         let subscription = cx.subscribe_in(&modal, window, move |this, _, event, window, cx| {
             use crate::mission_control::onboarding::OnboardingEvent as E;
             if matches!(event, E::Continue) {
+                // As the desktop app's `$l`: seen on proceeding, not on cancel.
+                crate::settings::set_has_seen_mission_onboarding(cx);
                 params["acknowledge"] = serde_json::Value::Bool(true);
                 let engine = engine.clone();
                 let params = params.clone();

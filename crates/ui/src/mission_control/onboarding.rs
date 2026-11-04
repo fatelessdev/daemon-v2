@@ -6,7 +6,7 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use zeron_harness::droid::readiness::{Gate, MissionEntry};
+use zeron_harness::droid::readiness::Gate;
 
 use super::Palette;
 use crate::theme::Theme;
@@ -17,7 +17,8 @@ pub enum OnboardingEvent {
 }
 
 pub struct MissionOnboarding {
-    entry: MissionEntry,
+    first_time: bool,
+    gate: Option<Gate>,
     focus: FocusHandle,
 }
 
@@ -30,9 +31,10 @@ impl Focusable for MissionOnboarding {
 }
 
 impl MissionOnboarding {
-    pub fn new(entry: MissionEntry, cx: &mut Context<Self>) -> Self {
+    pub fn new(first_time: bool, gate: Option<Gate>, cx: &mut Context<Self>) -> Self {
         Self {
-            entry,
+            first_time,
+            gate,
             focus: cx.focus_handle(),
         }
     }
@@ -65,7 +67,7 @@ impl Render for MissionOnboarding {
                 .text_color(p.emphasis)
                 .child(text)
         };
-        let onboarding = self.entry.first_time.then(|| {
+        let onboarding = self.first_time.then(|| {
             div()
                 .flex()
                 .flex_col()
@@ -102,16 +104,16 @@ impl Render for MissionOnboarding {
                     p.paused,
                 ))
                 .child(line(
-                    " • Significantly higher credit usage compared to regular sessions",
+                    " • Significantly higher usage compared to regular sessions",
                     p.paused,
                 ))
         });
-        let gate = self.entry.gate.as_ref().map(|Gate { warning, .. }| {
+        let gate = self.gate.as_ref().map(|Gate { warning, .. }| {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .when(self.entry.first_time, |d| d.mt(px(14.0)))
+                .when(self.first_time, |d| d.mt(px(14.0)))
                 .child(
                     div()
                         .text_size(crate::typography::ui_rems(14.0))
@@ -126,12 +128,12 @@ impl Render for MissionOnboarding {
                         .child(warning.clone()),
                 )
         });
-        let continue_hint = if self.entry.gate.is_some() {
+        let continue_hint = if self.gate.is_some() {
             "proceed anyway"
         } else {
             "continue"
         };
-        let cancel_hint = if self.entry.gate.is_some() && !self.entry.first_time {
+        let cancel_hint = if self.gate.is_some() && !self.first_time {
             "cancel"
         } else {
             "return to default session"

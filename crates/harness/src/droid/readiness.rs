@@ -1,10 +1,9 @@
-//! What Droid shows before a chat becomes a mission (`handleNewMission`):
-//! its first-time onboarding (`general.hasSeenMissionOnboarding` in Droid's
-//! settings) and the repository readiness warning. The warning comes from
-//! Droid's daemon, as the desktop app asks for it (`inspectMissionReadiness`
-//! / `acknowledgeMissionReadinessWarning`, `renderer-index.js` `WHd`), in the
-//! app's words (`_4c`). The onboarding flag has no daemon method: it is read
-//! and set in Droid's settings, as the TUI does.
+//! The repository readiness warning shown before a chat becomes a mission. It
+//! comes from Droid's daemon, as the desktop app asks for it
+//! (`inspectMissionReadiness` / `acknowledgeMissionReadinessWarning`,
+//! `renderer-index.js` `WHd`), in the app's words (`_4c`). Whether the
+//! first-time onboarding was seen is the app's own to remember, as the desktop
+//! app keeps it in its local storage (`Dyd`), so it isn't here.
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -34,8 +33,6 @@ pub struct Gate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissionEntry {
-    /// The onboarding has never been seen on this device.
-    pub first_time: bool,
     /// The readiness warning, when this folder still gets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
@@ -70,43 +67,17 @@ fn gate(inspected: &Value) -> Option<Gate> {
     })
 }
 
-/// Whether the onboarding was seen, from Droid's settings in `factory`.
-fn onboarding_seen(factory: &Path) -> bool {
-    std::fs::read_to_string(factory.join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .is_some_and(|settings| settings["general"]["hasSeenMissionOnboarding"] == true)
-}
-
-/// What entering Mission mode in `cwd` shows first: the onboarding against
-/// Droid's home `factory`, the warning from Droid's daemon on `port`.
-pub async fn mission_entry_at(factory: &Path, cwd: &Path, port: u16) -> Result<MissionEntry, crate::HarnessError> {
+/// What entering Mission mode in `cwd` shows from Droid's daemon on `port`.
+pub async fn mission_entry_at(cwd: &Path, port: u16) -> Result<MissionEntry, crate::HarnessError> {
     let inspected = call(port, "daemon.inspect_mission_readiness", cwd).await?;
     Ok(MissionEntry {
-        first_time: !onboarding_seen(factory),
         gate: gate(&inspected),
     })
 }
 
-/// The person proceeded: onboarding seen (`setHasSeenMissionOnboarding`),
-/// and this folder's warning acknowledged on Droid's daemon.
-pub async fn acknowledge_mission_entry_at(factory: &Path, cwd: &Path, port: u16) -> Result<(), crate::HarnessError> {
+/// The person proceeded: this folder's warning acknowledged on Droid's daemon.
+pub async fn acknowledge_mission_entry_at(cwd: &Path, port: u16) -> Result<(), crate::HarnessError> {
     call(port, "daemon.acknowledge_mission_readiness_warning", cwd).await?;
-    if onboarding_seen(factory) {
-        return Ok(());
-    }
-    let settings_path = factory.join("settings.json");
-    let mut settings: Value = std::fs::read_to_string(&settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    if !settings["general"].is_object() {
-        settings["general"] = json!({});
-    }
-    settings["general"]["hasSeenMissionOnboarding"] = json!(true);
-    std::fs::create_dir_all(factory)?;
-    let text = serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)?;
-    std::fs::write(&settings_path, text)?;
     Ok(())
 }
 

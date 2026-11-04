@@ -48,13 +48,13 @@ pub use proxy::prewarm as prewarm_model_proxy;
 /// What entering Mission mode in `cwd` shows first on this device.
 pub async fn mission_entry(cwd: &Path) -> Result<readiness::MissionEntry, HarnessError> {
     let port = daemon_client::port(&Default::default());
-    readiness::mission_entry_at(&factory_home(&Default::default()), cwd, port).await
+    readiness::mission_entry_at(cwd, port).await
 }
 
 /// The person went ahead with Mission mode in `cwd`.
 pub async fn acknowledge_mission_entry(cwd: &Path) -> Result<(), HarnessError> {
     let port = daemon_client::port(&Default::default());
-    readiness::acknowledge_mission_entry_at(&factory_home(&Default::default()), cwd, port).await
+    readiness::acknowledge_mission_entry_at(cwd, port).await
 }
 
 /// This device's missions, most recently changed first, as Droid's daemon

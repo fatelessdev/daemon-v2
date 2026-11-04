@@ -791,6 +791,20 @@ pub fn transcript_compact_mode(cx: &App) -> bool {
         .unwrap_or_default()
 }
 
+/// Whether the Mission onboarding has been seen on this device. The app's own
+/// to remember, as the desktop app's local storage does
+/// (`has-seen-mission-onboarding`, `Dyd`).
+pub fn has_seen_mission_onboarding(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .is_some_and(|store| store.current.has_seen_mission_onboarding)
+}
+
+pub fn set_has_seen_mission_onboarding(cx: &mut App) {
+    update(SavePolicy::Immediate, cx, |settings| {
+        settings.has_seen_mission_onboarding = true;
+    });
+}
+
 pub fn set_transcript_compact_mode(enabled: bool, cx: &mut App) {
     if update(SavePolicy::Immediate, cx, |settings| {
         settings.transcript_compact_mode = enabled;
@@ -1233,6 +1247,8 @@ pub struct UiSettings {
     /// the narration between them) fold into one collapsed accordion, so only
     /// the reply text stays visible.
     pub transcript_compact_mode: bool,
+    /// The Mission onboarding has been seen on this device.
+    pub has_seen_mission_onboarding: bool,
     /// Destination shared by PR badges, the pull-request board, and pull
     /// request links in messages while [`Self::open_web_links_in_zeron`] is on.
     /// Stored as `pullRequestOpenIn`; [`Self::save`] also writes the legacy
@@ -1364,6 +1380,7 @@ impl Default for UiSettings {
             transcript_width: TRANSCRIPT_WIDTH_DEFAULT,
             open_web_links_in_zeron: true,
             transcript_compact_mode: false,
+            has_seen_mission_onboarding: false,
             pull_request_destination: PullRequestDestination::Native,
             last_pull_request_repository: None,
             last_pull_request_device: None,
@@ -2214,6 +2231,7 @@ impl UiSettings {
             transcript_width,
             open_web_links_in_zeron,
             transcript_compact_mode,
+            has_seen_mission_onboarding,
             files_autosave_enabled,
             files_autosave_delay_ms,
             files_word_wrap,
@@ -3423,6 +3441,7 @@ mod tests {
             transcript_width: 960.0,
             open_web_links_in_zeron: false,
             transcript_compact_mode: true,
+            has_seen_mission_onboarding: true,
             pull_request_destination: PullRequestDestination::External,
             last_pull_request_repository: Some("acme/zeron".into()),
             last_pull_request_device: Some("remote-device".into()),
