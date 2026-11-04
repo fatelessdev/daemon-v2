@@ -92,10 +92,27 @@ Harness nav rows: All projects, Mission Control, Automations, Customize, Inbox. 
 7. Customize and MCP
 8. Inbox
 
+## Progress (updated 2026-11-04)
+
+The order changed once (user, by ease): Mission Control before Split.
+
+| Phase | State | Where |
+|---|---|---|
+| 1 Session view | **Done**: children as their own chats (ADR 0004), titlebar breadcrumb and state, old child paths retired; swept against Factory's code. | deviations 50, 51, 56; checklist §1 |
+| 2 Workstreams | **Done**: Agents and PRs tabs, roster rules (step line, search, folding, keys, PR badge), sidebar Workstreams section, New Workstream form; swept. | deviations 52-55; checklist §2 |
+| 4 Mission Control | **Done**: the list page, the mission header across chat and right pane, the sidebar (rows, phases, unread, filter, subagents, keys), the pinned message, the Mission tab; swept against the desktop app. | deviations 57-60; checklist §4 |
+| 3 Split | **Mockup done, waiting on your decision**: Factory's Tile Session (up to four tiles of any sessions) or the brief's parent + one child, or defer. Not built. | mockup "Daemon Split View" |
+| 5 Automations | Not started. | |
+| 6 Plan tab | Not started. | |
+| 7 Customize and MCP | Not started. | |
+| 8 Inbox | Not started. | |
+
+Every phase still needs your live run of its checklist section (`checklist.md`); nothing has been clicked through on Windows yet.
+
 ## How we work
 
 - Before each surface: a clickable **HTML mockup** in Zeron Dark's real tokens, published privately; agree it, then build in GPUI.
-- Every behaviour traces to Factory code or to a decision here. Each difference from Factory gets its row in `references/factory-deviations.md` in the same change. Known so far: split instead of center tabs; no Lead row in the roster; templates limited to the scheduled, connector-free ones; no machine choice.
+- Every behaviour traces to Factory code or to a decision here. Each difference from Factory gets its row in `references/factory-deviations.md` in the same change. Known so far: split instead of center tabs (and Factory's Tile Session, which reading its code showed is wider than "parent + one child"; decision pending); no Lead row in the roster; templates limited to the scheduled, connector-free ones; no machine choice.
 - **Commits (user):** commit after every milestone, phase or major change, and push the branch so it can be tried on the laptop. Don't block on in-app testing for now. Unit tests for the deciding logic as we go.
 - `GLOSSARY.md` stays exact; each structural decision gets an ADR.
 
