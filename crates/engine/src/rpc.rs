@@ -2283,6 +2283,7 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_DROID_SESSIONS
             | methods::DROID_SESSION_CWD
             | methods::BIND_DROID_SESSION
+            | methods::COPY_DROID_HISTORY
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -3521,6 +3522,21 @@ impl RpcService for EngineRpc {
                 self.workspace
                     .set_chat_harness_session(&p.chat_id, &p.session_id, &p.cwd, Some(HarnessId::Droid));
                 RpcReply::value(&serde_json::json!({}))
+            }
+            methods::COPY_DROID_HISTORY => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    source_chat_id: String,
+                    chat_id: String,
+                    #[serde(default)]
+                    before: Option<String>,
+                }
+                let p: Params = parse_params(params)?;
+                let copied =
+                    crate::droid_history::copy(&self.doc_host, &p.source_chat_id, &p.chat_id, p.before.as_deref())
+                        .map_err(RpcError::Failed)?;
+                RpcReply::value(&serde_json::json!({ "copied": copied }))
             }
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();

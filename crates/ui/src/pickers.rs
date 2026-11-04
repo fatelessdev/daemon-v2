@@ -5246,36 +5246,34 @@ impl Pickers {
         let mode_rows = self.access_row_count(cx);
         let mission_ix = mode_rows + usize::from(plan.is_some());
         // One row, one choice: Droid's two mission kinds exclude each other.
-        // The model panel's effort card, for the mission kind: the choice as
-        // the title, what it does under it, then the slider.
+        // Read like the Spec Mode row above it: "Mission" with what it does
+        // under it, the stop picked on the right, then the slider.
         let mission_row = mission.map(|current| {
             let slider = self.mission_slider(current.index(), &theme, window, cx);
-            // While the thumb is dragged, the card names the stop under it.
+            // While the thumb is dragged, the row names the stop under it.
             let current = self.mission_preview(current);
             div()
                 .id("access-row-mission")
                 .mx(px(2.0))
                 .px(px(10.0))
-                .pt(px(8.0))
+                .pt(px(6.0))
                 .pb(px(6.0))
                 .rounded(px(8.0))
                 .when(mission_ix == active, |el| el.bg(theme.glass_hover()))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(crate::typography::ui_rems(15.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(current.label()),
-                )
-                .child(
-                    div()
-                        .text_size(crate::typography::ui_rems(12.0))
-                        .text_color(theme.text_muted)
-                        .whitespace_normal()
-                        .child(current.description()),
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(access_row_text("Mission", current.description(), &theme))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(current.label()),
+                        ),
                 )
                 .child(div().mt(px(8.0)).child(slider))
         });

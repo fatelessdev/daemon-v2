@@ -112,8 +112,11 @@ pub fn sent_to_droid(name: &str) -> bool {
 }
 
 /// The command a whole draft runs, if it is one: `/name` then, for the ones
-/// that take it, the rest of the draft as the argument.
+/// that take it, the rest of the draft as the argument. A command picked
+/// from the popup sits in the draft as its chip (an invocation link), read
+/// as the `/name` it stands for.
 pub fn parse(text: &str) -> Option<DroidCommand> {
+    let text = zeron_proto::invocation::invocation_prompt(text);
     let text = text.trim();
     let rest = text.strip_prefix('/')?;
     let (name, argument) = match rest.split_once(char::is_whitespace) {
@@ -161,6 +164,9 @@ mod tests {
             Some(DroidCommand::CreateSkill(Some("Triage CI".into())))
         );
         assert_eq!(parse("/fast"), None, "Factory's models only: not offered");
+        let picked = zeron_proto::invocation::Invocation::Command { name: "cost".into() }.link();
+        assert_eq!(parse(&picked), Some(DroidCommand::Cost), "a chip picked from the popup");
+        assert_eq!(parse(&format!("{picked} ")), Some(DroidCommand::Cost));
         assert_eq!(parse("/fork now"), None, "a command without an argument takes none");
         assert_eq!(parse("/deploy"), None, "Droid's own commands go to Droid");
         assert_eq!(parse("compress"), None);

@@ -134,6 +134,8 @@ impl Shell {
             None => create["deviceId"] = serde_json::json!(chat.device_id),
         }
         let old = chat.id.clone();
+        let old_id = old.clone();
+        let picked_text = picked.text.clone();
         let pinned = self.raw_sidebar_pins(cx).contains(&old);
         cx.spawn(async move |this, cx| {
             let made = async {
@@ -145,6 +147,14 @@ impl Shell {
                     .call(
                         methods::BIND_DROID_SESSION,
                         target(serde_json::json!({ "chatId": chat_id, "sessionId": new_session, "cwd": cwd })),
+                    )
+                    .await?;
+                // The fork's conversation, up to the message rewound to.
+                engine
+                    .client()
+                    .call(
+                        methods::COPY_DROID_HISTORY,
+                        target(serde_json::json!({ "sourceChatId": old_id, "chatId": chat_id, "before": picked_text })),
                     )
                     .await?;
                 engine

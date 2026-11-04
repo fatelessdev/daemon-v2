@@ -19,6 +19,7 @@ use zeron_sync::DocsStore;
 pub mod acp_registry;
 pub mod agent_accounts;
 mod droid_quota;
+mod droid_history;
 mod droid_session;
 mod droid_sync;
 
