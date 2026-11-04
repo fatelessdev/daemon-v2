@@ -276,6 +276,9 @@ impl Transcript {
                                     output: content_text(&block["content"])
                                         .map(|text| cap(&text, OUTPUT_CAP)),
                                     diff: None,
+                                    // A subagent's transcript names no tool
+                                    // here to read a command's code from.
+                                    exit_code: None,
                                 });
                             }
                         }

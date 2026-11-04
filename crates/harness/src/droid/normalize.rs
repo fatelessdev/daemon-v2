@@ -198,13 +198,36 @@ impl Normalizer {
             });
         }
         let is_error = notification["isError"] == true;
+        let text = content_text(&notification["content"]);
+        let (output, exit_code) = match (name.as_str(), text) {
+            ("Execute", Some(text)) => command_result(&text),
+            (_, text) => (text.map(|text| cap(&text, OUTPUT_CAP)), None),
+        };
         events.push(AgentEvent::ToolResult {
             id: id.into(),
             is_error,
-            output: content_text(&notification["content"]).map(|text| cap(&text, OUTPUT_CAP)),
+            output,
             diff: (!is_error).then(|| diff(&name, &input)).flatten(),
+            exit_code,
         });
         events
+    }
+}
+
+/// An Execute result as Zeron keeps a command's (`command_output_cap`: its
+/// last bytes) with its exit code, which Droid's own text ends on
+/// (`[Process exited with code N]`, execute-cli.ts). A command sent to the
+/// background, or stopped before it exited, has none.
+fn command_result(text: &str) -> (Option<String>, Option<i32>) {
+    const MARK: &str = "[Process exited with code ";
+    let trimmed = text.trim_end();
+    let parsed = trimmed.rfind(MARK).and_then(|at| {
+        let code = trimmed[at + MARK.len()..].strip_suffix(']')?.trim().parse::<i32>().ok()?;
+        Some((code, trimmed[..at].trim_end()))
+    });
+    match parsed {
+        Some((code, rest)) => (zeron_proto::command_output_cap(rest), Some(code)),
+        None => (zeron_proto::command_output_cap(text), None),
     }
 }
 
@@ -599,6 +622,13 @@ mod tests {
             AgentEvent::ToolCall { call: ToolCall::Exec { command }, .. },
             AgentEvent::ToolResult { is_error: true, diff: None, .. },
         ] if command == "ls"));
+        // An Execute keeps its output's tail and the exit code Droid states.
+        n.tool_streaming(&json!({"toolUse":{"id":"e","name":"Execute","input":{"command":"make"}}}));
+        let ran = n.tool_result(&json!({"toolUseId":"e","content":"built
+
+[Process exited with code 2]","isError":true}));
+        assert!(matches!(&ran[..], [_, AgentEvent::ToolResult { output: Some(o), exit_code: Some(2), .. }]
+            if o == "built"));
         // AskUser's questions reach the person directly: no chip.
         let asked = n.message(&json!({"id":"m3","role":"assistant","content":[
             {"type":"tool_use","id":"q","name":"AskUser","input":{"questionnaire":"1. [question] ?"}}
