@@ -205,6 +205,10 @@ impl Engine {
         tracing::info!(data_dir = %config.data_dir.display(), port = config.ipc_port, "background engine starting");
         std::fs::create_dir_all(&config.data_dir)?;
         let lock = acquire_lock(&config.data_dir).await?;
+        // Only Droid's own daemon runs automations on schedule. Started here,
+        // by the one engine holding the lock, because its first check replaces
+        // whatever daemon is on the port.
+        zeron_harness::droid::keep_daemon_running();
         desktop_notify::enable();
 
         let mut engine = deferred::DeferredEngine::prepare(&config).await?;

@@ -815,8 +815,6 @@ fn full_registry() -> HarnessRegistry {
     // before the first chat.
     if !cfg!(test) {
         zeron_harness::droid::prewarm_model_proxy();
-        // Only Droid's own daemon runs automations on schedule.
-        zeron_harness::droid::keep_daemon_running();
     }
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(MockHarness {

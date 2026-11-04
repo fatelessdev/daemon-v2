@@ -2,34 +2,35 @@
 //!
 //! - Only that service runs the automation scheduler: a TUI or `droid exec`
 //!   hosts a daemon core of its own that never does. So [`keep_running`]
-//!   starts one when Zeron starts, on Factory's default daemon port, and
-//!   starts it again if it goes away. It is started detached and outlives
+//!   starts one when Zeron's engine starts, on Factory's default daemon port,
+//!   and starts it again if it goes away. It is started detached and outlives
 //!   Zeron, like the model proxy ([`super::proxy`]), so automations fire on
 //!   schedule while Zeron is closed too.
 //! - Zeron drives it as a client ([`super::daemon_client`]), as the Factory
 //!   desktop app does: chats, workstreams and automations all go through it.
 //! - Like the desktop app, Zeron tells its daemon from another program on the
 //!   port by the daemon's health answer (`GET /health` → `factory-daemon ok`,
-//!   the desktop's `probeFactoryDaemonOnPort`), and when the daemon is gone
-//!   it restarts it the desktop's way ([`ensure_running`]) instead of running
-//!   Droid any other way.
-//! - The desktop app replaces any Factory daemon it finds on its port when it
-//!   launches, so it always runs its own build. Ours outlives Zeron, so it is
-//!   replaced only when stale: on another Droid, or older than the installed
-//!   build ([`daemon_process::runs_current`]), and only while no run uses it.
-//!   A Droid holding the port without answering is stopped too; any other
-//!   program is left alone, and the error says which of the desktop's cases
-//!   it is (another application, a dead process's socket, a daemon it may
-//!   not stop).
+//!   the desktop's `r2`), and when the daemon is gone it restarts it the
+//!   desktop's way ([`ensure_running`]) instead of running Droid any other way.
+//! - Every start clears the port first, as the desktop's does (`XH`, from
+//!   `startInternal`). So the first check after the engine launches replaces
+//!   any Factory daemon it finds, and a program that answers HTTP as something
+//!   else, or that can't be identified, is stopped too. Only a program known
+//!   not to be Factory's, that doesn't answer HTTP, is left alone, and then
+//!   the error says so in the desktop's words.
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-use super::{DroidHarness, daemon_process};
+use super::{
+    DroidHarness,
+    daemon_process::{self, Identity},
+};
 use crate::HarnessError;
 
 /// Factory's default daemon port (`DEFAULT_PROD_PORT`).
@@ -43,22 +44,39 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// How long a fresh service gets to start listening.
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// What answers on the daemon's port.
+/// What answers `GET /health` on the daemon's port (the desktop's `r2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OnPort {
-    Free,
-    /// Droid's daemon (its health answer names it).
+enum Health {
+    /// Droid's daemon: its health answer names it.
     Daemon,
-    /// Something else holds the port.
-    Other,
+    /// Something else that speaks HTTP.
+    Foreign,
+    NoResponse,
 }
 
-/// The desktop's probe: a Factory daemon answers `GET /health` with a body
-/// naming it (`web-socket-server.ts`; the legacy `ok` counts too).
-fn on_port() -> OnPort {
+/// `r2`: a successful answer whose body is `factory-daemon ok` (perhaps with
+/// more after it) or the legacy `ok` is the daemon; any other HTTP answer is
+/// foreign, and anything else is no answer at all.
+fn read_health(reply: &str) -> Health {
+    if !reply.starts_with("HTTP/") {
+        return Health::NoResponse;
+    }
+    let ok = reply
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|status| status.starts_with('2'));
+    let body = reply.split("\r\n\r\n").nth(1).unwrap_or_default().trim();
+    if ok && (body == "factory-daemon ok" || body.starts_with("factory-daemon ok ") || body == "ok") {
+        Health::Daemon
+    } else {
+        Health::Foreign
+    }
+}
+
+fn health() -> Health {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
-        return OnPort::Free;
+        return Health::NoResponse;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -66,27 +84,31 @@ fn on_port() -> OnPort {
         .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
         .is_err()
     {
-        return OnPort::Other;
+        return Health::NoResponse;
     }
     let mut reply = String::new();
     let _ = stream.take(4096).read_to_string(&mut reply);
-    let body = reply.split("\r\n\r\n").nth(1).unwrap_or_default().trim();
-    if reply.starts_with("HTTP/") && reply.contains(" 200") && (body.contains("factory-daemon") || body == "ok") {
-        OnPort::Daemon
-    } else {
-        OnPort::Other
-    }
+    read_health(&reply)
 }
 
 fn listening() -> bool {
-    on_port() == OnPort::Daemon
+    health() == Health::Daemon
+}
+
+/// `XH`: whether what holds the port goes. Only a program known not to be
+/// Factory's, that doesn't answer HTTP, stays.
+fn must_stop(health: Health, identity: Identity) -> bool {
+    match health {
+        Health::Daemon | Health::Foreign => true,
+        Health::NoResponse => identity != Identity::NotFactory,
+    }
 }
 
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The build of Droid last confirmed to be the one the daemon runs (its
-/// executable's modification time), so a run's start needn't look again.
-static CONFIRMED: std::sync::Mutex<Option<std::time::SystemTime>> = std::sync::Mutex::new(None);
+/// This process has cleared the port: a daemon answering now is the one it
+/// started, not one to replace. The app's `state === Running` guard.
+static LAUNCHED: AtomicBool = AtomicBool::new(false);
 
 /// Why the port can't host our daemon, in the desktop app's words
 /// (`startInternal`'s `not_factory` / `zombie_socket` / `privilege_barrier`).
@@ -113,78 +135,42 @@ enum Blocked {
 
 /// What a check of the port found.
 enum Port {
-    /// Our daemon, on the current build of `exe`.
+    /// Our daemon is on it.
     Ready,
-    /// Free for a new daemon (perhaps after stopping a stale one).
+    /// Free for a new daemon (perhaps after stopping what held it).
     Free,
 }
 
-/// Look at what holds the port, as the desktop app does before starting its
-/// daemon (`XH`). A Droid daemon on another executable, or started before
-/// `exe` was last rebuilt, is stale: it is stopped when `may_replace` (no run
-/// of ours is listening to it), else kept until it may be. A Droid that holds
-/// the port without answering is stopped. Any other program is left alone.
-fn check_port(exe: &Path, may_replace: bool) -> Result<Port, HarnessError> {
-    let built = std::fs::metadata(exe).and_then(|m| m.modified()).ok();
-    match on_port() {
-        OnPort::Free => Ok(Port::Free),
-        OnPort::Daemon => {
-            let confirmed = CONFIRMED.lock().unwrap_or_else(|e| e.into_inner());
-            if built.is_some() && *confirmed == built {
-                return Ok(Port::Ready);
-            }
-            drop(confirmed);
-            let Some(pid) = daemon_process::listener(PORT) else {
-                return Ok(Port::Ready);
-            };
-            match daemon_process::image(pid) {
-                Some(image) if daemon_process::runs_current(&image, exe) => {
-                    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = built;
-                    Ok(Port::Ready)
-                }
-                Some(_) if !may_replace => {
-                    tracing::info!(target: "zeron_harness::droid", pid, "droid daemon is stale; replaced once no run uses it");
-                    Ok(Port::Ready)
-                }
-                Some(image) => {
-                    tracing::warn!(target: "zeron_harness::droid", pid, path = ?image.path, "stopping a stale droid daemon");
-                    replace(pid)
-                }
-                None => Err(blocked(Blocked::ZombieSocket)),
-            }
-        }
-        OnPort::Other => {
-            let Some(pid) = daemon_process::listener(PORT) else {
-                return Err(blocked(Blocked::NotFactory));
-            };
-            match daemon_process::image(pid) {
-                None => Err(blocked(Blocked::ZombieSocket)),
-                Some(image) if is_droid(&image) => {
-                    tracing::warn!(target: "zeron_harness::droid", pid, "stopping a droid daemon that does not answer");
-                    replace(pid)
-                }
-                Some(_) => Err(blocked(Blocked::NotFactory)),
-            }
-        }
+/// Clear the port before a start, as the desktop app does (`XH`). A daemon
+/// this launch already started stays.
+fn check_port() -> Result<Port, HarnessError> {
+    let health = health();
+    if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
+        return Ok(Port::Ready);
     }
-}
-
-/// A process running a Droid executable (`droid`, `droid.exe`, a renamed
-/// build such as `droid-1.0.0.exe`), as the app's identity check names it.
-fn is_droid(image: &daemon_process::Image) -> bool {
-    image
-        .path
-        .as_deref()
-        .and_then(Path::file_stem)
-        .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.to_lowercase().starts_with("droid"))
-}
-
-/// Stop `pid` to free the port.
-fn replace(pid: u32) -> Result<Port, HarnessError> {
-    *CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    match daemon_process::stop(pid, PORT) {
-        daemon_process::Stopped::Gone => Ok(Port::Free),
+    let Some(pid) = daemon_process::listener(PORT) else {
+        return match health {
+            Health::NoResponse => {
+                LAUNCHED.store(true, Ordering::Relaxed);
+                Ok(Port::Free)
+            }
+            // It answers but its pid can't be read, so there's nothing to stop.
+            Health::Daemon => Ok(Port::Ready),
+            Health::Foreign => Err(blocked(Blocked::NotFactory)),
+        };
+    };
+    let identity = daemon_process::identify(daemon_process::image(pid).as_ref());
+    if !must_stop(health, identity) {
+        tracing::warn!(target: "zeron_harness::droid", pid, ?health, ?identity, "the droid daemon's port is held by another program");
+        return Err(blocked(Blocked::NotFactory));
+    }
+    tracing::warn!(target: "zeron_harness::droid", pid, ?health, ?identity, "stopping what holds the droid daemon's port");
+    let tree = health == Health::Daemon || identity == Identity::Factory;
+    match daemon_process::stop(pid, PORT, tree) {
+        daemon_process::Stopped::Gone => {
+            LAUNCHED.store(true, Ordering::Relaxed);
+            Ok(Port::Free)
+        }
         daemon_process::Stopped::ZombieSocket => Err(blocked(Blocked::ZombieSocket)),
         daemon_process::Stopped::PrivilegeBarrier | daemon_process::Stopped::Failed => {
             Err(blocked(Blocked::PrivilegeBarrier))
@@ -192,10 +178,10 @@ fn replace(pid: u32) -> Result<Port, HarnessError> {
     }
 }
 
-/// Droid's daemon is running on its port on the current build, started (and
-/// restarted) as the desktop app restarts its own: a first start, then up to
-/// three more, 2 s, 4 s and 8 s apart. A port another program holds is not
-/// taken over: the error says why, in the desktop's words.
+/// Droid's daemon is running on its port, started (and restarted) as the
+/// desktop app restarts its own: a first start, then up to three more, 2 s,
+/// 4 s and 8 s apart. When the port can't be cleared, the error says why, in
+/// the desktop's words.
 pub(super) async fn ensure_running(exe: &Path) -> Result<(), HarnessError> {
     let exe = exe.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -206,7 +192,7 @@ pub(super) async fn ensure_running(exe: &Path) -> Result<(), HarnessError> {
             if attempt > 0 {
                 std::thread::sleep(RESTART_BACKOFF * 2u32.pow(attempt - 1));
             }
-            match check_port(&exe, !super::daemon_client::in_use())? {
+            match check_port()? {
                 Port::Ready => return Ok(()),
                 Port::Free => {}
             }
@@ -268,7 +254,10 @@ fn start(exe: &Path) -> std::io::Result<()> {
     )))
 }
 
-/// Keep a `droid daemon` running while Zeron runs, if Droid is installed.
+/// Keep a `droid daemon` running while Zeron's engine runs, if Droid is
+/// installed. Only the app's background engine may call this: its first check
+/// replaces whatever daemon is on the port, so a test or a second process that
+/// did would take down the daemon in use.
 pub fn keep_running() {
     let _ = std::thread::Builder::new()
         .name("zeron-droid-daemon".into())
@@ -276,10 +265,7 @@ pub fn keep_running() {
             loop {
                 if let Ok(exe) = DroidHarness::new().resolve_executable() {
                     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-                    // A stale daemon (an older build, another Droid) is
-                    // replaced as the desktop app replaces any it finds at
-                    // launch, but never under a run that is using it.
-                    match check_port(&exe, !super::daemon_client::in_use()) {
+                    match check_port() {
                         Ok(Port::Ready) => {}
                         Ok(Port::Free) => match start(&exe) {
                             Ok(()) => tracing::info!("droid daemon started on {PORT}"),
@@ -291,4 +277,41 @@ pub fn keep_running() {
                 std::thread::sleep(CHECK_EVERY);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_health_answer_names_the_daemon() {
+        let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{body}");
+        assert_eq!(read_health(&ok("factory-daemon ok")), Health::Daemon);
+        assert_eq!(read_health(&ok("factory-daemon ok v2")), Health::Daemon);
+        assert_eq!(read_health(&ok("ok")), Health::Daemon, "the legacy answer");
+        assert_eq!(read_health(&ok("hello")), Health::Foreign);
+        assert_eq!(read_health(&ok("factory-daemon-ish")), Health::Foreign);
+        assert_eq!(
+            read_health("HTTP/1.1 404 Not Found\r\n\r\nfactory-daemon ok"),
+            Health::Foreign
+        );
+        assert_eq!(read_health(""), Health::NoResponse);
+        assert_eq!(read_health("SSH-2.0-OpenSSH"), Health::NoResponse);
+    }
+
+    #[test]
+    fn what_holds_the_port_goes_as_the_app_decides() {
+        use Health::{Daemon, Foreign, NoResponse};
+        use Identity::{Factory, NotFactory, Unverifiable};
+        // `confirmed_http`, whatever the process looks like.
+        assert!(must_stop(Daemon, NotFactory));
+        // `aggressive_foreign_http`.
+        assert!(must_stop(Foreign, NotFactory));
+        // `confirmed_identity`.
+        assert!(must_stop(NoResponse, Factory));
+        // `aggressive_unverifiable`.
+        assert!(must_stop(NoResponse, Unverifiable));
+        // `not_factory`: the only case left alone.
+        assert!(!must_stop(NoResponse, NotFactory));
+    }
 }
