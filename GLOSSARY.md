@@ -23,6 +23,20 @@ Daemon's mode for every other agent, as upstream Zeron ships it.
 Droid's own background service on a machine; the one that runs automations on schedule.
 _Avoid_: daemon (unqualified), Daemon
 
+### Sessions
+
+**Session**:
+One conversation with Droid on Droid's daemon, under its own id. Every Droid chat in Daemon is bound to one; a lead, an agent, a subagent, an orchestrator and a worker are all sessions, and all open on the same chat page.
+_Avoid_: thread, run (a run is one turn of a session)
+
+**Child**:
+A session that another session started: a workstream's agent, a subagent, a mission's worker. In Daemon it is a child chat of its parent's chat (`parent_chat_id`, `child_kind`), made when first opened, and kept out of the main sidebar.
+_Avoid_: sub-session, nested chat
+
+**Subagent**:
+A short-lived session a session starts with Droid's Task tool to do one job and report back (Explorer, Worker…). It belongs to that session, not to a workstream or a mission.
+_Avoid_: agent (that is a workstream's), worker (that is a mission's)
+
 ### Missions
 
 **Mission**:
