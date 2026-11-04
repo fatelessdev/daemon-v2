@@ -11,6 +11,7 @@ pub mod defaults_page;
 pub mod droid_queue;
 pub mod folder_trust;
 pub mod lead_cards;
+pub mod mission_sidebar;
 pub mod loops;
 pub mod queue;
 pub mod session_markdown;

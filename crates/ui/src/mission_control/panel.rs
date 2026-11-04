@@ -9,7 +9,7 @@ use gpui::{
 };
 use zeron_proto::mission::{self, FeatureStatus, MissionFeature, MissionSnapshot, MissionState};
 
-use super::views::{feature_icon, progress_entry, shorten_home, spans, state_indicator};
+use super::views::{feature_icon, progress_entry, shorten_home, spans};
 use super::{MissionControl, MissionControlEvent, ModelTarget, Palette, View};
 use crate::theme::Theme;
 
@@ -24,17 +24,49 @@ pub(crate) fn humanize(id: &str) -> String {
     }
 }
 
-/// Milestones in plan order with their features.
+/// Milestones with their features, ordered as Factory's `eLo` orders them
+/// (R:862053): finished milestones first, then those under way, then those
+/// not started, each by its first implementation feature's place in the
+/// plan. A feature without one is "Unassigned" (`ZPo`).
 pub(crate) fn milestones(features: &[MissionFeature]) -> Vec<(String, Vec<&MissionFeature>)> {
-    let mut groups: Vec<(String, Vec<&MissionFeature>)> = Vec::new();
-    for feature in features {
-        let milestone = feature.milestone.clone().unwrap_or_default();
-        match groups.iter_mut().find(|(name, _)| *name == milestone) {
-            Some((_, list)) => list.push(feature),
-            None => groups.push((milestone, vec![feature])),
+    let mut groups: Vec<(String, Vec<&MissionFeature>, usize, Option<usize>)> = Vec::new();
+    for (ix, feature) in features.iter().enumerate() {
+        let milestone = feature
+            .milestone
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Unassigned".to_owned());
+        let validator = mission::VALIDATION_SKILL_NAMES.contains(&feature.skill_name.as_str());
+        match groups.iter_mut().find(|(name, ..)| *name == milestone) {
+            Some((_, list, _, first_work)) => {
+                list.push(feature);
+                if !validator && first_work.is_none() {
+                    *first_work = Some(ix);
+                }
+            }
+            None => groups.push((milestone, vec![feature], ix, (!validator).then_some(ix))),
         }
     }
-    groups
+    // `Nri`.
+    let rank = |list: &[&MissionFeature]| {
+        let has = |s: FeatureStatus| list.iter().any(|f| f.status == s);
+        let (done, doing, todo) = (
+            has(FeatureStatus::Completed),
+            has(FeatureStatus::InProgress),
+            has(FeatureStatus::Pending),
+        );
+        if done && !doing && !todo {
+            0
+        } else if done || doing {
+            1
+        } else if todo {
+            2
+        } else {
+            3
+        }
+    };
+    groups.sort_by_key(|(_, list, first, first_work)| (rank(list), first_work.unwrap_or(*first)));
+    groups.into_iter().map(|(name, list, ..)| (name, list)).collect()
 }
 
 /// `Milestone 2: Ui And Theme`.
@@ -168,6 +200,52 @@ pub(super) fn panel(
         .into_any_element()
 }
 
+/// The header's state word (`NKd`, `missionStatus.*`), upper-cased as
+/// `zKd` shows it; "RESUMING" while a resume is under way.
+pub(crate) fn header_state(state: MissionState, resuming: bool) -> &'static str {
+    if resuming && state == MissionState::Paused {
+        return "RESUMING";
+    }
+    match state {
+        MissionState::Planning => "PLANNING",
+        MissionState::AwaitingInput => "AWAITING INPUT",
+        MissionState::Initializing => "INITIALIZING",
+        MissionState::Running => "RUNNING",
+        MissionState::Paused => "PAUSED",
+        MissionState::OrchestratorTurn => "ORCHESTRATOR TURN",
+        MissionState::Completed => "COMPLETED",
+    }
+}
+
+/// `e3r`: the Time metric, `HH:MM:SS`.
+pub(crate) fn clock(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+}
+
+/// `jri`: an average, `12.5m` or `1.3h`.
+fn average(minutes: f64) -> String {
+    if minutes >= 60.0 {
+        format!("{:.1}h", minutes / 60.0)
+    } else {
+        format!("{minutes:.1}m")
+    }
+}
+
+/// `OKd`: completed features, all features, distinct milestones.
+pub(crate) fn header_counts(features: &[MissionFeature]) -> (usize, usize, usize) {
+    let completed = features.iter().filter(|f| f.status == FeatureStatus::Completed).count();
+    let milestones: std::collections::HashSet<&str> = features
+        .iter()
+        .map(|f| f.milestone.as_deref().filter(|m| !m.is_empty()).unwrap_or("Unassigned"))
+        .collect();
+    (completed, features.len(), milestones.len())
+}
+
+/// The mission header, as the desktop app's (`oLo`/`GKd`/`zKd`,
+/// R:863187-863960, words `missionHeader`): "⛬ MISSION" and the folder,
+/// the title, then Time (with its averages on hover), Progress and Usage;
+/// under them the state, the progress bar and Pause or Resume.
 pub(super) fn header(
     mc: &MissionControl,
     snapshot: &MissionSnapshot,
@@ -175,25 +253,39 @@ pub(super) fn header(
     theme: &Theme,
     cx: &mut Context<MissionControl>,
 ) -> gpui::Div {
-    let (_, state_label, state_color) = state_indicator(snapshot.state, mc.resuming, p);
-    let counts = mission::progress_counts(&snapshot.features, snapshot.mission_settings.as_ref());
-    let active_total = counts.total - counts.cancelled;
-    let fraction = if active_total == 0 {
-        0.0
-    } else {
-        counts.completed as f32 / active_total as f32
+    let state = snapshot.state;
+    let resuming = mc.resuming && state == MissionState::Paused;
+    // `nLo`/`UKd`: the state's tone; a resume reads as running.
+    let tone = match (resuming, state) {
+        (true, _) => p.active,
+        (_, MissionState::Completed) => p.done,
+        (_, MissionState::Paused) => p.paused,
+        (_, MissionState::AwaitingInput) => theme.warning,
+        _ => p.active,
     };
-    let elapsed = snapshot
-        .active_elapsed_ms(mission::now_ms())
-        .map(mission::format_elapsed)
-        .unwrap_or_else(|| "-".into());
+    let (completed, total, milestones) = header_counts(&snapshot.features);
+    let fraction = if total == 0 { 0.0 } else { (completed as f32 / total as f32).clamp(0.0, 1.0) };
+    let elapsed_ms = snapshot.active_elapsed_ms(mission::now_ms());
+    // `$Kd`: the Time metric's hover.
+    let time_tip = elapsed_ms.map(|ms| {
+        let minutes = ms as f64 / 60_000.0;
+        let mut lines = vec![format!("Active time: {}", mission::format_elapsed(ms))];
+        if milestones > 0 {
+            lines.push(format!("Avg per milestone: {}", average(minutes / milestones as f64)));
+        }
+        if completed > 0 {
+            lines.push(format!("Avg per feature: {}", average(minutes / completed as f64)));
+        }
+        lines.join("\n")
+    });
     let path = snapshot
         .working_directory
         .as_deref()
         .map(shorten_home)
         .unwrap_or_default();
-    let metric = |name: &'static str, value: String| {
+    let metric = |id: &'static str, name: &'static str, value: String, tip: Option<String>| {
         div()
+            .id(id)
             .flex()
             .flex_col()
             .items_end()
@@ -205,9 +297,17 @@ pub(super) fn header(
                     .text_color(theme.text)
                     .child(value),
             )
+            .when_some(tip, |el, tip| el.tooltip(crate::settings::widgets::text_tooltip(tip)))
     };
-    let paused = snapshot.state == MissionState::Paused;
-    let can_toggle = !matches!(snapshot.state, MissionState::Completed);
+    // `HKd`: Pause while it runs, Resume while paused, "Resuming" while a
+    // resume is under way.
+    let action: Option<(&'static str, &'static str, bool)> = match state {
+        MissionState::Running | MissionState::OrchestratorTurn => Some(("Pause", "❚❚", true)),
+        MissionState::Paused if resuming => Some(("Resuming", "◐", false)),
+        MissionState::Paused => Some(("Resume", "▶", true)),
+        _ => None,
+    };
+    let paused = state == MissionState::Paused;
     section(theme)
         .gap(px(10.0))
         .child(
@@ -216,7 +316,7 @@ pub(super) fn header(
                 .items_center()
                 .gap(px(6.0))
                 .min_w_0()
-                .child(caption("MISSION", theme).flex_none())
+                .child(caption("⛬ MISSION", theme).flex_none())
                 .child(
                     div()
                         .min_w_0()
@@ -235,22 +335,20 @@ pub(super) fn header(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .truncate()
                         .text_size(crate::typography::ui_rems(15.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text)
-                        .child(
-                            snapshot
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Untitled mission".into()),
-                        ),
+                        .child(snapshot.title.clone().unwrap_or_else(|| "Mission".into())),
                 )
-                .child(metric("TIME", elapsed))
                 .child(metric(
-                    "PROGRESS",
-                    format!("{}/{}", counts.completed, active_total),
+                    "mission-time",
+                    "TIME",
+                    elapsed_ms.map_or_else(|| "—".into(), clock),
+                    time_tip,
                 ))
-                .child(metric("USAGE", usage(snapshot))),
+                .child(metric("mission-progress", "PROGRESS", format!("{completed}/{total}"), None))
+                .child(metric("mission-usage", "USAGE", usage(snapshot), None)),
         )
         .child(
             div()
@@ -260,10 +358,17 @@ pub(super) fn header(
                 .child(
                     div()
                         .flex_none()
-                        .text_size(crate::typography::ui_rems(11.5))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(state_color)
-                        .child(format!("● {state_label}")),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().size(px(6.0)).rounded_full().bg(tone))
+                        .child(
+                            div()
+                                .text_size(crate::typography::ui_rems(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(tone)
+                                .child(header_state(state, resuming)),
+                        ),
                 )
                 .child(
                     div()
@@ -271,15 +376,9 @@ pub(super) fn header(
                         .h(px(6.0))
                         .rounded_full()
                         .bg(crate::theme::wash(0.10))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(gpui::relative(fraction))
-                                .bg(state_color),
-                        ),
+                        .child(div().h_full().rounded_full().w(gpui::relative(fraction)).bg(tone)),
                 )
-                .when(can_toggle, |el| {
+                .when_some(action, |el, (label, glyph, enabled)| {
                     el.child(
                         div()
                             .id("mission-pause-resume")
@@ -289,27 +388,25 @@ pub(super) fn header(
                             .items_center()
                             .justify_center()
                             .rounded(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.element_hover))
-                            .tooltip(crate::settings::widgets::text_tooltip(if paused {
-                                "Resume the mission"
-                            } else {
-                                "Pause the mission"
-                            }))
-                            .on_click(cx.listener(move |mc, _, _, cx| {
-                                if paused {
-                                    mc.resuming = true;
-                                    cx.emit(MissionControlEvent::Resume);
-                                } else {
-                                    cx.emit(MissionControlEvent::Pause);
-                                }
-                                cx.notify();
-                            }))
+                            .tooltip(crate::settings::widgets::text_tooltip(label))
+                            .when(enabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(theme.element_hover))
+                                    .on_click(cx.listener(move |mc, _, _, cx| {
+                                        if paused {
+                                            mc.resuming = true;
+                                            cx.emit(MissionControlEvent::Resume);
+                                        } else {
+                                            cx.emit(MissionControlEvent::Pause);
+                                        }
+                                        cx.notify();
+                                    }))
+                            })
                             .child(
                                 div()
                                     .text_size(crate::typography::ui_rems(12.0))
-                                    .text_color(theme.text)
-                                    .child(if paused { "▶" } else { "❚❚" }),
+                                    .text_color(if enabled { theme.text } else { theme.text_muted })
+                                    .child(glyph),
                             ),
                     )
                 }),
@@ -393,22 +490,22 @@ fn features(
     theme: &Theme,
     cx: &mut Context<MissionControl>,
 ) -> gpui::Div {
-    let counts = mission::progress_counts(&snapshot.features, snapshot.mission_settings.as_ref());
-    let mut list = section(theme).child(section_head(
-        "Features",
-        Some(format!(
-            "{}/{}",
-            counts.completed,
-            counts.total - counts.cancelled
-        )),
-        theme,
-    ));
+    // `CKd`: completed of all features.
+    let (completed, total, _) = header_counts(&snapshot.features);
+    let mut list = section(theme).child(section_head("Features", Some(format!("{completed}/{total}")), theme));
     if snapshot.features.is_empty() {
-        return list.child(caption("No features yet.", theme));
+        return list.child(caption("No features defined yet", theme));
     }
     let mut ix = 0usize;
-    for (m, (milestone, features)) in milestones(&snapshot.features).into_iter().enumerate() {
-        if !milestone.is_empty() {
+    for (m, (milestone, mut features)) in milestones(&snapshot.features).into_iter().enumerate() {
+        // `bKd`: completed, in progress, pending, then cancelled.
+        features.sort_by_key(|f| match f.status {
+            FeatureStatus::Completed => 0,
+            FeatureStatus::InProgress => 1,
+            FeatureStatus::Pending => 2,
+            FeatureStatus::Cancelled => 3,
+        });
+        {
             list = list.child(
                 div()
                     .mt(px(if m == 0 { 0.0 } else { 6.0 }))
@@ -464,7 +561,7 @@ fn progress_log(
         .border_b_0()
         .child(section_head("Progress Log", None, theme))
         .when(entries.is_empty(), |el| {
-            el.child(caption("No progress entries yet.", theme))
+            el.child(caption("No progress entries yet", theme))
         })
         .children(entries.into_iter().enumerate().map(|(ix, entry)| {
             let age = entry
@@ -503,5 +600,14 @@ mod tests {
             "Calculator css themes and styling"
         );
         assert_eq!(milestone_title(1, "ui-and-theme"), "Milestone 2: Ui And Theme");
+    }
+
+    #[test]
+    fn the_header_reads_as_the_desktop_apps() {
+        assert_eq!(clock(3_909_000), "01:05:09");
+        assert_eq!(header_state(MissionState::OrchestratorTurn, false), "ORCHESTRATOR TURN");
+        assert_eq!(header_state(MissionState::Paused, true), "RESUMING");
+        assert_eq!(average(90.0), "1.5h");
+        assert_eq!(average(12.0), "12.0m");
     }
 }

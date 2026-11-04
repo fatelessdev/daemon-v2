@@ -14,8 +14,8 @@ const SUBAGENTS: RightSurface = RightSurface::Harness(crate::harness::tabs::Harn
 /// The parent's subagents while one of them is the chat on show: the
 /// parent's session, watched for its list.
 pub(super) struct SubagentHost {
-    chat_id: String,
-    subagents: Vec<Subagent>,
+    pub(super) chat_id: String,
+    pub(super) subagents: Vec<Subagent>,
     _watch: Task<()>,
 }
 
@@ -44,10 +44,20 @@ impl Shell {
     }
 
     /// Watch the parent's session while one of its subagents is on show.
+    /// A mission worker on show watches its orchestrator too, for the
+    /// orchestrator's subagents in the mission sidebar (Factory's `rft`).
     pub(super) fn prepare_subagent_host(&mut self, cx: &mut Context<Self>) {
-        let Some((host, Some(_))) = self.subagent_host(cx) else {
-            self.droid_subagent_host = None;
-            return;
+        let worker_parent = self
+            .selected_droid_child(cx)
+            .filter(|(kind, _)| *kind == crate::harness::children::Kind::Worker)
+            .and_then(|(_, chat)| chat.parent_chat_id);
+        let host = match (self.subagent_host(cx), worker_parent) {
+            (_, Some(parent)) => parent,
+            (Some((host, Some(_))), None) => host,
+            _ => {
+                self.droid_subagent_host = None;
+                return;
+            }
         };
         if self.droid_subagent_host.as_ref().is_some_and(|h| h.chat_id == host) {
             return;

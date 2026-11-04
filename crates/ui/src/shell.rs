@@ -2329,6 +2329,14 @@ pub struct Shell {
     /// The mission sidebar's session filter and its menu (`mission_view`).
     mission_filter: mission_view::SessionFilter,
     mission_filter_menu: popover::Popup<()>,
+    /// Workers whose run ended unseen, and each mission's log entries
+    /// already counted (`mission_view`, Factory's `Gni`).
+    mission_unread: std::collections::HashSet<String>,
+    mission_log_seen: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// The mission sidebar's keyboard row, its focus and its rows in order.
+    mission_nav: Option<usize>,
+    mission_nav_focus: FocusHandle,
+    mission_nav_targets: Vec<mission_view::SidebarTarget>,
     /// Droid's mission onboarding / readiness warning before Mission mode.
     mission_onboarding: Option<(
         Entity<crate::mission_control::onboarding::MissionOnboarding>,
@@ -2944,6 +2952,11 @@ impl Shell {
             missions_opened: std::collections::HashSet::new(),
             mission_filter: Default::default(),
             mission_filter_menu: popover::Popup::default(),
+            mission_unread: Default::default(),
+            mission_log_seen: Default::default(),
+            mission_nav: None,
+            mission_nav_focus: cx.focus_handle(),
+            mission_nav_targets: Vec::new(),
             missions_page: None,
             automations_page: None,
             workstreams_section: None,
