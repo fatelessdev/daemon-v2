@@ -268,7 +268,7 @@ mod tests {
             "The orchestrator starts in ~/app on main. Agents on this machine share that checkout."
         );
         assert!(location_note("~/app", Some("main"), Some("main"), "Billing cleanup")
-            .contains("new worktree of ~/app on droid/billing-cleanup, cut from main"));
+            .contains("new worktree of ~/app on droid/billing-cleanup-task, cut from main"));
         assert!(location_note("~/app", Some("main"), Some("main"), " ").contains("named after the workstream"));
     }
 }

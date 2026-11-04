@@ -21,6 +21,7 @@
 //! - Droid's background service, which runs automations on schedule, is
 //!   kept running and told what the Automations page asks ([`daemon`]).
 pub mod automations;
+mod activity;
 mod catalog;
 mod commands;
 mod daemon;

@@ -2244,7 +2244,7 @@ pub fn tool_group_summary(tools: &[ToolItem]) -> String {
     summary
 }
 
-fn tool_group_title(text: SharedString, shimmer_phase: Option<f32>, theme: &Theme) -> AnyElement {
+pub(crate) fn tool_group_title(text: SharedString, shimmer_phase: Option<f32>, theme: &Theme) -> AnyElement {
     let Some(shimmer_phase) = shimmer_phase else {
         // Keep the ordinary inherited hover color when the group is settled
         // (and when reduced motion turns the active shimmer off).
@@ -3025,7 +3025,7 @@ fn tool_title_shimmer_amount(x: f32, phase: f32) -> f32 {
         .fold(0.0, f32::max)
 }
 
-fn tool_title_shimmer_phase(start: Instant, now: Instant) -> f32 {
+pub(crate) fn tool_title_shimmer_phase(start: Instant, now: Instant) -> f32 {
     let elapsed = now.checked_duration_since(start).unwrap_or_default();
     (elapsed.as_secs_f32() / TOOL_GROUP_SHIMMER_DURATION.as_secs_f32()).fract()
 }

@@ -51,6 +51,11 @@ pub(super) struct MissionV2View {
     /// The Idle group's "Last activity" window, and whether its choices show.
     idle_window: roster::LastActivity,
     idle_window_open: bool,
+    /// The rows on show in key order, and the roster's focus.
+    order: Vec<String>,
+    list_focus: gpui::FocusHandle,
+    /// When the working lines' shimmer started.
+    shimmer_epoch: std::time::Instant,
     /// The Agents tab's search ("Search agents…").
     search: Entity<ComposerInput>,
     _search_edits: gpui::Subscription,
@@ -234,6 +239,9 @@ impl Shell {
             folded: Default::default(),
             idle_window: Default::default(),
             idle_window_open: false,
+            shimmer_epoch: std::time::Instant::now(),
+            order: Vec::new(),
+            list_focus: cx.focus_handle(),
             prs: Default::default(),
             renamed: Default::default(),
             seen: Default::default(),
@@ -398,6 +406,53 @@ impl Shell {
         cx.notify();
     }
 
+    /// After an agent opens from the roster, the roster keeps the keys, as
+    /// Factory's row keeps focus; typing moves to the composer
+    /// ([`Self::roster_key`]).
+    fn keep_roster_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focus) = self.mission_v2.as_ref().map(|v| v.list_focus.clone()) else {
+            return;
+        };
+        self.composer.update(cx, |composer, _| composer.focus_pending = false);
+        window.focus(&focus, cx);
+    }
+
+    /// A key on the roster (`zru`'s `onKeyDown`): arrows, Home and End open
+    /// the next agent; a letter goes to the chat's composer.
+    fn roster_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.alt || modifiers.control || modifiers.platform {
+            return;
+        }
+        let key = keystroke.key.as_str();
+        let typed = keystroke.key_char.clone().filter(|c| c.chars().count() == 1 && c != " ");
+        if let Some(typed) = typed.filter(|_| !matches!(key, "up" | "down" | "home" | "end")) {
+            // Factory's `onTypeToChat`: the letter starts a message.
+            let input = self.composer.read(cx).input.clone();
+            input.update(cx, |input, cx| {
+                let text = format!("{}{typed}", input.text());
+                input.set_text(text, cx);
+            });
+            window.focus(&input.focus_handle(cx), cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(view) = self.mission_v2.as_ref() else {
+            return;
+        };
+        let current = self.mission_v2_agent_on_show(cx);
+        let Some(next) = roster::step_selection(&view.order, current.as_deref(), key) else {
+            return;
+        };
+        cx.stop_propagation();
+        window.prevent_default();
+        if current.as_deref() != Some(next.as_str()) {
+            self.open_mission_v2_agent(next, cx);
+        }
+        self.keep_roster_focus(window, cx);
+    }
+
     /// The workstream's PRs tab.
     pub(super) fn render_workstream_prs_tab(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
@@ -537,11 +592,27 @@ impl Shell {
             .filter(|agent| agent.status != Status::Idle || window.admits(agent.changed_at_ms, now_ms))
             .collect();
         let folded = view.folded.clone();
+        let shimmer_epoch = view.shimmer_epoch;
+        let reduced_motion = self.reduced_motion;
+        if !reduced_motion && team.iter().any(|a| roster::activity_line(a).is_some_and(|(_, s)| s)) {
+            crate::motion::pulse_lease(cx.entity_id(), cx);
+        }
         let window_open = view.idle_window_open;
         let search = view.search.clone();
         let pr_device = self.mission_v2_target(&chat_id, cx);
+        // The rows the keys move through: open groups, listed agents.
+        let order: Vec<String> = roster::groups(team.clone())
+            .into_iter()
+            .filter(|(status, _)| !folded.get(status).copied().unwrap_or_else(|| roster::folded_by_default(*status)))
+            .flat_map(|(_, group)| group.into_iter().filter(|a| a.pending_spawn.is_none()).map(|a| a.session))
+            .collect();
+        let list_focus = view.list_focus.clone();
         let mut list = div()
             .id("workstream-roster")
+            .track_focus(&list_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.roster_key(event, window, cx)
+            }))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -672,7 +743,7 @@ impl Shell {
                     .then(|| self.rename_input_for(&member.session, ChatRenameSurface::WorkstreamAgent))
                     .flatten();
                 let waiting = member.attention.is_some();
-                let detail = roster::activity_line(&member).map(|(line, _)| line);
+                let detail = roster::activity_line(&member);
                 list = list.child(
                     row(format!("workstream-roster-{}", member.session).into(), active)
                         .child(
@@ -738,19 +809,25 @@ impl Shell {
                                         .child(age(member.changed_at_ms, member.updated_at.as_deref())),
                                 ),
                         )
-                        .when_some(detail, |el, text| {
+                        .when_some(detail, |el, (text, shimmer)| {
+                            // A working line shimmers as Factory's does, in
+                            // Zeron's working-tool sweep.
+                            let phase = (shimmer && !reduced_motion).then(|| {
+                                crate::transcript::tool_title_shimmer_phase(shimmer_epoch, std::time::Instant::now())
+                            });
                             el.child(
                                 div()
                                     .pl(px(14.0))
                                     .truncate()
                                     .text_size(crate::typography::ui_rems(12.0))
                                     .text_color(if waiting { theme.warning } else { theme.text_muted })
-                                    .child(SharedString::from(text)),
+                                    .child(crate::transcript::tool_group_title(SharedString::from(text), phase, &theme)),
                             )
                         })
                         .when(!pending, |el| {
-                            el.on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            el.on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                 this.open_mission_v2_agent(session.clone(), cx);
+                                this.keep_roster_focus(window, cx);
                                 // A double-click edits the title in place, as on a chat's row.
                                 if event.click_count() >= 2 {
                                     this.open_rename_agent(session.clone(), cx);
@@ -775,6 +852,9 @@ impl Shell {
             .text_size(crate::typography::ui_rems(12.5))
             .child(icon(icons::MAGNIFER).size(px(13.0)).text_color(theme.text_faint))
             .child(div().flex_1().min_w_0().child(search));
+        if let Some(view) = self.mission_v2.as_mut() {
+            view.order = order;
+        }
         Some(div().size_full().flex().flex_col().child(field).child(list).into_any_element())
     }
 }

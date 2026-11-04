@@ -86,6 +86,7 @@ impl SessionDoc {
             worker_models: core.worker_models,
             mission_settings: core.mission_settings,
             worker_activity: self.mission_json("activity"),
+            worker_step: self.mission_json("step"),
             agent_attention: self.mission_json("attention"),
             agent_attention_summary: self.mission_json("attentionSummary"),
             agent_attention_since: self.mission_json("attentionSince"),
@@ -144,6 +145,7 @@ impl SessionDoc {
             "activity",
             serde_json::to_string(&snapshot.worker_activity)?,
         )?;
+        changed |= put("step", serde_json::to_string(&snapshot.worker_step)?)?;
         changed |= put(
             "attention",
             serde_json::to_string(&snapshot.agent_attention)?,

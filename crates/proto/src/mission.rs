@@ -482,6 +482,10 @@ pub struct MissionSnapshot {
     /// viewer's activity line).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub worker_activity: BTreeMap<String, WorkerActivity>,
+    /// Each workstream agent's latest step, from its own messages (the
+    /// roster's activity line, Factory's `latestActivity`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_step: BTreeMap<String, String>,
     /// Zeron's: what a workstream agent needs from the person, by its
     /// session: a question or a permission its lead relayed, or a failed
     /// turn. Absent while it needs nothing (Factory's roster "attention").
@@ -853,6 +857,13 @@ pub enum MissionUpdate {
         worker_session_id: String,
         activity: WorkerActivity,
     },
+    /// What a workstream agent is doing now, from its latest messages
+    /// ("Running 2 commands"; Factory's `latestActivity`); `None` clears it.
+    #[serde(rename_all = "camelCase")]
+    WorkerStep {
+        worker_session_id: String,
+        step: Option<String>,
+    },
     /// The model the chat's own Droid session runs on, as its
     /// `settings_updated` reports it (the desktop app's `setModelId`).
     SessionModel { model: WorkerModel },
@@ -976,6 +987,14 @@ impl MissionSnapshot {
             } => {
                 self.worker_activity.insert(worker_session_id, activity);
             }
+            MissionUpdate::WorkerStep { worker_session_id, step } => match step {
+                Some(step) => {
+                    self.worker_step.insert(worker_session_id, step);
+                }
+                None => {
+                    self.worker_step.remove(&worker_session_id);
+                }
+            },
             MissionUpdate::SessionModel { .. } => {}
             MissionUpdate::AgentAttention {
                 session_id,

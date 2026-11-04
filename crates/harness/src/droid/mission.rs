@@ -89,6 +89,9 @@ pub(super) struct Mission {
     /// The session has (or had) a mission: its token usage counts.
     known: bool,
     workers: HashMap<String, Normalizer>,
+    /// Each workstream agent's latest messages, and the step last named
+    /// from them ([`super::activity`]).
+    recent: HashMap<String, (super::activity::Recent, Option<String>)>,
 }
 
 impl Mission {
@@ -178,6 +181,29 @@ impl Mission {
         Some(events)
     }
 
+    /// The agent's latest step after `n`, when it changed
+    /// (`MissionUpdate::WorkerStep`).
+    fn step(&mut self, worker: &str, n: &Value) -> Option<AgentEvent> {
+        let (recent, shown) = self.recent.entry(worker.to_owned()).or_default();
+        match string(n, "type") {
+            "create_message" => recent.upsert(&n["message"]),
+            kind @ ("assistant_text_delta" | "thinking_text_delta") => {
+                recent.delta(string(n, "messageId"), kind == "thinking_text_delta")
+            }
+            "tool_call" => recent.tool_call(&n["toolUse"]),
+            _ => return None,
+        }
+        let latest = recent.latest();
+        if latest == *shown {
+            return None;
+        }
+        *shown = latest.clone();
+        Some(update(MissionUpdate::WorkerStep {
+            worker_session_id: worker.to_owned(),
+            step: latest,
+        }))
+    }
+
     /// One of a worker's own notifications.
     fn worker(&mut self, worker: &str, n: &Value) -> Vec<AgentEvent> {
         let wrap = |events: Vec<AgentEvent>| {
@@ -189,6 +215,7 @@ impl Mission {
                 })
                 .collect::<Vec<_>>()
         };
+        let step = self.step(worker, n);
         let norm = self.workers.entry(worker.to_owned()).or_default();
         // A workstream agent's turn ends on its own word (a mission worker's
         // also ends with `mission_worker_completed`; its doc ignores the
@@ -197,7 +224,9 @@ impl Mission {
             if ended {
                 self.workers.remove(worker);
             }
-            return wrap(events);
+            let mut events = wrap(events);
+            events.extend(step);
+            return events;
         }
         match string(n, "type") {
             "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {

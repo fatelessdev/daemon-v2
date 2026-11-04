@@ -69,6 +69,8 @@ pub struct Agent {
     pub updated_at: Option<String>,
     /// Its newest pull request and the badge naming it (`giu`, `miu`).
     pub pull_request: Option<(String, String)>,
+    /// What it is doing now, from its own messages (`latestActivity`).
+    pub step: Option<String>,
 }
 
 /// An agent's newest pull request, and its badge: `#12`, or `#12 +2` when
@@ -167,6 +169,7 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             pending_spawn: None,
             updated_at: listed.updated_at.clone(),
             pull_request: pull_request_badge(&listed.pull_requests),
+            step: snapshot.and_then(|s| s.worker_step.get(session).cloned()),
         });
     }
     // Live agents the listing doesn't have yet.
@@ -208,6 +211,7 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                 pending_spawn: None,
                 updated_at: None,
                 pull_request: None,
+                step: snapshot.worker_step.get(session).cloned(),
             });
         }
     }
@@ -226,6 +230,25 @@ pub fn folded_by_default(status: Status) -> bool {
 pub fn matches_search(agent: &Agent, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     query.is_empty() || [&agent.name, &agent.session].iter().any(|v| v.to_lowercase().contains(&query))
+}
+
+/// The agent a key moves to among the rows on show, as Factory's roster
+/// moves (`zru`'s `onKeyDown`, R:896866-896900): Home and End to the ends;
+/// Up and Down one row, held at the ends, starting from the last or the
+/// first when none is selected. `None` for another key or no rows.
+pub fn step_selection(order: &[String], current: Option<&str>, key: &str) -> Option<String> {
+    let last = order.len().checked_sub(1)?;
+    let at = current.and_then(|c| order.iter().position(|s| s == c));
+    let next = match (key, at) {
+        ("home", _) => 0,
+        ("end", _) => last,
+        ("down", None) => 0,
+        ("up", None) => last,
+        ("down", Some(at)) => (at + 1).min(last),
+        ("up", Some(at)) => at.saturating_sub(1),
+        _ => return None,
+    };
+    order.get(next).cloned()
 }
 
 /// The Idle group's "Last activity" window (`fCe`, R:507290; words
@@ -417,6 +440,7 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
                 pending_spawn: Some(in_flight),
                 updated_at: None,
                 pull_request: None,
+                step: None,
             });
         }
     }
@@ -441,9 +465,8 @@ fn epoch_ms(rfc3339: &str) -> Option<i64> {
 
 /// A roster row's second line and whether it shimmers, as Factory's `kYd`
 /// decides it (R:864571-864605): what the agent waits on, else "Starting"
-/// for a spawn in flight, else "Working" while it works; nothing when idle.
-/// Factory names a working agent's latest step instead ("Running 2
-/// commands", `Nkt`), which needs the agent's own messages (deviation 52).
+/// for a spawn in flight, else, while it works, its latest step ("Running 2
+/// commands", `Nkt`) or "Working"; nothing when idle.
 pub fn activity_line(agent: &Agent) -> Option<(String, bool)> {
     if agent.pending_spawn == Some(true) {
         return Some(("Starting".to_owned(), true));
@@ -451,7 +474,8 @@ pub fn activity_line(agent: &Agent) -> Option<(String, bool)> {
     if let Some(attention) = &agent.attention {
         return Some((attention.clone(), false));
     }
-    (agent.status == Status::Working).then(|| ("Working".to_owned(), true))
+    (agent.status == Status::Working)
+        .then(|| (agent.step.clone().unwrap_or_else(|| "Working".to_owned()), true))
 }
 
 #[cfg(test)]
@@ -724,6 +748,7 @@ mod tests {
             pending_spawn: pending,
             updated_at: None,
             pull_request: None,
+            step: None,
         };
         assert_eq!(activity_line(&agent(Status::Working, None, Some(true))), Some(("Starting".into(), true)));
         assert_eq!(
@@ -731,6 +756,11 @@ mod tests {
             Some(("Has 1 question for you".into(), false))
         );
         assert_eq!(activity_line(&agent(Status::Working, None, None)), Some(("Working".into(), true)));
+        let mut running = agent(Status::Working, None, None);
+        running.step = Some("Running 2 commands".into());
+        assert_eq!(activity_line(&running), Some(("Running 2 commands".into(), true)));
+        running.status = Status::Idle;
+        assert_eq!(activity_line(&running), None);
         assert_eq!(activity_line(&agent(Status::Idle, None, None)), None);
     }
 
@@ -767,6 +797,7 @@ mod tests {
             pending_spawn: None,
             updated_at: None,
             pull_request: None,
+            step: None,
         };
         assert!(matches_search(&agent, "asker"));
         assert!(matches_search(&agent, "ABC1"));
@@ -778,6 +809,20 @@ mod tests {
         assert!(!LastActivity::OneHour.admits(0, hour + 1));
         assert!(LastActivity::SevenDays.admits(0, 7 * 24 * hour));
         assert_eq!(LastActivity::ALL.map(LastActivity::label).join(", "), "All, 1 hour, 4 hours, 8 hours, 1 day, 2 days, 7 days");
+    }
+
+    #[test]
+    fn keys_move_through_the_rows_as_factorys_do() {
+        let order: Vec<String> = ["a", "b", "c"].map(Into::into).to_vec();
+        assert_eq!(step_selection(&order, None, "down").as_deref(), Some("a"));
+        assert_eq!(step_selection(&order, None, "up").as_deref(), Some("c"));
+        assert_eq!(step_selection(&order, Some("b"), "down").as_deref(), Some("c"));
+        assert_eq!(step_selection(&order, Some("c"), "down").as_deref(), Some("c"));
+        assert_eq!(step_selection(&order, Some("a"), "up").as_deref(), Some("a"));
+        assert_eq!(step_selection(&order, Some("b"), "home").as_deref(), Some("a"));
+        assert_eq!(step_selection(&order, Some("a"), "end").as_deref(), Some("c"));
+        assert_eq!(step_selection(&order, Some("a"), "x"), None);
+        assert_eq!(step_selection(&[], None, "down"), None);
     }
 }
 
