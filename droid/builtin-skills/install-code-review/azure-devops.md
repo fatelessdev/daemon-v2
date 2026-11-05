@@ -260,7 +260,7 @@ On Azure DevOps Server, and on self-hosted agents that cannot reach `github.com`
 [option] No, use an internal mirror
 ```
 
-For a mirror, ask for its clone URL (`{droid_action_repo}`). The mirror must keep droid-action's branches and tags, because the job clones `DROID_ACTION_REF` by name, and the agents must be able to clone it without credentials or with credentials already configured on the agent. Tell the user that `registry.npmjs.org`, `app.factory.ai`, `downloads.factory.ai`, and `api.factory.ai` are still needed; a fully air-gapped agent also needs `bun` and `droid` preinstalled and an npm registry mirror configured for `bun install`.
+For a mirror, ask for its clone URL (`{droid_action_repo}`). The mirror must keep droid-action's branches and tags, because the job clones `DROID_ACTION_REF` by name, and the agents must be able to clone it without credentials or with credentials already configured on the agent. Tell the user that `registry.npmjs.org`, `app.factory.ai`, `downloads.factory.ai`, and `api.factory.ai` are still needed.
 
 ## Step 7 (Azure DevOps): Credentials for the Review Job
 

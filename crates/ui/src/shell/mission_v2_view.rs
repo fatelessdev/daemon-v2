@@ -167,7 +167,7 @@ impl Shell {
     }
 
     /// Start watching the lead chat's team (no-op when it is the one watched).
-    fn ensure_mission_v2(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn ensure_mission_v2(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         if self.mission_v2.as_ref().is_some_and(|view| view.chat_id == chat_id) {
             return;
         }

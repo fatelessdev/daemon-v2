@@ -315,8 +315,8 @@ impl Shell {
         let folder = form.folders.get(form.folder).cloned();
         let label = |text: &'static str| {
             div()
-                .font_family(theme.font_mono.clone())
-                .text_size(crate::typography::ui_rems(10.5))
+                .text_size(crate::typography::ui_rems(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_muted)
                 .child(text)
         };
@@ -429,7 +429,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(label("BETA").text_color(theme.accent))
+                    .child(label("Beta").text_color(theme.accent))
                     .child(
                         div()
                             .text_size(crate::typography::ui_rems(16.0))
@@ -442,7 +442,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(label("WORKSTREAM NAME *"))
+                    .child(label("Workstream name *"))
                     .child(
                         field(true)
                             .child(icon(icons::USERS_GROUP_ROUNDED).size(px(14.0)).text_color(theme.text_muted))
@@ -461,7 +461,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(label("WORKING DIRECTORY"))
+                    .child(label("Working directory"))
                     .child(
                         field(form.folders_open)
                             .id("new-workstream-folder-field")
@@ -491,7 +491,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(label("BRANCH"))
+                    .child(label("Branch"))
                     .child(toggle)
                     .children(note.map(|note| {
                         div()

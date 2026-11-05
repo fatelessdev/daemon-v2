@@ -236,11 +236,8 @@ function buildRemoteExecutionSection(builtinSkillsEnabled: boolean): string {
         'To discover the available computer names, call the ListComputers tool (load it via ToolSearch first if it is not in your current tool list).',
       ];
 
-  const handoffLine = builtinSkillsEnabled
-    ? [
-        "- Before handing this session's task to a cloud computer, use the `handoff-to-droid-computer` skill to assemble the subagent's prompt so the remote droid resumes exactly where you left off.",
-      ]
-    : [];
+  // Our build removes the skill Factory's handoff line names.
+  const handoffLine: string[] = [];
 
   return [
     '',

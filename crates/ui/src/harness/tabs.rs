@@ -31,6 +31,17 @@ impl HarnessTab {
         }
     }
 
+    /// Its row's element id in the right pane's launchers.
+    pub fn id(self) -> &'static str {
+        match self {
+            HarnessTab::Mission => "harness-tab-mission",
+            HarnessTab::Agents => "harness-tab-agents",
+            HarnessTab::Prs => "harness-tab-prs",
+            HarnessTab::Subagents => "harness-tab-subagents",
+            HarnessTab::Automations => "harness-tab-automations",
+        }
+    }
+
     /// Factory's Lucide icon for it, from Zeron's set.
     pub fn icon(self) -> &'static str {
         match self {

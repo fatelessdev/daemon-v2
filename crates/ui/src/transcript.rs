@@ -4706,7 +4706,12 @@ impl Transcript {
                 px(Self::own_send_inset(ix) - OWN_SEND_SCROLL_SLACK_PX - expansion),
             )));
         } else if self.own_turn.is_none() {
-            self.list.set_tail_reservation(None);
+            // Factory's session chat flows from the top (`lvl`, `cvl`,
+            // R:446311). This list is bottom-aligned, so a short Droid chat
+            // reserves the rest of the viewport under its rows; without it the
+            // first message drops to the bottom when a turn ends.
+            let short_chat_top = self.doc_override.is_none() && self.is_droid_chat(cx);
+            self.list.set_tail_reservation(short_chat_top.then_some((0, px(0.0))));
         }
     }
 

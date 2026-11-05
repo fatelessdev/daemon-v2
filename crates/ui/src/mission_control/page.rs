@@ -271,7 +271,9 @@ fn in_folder(row: &Row, device: &str, path: &str) -> bool {
 const TITLE: &str = "Mission Control";
 const DESCRIPTION: &str = "Plan and ship long-horizon projects with a team of Droids working in parallel. Reach for a Mission when the work spans hours or days, multiple features, or more than one session can handle.";
 const NEW_MISSION: &str = "New Mission";
-const COLUMNS: [&str; 5] = ["Title", "Repository", "Computer", "Progress", "Created"];
+/// Factory's fifth column, Computer, is dropped: Daemon has one computer
+/// (deviation 71).
+const COLUMNS: [&str; 4] = ["Title", "Repository", "Progress", "Created"];
 /// The progress bar's ticks (`Wfu`).
 const TICKS: usize = 24;
 
@@ -309,8 +311,11 @@ fn state_color(state: MissionState, theme: &Theme) -> gpui::Hsla {
     }
 }
 
-/// Column widths after the title (Repository, Computer, Progress, Created).
-const WIDTHS: [f32; 4] = [220.0, 110.0, 170.0, 170.0];
+/// The Progress and Created widths. Title and Repository share what's left
+/// equally, as Factory's grid gives them `minmax(0, 1.1fr)` each (R:917398).
+const WIDTHS: [f32; 2] = [170.0, 170.0];
+/// Factory widens this page's column from 768px to 1152px (`uhu`).
+const PAGE_MAX_WIDTH: f32 = 1152.0;
 
 /// Factory's table header (`mhu`).
 fn render_header(theme: &Theme) -> gpui::Div {
@@ -328,24 +333,15 @@ fn render_header(theme: &Theme) -> gpui::Div {
         .items_center()
         .gap(px(Theme::SPACE_LG))
         .child(label(COLUMNS[0]).flex_1().min_w_0())
-        .children(COLUMNS[1..].iter().zip(WIDTHS).map(|(column, width)| label(column).w(px(width)).flex_none()))
+        .child(label(COLUMNS[1]).flex_1().min_w_0())
+        .children(COLUMNS[2..].iter().zip(WIDTHS).map(|(column, width)| label(column).w(px(width)).flex_none()))
 }
 
-/// One mission (`Kfu`): its title, repository, computer, progress and
-/// when it was made.
-fn render_row(
-    row: &Row,
-    ix: usize,
-    _first: bool,
-    last: bool,
-    theme: &Theme,
-    state: &AppState,
-) -> gpui::Stateful<gpui::Div> {
+/// One mission (`Kfu`): its title, repository, progress and when it was made.
+fn render_row(row: &Row, ix: usize, _first: bool, last: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
     let listing = &row.listing;
-    let cell = |text: SharedString, width: f32, color| {
+    let cell = |text: SharedString, color| {
         div()
-            .w(px(width))
-            .flex_none()
             .min_w_0()
             .truncate()
             .text_size(crate::typography::ui_rems(12.5))
@@ -353,12 +349,6 @@ fn render_row(
             .child(text)
     };
     let folder = listing.working_directory.clone().unwrap_or_else(|| "—".into());
-    // Factory's computer: this machine is "Local".
-    let device = if state.local_device_id.as_deref() == Some(row.device.as_str()) {
-        "Local".to_string()
-    } else {
-        state.device_name(&row.device).unwrap_or(row.device.as_str()).to_string()
-    };
     let (filled, count) = progress(
         listing.completed_features.unwrap_or(0) as usize,
         listing.total_features.unwrap_or(0) as usize,
@@ -389,14 +379,14 @@ fn render_row(
                 .child(SharedString::from(listing.title.clone().unwrap_or_else(|| "-".into()))),
         )
         .child(
-            cell(SharedString::from(folder.clone()), WIDTHS[0], theme.text_muted)
+            cell(SharedString::from(folder.clone()), theme.text_muted)
+                .flex_1()
                 .id(("mission-folder", ix))
                 .tooltip(widgets::text_tooltip(SharedString::from(folder))),
         )
-        .child(cell(device.into(), WIDTHS[1], theme.text_muted))
         .child(
             div()
-                .w(px(WIDTHS[2]))
+                .w(px(WIDTHS[0]))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -416,7 +406,7 @@ fn render_row(
                         .child(SharedString::from(count)),
                 ),
         )
-        .child(cell(created.into(), WIDTHS[3], theme.text_muted))
+        .child(cell(created.into(), theme.text_muted).w(px(WIDTHS[1])).flex_none())
 }
 
 impl Render for MissionsPage {
@@ -463,7 +453,6 @@ impl Render for MissionsPage {
                     .child(SharedString::from(label))
                     .on_click(cx.listener(move |page, _, _, cx| page.select_tab(tab, cx)))
             }));
-        let state = self.state.read(cx);
         let body = if rows.is_empty() {
             div()
                 .mt(px(24.0))
@@ -483,7 +472,7 @@ impl Render for MissionsPage {
                 .child(render_header(&theme))
                 .children(rows.iter().enumerate().map(|(ix, row)| {
                     let picked = row.clone();
-                    render_row(row, ix, false, ix + 1 == rows.len(), &theme, state)
+                    render_row(row, ix, false, ix + 1 == rows.len(), &theme)
                         .on_click(cx.listener(move |page, _, _, cx| page.open(picked.clone(), cx)))
                 }))
                 .into_any_element()
@@ -545,6 +534,7 @@ impl Render for MissionsPage {
                         .track_scroll(&self.scroll.scroll)
                         .child(
                             widgets::page_column()
+                                .max_w(px(PAGE_MAX_WIDTH))
                                 .child(
                                     div()
                                         .flex()

@@ -181,7 +181,8 @@ impl Thread {
                     }
                     let shown = system_blocks::visible(string(block, "text"));
                     if !shown.is_empty() {
-                        parts.push(MessagePart::Text { id: format!("t{texts}@{id}"), text: shown.into_owned() });
+                        let shown = system_blocks::shown_user_text(&shown).into_owned();
+                        parts.push(MessagePart::Text { id: format!("t{texts}@{id}"), text: shown });
                         texts += 1;
                     }
                 }

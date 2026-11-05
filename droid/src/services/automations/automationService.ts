@@ -53,7 +53,7 @@ import { getComputerById, listComputers } from '@/api/computer';
 import { listSandboxEnvironments } from '@/api/sandboxEnvironment';
 import { resolveServiceAccount } from '@/api/serviceAccount';
 import { readBackendSession } from '@/api/sessions';
-import { getDaemonMachineType } from '@/environment';
+import { getDaemonMachineType, isAirgapEnabled } from '@/environment';
 import {
   createLocalAutomation,
   deleteLocalAutomation,
@@ -1240,6 +1240,10 @@ export async function resolveDeliveryTarget({
     deliverToSessionId,
     currentSessionId
   );
+  // Under airgap every session is on this machine and no backend knows them.
+  if (isAirgapEnabled()) {
+    return { targetSessionId, executionLocation: 'local' };
+  }
   // Looked up even for the calling session: process env cannot tell a BYOM
   // computer session (no remoteMachineId) from a plain local one, and writing
   // a local scaffold for a computer session would double-deliver its runs.

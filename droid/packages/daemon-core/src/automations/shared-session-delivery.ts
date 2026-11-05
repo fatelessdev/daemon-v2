@@ -18,6 +18,11 @@ import type { AutomationRunTriggerSource } from '@factory/utils/automations';
 
 interface SharedSessionDeliveryDeps {
   recordRun: AutomationSyncService['recordSharedSessionRun'];
+  /**
+   * Airgap has no backend to confirm a target, so the session HEARTBEAT.md
+   * names is the confirmed one.
+   */
+  isAirgapped: () => boolean;
 }
 
 type AddUserMessageResponse = Awaited<
@@ -179,7 +184,9 @@ export class SharedSessionDelivery {
   private async perform(run: SharedSessionRun): Promise<{ sessionId: string }> {
     const { automation, targetSessionId, basePath, triggerSource, runId } = run;
     const automationId = automation.id;
-    const verdict = readAutomationState(automation.path)?.targetSession;
+    const verdict = this.deps.isAirgapped()
+      ? { targetSessionId, status: 'confirmed' as const }
+      : readAutomationState(automation.path)?.targetSession;
     if (verdict?.targetSessionId !== targetSessionId) {
       recordSkippedRun({
         recordRun: this.deps.recordRun,

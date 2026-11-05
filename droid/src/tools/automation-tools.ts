@@ -1570,15 +1570,10 @@ function createListAutomationTemplatesExecutor(): ClientToolExecutor<
 }
 
 export function registerAutomationTools(): void {
-  const sharedSessionDelivery = getFlag(
-    FactoryFeatureFlags.AutomationSharedSessionDelivery
-  );
+  // Our build leaves out RunAutomation (it starts cloud runs) and
+  // ListAutomationTemplates (its only preset is a cloud Slack automation).
   getTUIToolRegistry().register({
-    tool: listAutomationTemplatesCliTool,
-    executorFactory: createListAutomationTemplatesExecutor,
-  });
-  getTUIToolRegistry().register({
-    tool: buildCreateAutomationCliTool({ sharedSessionDelivery }),
+    tool: buildCreateAutomationCliTool(),
     executorFactory: createCreateAutomationExecutor,
   });
   getTUIToolRegistry().register({
@@ -1590,15 +1585,11 @@ export function registerAutomationTools(): void {
     executorFactory: createReadAutomationExecutor,
   });
   getTUIToolRegistry().register({
-    tool: buildEditAutomationCliTool({ sharedSessionDelivery }),
+    tool: buildEditAutomationCliTool(),
     executorFactory: createEditAutomationExecutor,
   });
   getTUIToolRegistry().register({
     tool: deleteAutomationCliTool,
     executorFactory: createDeleteAutomationExecutor,
-  });
-  getTUIToolRegistry().register({
-    tool: runAutomationCliTool,
-    executorFactory: createRunAutomationExecutor,
   });
 }

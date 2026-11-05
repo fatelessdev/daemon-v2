@@ -21,28 +21,33 @@ const LABEL: &str = "Scroll to pinned message";
 /// The pinned row: the last pinnable row whose bottom is less than a
 /// bubble's height below `line` (`bvl`), and how far the next pinnable row,
 /// arriving under it, pushes it up. `rows` gives each pinnable row's index
-/// and its top and bottom on screen (`None` above the list's scroll top).
-pub(super) fn pick(rows: &[(usize, Option<(f32, f32)>)], line: f32) -> Option<(usize, f32)> {
-    let at = rows
-        .iter()
-        .rposition(|(_, b)| b.is_none_or(|(_, bottom)| bottom - HEIGHT <= line))?;
+/// and its top and bottom on screen.
+pub(super) fn pick(rows: &[(usize, (f32, f32))], line: f32) -> Option<(usize, f32)> {
+    let at = rows.iter().rposition(|(_, (_, bottom))| bottom - HEIGHT <= line)?;
     let push = rows
         .get(at + 1)
-        .and_then(|(_, b)| *b)
-        .map_or(0.0, |(top, _)| (top - line - HEIGHT).min(0.0).max(-HEIGHT));
+        .map_or(0.0, |(_, (top, _))| (top - line - HEIGHT).min(0.0).max(-HEIGHT));
     Some((rows[at].0, push))
 }
 
 impl Transcript {
+    pub(super) fn is_droid_chat(&self, cx: &gpui::App) -> bool {
+        self.state
+            .read(cx)
+            .selected_chat_row()
+            .and_then(|chat| chat.config.as_ref())
+            .is_some_and(|config| config.harness == zeron_proto::HarnessId::Droid)
+    }
+
     /// The rows that can pin in this chat, or none outside a Droid chat.
     fn pinnable_rows(&self, cx: &Context<Self>) -> Vec<usize> {
+        if !self.is_droid_chat(cx) {
+            return Vec::new();
+        }
         let state = self.state.read(cx);
         let Some(chat) = state.selected_chat_row() else {
             return Vec::new();
         };
-        if !chat.config.as_ref().is_some_and(|c| c.harness == zeron_proto::HarnessId::Droid) {
-            return Vec::new();
-        }
         let worker = crate::harness::children::kind(chat) == Some(crate::harness::children::Kind::Worker);
         self.rows
             .iter()
@@ -73,16 +78,22 @@ impl Transcript {
             return None;
         }
         let top = Theme::TITLEBAR_HEIGHT + self.top_extra;
-        let line = f32::from(self.list.viewport_bounds().top()) + top;
-        let scroll_top = self.list.logical_scroll_top().item_ix;
-        let rows: Vec<(usize, Option<(f32, f32)>)> = pinnable
+        // Factory pins nothing at the top of the scroll (R:447169). Positions
+        // come from the list's height tree: a list glued to its end reports
+        // every row as above its scroll top, so `bounds_for_item` can't say.
+        let scrolled = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
+        if scrolled <= 0.0 {
+            return None;
+        }
+        let viewport_top = f32::from(self.list.viewport_bounds().top());
+        let line = viewport_top + top;
+        let rows: Vec<(usize, (f32, f32))> = pinnable
             .into_iter()
-            .filter_map(|ix| {
-                if ix < scroll_top {
-                    return Some((ix, None));
-                }
-                let bounds = self.list.bounds_for_item(ix)?;
-                Some((ix, Some((f32::from(bounds.top()), f32::from(bounds.bottom())))))
+            .map(|ix| {
+                let at = viewport_top - scrolled;
+                let row_top = f32::from(self.list.offset_for_item(ix));
+                let row_bottom = f32::from(self.list.offset_for_item(ix + 1));
+                (ix, (at + row_top, at + row_bottom))
             })
             .collect();
         let (ix, push) = pick(&rows, line)?;
@@ -163,13 +174,13 @@ mod tests {
     #[test]
     fn the_latest_message_under_the_edge_pins() {
         // Nothing has scrolled under the line yet.
-        assert_eq!(pick(&[(2, Some((200.0, 260.0)))], 100.0), None);
-        // A message above the scroll top pins; the next one, well below,
-        // leaves it in place.
-        assert_eq!(pick(&[(1, None), (5, Some((400.0, 440.0)))], 100.0), Some((1, 0.0)));
+        assert_eq!(pick(&[(2, (200.0, 260.0))], 100.0), None);
+        // A message above the line pins; the next one, well below, leaves it
+        // in place.
+        assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (400.0, 440.0))], 100.0), Some((1, 0.0)));
         // The next one arriving under it pushes it up.
-        assert_eq!(pick(&[(1, None), (5, Some((120.0, 160.0)))], 100.0), Some((1, -21.0)));
+        assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (120.0, 160.0))], 100.0), Some((1, -21.0)));
         // Once the next one has scrolled under, it pins instead.
-        assert_eq!(pick(&[(1, None), (5, Some((40.0, 120.0)))], 100.0), Some((5, 0.0)));
+        assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (40.0, 120.0))], 100.0), Some((5, 0.0)));
     }
 }

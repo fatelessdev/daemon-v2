@@ -69,6 +69,7 @@ impl AutomationsPage {
                     .on_click(cx.listener(|page, _, _, cx| page.show(Screen::Templates, cx))),
             );
         let filter_count = usize::from(self.trigger != TriggerFilter::All);
+        let popup_theme = Theme::of(cx).for_popup();
         let filter = div()
             .relative()
             .child(
@@ -82,29 +83,39 @@ impl AutomationsPage {
                     .border_1()
                     .border_color(theme.border)
                     .cursor_pointer()
-                    .when(filter_count > 0 || self.trigger_open, |el| el.bg(theme.glass_hover()))
+                    .when(filter_count > 0 || self.trigger_menu.is_open(), |el| el.bg(theme.glass_hover()))
                     .hover(|style| style.bg(theme.glass_hover()))
                     .tooltip(widgets::text_tooltip(if filter_count > 0 {
                         "Filter automations, 1 applied"
                     } else {
                         "Filter automations"
                     }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|page, _, window, _| {
+                            window.prevent_default();
+                            page.trigger_menu.note_trigger_press();
+                        }),
+                    )
                     .on_click(cx.listener(|page, _, _, cx| {
-                        page.trigger_open = !page.trigger_open;
-                        cx.notify();
+                        if page.trigger_menu.take_press_was_open() {
+                            page.close_trigger_menu(cx);
+                        } else {
+                            page.trigger_menu.open(());
+                            cx.notify();
+                        }
                     }))
                     .child(icon(icons::TUNING).size(px(15.0)).text_color(theme.text_muted)),
             )
-            .when(self.trigger_open, |el| {
-                el.child(
+            .when(self.trigger_menu.get().is_some(), |el| {
+                let theme = &popup_theme;
+                el.child(popover::anchored_menu_below(
+                    "automations-filter-menu-layer",
                     popover::popover_card(theme)
                         .id("automations-filter-menu")
-                        .absolute()
-                        .top(px(40.0))
-                        .left_0()
                         .w(px(200.0))
                         .p(px(6.0))
-                        .child(div().px(px(8.0)).py(px(4.0)).child(parts::caps("TRIGGER TYPE", theme)))
+                        .child(div().px(px(8.0)).py(px(4.0)).child(parts::label("Trigger type", theme)))
                         .children(TriggerFilter::ALL.into_iter().map(|option| {
                             let picked = self.trigger == option;
                             popover::menu_row(theme, picked, format!("automations-trigger-{option:?}"))
@@ -117,15 +128,13 @@ impl AutomationsPage {
                                 .when(picked, |el| el.child(icon(icons::CHECK).size(px(12.0)).text_color(theme.text_muted)))
                                 .on_click(cx.listener(move |page, _, _, cx| {
                                     page.trigger = option;
-                                    page.trigger_open = false;
-                                    cx.notify();
+                                    page.close_trigger_menu(cx);
                                 }))
                         }))
-                        .on_mouse_down_out(cx.listener(|page, _, _, cx| {
-                            page.trigger_open = false;
-                            cx.notify();
-                        })),
-                )
+                        .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_trigger_menu(cx)))
+                        .into_any_element(),
+                    self.trigger_menu.closing_since(),
+                ))
             });
         let search = div()
             .mt(px(20.0))
@@ -269,9 +278,11 @@ impl AutomationsPage {
             } else {
                 parts::dot(parts::tone_color(status.tone(), theme)).into_any_element()
             });
-        let menu_open = self.menu.as_ref() == Some(&key);
+        let menu_mounted = self.menu.get() == Some(&key);
+        let menu_open = self.menu.as_open() == Some(&key);
         let open_row = row.clone();
         let menu_key = key.clone();
+        let press_key = key.clone();
         let cell = |text: String, width: f32| {
             div()
                 .w(px(width))
@@ -330,6 +341,7 @@ impl AutomationsPage {
             .child(
                 div()
                     .id(("automation-menu", ix))
+                    .relative()
                     .size(px(WIDTHS[2]))
                     .flex_none()
                     .flex()
@@ -339,21 +351,55 @@ impl AutomationsPage {
                     .when(menu_open, |el| el.bg(theme.glass_hover()))
                     .hover(|style| style.bg(theme.glass_hover()))
                     .tooltip(widgets::text_tooltip("Automation actions"))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |page, _, window, _| {
+                            window.prevent_default();
+                            page.menu.note_trigger_press_matching(|open| *open == press_key);
+                        }),
+                    )
                     .on_click(cx.listener(move |page, _, _, cx| {
                         cx.stop_propagation();
-                        page.menu = if page.menu.as_ref() == Some(&menu_key) { None } else { Some(menu_key.clone()) };
-                        cx.notify();
+                        if page.menu.take_press_was_open() {
+                            page.close_row_menu(cx);
+                        } else {
+                            page.menu.open(menu_key.clone());
+                            cx.notify();
+                        }
                     }))
-                    .child(icon(icons::MORE_HORIZONTAL).size(px(15.0)).text_color(theme.text_muted)),
+                    .child(icon(icons::MORE_HORIZONTAL).size(px(15.0)).text_color(theme.text_muted))
+                    .when(menu_mounted, |el| el.child(self.row_menu_layer(row, cx))),
             )
-            .when(menu_open, |el| el.child(self.render_row_menu(row, theme, cx).absolute().top(px(38.0)).right(px(12.0))))
             .into_any_element()
+    }
+
+    pub(super) fn close_trigger_menu(&mut self, cx: &mut Context<Self>) {
+        if self.trigger_menu.begin_close() {
+            popover::reap_popup(cx, |page: &mut Self| &mut page.trigger_menu);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_row_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.begin_close() {
+            popover::reap_popup(cx, |page: &mut Self| &mut page.menu);
+        }
+        cx.notify();
+    }
+
+    /// The row's menu in Zeron's floating layer, under its trigger's right
+    /// edge: frosted, and above everything the page draws.
+    pub(super) fn row_menu_layer(&mut self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let closing = self.menu.closing_since();
+        let theme = Theme::of(cx).for_popup();
+        let menu = self.render_row_menu(row, &theme, cx);
+        popover::anchored_menu_below_end("automation-row-menu-layer", menu.into_any_element(), closing)
     }
 
     /// The row's menu (`Z1e` with the Scheduled list `xbr`, minus Share,
     /// Fork and Connect): Run now, Edit with session, Pause / Resume, Delete.
     /// While its setup runs, all but Delete wait (`pendingTooltip`).
-    pub(super) fn render_row_menu(&mut self, row: &Row, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_row_menu(&mut self, row: &Row, theme: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let pending = row.pending.is_some() || row.listing.is_none();
         let item = |id: &'static str, glyph: &'static str, label: &'static str, danger: bool, disabled: bool| {
             popover::menu_row(theme, false, id)
@@ -401,14 +447,11 @@ impl AutomationsPage {
             .child(item("automation-delete", icons::TRASH_BIN_MINIMALISTIC, "Delete", true, false).on_click(cx.listener(
                 move |page, _, _, cx| {
                     cx.stop_propagation();
-                    page.menu = None;
+                    page.menu = Default::default();
                     page.dialog = Some(Dialog::Delete(delete_row.clone()));
                     cx.notify();
                 },
             )))
-            .on_mouse_down_out(cx.listener(|page, _, _, cx| {
-                page.menu = None;
-                cx.notify();
-            }))
+            .on_mouse_down_out(cx.listener(|page, _, _, cx| page.close_row_menu(cx)))
     }
 }

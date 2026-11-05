@@ -1790,6 +1790,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   private readonly sharedSessionDelivery = new SharedSessionDelivery({
     recordRun: (run) => this.automationSyncService.recordSharedSessionRun(run),
+    isAirgapped: () => this.runtimeAuthConfig.airgapEnabled,
   });
 
   private readonly attachChildIpc?: ChildIpcAttacher;

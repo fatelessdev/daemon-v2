@@ -418,7 +418,14 @@ impl Shell {
         // and project actions, live in the session card.
         let (title, harness, on_canvas): (SharedString, Option<zeron_proto::HarnessId>, bool) = {
             let state = self.state.read(cx);
-            match state.selected_chat_row() {
+            // The Missions and Automations pages aren't the session, so its
+            // title and actions stay out of their bar.
+            let chat = if matches!(self.route, Route::Missions | Route::Automations) {
+                None
+            } else {
+                state.selected_chat_row()
+            };
+            match chat {
                 Some(chat) => (
                     SharedString::from(transcript::single_line(
                         &chat.title.clone().unwrap_or_else(|| "New session".into()),

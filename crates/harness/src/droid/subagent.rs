@@ -116,7 +116,8 @@ impl Transcript {
                         "text" => {
                             let text = string(block, "text").trim();
                             if !text.is_empty() && !text.starts_with('<') {
-                                events.push(AgentEvent::UserMessage { text: text.into() });
+                                let text = super::system_blocks::shown_user_text(text).into_owned();
+                                events.push(AgentEvent::UserMessage { text });
                             }
                         }
                         "tool_result" => {

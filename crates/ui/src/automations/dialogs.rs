@@ -3,7 +3,7 @@
 //! (`createWithDroidModal`, R:560209), Review & Improve
 //! (`improveAutomationModalCoreV2`) and the welcome cards.
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
@@ -142,23 +142,23 @@ impl AutomationsPage {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(parts::caps("NEW AUTOMATION", theme))
+                        .child(parts::label("New automation", theme))
                         .child(div().text_size(crate::typography::ui_rems(17.0)).font_weight(gpui::FontWeight::MEDIUM).child("Create with Droid"))
                         .child(parts::muted(
                             "Describe the job in your own words. Droid asks what it needs, picks the trigger with you, and sets the automation up in chat.",
                             theme,
                         )),
                 )
-                .child(parts::labelled("NAME", &form.name, false, Some("Optional. Droid suggests one if you leave it blank.".into()), None, theme))
+                .child(parts::labelled("Name", &form.name, false, Some("Optional. Droid suggests one if you leave it blank.".into()), None, theme))
                 .child(parts::labelled(
-                    "WHAT SHOULD IT DO?",
+                    "What should it do?",
                     &form.description,
                     true,
                     Some("Say what should start it and where the result should go, if you know. Droid asks about anything missing.".into()),
                     None,
                     theme,
                 ))
-                .child(div().flex().flex_col().gap(px(6.0)).child(parts::caps("OR START FROM AN EXAMPLE", theme)).children(examples))
+                .child(div().flex().flex_col().gap(px(6.0)).child(parts::label("Or start from an example", theme)).children(examples))
                 .child(self.dialog_buttons(
                     "Cancel",
                     popover::btn_primary(theme, "Continue in chat")
@@ -190,7 +190,7 @@ impl AutomationsPage {
                     format!("This will start a Droid session that analyzes “{name}” and suggests optimizations to its prompt, memory, and outputs."),
                     theme,
                 ))
-                .child(parts::labelled("WHAT SHOULD THE REVIEW FOCUS ON? (OPTIONAL)", &form.focus, true, None, None, theme))
+                .child(parts::labelled("What should the review focus on? (optional)", &form.focus, true, None, None, theme))
                 .child(self.dialog_buttons(
                     "Cancel",
                     popover::btn_primary(theme, if starting { "Starting..." } else { "Start session" })
@@ -209,27 +209,29 @@ impl AutomationsPage {
         let cards = welcome::cards();
         let card = &cards[step.min(2)];
         let last = step >= 2;
-        let body = welcome::runs(&card.body).into_iter().map(|(text, term)| {
-            div()
-                .when(term, |el| el.text_color(theme.text).font_weight(gpui::FontWeight::MEDIUM))
-                .child(SharedString::from(text))
-        });
-        popover::popover_card(theme)
+        // One paragraph, so it wraps as text; a term only changes its look.
+        let (text, terms) = welcome::paragraph(&card.body);
+        let emphasis = gpui::HighlightStyle {
+            color: Some(theme.text),
+            font_weight: Some(gpui::FontWeight::MEDIUM),
+            ..Default::default()
+        };
+        let body = gpui::StyledText::new(text).with_highlights(terms.into_iter().map(|range| (range, emphasis)));
+        popover::dialog_card(theme)
             .id("automations-welcome")
             .w(px(520.0))
             .p(px(22.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(parts::caps(welcome::eyebrow(step), theme))
+            .child(parts::label(welcome::eyebrow(step), theme))
             .child(div().text_size(crate::typography::ui_rems(17.0)).font_weight(gpui::FontWeight::MEDIUM).child(card.title))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
+                    .whitespace_normal()
                     .text_size(crate::typography::ui_rems(13.0))
                     .text_color(theme.text_muted)
-                    .children(body),
+                    .child(body),
             )
             .child(
                 div()

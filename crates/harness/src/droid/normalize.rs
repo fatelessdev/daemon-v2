@@ -452,6 +452,7 @@ pub(super) fn child_events(norm: &mut Normalizer, n: &Value) -> Option<(Vec<Agen
                     if text.trim().is_empty() {
                         vec![]
                     } else {
+                        let text = super::system_blocks::shown_user_text(&text).into_owned();
                         vec![AgentEvent::UserMessage { text }]
                     }
                 }

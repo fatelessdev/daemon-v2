@@ -184,9 +184,9 @@ pub struct AutomationsPage {
     pub(super) search: Field,
     pub(super) template_search: Field,
     pub(super) trigger: TriggerFilter,
-    pub(super) trigger_open: bool,
+    pub(super) trigger_menu: crate::popover::Popup<()>,
     /// The row whose `···` menu is open, by device and id.
-    pub(super) menu: Option<(String, String)>,
+    pub(super) menu: crate::popover::Popup<(String, String)>,
     /// Pauses and resumes on their way (the row's spinner).
     pub(super) pausing: HashMap<(String, String), bool>,
     pub(super) busy: HashSet<(String, String)>,
@@ -205,6 +205,7 @@ pub struct AutomationsPage {
     pub(super) data_dir: std::path::PathBuf,
     /// The browser environment the visual's page lives in.
     pub(super) browser: crate::browser::BrowserContext,
+    _poll: Task<()>,
     pub(super) _load: Option<Task<()>>,
     pub(super) _models: Option<Task<()>>,
     pub(super) _action: Option<Task<()>>,
@@ -231,8 +232,8 @@ impl AutomationsPage {
             search,
             template_search,
             trigger: TriggerFilter::All,
-            trigger_open: false,
-            menu: None,
+            trigger_menu: Default::default(),
+            menu: Default::default(),
             pausing: HashMap::new(),
             busy: HashSet::new(),
             dialog: (!welcome_seen).then_some(Dialog::Welcome(0)),
@@ -246,6 +247,7 @@ impl AutomationsPage {
             welcome_seen,
             data_dir,
             browser,
+            _poll: Self::poll(cx),
             _load: None,
             _models: None,
             _action: None,
@@ -290,6 +292,19 @@ impl AutomationsPage {
     }
 
     /// Re-read every device's automations (the page shows; something changed).
+    /// Factory refetches the automations list every 30 seconds (`m7o`, `U5d`),
+    /// so one a session just made shows up without reopening the page.
+    fn poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+                if this.update(cx, |page, cx| page.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let Some(engine) = state.engine().cloned() else {
@@ -349,8 +364,8 @@ impl AutomationsPage {
     // ---------------------------------------------------------------------
 
     pub(super) fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.trigger_open = false;
+        self.menu = Default::default();
+        self.trigger_menu = Default::default();
         if let Screen::Detail { device, id, .. } = &screen {
             let same = matches!(&self.screen, Screen::Detail { device: d, id: i, .. } if d == device && i == id);
             if !same {
@@ -491,7 +506,7 @@ impl AutomationsPage {
 
     /// Run now: Droid builds the run, it opens as a chat (deviation 7).
     pub(super) fn run_now(&mut self, row: &Row, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.menu = Default::default();
         let (Some(engine), Some(host)) = (self.state.read(cx).engine().cloned(), self.host_device(cx)) else {
             return;
         };
@@ -517,7 +532,7 @@ impl AutomationsPage {
     /// Pause or resume (`pause_automation` / `resume_automation`), with the
     /// row's spinner while it's on its way.
     pub(super) fn pause_or_resume(&mut self, row: &Row, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.menu = Default::default();
         let action = if row.paused() { "resume" } else { "pause" };
         self.act(row, action, cx);
     }
@@ -884,7 +899,7 @@ impl AutomationsPage {
     }
 
     pub(super) fn open_improve(&mut self, row: Row, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.menu = Default::default();
         self.improve = Some(ImproveForm {
             focus: Self::field(
                 "e.g. improve the visualization, reduce false positives, make reports more actionable...",

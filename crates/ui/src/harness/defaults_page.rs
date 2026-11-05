@@ -4,6 +4,9 @@
 //! daemon (`daemon.get_default_settings`, `daemon.update_session_defaults`),
 //! as the desktop app does. Wording is Factory's.
 //!
+//! The mission rows are Factory's Mission Defaults (`missionDefaultsSettings`,
+//! R:833146-833155).
+//!
 //! Factory's Workstream Defaults (remote delegation, environments, machines,
 //! the orchestrator compaction budget) live on Factory's backend, which an
 //! airgapped Droid has none of; they're not here (ranking: Tier XL).
@@ -27,6 +30,10 @@ struct Selects {
     spec_reasoning: widgets::SelectState,
     orchestrator: widgets::SelectState,
     orchestrator_reasoning: widgets::SelectState,
+    worker: widgets::SelectState,
+    worker_reasoning: widgets::SelectState,
+    validator: widgets::SelectState,
+    validator_reasoning: widgets::SelectState,
 }
 
 pub struct DroidDefaultsPage {
@@ -40,10 +47,10 @@ pub struct DroidDefaultsPage {
 
 /// A model the defaults can name.
 #[derive(Clone)]
-struct ModelRow {
-    id: String,
-    name: String,
-    efforts: Vec<String>,
+pub(super) struct ModelRow {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) efforts: Vec<String>,
 }
 
 impl DroidDefaultsPage {
@@ -107,7 +114,28 @@ impl DroidDefaultsPage {
     }
 }
 
-fn models(defaults: &Value) -> Vec<ModelRow> {
+/// What saving `key` sends: a dotted key is a nested setting
+/// (`missionModelSettings.workerModel`, R:798353).
+pub(super) fn patch_of(key: &str, value: Value) -> Value {
+    match key.split_once('.') {
+        Some((outer, inner)) => json!({ outer: { inner: value } }),
+        None => json!({ key: value }),
+    }
+}
+
+/// `patch` with `more` laid over it, nested settings kept together.
+pub(super) fn merge_patch(patch: &mut Value, more: Value) {
+    match (patch, more) {
+        (Value::Object(patch), Value::Object(more)) => {
+            for (key, value) in more {
+                merge_patch(patch.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (patch, more) => *patch = more,
+    }
+}
+
+pub(super) fn models(defaults: &Value) -> Vec<ModelRow> {
     defaults["availableModels"]
         .as_array()
         .into_iter()
@@ -134,7 +162,7 @@ fn models(defaults: &Value) -> Vec<ModelRow> {
 }
 
 /// A reasoning effort as Factory names it.
-fn effort_label(effort: &str) -> String {
+pub(super) fn effort_label(effort: &str) -> String {
     match effort {
         "xhigh" => "Extra high".into(),
         "none" | "off" => "Off".into(),
@@ -155,7 +183,7 @@ fn autonomy_description(level: Autonomy) -> &'static str {
     }
 }
 
-fn level_name(level: Autonomy) -> &'static str {
+pub(super) fn level_name(level: Autonomy) -> &'static str {
     match level {
         Autonomy::Off => "Off",
         Autonomy::Low => "Low",
@@ -225,7 +253,7 @@ impl DroidDefaultsPage {
             .width(240.0)
             .on_select(move |page: &mut Self, ix, _, cx| {
                 let value = ids.get(ix).cloned().flatten().map_or(Value::Null, Value::String);
-                page.save(json!({ key: value }), cx);
+                page.save(patch_of(key, value), cx);
             })
             .render(state, cx)
             .into_any_element()
@@ -273,6 +301,8 @@ impl DroidDefaultsPage {
         let model = defaults["modelId"].as_str().map(str::to_owned);
         let spec_model = defaults["specModeModelId"].as_str().map(str::to_owned);
         let orchestrator = defaults["missionOrchestratorModel"].as_str().map(str::to_owned);
+        let worker = defaults["missionSettings"]["workerModel"].as_str().map(str::to_owned);
+        let validator = defaults["missionSettings"]["validationWorkerModel"].as_str().map(str::to_owned);
 
         let general = widgets::section_card(theme)
             .child(Self::row(
@@ -337,6 +367,34 @@ impl DroidDefaultsPage {
                 "Orchestrator reasoning level",
                 None,
                 self.effort_select(theme, "droid-orchestrator-reasoning", "Orchestrator reasoning level", |p| &mut p.selects.orchestrator_reasoning, &self.selects.orchestrator_reasoning, &effort_of(orchestrator.as_deref().or(model.as_deref())), defaults["missionOrchestratorReasoningEffort"].as_str(), "missionOrchestratorReasoningEffort", true, cx),
+            ))
+            .child(Self::row(
+                theme,
+                false,
+                "Worker model",
+                None,
+                self.model_select(theme, "droid-worker-model", "Worker model", |p| &mut p.selects.worker, &self.selects.worker, &models, worker.as_deref(), None, "missionModelSettings.workerModel", cx),
+            ))
+            .child(Self::row(
+                theme,
+                false,
+                "Worker reasoning level",
+                None,
+                self.effort_select(theme, "droid-worker-reasoning", "Worker reasoning level", |p| &mut p.selects.worker_reasoning, &self.selects.worker_reasoning, &effort_of(worker.as_deref().or(orchestrator.as_deref()).or(model.as_deref())), defaults["missionSettings"]["workerReasoningEffort"].as_str(), "missionModelSettings.workerReasoningEffort", false, cx),
+            ))
+            .child(Self::row(
+                theme,
+                false,
+                "Validator model",
+                None,
+                self.model_select(theme, "droid-validator-model", "Validator model", |p| &mut p.selects.validator, &self.selects.validator, &models, validator.as_deref(), None, "missionModelSettings.validationWorkerModel", cx),
+            ))
+            .child(Self::row(
+                theme,
+                false,
+                "Validator reasoning level",
+                None,
+                self.effort_select(theme, "droid-validator-reasoning", "Validator reasoning level", |p| &mut p.selects.validator_reasoning, &self.selects.validator_reasoning, &effort_of(validator.as_deref().or(orchestrator.as_deref()).or(model.as_deref())), defaults["missionSettings"]["validationWorkerReasoningEffort"].as_str(), "missionModelSettings.validationWorkerReasoningEffort", false, cx),
             ));
 
         div()
@@ -379,7 +437,7 @@ impl DroidDefaultsPage {
             .width(180.0)
             .on_select(move |page: &mut Self, ix, _, cx| {
                 let value = ids.get(ix).cloned().flatten().map_or(Value::Null, Value::String);
-                page.save(json!({ key: value }), cx);
+                page.save(patch_of(key, value), cx);
             })
             .render(state, cx)
             .into_any_element()

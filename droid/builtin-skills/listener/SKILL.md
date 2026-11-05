@@ -82,28 +82,22 @@ Run setup in your first turns, while the user is in your chat.
    dry-run items and do not publish the dry-run cursor unless the user wants
    polling to start after them.
 8. Schedule polling with an automation that delivers each run into this
-   session, so ticks keep arriving when this machine's daemon is idle or the
-   session sits on a cloud computer. Load CreateAutomation with ToolSearch
-   when it is deferred, then call it with:
+   session. Load CreateAutomation with ToolSearch when it is deferred, then
+   call it with:
 
    ```json
    {
      "name": "<name> poll",
      "trigger": "schedule",
      "schedule": "<cron from the interview>",
-     "executionLocation": "remote",
      "deliverToSessionId": "current",
      "prompt": "Listener <slug> poll tick: follow the Polling steps of the listener skill."
    }
    ```
 
-   The session decides where the automation runs, whatever
-   `executionLocation` says: a result starting "Cloud automation created" is
-   `remote`, one starting "Automation created" is `local`. Do not pass
-   `workstreamId`; it belongs to Software Factory workstreams.
-   When CreateAutomation is not available, or rejects `deliverToSessionId`,
-   tell the user that polling needs automations that deliver into a session,
-   which are not enabled for this organization, and stop setup there.
+   Do not pass `workstreamId`; it belongs to Software Factory workstreams.
+   When CreateAutomation is not available, tell the user that polling needs
+   automations, and stop setup there.
 
 9. Run the Polling steps below once now. The first scheduled run only comes
    at the next time the schedule matches, which can be hours away.
@@ -151,14 +145,9 @@ Change only files in your own folder, and re-run the dry-run after changing
 `poll.py` or `triage.md`.
 
 To pause, resume, reschedule or retire polling, find your poll automation
-first: call ListAutomations with `executionLocation: "remote"` and with
-`"local"` (or only the one you know it uses), and take the row marked
-`delivers:this-session`. A row ending in `local` is a `local` automation;
-any other row is `remote`. Pass that location to every automation tool:
+first: call ListAutomations and take the row marked `delivers:this-session`.
 
 - Pausing or resuming: EditAutomation with `status: "paused"` or
   `"active"`.
-- A new schedule: EditAutomation with the new `schedule` when the
-  automation is `remote`. A `local` automation cannot change its schedule:
-  DeleteAutomation it and create a new one as in setup.
+- A new schedule: DeleteAutomation it and create a new one as in setup.
 - Retiring the listener: DeleteAutomation the poll automation.

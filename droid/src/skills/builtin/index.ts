@@ -315,9 +315,6 @@ function getBuiltinSkills({
   if (isExperimentLedgerEnabled) {
     featureFlaggedSkills.push(builtin.experimentLedger);
   }
-  if (isMissionsV2Enabled) {
-    featureFlaggedSkills.push(builtin.sharedContext);
-  }
   if (isRiskAssessmentEnabled) {
     featureFlaggedSkills.push(builtin.prRiskAssessment);
   }
@@ -452,12 +449,6 @@ function getBuiltinSkills({
     builtin.powerpoint,
     builtin.excel,
     builtin.wordDocument,
-    // The handoff only prepares a remote Task, which Missions v2 sessions and
-    // their subagents cannot start.
-    ...(isSubagentsRemoteExecutionEnabled &&
-    !isInMissionV2Session(currentSessionTags)
-      ? [builtin.handoffToDroidComputer]
-      : []),
     ...sessionSkills,
   ];
 }

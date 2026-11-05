@@ -74,6 +74,10 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
  */
 const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
+  // On in Factory's production flags. A workstream lead's automation delivers
+  // into its session, which is what puts it in the workstream's Automations
+  // tab (`iiu`), and listeners poll this way.
+  [FactoryFeatureFlags.AutomationSharedSessionDelivery.statsigName]: true,
 };
 
 function withAirgapPins(

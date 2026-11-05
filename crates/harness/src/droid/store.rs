@@ -1096,8 +1096,16 @@ fn follow_child(port: u16, parent: String, child: String) -> std::pin::Pin<Box<d
                 let state = rx.borrow_and_update();
                 (state.working_state.clone(), state.retry.is_some())
             };
+            // This watch loads the child as it starts, so its prompt can land
+            // after the load's snapshot and before the daemon sends this
+            // connection the child's messages. Read them again as it gets to
+            // work and as it settles, so the prompt isn't lost.
+            let started = !worked && working_state != "idle";
             worked |= working_state != "idle";
             let settled = worked && working_state == "idle";
+            if started || settled {
+                load_older(port, &child).await;
+            }
             let now = chrono::Utc::now().timestamp_millis();
             let registry = registry();
             {

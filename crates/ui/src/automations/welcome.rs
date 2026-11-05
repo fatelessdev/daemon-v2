@@ -51,9 +51,24 @@ pub fn cards() -> [Card; 3] {
     ]
 }
 
-/// "AUTOMATIONS · WELCOME · 1 OF 3".
+/// "Automations · Welcome · 1 of 3" (`eyebrow`, in Zeron's case: deviation 70).
 pub fn eyebrow(step: usize) -> String {
-    format!("AUTOMATIONS · WELCOME · {} OF 3", step + 1)
+    format!("Automations · Welcome · {} of 3", step + 1)
+}
+
+/// `body` as one line of text with the byte ranges of its `<term>` spans, for
+/// drawing as a single wrapped paragraph.
+pub fn paragraph(body: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::new();
+    let mut terms = Vec::new();
+    for (run, term) in runs(body) {
+        let start = text.len();
+        text.push_str(&run);
+        if term {
+            terms.push(start..text.len());
+        }
+    }
+    (text, terms)
 }
 
 /// Splits `<term>…</term>` into (text, emphasised) runs.
@@ -87,6 +102,9 @@ mod tests {
             runs(&cards[1].body)[1],
             ("schedule".to_owned(), true)
         );
-        assert_eq!(eyebrow(0), "AUTOMATIONS · WELCOME · 1 OF 3");
+        let (text, terms) = paragraph(&cards[0].body);
+        assert!(text.starts_with("An automation is a prompt plus a trigger."), "{text}");
+        assert_eq!(&text[terms[0].clone()], "automation");
+        assert_eq!(eyebrow(0), "Automations · Welcome · 1 of 3");
     }
 }

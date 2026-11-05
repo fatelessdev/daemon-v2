@@ -79,6 +79,7 @@ mod droid_session;
 mod droid_subagents;
 mod droid_children;
 mod harness_archive;
+mod harness_tab_launcher;
 mod harness_updates;
 mod automations_page;
 mod workstreams_section;
@@ -2345,6 +2346,11 @@ pub struct Shell {
         gpui::Subscription,
     )>,
     _mission_requests: Option<gpui::Subscription>,
+    mode_defaults: Option<(
+        Entity<crate::harness::mode_defaults::ModeDefaults>,
+        gpui::Subscription,
+    )>,
+    _mode_defaults_requests: Option<gpui::Subscription>,
     /// Opened pull requests, as tabs in a pane beside the board.
     pull_request_pane: pull_request_pane::PullRequestPane,
     /// A detail view a history step landed on, opened by the next render
@@ -2967,6 +2973,8 @@ impl Shell {
             droid_stop_confirm: None,
             mission_onboarding: None,
             _mission_requests: None,
+            mode_defaults: None,
+            _mode_defaults_requests: None,
             pull_request_pane: Default::default(),
             pending_pull_request: None,
             pull_request_cache: Default::default(),
@@ -12484,6 +12492,7 @@ impl Shell {
             .child(Self::attachment_drop_overlay(theme))
             .child(Self::mention_drop_overlay(theme))
             .children(self.mission_onboarding_overlay(window.viewport_size()))
+            .children(self.mode_defaults_overlay(window.viewport_size()))
             .children(self.droid_trust_overlay(window.viewport_size(), cx))
             .children(self.workstream_settings_overlay(window.viewport_size(), cx))
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
@@ -12504,6 +12513,34 @@ impl Shell {
         ))
     }
 
+    fn mode_defaults_overlay(&self, viewport: gpui::Size<Pixels>) -> Option<AnyElement> {
+        let (dialog, _) = self.mode_defaults.as_ref()?;
+        Some(popover::modal(
+            "mode-defaults-overlay",
+            viewport,
+            dialog.clone().into_any_element(),
+        ))
+    }
+
+    /// The gear in the model picker: this mode's defaults.
+    fn open_mode_defaults(
+        &mut self,
+        mode: crate::harness::mode_defaults::Mode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let dialog = cx.new(|cx| crate::harness::mode_defaults::ModeDefaults::new(state, mode, cx));
+        let subscription = cx.subscribe_in(&dialog, window, |this, _, _, window, cx| {
+            this.mode_defaults = None;
+            window.focus(&this.composer.focus_handle(cx), cx);
+            cx.notify();
+        });
+        window.focus(&dialog.focus_handle(cx), cx);
+        self.mode_defaults = Some((dialog, subscription));
+        cx.notify();
+    }
+
     /// Listen for Mission mode being switched on in the pickers (once).
     fn ensure_mission_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self._mission_requests.is_some() {
@@ -12515,6 +12552,13 @@ impl Shell {
             window,
             |this, _, _: &crate::pickers::MissionRequested, window, cx| {
                 this.request_mission(window, cx)
+            },
+        ));
+        self._mode_defaults_requests = Some(cx.subscribe_in(
+            &pickers,
+            window,
+            |this, _, event: &crate::pickers::ModeDefaultsRequested, window, cx| {
+                this.open_mode_defaults(event.0, window, cx)
             },
         ));
     }
@@ -12593,6 +12637,18 @@ impl Shell {
                     })
                     .detach();
                 this.set_mission_mode(true, cx);
+            }
+            // The desktop app's `onRunReport` / `onFixReport`: not a mission;
+            // the report runs in the chat, as Droid's terminal runs it.
+            let command = match event {
+                E::RunReport => Some("/readiness-report"),
+                E::FixReport => Some("/readiness-fix"),
+                E::Continue | E::Cancel => None,
+            };
+            if let Some(command) = command {
+                this.set_mission_mode(false, cx);
+                this.composer
+                    .update(cx, |composer, cx| composer.send_prompt(command.to_owned(), cx));
             }
             this.mission_onboarding = None;
             window.focus(&this.composer.focus_handle(cx), cx);
@@ -13297,6 +13353,10 @@ impl Shell {
         let muted = theme.text_muted;
         let border = theme.border;
         let border_strong = theme.border_strong;
+        let (trailing_tabs, leading_tabs): (Vec<_>, Vec<_>) = self
+            .harness_launcher_tabs(cx)
+            .into_iter()
+            .partition(|tab| *tab == crate::harness::tabs::HarnessTab::Automations);
         let row = |id: &'static str, icon_path: &'static str, title: &'static str| {
             div()
                 .id(id)
@@ -13336,6 +13396,10 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .children(leading_tabs.into_iter().map(|tab| {
+                        row(tab.id(), tab.icon(), tab.label())
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
+                    }))
                     .child(
                         row("surface-card-browser", icons::GLOBE, "Browser").on_click(cx.listener(
                             |this, _, window, cx| this.add_browser_surface(None, window, cx),
@@ -13363,7 +13427,11 @@ impl Shell {
                                 }),
                             ),
                         )
-                    }),
+                    })
+                    .children(trailing_tabs.into_iter().map(|tab| {
+                        row(tab.id(), tab.icon(), tab.label())
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
+                    })),
             )
             .into_any_element()
     }
@@ -13799,6 +13867,14 @@ impl Shell {
             );
         if plus_open {
             let closing = self.right_plus.closing_since();
+            let harness_tabs = self.harness_launcher_tabs(cx);
+            let (trailing_tabs, leading_tabs): (Vec<_>, Vec<_>) = harness_tabs
+                .into_iter()
+                .partition(|tab| *tab == crate::harness::tabs::HarnessTab::Automations);
+            let leading_rows: Vec<_> =
+                leading_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
+            let trailing_rows: Vec<_> =
+                trailing_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
             let menu = popover::popover_card(&theme)
                 .w(px(168.0))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_right_plus(cx)))
@@ -13807,6 +13883,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
+                        .children(leading_rows)
                         .child(
                             popover::menu_row(&theme, false, "right-plus-files")
                                 .id("right-plus-files-row")
@@ -13878,7 +13955,8 @@ impl Shell {
                                     )
                                     .child(SharedString::from("History")),
                             )
-                        }),
+                        })
+                        .children(trailing_rows),
                 )
                 .into_any_element();
             plus = plus.relative().child(popover::anchored_menu_below_gap(

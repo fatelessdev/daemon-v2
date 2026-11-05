@@ -169,7 +169,7 @@ function isCompilableRegex(pattern: string): boolean {
 // CreateAutomation
 export const AutomationCreateToolInputSchema = z
   .object({
-    executionLocation: ExecutionLocationSchema.describe(
+    executionLocation: ExecutionLocationSchema.default('local').describe(
       `Where the automation runs: "local" creates a local filesystem automation on this machine; "remote" creates a cloud automation that targets ${REMOTE_RUN_TARGETS} (ListComputers lists the computers and the environments; an environment provisions a fresh computer for every run). Webhook, Slack, and automation triggers are always "remote"; do not ask the user about execution location for those triggers.`
     ),
     name: z
@@ -734,7 +734,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
 
 // ListAutomations
 export const AutomationListToolInputSchema = z.object({
-  executionLocation: ExecutionLocationSchema.describe(
+  executionLocation: ExecutionLocationSchema.default('local').describe(
     'Where to list automations from: "local" for this machine or "remote" for cloud automations.'
   ),
 });
@@ -759,7 +759,7 @@ export const AutomationTemplatesListToolInputSchema = z.object({
 
 // ReadAutomation
 export const AutomationReadToolInputSchema = z.object({
-  executionLocation: ExecutionLocationSchema.describe(
+  executionLocation: ExecutionLocationSchema.default('local').describe(
     'Where to read the automation from: "local" for this machine or "remote" for cloud automations.'
   ),
   automationId: AutomationIdSchema.describe('Automation id.'),
@@ -767,7 +767,7 @@ export const AutomationReadToolInputSchema = z.object({
 
 // DeleteAutomation
 export const AutomationDeleteToolInputSchema = z.object({
-  executionLocation: ExecutionLocationSchema.describe(
+  executionLocation: ExecutionLocationSchema.default('local').describe(
     'Where to delete the automation from: "local" for this machine or "remote" for cloud automations.'
   ),
   automationId: AutomationIdSchema.describe('Automation id.'),
@@ -928,7 +928,7 @@ const SLACK_EDIT_LIST_PAIRS = [
 
 export const AutomationEditToolInputSchema = z
   .object({
-    executionLocation: ExecutionLocationSchema.describe(
+    executionLocation: ExecutionLocationSchema.default('local').describe(
       'Where to edit the automation: "local" for this machine or "remote" for cloud automations.'
     ),
     automationId: AutomationIdSchema.describe('Automation id.'),

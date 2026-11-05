@@ -73,12 +73,14 @@ impl AutomationsPage {
                 .into_any_element()
         };
         let key = (row.device.clone(), row.id.clone());
-        let menu_open = self.menu.as_ref() == Some(&key);
+        let menu_mounted = self.menu.get() == Some(&key);
+        let press_key = key.clone();
         let more = div()
             .relative()
             .child(
                 div()
                     .id("automation-detail-menu")
+                    .relative()
                     .size(px(30.0))
                     .flex()
                     .items_center()
@@ -89,13 +91,24 @@ impl AutomationsPage {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.glass_hover()))
                     .tooltip(widgets::text_tooltip("Automation actions"))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |page, _, window, _| {
+                            window.prevent_default();
+                            page.menu.note_trigger_press_matching(|open| *open == press_key);
+                        }),
+                    )
                     .on_click(cx.listener(move |page, _, _, cx| {
-                        page.menu = if page.menu.as_ref() == Some(&key) { None } else { Some(key.clone()) };
-                        cx.notify();
+                        if page.menu.take_press_was_open() {
+                            page.close_row_menu(cx);
+                        } else {
+                            page.menu.open(key.clone());
+                            cx.notify();
+                        }
                     }))
-                    .child(icon(icons::MORE_HORIZONTAL).size(px(15.0)).text_color(theme.text_muted)),
-            )
-            .when(menu_open, |el| el.child(self.render_row_menu(&row, theme, cx).absolute().top(px(36.0)).right_0()));
+                    .child(icon(icons::MORE_HORIZONTAL).size(px(15.0)).text_color(theme.text_muted))
+                    .when(menu_mounted, |el| el.child(self.row_menu_layer(&row, cx))),
+            );
         let title_row = div()
             .mt(px(18.0))
             .flex()
@@ -229,7 +242,7 @@ impl AutomationsPage {
             .gap(px(24.0))
             .border_b_1()
             .border_color(widgets::row_divider(theme))
-            .child(parts::caps(label, theme).flex_none())
+            .child(parts::label(label, theme).flex_none())
             .child(div().min_w_0().flex().justify_end().child(value))
     }
 
@@ -272,7 +285,7 @@ impl AutomationsPage {
             .min_w_0()
             .child(section("Triggers"))
             .child(Self::kv(
-                "SCHEDULE",
+                "Schedule",
                 div()
                     .min_w_0()
                     .truncate()
@@ -282,14 +295,14 @@ impl AutomationsPage {
                     .into_any_element(),
                 theme,
             ))
-            .child(Self::kv("RUNS ON", Self::value(self.runs_on_label(row, cx), theme), theme))
+            .child(Self::kv("Runs on", Self::value(self.runs_on_label(row, cx), theme), theme))
             .child(section("Configuration").mt(px(28.0)))
-            .child(Self::kv("MODEL", Self::value(model_label, theme), theme))
-            .child(Self::kv("LAST RUN", Self::value(model::last_run_label(last), theme), theme))
-            .child(Self::kv("SUCCESS RATE (7D)", Self::value(model::success_rate_label(rate), theme), theme))
+            .child(Self::kv("Model", Self::value(model_label, theme), theme))
+            .child(Self::kv("Last run", Self::value(model::last_run_label(last), theme), theme))
+            .child(Self::kv("Success rate (7d)", Self::value(model::success_rate_label(rate), theme), theme))
             .child(
                 Self::kv(
-                    "PROMPT",
+                    "Prompt",
                     Self::value(
                         listing
                             .as_ref()
@@ -335,10 +348,10 @@ impl AutomationsPage {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(parts::caps("TIMESTAMP (UTC)", theme).w(px(150.0)).flex_none())
-            .child(parts::caps("EVENT", theme).flex_1())
-            .child(parts::caps("DURATION", theme).w(px(70.0)).flex_none())
-            .child(parts::caps("SESSION", theme).w(px(56.0)).flex_none());
+            .child(parts::label("Timestamp (UTC)", theme).w(px(150.0)).flex_none())
+            .child(parts::label("Event", theme).flex_1())
+            .child(parts::label("Duration", theme).w(px(70.0)).flex_none())
+            .child(parts::label("Session", theme).w(px(56.0)).flex_none());
         let history = match &self.runs.history {
             None => return parts::muted("Loading events...", theme).into_any_element(),
             Some(Err(error)) => {
@@ -363,8 +376,7 @@ impl AutomationsPage {
             .flex()
             .items_center()
             .justify_between()
-            .font_family(theme.font_mono.clone())
-            .text_size(crate::typography::ui_rems(11.5))
+            .text_size(crate::typography::ui_rems(12.0))
             .text_color(theme.text_faint)
             .child(SharedString::from(model::page_summary(page, history.runs.len(), history.total_count)))
             .child(
@@ -421,7 +433,6 @@ impl AutomationsPage {
                 div()
                     .w(px(150.0))
                     .flex_none()
-                    .font_family(theme.font_mono.clone())
                     .text_size(crate::typography::ui_rems(12.0))
                     .text_color(theme.text_muted)
                     .child(SharedString::from(model::started_label(run))),
@@ -465,9 +476,9 @@ impl AutomationsPage {
             .flex()
             .items_center()
             .gap(px(12.0))
-            .child(parts::caps("STARTED (UTC)", theme).w(px(170.0)).flex_none())
-            .child(parts::caps("OUTCOME", theme).flex_1())
-            .child(parts::caps("DURATION", theme).w(px(80.0)).flex_none())
+            .child(parts::label("Started (UTC)", theme).w(px(170.0)).flex_none())
+            .child(parts::label("Outcome", theme).flex_1())
+            .child(parts::label("Duration", theme).w(px(80.0)).flex_none())
             .child(div().w(px(110.0)).flex_none());
         let table = if runs.is_empty() {
             div().px(px(16.0)).py(px(14.0)).child(parts::muted("No runs yet", theme)).into_any_element()
@@ -487,7 +498,6 @@ impl AutomationsPage {
                             div()
                                 .w(px(170.0))
                                 .flex_none()
-                                .font_family(theme.font_mono.clone())
                                 .text_size(crate::typography::ui_rems(12.0))
                                 .text_color(theme.text_muted)
                                 .child(SharedString::from(model::started_label(run))),
@@ -584,7 +594,7 @@ impl AutomationsPage {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(parts::labelled("NAME", &form.name, false, None, name_error, theme))
+            .child(parts::labelled("Name", &form.name, false, None, name_error, theme))
             .child(
                 parts::card(theme)
                     .p(px(16.0))
@@ -592,7 +602,7 @@ impl AutomationsPage {
                     .flex_col()
                     .gap(px(10.0))
                     .child(section("Schedule", Some("When this automation runs. Use plain words or a cron expression."), Some(icons::CALENDAR)))
-                    .child(parts::labelled("FREQUENCY", &form.schedule, false, preview.map(SharedString::from), schedule_error, theme)),
+                    .child(parts::labelled("Frequency", &form.schedule, false, preview.map(SharedString::from), schedule_error, theme)),
             )
             .child(
                 parts::card(theme)
@@ -612,7 +622,7 @@ impl AutomationsPage {
                     .gap(px(12.0))
                     .child(section("Optional settings", None, None))
                     .child(parts::labelled(
-                        "DESCRIPTION",
+                        "Description",
                         &form.description,
                         false,
                         Some("Short summary shown in the automation list".into()),
@@ -620,7 +630,7 @@ impl AutomationsPage {
                         theme,
                     ))
                     .child(parts::labelled(
-                        "WORKING DIRECTORY",
+                        "Working directory",
                         &form.working_directory,
                         false,
                         Some("When set, scheduled runs execute from this directory so they can use that project's skills, repo, and relative paths. Leave blank to run from Droid's default automation folder.".into()),

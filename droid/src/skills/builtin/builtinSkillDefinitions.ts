@@ -18,7 +18,6 @@ import evalHillclimbContent from '../../../builtin-skills/eval-hillclimb/SKILL.m
 import evalRunsContent from '../../../builtin-skills/eval-runs/SKILL.md' with { type: 'text' };
 import excelContent from '../../../builtin-skills/excel/SKILL.md' with { type: 'text' };
 import experimentLedgerContent from '../../../builtin-skills/experiment-ledger/SKILL.md' with { type: 'text' };
-import handoffToDroidComputerContent from '../../../builtin-skills/handoff-to-droid-computer/SKILL.md' with { type: 'text' };
 import incidentContent from '../../../builtin-skills/incident/SKILL.md' with { type: 'text' };
 import initSkillContent from '../../../builtin-skills/init/SKILL.md' with { type: 'text' };
 import installCodeReviewAzureDevops from '../../../builtin-skills/install-code-review/azure-devops.md' with { type: 'text' };
@@ -45,7 +44,6 @@ import reviewRecallSkillContent from '../../../builtin-skills/review/SKILL.recal
 import securityReviewContent from '../../../builtin-skills/security-review/SKILL.md' with { type: 'text' };
 import { buildSessionNavigationVariants } from '../../../builtin-skills/session-navigation/searchSessions';
 import sessionNavigationContent from '../../../builtin-skills/session-navigation/SKILL.md' with { type: 'text' };
-import sharedContextContent from '../../../builtin-skills/shared-context/SKILL.md' with { type: 'text' };
 import simplifySkillContent from '../../../builtin-skills/simplify/SKILL.md' with { type: 'text' };
 import softwareFactoryContent from '../../../builtin-skills/software-factory/SKILL.md' with { type: 'text' };
 import softwareFactoryDbContent from '../../../builtin-skills/software-factory-db/SKILL.md' with { type: 'text' };
@@ -183,12 +181,10 @@ function buildBuiltinSkillDefinitions() {
     ),
     excel: loadBuiltinSkill(excelContent),
     experimentLedger: loadBuiltinSkill(experimentLedgerContent),
-    sharedContext: loadBuiltinSkill(sharedContextContent),
     /** Missions 2.0 orchestrators, when the Listeners flag is on. */
     listeners: loadBuiltinSkill(listenersContent),
     /** Listener sessions, when the Listeners flag is on. */
     listener: loadBuiltinSkill(listenerContent),
-    handoffToDroidComputer: loadBuiltinSkill(handoffToDroidComputerContent),
     wordDocument: loadBuiltinSkill(wordDocumentContent),
     buildIosApps: loadBuiltinSkill(buildIosAppsContent),
     /** Desktop and web sessions only. */

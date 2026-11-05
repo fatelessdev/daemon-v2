@@ -1,12 +1,15 @@
 //! Droid's `MissionOnboardingModal`: shown before a chat first becomes a
 //! mission on a device, and before a mission in a folder whose readiness
 //! warning was never acknowledged. Enter continues, Esc stays a normal chat.
+//! With no report the gate offers to run one, on a low score to fix it
+//! (desktop's modal `x4c` / `w4c`, R:791278-791318, in its words). Both send
+//! Droid's command as its terminal does (`app.tsx` `onRunReport` / `onFixReport`).
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use zeron_harness::droid::readiness::Gate;
+use zeron_harness::droid::readiness::{Gate, GateState};
 
 use super::Palette;
 use crate::theme::Theme;
@@ -14,6 +17,8 @@ use crate::theme::Theme;
 pub enum OnboardingEvent {
     Continue,
     Cancel,
+    RunReport,
+    FixReport,
 }
 
 pub struct MissionOnboarding {
@@ -39,10 +44,20 @@ impl MissionOnboarding {
         }
     }
 
+    fn gate_state(&self) -> Option<GateState> {
+        self.gate.as_ref().map(|gate| gate.state)
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "enter" => cx.emit(OnboardingEvent::Continue),
             "escape" => cx.emit(OnboardingEvent::Cancel),
+            "r" if self.gate_state() == Some(GateState::NoReport) => {
+                cx.emit(OnboardingEvent::RunReport)
+            }
+            "f" if self.gate_state() == Some(GateState::LowScore) => {
+                cx.emit(OnboardingEvent::FixReport)
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -172,6 +187,28 @@ impl Render for MissionOnboarding {
                         )
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OnboardingEvent::Cancel))),
                     )
+                    .when(self.gate_state() == Some(GateState::NoReport), |el| {
+                        el.child(
+                            super::chip(
+                                "mission-onboarding-run-report",
+                                "R · Run agent readiness report",
+                                false,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OnboardingEvent::RunReport))),
+                        )
+                    })
+                    .when(self.gate_state() == Some(GateState::LowScore), |el| {
+                        el.child(
+                            super::chip(
+                                "mission-onboarding-fix-report",
+                                "F · Fix agent readiness report",
+                                false,
+                                &theme,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OnboardingEvent::FixReport))),
+                        )
+                    })
                     .child(
                         super::chip(
                             "mission-onboarding-continue",

@@ -1,6 +1,5 @@
 //! Small pieces every Automations screen draws with, in Zeron's look: the
-//! status colours, Factory's mono uppercase labels, chips, fields and the
-//! model / reasoning pickers.
+//! status colours, labels, chips, fields and the model / reasoning pickers.
 use gpui::{
     AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
@@ -22,12 +21,14 @@ pub fn tone_color(tone: Tone, theme: &Theme) -> Hsla {
     }
 }
 
-/// Factory's mono uppercase label ("SCHEDULE", "TRIGGER TYPE").
-pub fn caps(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
+/// A small label over a value or field, in Zeron's type as the Missions
+/// table's headers draw it. Factory's are mono uppercase ("SCHEDULE"); the
+/// user chose Zeron's type here (deviation 70).
+pub fn label(text: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
     div()
-        .font_family(theme.font_mono.clone())
-        .text_size(crate::typography::ui_rems(10.5))
-        .text_color(theme.text_faint)
+        .text_size(crate::typography::ui_rems(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.text_muted)
         .child(text.into())
 }
 
@@ -89,7 +90,7 @@ pub fn labelled(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(caps(label, theme))
+        .child(self::label(label, theme))
         .child(input(field, tall, theme).when(error.is_some(), |el| el.border_color(theme.danger)))
         .children(help.map(|help| muted(help, theme)))
         .children(error.map(|error| {

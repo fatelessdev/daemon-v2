@@ -873,6 +873,11 @@ impl gpui::EventEmitter<ReturnComposerFocus> for Pickers {}
 /// ([`Pickers::set_mission`]).
 pub(crate) struct MissionRequested;
 
+/// The gear in a Droid chat's model menu (Factory's
+/// `chatComposerModelSelector.setDefaults`, R:190214): the shell opens the
+/// defaults of the composer's current mode.
+pub(crate) struct ModeDefaultsRequested(pub crate::harness::mode_defaults::Mode);
+
 /// The composer's Mission choice: Droid's Missions (1.0, one orchestrator
 /// with a plan) or a Workstream (Missions 2.0, a lead whose agents are
 /// sessions of their own), or neither.
@@ -918,6 +923,7 @@ impl MissionKind {
 }
 
 impl gpui::EventEmitter<MissionRequested> for Pickers {}
+impl gpui::EventEmitter<ModeDefaultsRequested> for Pickers {}
 
 /// A model picked while bound to thread naming (see [`Pickers::new_for_titles`]);
 /// the owner persists it with `SetTitleSettings`.
@@ -1812,6 +1818,18 @@ impl Pickers {
 
     fn plan_offered(&self, cx: &App) -> bool {
         self.effective_descriptor(cx).is_some_and(|d| d.supports_plan)
+    }
+
+    /// Which mode's defaults the model menu's gear opens (Factory's `FIt`).
+    fn defaults_mode(&self, cx: &App) -> crate::harness::mode_defaults::Mode {
+        use crate::harness::mode_defaults::Mode;
+        if self.effective_mission(cx) || self.effective_mission_v2(cx) {
+            Mode::Mission
+        } else if self.effective_plan(cx) {
+            Mode::Spec
+        } else {
+            Mode::Normal
+        }
     }
 
     /// Droid's Mission mode: offered for Droid chats only.
@@ -5581,7 +5599,32 @@ impl Pickers {
                     .min_w_0()
                     .text_size(crate::typography::ui_rems(13.0))
                     .child(self.search.clone()),
-            );
+            )
+            .when(self.mission_offered(cx), |el| {
+                el.child(
+                    div()
+                        .id("model-set-defaults")
+                        .flex_none()
+                        .size(px(22.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(crate::theme::ink(0.06)))
+                        .tooltip(|_, cx| cx.new(|_| compact::PickerHint("Set defaults".into())).into())
+                        .child(
+                            crate::icons::icon(crate::icons::SETTINGS)
+                                .size(px(14.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mode = this.defaults_mode(cx);
+                            this.close(cx);
+                            cx.emit(ModeDefaultsRequested(mode));
+                        })),
+                )
+            });
 
         // ── model rows: a VIRTUALIZED uniform list — only the visible slice
         //    renders, so a 7k-model catalog scrolls as smoothly as seven

@@ -43,13 +43,14 @@ pub struct AutomationsPane {
     rows: Option<Result<Vec<Row>, String>>,
     search: Field,
     statuses: HashSet<PaneStatus>,
-    filter_open: bool,
+    filter_menu: popover::Popup<()>,
     selected: Option<String>,
     tab: Tab,
     runs: Vec<zeron_proto::automation::AutomationRun>,
     edit: Option<PaneEdit>,
     confirm_delete: bool,
     error: Option<String>,
+    _poll: Task<()>,
     _load: Option<Task<()>>,
     _runs: Option<Task<()>>,
     _action: Option<Task<()>>,
@@ -66,13 +67,14 @@ impl AutomationsPane {
             rows: None,
             search,
             statuses: HashSet::new(),
-            filter_open: false,
+            filter_menu: Default::default(),
             selected: None,
             tab: Tab::Overview,
             runs: Vec::new(),
             edit: None,
             confirm_delete: false,
             error: None,
+            _poll: Self::poll(cx),
             _load: None,
             _runs: None,
             _action: None,
@@ -85,8 +87,29 @@ impl AutomationsPane {
     pub fn set_sessions(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
         if sessions != self.sessions {
             self.sessions = sessions;
+            self.refresh(cx);
             cx.notify();
         }
+    }
+
+    /// Factory refetches the automations list every 30 seconds (`m7o`, `U5d`),
+    /// so one a session just made shows up without reopening the page.
+    fn poll(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+                if this.update(cx, |page, cx| page.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn close_filter_menu(&mut self, cx: &mut Context<Self>) {
+        if self.filter_menu.begin_close() {
+            popover::reap_popup(cx, |pane: &mut Self| &mut pane.filter_menu);
+        }
+        cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -262,6 +285,7 @@ impl AutomationsPane {
     }
 
     fn render_list(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let popup_theme = Theme::of(cx).for_popup();
         let query = self.search.text(cx);
         let mine = self.mine();
         let shown: Vec<Row> = mine
@@ -312,19 +336,29 @@ impl AutomationsPane {
                             } else {
                                 "Filter by status".to_owned()
                             }))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|pane, _, window, _| {
+                                    window.prevent_default();
+                                    pane.filter_menu.note_trigger_press();
+                                }),
+                            )
                             .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.filter_open = !pane.filter_open;
-                                cx.notify();
+                                if pane.filter_menu.take_press_was_open() {
+                                    pane.close_filter_menu(cx);
+                                } else {
+                                    pane.filter_menu.open(());
+                                    cx.notify();
+                                }
                             }))
                             .child(icon(icons::TUNING).size(px(14.0)).text_color(theme.text_muted)),
                     )
-                    .when(self.filter_open, |el| {
-                        el.child(
+                    .when(self.filter_menu.get().is_some(), |el| {
+                        let theme = &popup_theme;
+                        el.child(popover::anchored_menu_below_end(
+                            "pane-automations-filter-menu-layer",
                             popover::popover_card(theme)
                                 .id("pane-automations-filter-menu")
-                                .absolute()
-                                .top(px(38.0))
-                                .right_0()
                                 .w(px(160.0))
                                 .p(px(6.0))
                                 .children(PaneStatus::ALL.into_iter().map(|status| {
@@ -341,11 +375,10 @@ impl AutomationsPane {
                                             cx.notify();
                                         }))
                                 }))
-                                .on_mouse_down_out(cx.listener(|pane, _, _, cx| {
-                                    pane.filter_open = false;
-                                    cx.notify();
-                                })),
-                        )
+                                .on_mouse_down_out(cx.listener(|pane, _, _, cx| pane.close_filter_menu(cx)))
+                                .into_any_element(),
+                            self.filter_menu.closing_since(),
+                        ))
                     }),
             );
         let empty = |title: &'static str, detail: Option<&'static str>| {
@@ -509,9 +542,9 @@ impl AutomationsPane {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(parts::labelled("NAME", &form.name, false, None, name_error, theme))
-                .child(parts::labelled("DESCRIPTION", &form.description, false, None, None, theme))
-                .child(parts::labelled("SCHEDULE", &form.schedule, false, preview.map(SharedString::from), schedule_error, theme))
+                .child(parts::labelled("Name", &form.name, false, None, name_error, theme))
+                .child(parts::labelled("Description", &form.description, false, None, None, theme))
+                .child(parts::labelled("Schedule", &form.schedule, false, preview.map(SharedString::from), schedule_error, theme))
                 .child(
                     div()
                         .flex()
@@ -553,7 +586,7 @@ impl AutomationsPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(parts::caps("SCHEDULE", theme))
+                    .child(parts::label("Schedule", theme))
                     .child(div().text_size(crate::typography::ui_rems(12.5)).child(SharedString::from(schedule_label))),
             )
             .child(
@@ -618,7 +651,7 @@ impl AutomationsPane {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(parts::caps(label, theme))
+                .child(parts::label(label, theme))
                 .child(div().text_size(crate::typography::ui_rems(17.0)).child(SharedString::from(value)))
         };
         let peak = stats.days.iter().map(|d| d.succeeded + d.failed).max().unwrap_or(0).max(1) as f32;
@@ -642,15 +675,15 @@ impl AutomationsPane {
                     .flex()
                     .gap(px(8.0))
                     .child(tile(format!("RUNS ({}D)", model::STATS_DAYS), stats.runs().to_string()))
-                    .child(tile("SUCCESS RATE".into(), model::success_rate_label(stats.success_rate()))),
+                    .child(tile("Success rate".into(), model::success_rate_label(stats.success_rate()))),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(tile("FAILED RUNS".into(), stats.failed().to_string()))
+                    .child(tile("Failed runs".into(), stats.failed().to_string()))
                     .child(tile(
-                        "AVG DURATION".into(),
+                        "Avg duration".into(),
                         stats.average_duration_ms.map(model::duration_label).unwrap_or_else(|| "—".into()),
                     )),
             )

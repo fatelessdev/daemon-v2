@@ -89,8 +89,8 @@ impl AutomationsPage {
                 .gap(px(4.0))
                 .child(
                     div()
-                        .font_family(theme.font_mono.clone())
-                        .text_size(crate::typography::ui_rems(12.0))
+                        .text_size(crate::typography::ui_rems(13.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
                         .child(SharedString::from(title)),
                 )
@@ -186,7 +186,6 @@ impl AutomationsPage {
                     .items_center()
                     .justify_center()
                     .rounded(px(5.0))
-                    .font_family(theme.font_mono.clone())
                     .text_size(crate::typography::ui_rems(11.0))
                     .bg(if on { theme.accent } else { theme.glass_hover() })
                     .text_color(if on { theme.on_accent } else if done { theme.text } else { theme.text_muted })
@@ -292,9 +291,9 @@ impl AutomationsPage {
         match step {
             Step::Name => column
                 .child(heading("Name your automation", None))
-                .child(parts::labelled("NAME", &wizard.name, false, None, error.filter(|e| e.starts_with("Add")), theme))
+                .child(parts::labelled("Name", &wizard.name, false, None, error.filter(|e| e.starts_with("Add")), theme))
                 .child(parts::labelled(
-                    "DESCRIPTION",
+                    "Description",
                     &wizard.description,
                     false,
                     Some("Short summary shown in the automation list".into()),
@@ -308,7 +307,7 @@ impl AutomationsPage {
                 let shown_error = error.or_else(|| (!text.trim().is_empty() && preview.is_none()).then_some(schedule::INPUT_ERROR));
                 column
                     .child(heading("When should this run?", Some("Use plain words or a cron expression.")))
-                    .child(parts::labelled("FREQUENCY", &wizard.schedule, false, preview.map(SharedString::from), shown_error, theme))
+                    .child(parts::labelled("Frequency", &wizard.schedule, false, preview.map(SharedString::from), shown_error, theme))
                     .into_any_element()
             }
             Step::Where => column
@@ -318,7 +317,7 @@ impl AutomationsPage {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(parts::caps("RUN ON", theme))
+                        .child(parts::label("Run on", theme))
                         .child(
                             div()
                                 .h(px(34.0))
@@ -344,7 +343,7 @@ impl AutomationsPage {
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(parts::caps("INSTRUCTIONS", theme))
+                            .child(parts::label("Instructions", theme))
                             .child(parts::input(&wizard.prompt, true, theme).when(error.is_some(), |el| el.border_color(theme.danger)))
                             .children(error.map(|e| div().text_size(crate::typography::ui_rems(12.0)).text_color(theme.danger).child(e))),
                     )
@@ -353,15 +352,15 @@ impl AutomationsPage {
                             .flex()
                             .items_start()
                             .gap(px(16.0))
-                            .child(div().flex().flex_col().gap(px(6.0)).child(parts::caps("MODEL", theme)).child(model_picker))
-                            .child(div().flex().flex_col().gap(px(6.0)).child(parts::caps("REASONING", theme)).child(reasoning_picker)),
+                            .child(div().flex().flex_col().gap(px(6.0)).child(parts::label("Model", theme)).child(model_picker))
+                            .child(div().flex().flex_col().gap(px(6.0)).child(parts::label("Reasoning", theme)).child(reasoning_picker)),
                     )
                     .into_any_element()
             }
             Step::Additional => column
                 .child(heading("Additional settings", Some("Fine-tune how this automation runs. Everything here has a sensible default.")))
                 .child(parts::labelled(
-                    "WORKING DIRECTORY",
+                    "Working directory",
                     &wizard.working_directory,
                     false,
                     Some("When set, scheduled runs execute from this directory so they can use that project's skills, repo, and relative paths. Leave blank to run from Droid's default automation folder.".into()),
@@ -369,7 +368,7 @@ impl AutomationsPage {
                     theme,
                 ))
                 .child(parts::labelled(
-                    "VISUALIZATION",
+                    "Visualization",
                     &wizard.visualization,
                     true,
                     Some("Droid builds a dashboard for each run from this description.".into()),

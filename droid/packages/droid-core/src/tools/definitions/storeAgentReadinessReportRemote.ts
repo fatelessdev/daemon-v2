@@ -32,7 +32,7 @@ The tool handles:
 - Repository URL validation and credential sanitization
 - Automatic context capture (session ID, organization ID)
 - Factory API storage when available
-- Repository-local storage in Airgap Mode or when the Factory API is unavailable
+- Repository-local storage when the Factory API is unavailable
 - Comprehensive error handling
 
 When local fallback is used, the latest report is stored in the repository's .factory directory.`,

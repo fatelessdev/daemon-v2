@@ -1,6 +1,6 @@
 //! The run's page on the Dashboard (`automationVisualViewerV2`): the
 //! automation's `VISUAL.html`, drawn inline as Factory draws it in an iframe
-//! (brief §7, user 2026-11-05), with Fullscreen.
+//! (brief §7, user 2026-11-05). Factory's Fullscreen isn't built (deviation 68).
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 
 use super::page::AutomationsPage;
@@ -27,7 +27,7 @@ impl AutomationsPage {
                     .py(px(10.0))
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(parts::caps("AUTOMATION VISUAL OUTPUT", theme)),
+                    .child(parts::label("Automation visual output", theme)),
             )
             .child(div().h(px(480.0)).child(body))
             .into_any_element()
