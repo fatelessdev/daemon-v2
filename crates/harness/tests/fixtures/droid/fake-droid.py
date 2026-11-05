@@ -129,9 +129,13 @@ def replay():
         elif "write" in step:
             path = os.path.join(home, *step["write"]["path"].split("/"))
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w", encoding="utf-8") as transcript:
+            # Whole or not at all: the fake daemon serves whatever it finds as
+            # the finished subagent's history, the moment the file exists.
+            partial = path + ".partial"
+            with open(partial, "w", encoding="utf-8") as transcript:
                 for line in step["write"]["lines"]:
                     transcript.write(json.dumps(line) + "\n")
+            os.replace(partial, path)
     while read_frame() is not None:
         pass
 
