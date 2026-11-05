@@ -8,7 +8,7 @@
 //! sessions a run only listens to (a subagent's, read from the transcript the
 //! scenario writes; a worker's, whose traffic the recording relays).
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -63,6 +63,9 @@ struct Process {
     opening: Option<String>,
     /// Sessions its frames named, which a run listens to beside it.
     others: HashSet<String>,
+    /// Loads its recording takes after the first: the real daemon gives a
+    /// session it still has open to the process already serving it.
+    reloads: usize,
 }
 
 impl Process {
@@ -110,7 +113,47 @@ fn spawn(replay: &Replay, session: &str, frames: mpsc::UnboundedSender<Value>) -
         opened: false,
         opening: None,
         others: HashSet::new(),
+        reloads: 0,
     }
+}
+
+/// For each process of the scenario (`DROID_FAKE_SCENARIO`), in launch
+/// order, how many `load_session`s it takes after its first request.
+fn reload_plan(replay: &Replay) -> Vec<usize> {
+    let Some((_, scenario)) = replay.env.iter().find(|(k, _)| k == "DROID_FAKE_SCENARIO") else {
+        return Vec::new();
+    };
+    let mut plan: Vec<usize> = Vec::new();
+    let mut first = true;
+    for step in std::fs::read_to_string(scenario).unwrap_or_default().lines() {
+        let Ok(step) = serde_json::from_str::<Value>(step) else {
+            continue;
+        };
+        if step.get("process").is_some() {
+            plan.push(0);
+            first = true;
+        } else if let Some(expected) = step["expect"].as_str() {
+            if expected == "droid.load_session" && !first {
+                *plan.last_mut().unwrap() += 1;
+            }
+            first = false;
+        }
+    }
+    plan
+}
+
+/// The scenario's next process, for `session`.
+fn launch(
+    replay: &Replay,
+    session: &str,
+    frames: mpsc::UnboundedSender<Value>,
+    plan: &[usize],
+    launched: &mut usize,
+) -> Process {
+    let mut process = spawn(replay, session, frames);
+    process.reloads = plan.get(*launched).copied().unwrap_or(0);
+    *launched += 1;
+    process
 }
 
 /// The envelope a real daemon answers in.
@@ -150,6 +193,70 @@ fn listened_session(home: &Path, session: &str) -> (Value, bool) {
         })
         .collect();
     (json!({"session": {"messages": messages}, "settings": {}}), true)
+}
+
+/// The records of `session`'s replayed transcript (`sessions/replay`, as the
+/// scenario writes it).
+fn transcript(home: &Path, session: &str) -> Vec<Value> {
+    let path = home.join(".factory").join("sessions").join("replay").join(format!("{session}.jsonl"));
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// `daemon.get_session_messages` as the daemon pages a session's file
+/// (`readSessionMessagesPage`): its messages in file order, a later record of
+/// an id replacing the earlier one in its place; by `role`; newest first;
+/// `limit` of them after the `cursor` message.
+fn session_messages(home: &Path, params: &Value) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    for record in transcript(home, params["sessionId"].as_str().unwrap_or_default()) {
+        if record["type"] != "message" {
+            continue;
+        }
+        let mut message = record["message"].clone();
+        for key in ["id", "parentId", "seq", "timestamp"] {
+            message[key] = record[key].clone();
+        }
+        match messages.iter_mut().find(|m| m["id"] == message["id"]) {
+            Some(earlier) => *earlier = message,
+            None => messages.push(message),
+        }
+    }
+    if let Some(role) = params["role"].as_str() {
+        messages.retain(|m| m["role"] == role);
+    }
+    messages.reverse();
+    let start = match params["cursor"].as_str() {
+        Some(cursor) => match messages.iter().position(|m| m["id"] == cursor) {
+            Some(at) => at + 1,
+            None => return json!({"messages": [], "hasMore": false}),
+        },
+        None => 0,
+    };
+    let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+    let page: Vec<Value> = messages.iter().skip(start).take(limit).cloned().collect();
+    let has_more = start + limit < messages.len();
+    let next = page.last().filter(|_| has_more).map(|m| m["id"].clone());
+    json!({"messages": page, "hasMore": has_more, "nextCursor": next})
+}
+
+/// The replayed sessions, as `daemon.list_available_sessions` lists them:
+/// id and title from each file's `session_start`.
+fn replayed_sessions(home: &Path) -> Vec<Value> {
+    let dir = home.join(".factory").join("sessions").join("replay");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().strip_suffix(".jsonl")?.to_owned();
+            let start = transcript(home, &name).into_iter().find(|r| r["type"] == "session_start")?;
+            Some(json!({"sessionId": name, "title": start["title"]}))
+        })
+        .collect()
 }
 
 /// Note the sessions a frame of the recording names.
@@ -232,6 +339,9 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
     let (frames_tx, mut frames) = mpsc::unbounded_channel::<Value>();
     let mut process: Option<Process> = None;
     let mut context_requests: HashSet<String> = HashSet::new();
+    let plan = reload_plan(&replay);
+    let mut launched = 0;
+    let mut recorded_ids: HashMap<String, String> = HashMap::new();
     loop {
         tokio::select! {
             incoming = stream.next() => {
@@ -249,6 +359,22 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
                 match method.as_str() {
                     "daemon.authenticate" => {
                         let answer = response(&id, json!({"userId": "fake", "orgId": "fake"}));
+                        let _ = sink.send(Message::text(answer.to_string())).await;
+                        continue;
+                    }
+                    // Read from the session's file, not its process, as the
+                    // daemon answers them (`handleGetSessionMessages`).
+                    "daemon.get_session_messages" => {
+                        let mut params = frame["params"].clone();
+                        if let Some(recorded) = params["sessionId"].as_str().and_then(|s| recorded_ids.get(s)) {
+                            params["sessionId"] = json!(recorded);
+                        }
+                        let answer = response(&id, session_messages(&replay.home, &params));
+                        let _ = sink.send(Message::text(answer.to_string())).await;
+                        continue;
+                    }
+                    "daemon.list_available_sessions" => {
+                        let answer = response(&id, json!({"sessions": replayed_sessions(&replay.home)}));
                         let _ = sink.send(Message::text(answer.to_string())).await;
                         continue;
                     }
@@ -284,15 +410,24 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
                             }
                             continue;
                         }
-                        let mut opened = spawn(&replay, &session, frames_tx.clone());
-                        opened.opening = id.as_str().map(str::to_owned);
-                        process = Some(opened);
+                        match process.as_mut().filter(|p| p.reloads > 0) {
+                            Some(held) => {
+                                held.reloads -= 1;
+                                held.session = session;
+                                held.opening = id.as_str().map(str::to_owned);
+                            }
+                            None => {
+                                let mut opened = launch(&replay, &session, frames_tx.clone(), &plan, &mut launched);
+                                opened.opening = id.as_str().map(str::to_owned);
+                                process = Some(opened);
+                            }
+                        }
                     }
                     "daemon.initialize_session" => {
                         let session = frame["params"]["sessionId"].as_str().unwrap_or_default().to_owned();
                         match process.as_mut().filter(|p| !p.opened) {
                             Some(held) => held.session = session,
-                            None => process = Some(spawn(&replay, &session, frames_tx.clone())),
+                            None => process = Some(launch(&replay, &session, frames_tx.clone(), &plan, &mut launched)),
                         }
                         if let Some(held) = process.as_mut() {
                             held.opening = id.as_str().map(str::to_owned);
@@ -301,7 +436,7 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
                     "" => {}
                     _ if process.is_none() => {
                         // A call no session owns (the model list).
-                        process = Some(spawn(&replay, "", frames_tx.clone()));
+                        process = Some(launch(&replay, "", frames_tx.clone(), &plan, &mut launched));
                     }
                     _ => {}
                 }
@@ -323,6 +458,13 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
                     context_answer(&mut frame);
                 }
                 if let Some(process) = process.as_mut() {
+                    // The run names the session it opens; its transcript
+                    // keeps the id the recording's Droid gave it.
+                    if process.opening.as_ref().is_some_and(|id| frame["id"] == id.as_str())
+                        && let Some(recorded) = frame["result"]["sessionId"].as_str()
+                    {
+                        recorded_ids.insert(process.session.clone(), recorded.to_owned());
+                    }
                     frame = from_recording(process, frame);
                 }
                 if sink.send(Message::text(frame.to_string())).await.is_err() {

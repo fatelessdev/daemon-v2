@@ -46,8 +46,24 @@ def convert(recordings, scenario):
                 transcripts[name[: -len(".jsonl")]] = os.path.join(root, name)
     steps = []
     logs = sorted(f for f in os.listdir(recordings) if f.endswith(".ndjson"))
+    # A session's own transcript is there from the start: the daemon answers
+    # reads of it from disk, so the fake daemon reads it (`sessions/replay`).
+    # A subagent's is written when the recording names it (below).
+    children = set()
+    for log in logs:
+        for line in open(os.path.join(recordings, log), encoding="utf-8"):
+            notification = (json.loads(line)["frame"].get("params") or {}).get("notification") or {}
+            if notification.get("type") == "child_session_available":
+                children.add(notification.get("childSessionId"))
+    own = [
+        {"write": {"path": f"sessions/replay/{session}.jsonl", "lines": [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]}}
+        for session, path in sorted(transcripts.items())
+        if session not in children
+    ]
     for number, log in enumerate(logs, 1):
         steps.append({"process": number})
+        if number == 1:
+            steps.extend(own)
         ids = {}
         for line in open(os.path.join(recordings, log), encoding="utf-8"):
             record = json.loads(line)
@@ -63,6 +79,12 @@ def convert(recordings, scenario):
             if frame.get("type") == "response" and frame.get("id") in ids:
                 frame["id"] = ids[frame["id"]]
             frame = substitute(frame, {cwd: "$CWD"})
+            # `list_skills` answers with every skill's whole file; the driver
+            # reads only name, description and path, so the replay keeps those.
+            result = frame.get("result")
+            if isinstance(result, dict) and isinstance(result.get("skills"), list):
+                for skill in result["skills"]:
+                    skill.pop("content", None)
             steps.append({"emit": frame})
             notification = (frame.get("params") or {}).get("notification") or {}
             child = notification.get("childSessionId")
@@ -98,9 +120,15 @@ def replay():
         line = sys.stdin.readline()
         return json.loads(line) if line else None
 
+    # The fake daemon asks for the context window by the older Droid's name;
+    # newer recordings took it as `get_context_breakdown`.
+    context = {"droid.get_context_stats", "droid.get_context_breakdown"}
+
     def matches(frame, expected):
         if expected == "@reply":
             return frame.get("type") == "response"
+        if expected in context:
+            return frame.get("method") in context
         return frame.get("method") == expected
 
     def take(expected):

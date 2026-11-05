@@ -12,8 +12,10 @@
 //!   cargo test -p zeron-harness --test droid -- --ignored --test-threads 1
 //!
 //!   With DROID_RECORD_DIR set, a live run also records each scenario
-//!   (fixtures/droid/record.py) into `<DROID_RECORD_DIR>/<scenario>`; turn
-//!   that into its fixture with
+//!   (fixtures/droid/record.py) into `<DROID_RECORD_DIR>/<scenario>`. A
+//!   scenario that runs through its own daemon needs `--features
+//!   native-fixture` to record (the daemon's sessions start through the
+//!   `harness-record-launcher` fixture). Turn a recording into its fixture with
 //!   `python fixtures/droid/fake-droid.py convert <that dir> fixtures/droid/<scenario>.ndjson`.
 //!
 //! Each run gets its own Droid home and work directory.
@@ -68,9 +70,10 @@ struct Setup {
 
 /// Start a `droid daemon` for `home` on a free port; its port once it
 /// answers its health probe.
-/// `record`: the launcher the daemon starts its sessions with (record.py), so a
-/// recording sees the traffic every session sends.
-fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: Option<&Path>) -> std::process::Child {
+/// `record`: the daemon starts every session through record.py (the
+/// `harness-record-launcher` fixture, as `--droid-path`), so a recording sees
+/// the traffic each one sends; `env` carries record.py's variables.
+fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: bool) -> std::process::Child {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -78,10 +81,17 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: Option<&Pa
         .port();
     let exe = DroidHarness::new().resolve_executable().unwrap();
     let mut args = vec!["daemon".to_owned(), "--port".to_owned(), port.to_string()];
-    if let Some(launcher) = record {
-        args.extend(["--droid-path".to_owned(), launcher.display().to_string()]);
+    let mut command = std::process::Command::new(exe);
+    if record {
+        let launcher = option_env!("CARGO_BIN_EXE_harness-record-launcher")
+            .expect("recording through the daemon needs --features native-fixture");
+        args.extend(["--droid-path".to_owned(), launcher.to_owned()]);
+        command
+            .env("DROID_RECORD_SCRIPT", fixtures().join("record.py"))
+            .env("FACTORY_FEATURE_FLAGS_SNAPSHOT_PATH", subprocess_flags(home))
+            .envs(env.iter().filter(|(k, _)| k.starts_with("DROID_RECORD_")).cloned());
     }
-    let child = std::process::Command::new(exe)
+    let child = command
         .args(&args)
         .env("FACTORY_HOME_OVERRIDE", home)
         .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
@@ -99,6 +109,26 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: Option<&Pa
     }
     env.push(("ZERON_DROID_DAEMON_PORT".into(), port.to_string()));
     child
+}
+
+/// The account's flags with `shared_process_agents` off, as a snapshot file
+/// beside `home`. With it on, the daemon hosts sessions in its own process
+/// (`RoutingDroidAgentHost`) and never launches `--droid-path`, so record.py
+/// would see nothing; off, every session is a `droid exec` child, speaking
+/// the same frames.
+fn subprocess_flags(home: &Path) -> PathBuf {
+    let live = PathBuf::from(std::env::var("DROID_LIVE_HOME").expect("DROID_LIVE_HOME")).join(".factory");
+    let mut snapshot = [live.join("cache").join("feature-flags.json"), live.join("feature-flags-snapshot.json")]
+        .iter()
+        .find_map(|path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).ok()?).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !snapshot["flags"].is_object() {
+        snapshot["flags"] = serde_json::json!({});
+    }
+    snapshot["flags"]["shared_process_agents"] = serde_json::json!(false);
+    let path = home.parent().unwrap().join("flags.json");
+    std::fs::write(&path, snapshot.to_string()).unwrap();
+    path
 }
 
 /// A launcher running `script` with Python as `droid` (`.cmd` on Windows).
@@ -143,7 +173,6 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
         home.display().to_string(),
     )];
     let mut record = None;
-    let mut record_launcher = None;
     let harness = match backend {
         Backend::Replay => {
             let scenario = fixtures().join(format!("{scenario}.ndjson"));
@@ -177,16 +206,14 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
                     env.push(("DROID_RECORD_REAL".into(), real.display().to_string()));
                     env.push(("DROID_RECORD_INTO".into(), into.display().to_string()));
                     record = Some(into);
-                    let recorder = launcher(&bin, "record.py");
-                    record_launcher = Some(recorder.clone());
-                    DroidHarness::new().with_executable(recorder)
+                    DroidHarness::new().with_executable(launcher(&bin, "record.py"))
                 }
                 None => DroidHarness::new(),
             }
         }
     };
     // A real Droid runs as Daemon runs it: on a daemon of its own.
-    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env, record_launcher.as_deref()));
+    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env, record.is_some()));
     Setup {
         daemon,
         backend,
@@ -1677,7 +1704,9 @@ async fn create_skill_forks_into_a_spec_session(backend: Backend) {
     assert!(forked.iter().any(|(_, t)| t.contains("Triage failing CI")), "{forked:?}");
     let source = messages_of(port, &session).await;
     assert!(!source.iter().any(|(_, t)| t.contains("Triage failing CI")), "the source is untouched: {source:?}");
-    assert_eq!(zeron_harness::droid::skill_files_on(port, &fork).await.unwrap(), skills);
+    // The fork keeps the session's skills, and may add the one it creates.
+    let fork_skills = zeron_harness::droid::skill_files_on(port, &fork).await.unwrap();
+    assert!(skills.iter().all(|skill| fork_skills.contains(skill)), "{skills:?} -> {fork_skills:?}");
     let listing = zeron_harness::droid::store::call(
         port,
         "daemon.list_available_sessions",
@@ -1740,26 +1769,8 @@ macro_rules! both {
     )+};
 }
 
-/// [`both!`] for scenarios with no recording yet: the replay half waits for
-/// one (`DROID_RECORD_DIR` on the live run writes it).
-macro_rules! unrecorded {
-    ($($scenario:ident => $live:ident),+ $(,)?) => {$(
-        #[tokio::test]
-        #[ignore = "no recording yet: record it with the live run and DROID_RECORD_DIR"]
-        async fn $scenario() {
-            super::$scenario(super::Backend::Replay).await;
-        }
-
-        #[tokio::test]
-        #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
-        async fn $live() {
-            super::$scenario(super::Backend::Live).await;
-        }
-    )+};
-}
-
 mod run {
-    unrecorded! {
+    both! {
         rewind_forks_the_conversation_before_a_message => live_rewind_forks_the_conversation_before_a_message,
         create_skill_forks_into_a_spec_session => live_create_skill_forks_into_a_spec_session,
         handoff_opens_a_summary_session => live_handoff_opens_a_summary_session,
