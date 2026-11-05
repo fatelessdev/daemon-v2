@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -26,7 +27,11 @@ def get_env_info() -> dict[str, Any]:
 def check_repo_paths(base_dir: Path | str | None = None) -> dict[str, bool]:
     """Check existence of critical repository root files."""
     if base_dir is None:
-        base_path = Path(__file__).resolve().parent.parent
+        env_base = os.environ.get("SMOKE_CHECKER_BASE_DIR")
+        if env_base:
+            base_path = Path(env_base)
+        else:
+            base_path = Path(__file__).resolve().parent.parent
     else:
         base_path = Path(base_dir)
 
@@ -101,7 +106,7 @@ def check_git_status(repo_dir: Path | str | None = None) -> dict[str, Any]:
     return status
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run CLI smoke checker."""
     parser = argparse.ArgumentParser(
         description="Repository and Environment Smoke Checker"
@@ -116,11 +121,17 @@ def main() -> int:
         action="store_true",
         help="Exit with non-zero status if critical paths are missing",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--base-dir",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    args = parser.parse_args(argv)
 
     env_info = get_env_info()
-    paths_info = check_repo_paths()
-    git_info = check_git_status()
+    paths_info = check_repo_paths(base_dir=args.base_dir)
+    git_info = check_git_status(repo_dir=args.base_dir)
 
     all_paths_ok = all(paths_info.values())
 
