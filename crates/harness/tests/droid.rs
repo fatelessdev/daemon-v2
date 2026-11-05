@@ -68,15 +68,21 @@ struct Setup {
 
 /// Start a `droid daemon` for `home` on a free port; its port once it
 /// answers its health probe.
-fn start_daemon(home: &Path, env: &mut Vec<(String, String)>) -> std::process::Child {
+/// `record`: the launcher the daemon starts its sessions with (record.py), so a
+/// recording sees the traffic every session sends.
+fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: Option<&Path>) -> std::process::Child {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     let exe = DroidHarness::new().resolve_executable().unwrap();
+    let mut args = vec!["daemon".to_owned(), "--port".to_owned(), port.to_string()];
+    if let Some(launcher) = record {
+        args.extend(["--droid-path".to_owned(), launcher.display().to_string()]);
+    }
     let child = std::process::Command::new(exe)
-        .args(["daemon", "--port", &port.to_string()])
+        .args(&args)
         .env("FACTORY_HOME_OVERRIDE", home)
         .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
         .current_dir(home)
@@ -137,6 +143,7 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
         home.display().to_string(),
     )];
     let mut record = None;
+    let mut record_launcher = None;
     let harness = match backend {
         Backend::Replay => {
             let scenario = fixtures().join(format!("{scenario}.ndjson"));
@@ -170,14 +177,16 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
                     env.push(("DROID_RECORD_REAL".into(), real.display().to_string()));
                     env.push(("DROID_RECORD_INTO".into(), into.display().to_string()));
                     record = Some(into);
-                    DroidHarness::new().with_executable(launcher(&bin, "record.py"))
+                    let recorder = launcher(&bin, "record.py");
+                    record_launcher = Some(recorder.clone());
+                    DroidHarness::new().with_executable(recorder)
                 }
                 None => DroidHarness::new(),
             }
         }
     };
     // A real Droid runs as Daemon runs it: on a daemon of its own.
-    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env));
+    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env, record_launcher.as_deref()));
     Setup {
         daemon,
         backend,
@@ -1562,6 +1571,160 @@ async fn workstream_agent_actions(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// The daemon a scenario's sessions live on (replay's fake one, or the live
+/// scenario's own).
+fn daemon_port(s: &Setup) -> u16 {
+    s.env
+        .iter()
+        .find(|(k, _)| k == "ZERON_DROID_DAEMON_PORT")
+        .map(|(_, v)| v.parse().unwrap())
+        .expect("a scenario has its daemon")
+}
+
+/// `daemon.get_session_messages` of `session`, newest first: (role, text).
+async fn messages_of(port: u16, session: &str) -> Vec<(String, String)> {
+    let page = zeron_harness::droid::store::call(
+        port,
+        "daemon.get_session_messages",
+        serde_json::json!({"sessionId": session, "limit": 100}),
+    )
+    .await
+    .unwrap();
+    page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let text = match &m["content"] {
+                serde_json::Value::String(t) => t.clone(),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            (m["role"].as_str().unwrap_or_default().to_owned(), text)
+        })
+        .collect()
+}
+
+/// One turn of `prompt`, in `session` (a new session when None), in Spec mode
+/// when `plan`. Answers (session id, the reply's text).
+async fn say(s: &Setup, session: Option<&str>, prompt: &str, plan: bool) -> (String, String) {
+    let (run, controls) = answering("Yes");
+    let mut request = s.request(prompt, AccessMode::FullAccess);
+    request.resume = session.map(str::to_owned);
+    request.plan = plan;
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, id) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    let id = id.expect("the turn names its session");
+    if let Some(expected) = session {
+        assert_eq!(id, expected, "the turn continued the session it resumed");
+    }
+    ends(stream, controls).await;
+    (id, text(&events))
+}
+
+/// The person's rewind: the messages it offers, then the fork Droid makes
+/// before one of them. The fork holds the conversation before that message
+/// and carries on from there; the source keeps all of it.
+async fn rewind_forks_the_conversation_before_a_message(backend: Backend) {
+    let s = setup(backend, "rewind");
+    let port = daemon_port(&s);
+    let (session, _) = say(&s, None, "Reply with exactly: ALPHA", false).await;
+    say(&s, Some(&session), "Reply with exactly: BRAVO", false).await;
+    let points = zeron_harness::droid::rewind_points_on(port, &session).await.unwrap();
+    assert!(
+        points.len() >= 2 && points.iter().any(|p| p.text.contains("ALPHA")),
+        "the person's messages to rewind to: {points:?}"
+    );
+    let before = points.iter().find(|p| p.text.contains("BRAVO")).expect("BRAVO's message").message_id.clone();
+    let forked = zeron_harness::droid::rewind_on(port, &session, &before, "Rewound").await.unwrap();
+    assert_ne!(forked, session);
+    let kept = messages_of(port, &forked).await;
+    assert!(kept.iter().any(|(_, t)| t.contains("ALPHA")), "{kept:?}");
+    assert!(!kept.iter().any(|(_, t)| t.contains("BRAVO")), "the rewound message is gone: {kept:?}");
+    let (next, reply) = say(&s, Some(&forked), "Reply with the word you said last, and nothing else.", false).await;
+    assert_eq!(next, forked);
+    assert!(reply.contains("ALPHA") && !reply.contains("BRAVO"), "{reply}");
+    assert!(messages_of(port, &session).await.iter().any(|(_, t)| t.contains("BRAVO")), "the source keeps its conversation");
+}
+
+/// `/create-skill`: Droid forks the session under Factory's skill-creation
+/// title, the fork runs in Spec mode with the skill-creation message, and the
+/// source keeps its conversation and skills.
+async fn create_skill_forks_into_a_spec_session(backend: Backend) {
+    let s = setup(backend, "create_skill");
+    let port = daemon_port(&s);
+    let (session, _) = say(&s, None, "Reply with exactly: READY", false).await;
+    let skills = zeron_harness::droid::skill_files_on(port, &session).await.unwrap();
+    let title = "[skill-creation] Skill Creation: Session";
+    let fork = zeron_harness::droid::fork_session_on(port, &session, Some(title)).await.unwrap();
+    assert_ne!(fork, session);
+    let (answered, _) = say(
+        &s,
+        Some(&fork),
+        "Create a reusable skill: Triage failing CI. Use when CI is red and the user asks for help.",
+        true,
+    )
+    .await;
+    assert_eq!(answered, fork);
+    let forked = messages_of(port, &fork).await;
+    assert!(forked.iter().any(|(_, t)| t.contains("READY")), "the fork has the conversation: {forked:?}");
+    assert!(forked.iter().any(|(_, t)| t.contains("Triage failing CI")), "{forked:?}");
+    let source = messages_of(port, &session).await;
+    assert!(!source.iter().any(|(_, t)| t.contains("Triage failing CI")), "the source is untouched: {source:?}");
+    assert_eq!(zeron_harness::droid::skill_files_on(port, &fork).await.unwrap(), skills);
+    let listing = zeron_harness::droid::store::call(
+        port,
+        "daemon.list_available_sessions",
+        serde_json::json!({"limit": 100, "includeArchived": true}),
+    )
+    .await
+    .unwrap();
+    let forked_title = listing["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["sessionId"] == fork.as_str())
+        .and_then(|s| s["title"].as_str().map(str::to_owned));
+    assert_eq!(forked_title.as_deref(), Some(title), "{listing}");
+}
+
+/// `/handoff`: Droid summarizes the session into a new one. Its summary holds
+/// what the conversation needs, and the source is left as it was.
+async fn handoff_opens_a_summary_session(backend: Backend) {
+    let s = setup(backend, "handoff");
+    let port = daemon_port(&s);
+    let (session, _) = say(&s, None, "Remember the codeword PLUM. Reply with exactly: NOTED", false).await;
+    let handed = zeron_harness::droid::compact_session_on(port, &session, None, true).await.unwrap();
+    let new = handed["newSessionId"].as_str().unwrap_or_default().to_owned();
+    assert!(!new.is_empty() && new != session, "{handed}");
+    let (answered, reply) = say(&s, Some(&new), "What codeword did I give you? Reply with just the codeword.", false).await;
+    assert_eq!(answered, new);
+    assert!(reply.contains("PLUM"), "the summary carries the codeword: {reply}");
+    assert!(messages_of(port, &session).await.iter().any(|(_, t)| t.contains("NOTED")), "the source keeps its conversation");
+}
+
+/// Fork Session: a new, independent session holding the whole conversation so
+/// far; what runs in one afterwards doesn't reach the other.
+async fn fork_keeps_the_conversation_and_splits(backend: Backend) {
+    let s = setup(backend, "fork");
+    let port = daemon_port(&s);
+    let (session, _) = say(&s, None, "Reply with exactly: FIRST", false).await;
+    say(&s, Some(&session), "Reply with exactly: SECOND", false).await;
+    let fork = zeron_harness::droid::fork_session_on(port, &session, Some("Fork of the conversation")).await.unwrap();
+    assert_ne!(fork, session);
+    let copied = messages_of(port, &fork).await;
+    assert!(copied.iter().any(|(_, t)| t.contains("FIRST")) && copied.iter().any(|(_, t)| t.contains("SECOND")), "{copied:?}");
+    say(&s, Some(&fork), "Reply with exactly: ONLY-FORK", false).await;
+    assert!(messages_of(port, &fork).await.iter().any(|(_, t)| t.contains("ONLY-FORK")));
+    assert!(!messages_of(port, &session).await.iter().any(|(_, t)| t.contains("ONLY-FORK")), "the source doesn't see the fork's turn");
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -1577,7 +1740,32 @@ macro_rules! both {
     )+};
 }
 
+/// [`both!`] for scenarios with no recording yet: the replay half waits for
+/// one (`DROID_RECORD_DIR` on the live run writes it).
+macro_rules! unrecorded {
+    ($($scenario:ident => $live:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        #[ignore = "no recording yet: record it with the live run and DROID_RECORD_DIR"]
+        async fn $scenario() {
+            super::$scenario(super::Backend::Replay).await;
+        }
+
+        #[tokio::test]
+        #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+        async fn $live() {
+            super::$scenario(super::Backend::Live).await;
+        }
+    )+};
+}
+
 mod run {
+    unrecorded! {
+        rewind_forks_the_conversation_before_a_message => live_rewind_forks_the_conversation_before_a_message,
+        create_skill_forks_into_a_spec_session => live_create_skill_forks_into_a_spec_session,
+        handoff_opens_a_summary_session => live_handoff_opens_a_summary_session,
+        fork_keeps_the_conversation_and_splits => live_fork_keeps_the_conversation_and_splits,
+    }
+
     both! {
         models_include_the_configured_model => live_models_include_the_configured_model,
         tools_run_and_the_session_resumes => live_tools_run_and_the_session_resumes,

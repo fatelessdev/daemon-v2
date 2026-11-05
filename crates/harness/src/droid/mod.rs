@@ -174,7 +174,12 @@ pub async fn follow_chat(session: &str, change: ChatChange) -> Result<(), Harnes
 /// conversation so far, under `title` when given (`/create-skill`'s fork).
 /// Returns its id.
 pub async fn fork_session(session: &str, title: Option<&str>) -> Result<String, HarnessError> {
-    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    fork_session_on(daemon_client::port(&Default::default()), session, title).await
+}
+
+/// [`fork_session`] on the daemon at `port`.
+pub async fn fork_session_on(port: u16, session: &str, title: Option<&str>) -> Result<String, HarnessError> {
+    let connection = daemon_client::Connection::shared(port).await?;
     let mut params = json!({"sessionId": session});
     if let Some(title) = title {
         params["title"] = json!(title);
@@ -253,6 +258,16 @@ pub async fn compact_session(
     instructions: Option<&str>,
     handoff: bool,
 ) -> Result<serde_json::Value, HarnessError> {
+    compact_session_on(daemon_client::port(&Default::default()), session, instructions, handoff).await
+}
+
+/// [`compact_session`] on the daemon at `port`.
+pub async fn compact_session_on(
+    port: u16,
+    session: &str,
+    instructions: Option<&str>,
+    handoff: bool,
+) -> Result<serde_json::Value, HarnessError> {
     let mut params = json!({"sessionId": session});
     if let Some(instructions) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
         params["customInstructions"] = json!(instructions);
@@ -260,7 +275,7 @@ pub async fn compact_session(
     if handoff {
         params["mode"] = json!("handoff");
     }
-    store::call(daemon_client::port(&Default::default()), "daemon.compact_session", params).await
+    store::call(port, "daemon.compact_session", params).await
 }
 
 /// Whether Droid trusts the folder `path` (`daemon.check_folder_trust`):
@@ -512,7 +527,14 @@ pub async fn session_history(session: &str) -> Option<Vec<AgentEvent>> {
 /// app's rewind modal lists them (`uWd`): the person's messages with text
 /// (`daemon.get_session_messages`, `role: "user"`).
 pub async fn rewind_points(session: &str) -> Result<Vec<zeron_proto::droid_session::RewindPoint>, HarnessError> {
-    let port = daemon_client::port(&Default::default());
+    rewind_points_on(daemon_client::port(&Default::default()), session).await
+}
+
+/// [`rewind_points`] on the daemon at `port`.
+pub async fn rewind_points_on(
+    port: u16,
+    session: &str,
+) -> Result<Vec<zeron_proto::droid_session::RewindPoint>, HarnessError> {
     let mut points = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -539,8 +561,13 @@ pub async fn rewind_points(session: &str) -> Result<Vec<zeron_proto::droid_sessi
 /// files left as they are, as the desktop app sends it): a new session,
 /// titled `title`, holding the conversation before it. Answers its id.
 pub async fn rewind(session: &str, message: &str, title: &str) -> Result<String, HarnessError> {
+    rewind_on(daemon_client::port(&Default::default()), session, message, title).await
+}
+
+/// [`rewind`] on the daemon at `port`.
+pub async fn rewind_on(port: u16, session: &str, message: &str, title: &str) -> Result<String, HarnessError> {
     let result = store::call(
-        daemon_client::port(&Default::default()),
+        port,
         "daemon.execute_rewind",
         json!({
             "sessionId": session,
@@ -560,8 +587,13 @@ pub async fn rewind(session: &str, message: &str, title: &str) -> Result<String,
 /// The skill files a session can use (`daemon.list_skills`, each skill's
 /// `filePath`), as the desktop app lists them for `/create-skill`.
 pub async fn skill_files(session: &str) -> Result<Vec<String>, HarnessError> {
+    skill_files_on(daemon_client::port(&Default::default()), session).await
+}
+
+/// [`skill_files`] on the daemon at `port`.
+pub async fn skill_files_on(port: u16, session: &str) -> Result<Vec<String>, HarnessError> {
     let result = store::call(
-        daemon_client::port(&Default::default()),
+        port,
         "daemon.list_skills",
         json!({"sessionId": session}),
     )
