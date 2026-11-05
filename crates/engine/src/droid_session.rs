@@ -99,6 +99,7 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
         DroidSessionAction::Fork { title } => zeron_harness::droid::fork_session(&session_id, Some(&title))
             .await
             .map(|id| serde_json::json!({ "newSessionId": id })),
+        DroidSessionAction::TakeSpecHandoff => Ok(serde_json::json!(zeron_harness::droid::take_spec_handoff(&session_id))),
         DroidSessionAction::Skills => zeron_harness::droid::skill_files(&session_id)
             .await
             .map(|files| serde_json::json!(files)),
@@ -168,6 +169,153 @@ pub(crate) async fn change_directory(
         .map_err(|e| RpcError::Failed(e.to_string()))?;
     sessions.move_harness_session(&chat_id, &session_id, &resolved, zeron_proto::HarnessId::Droid);
     Ok(Some(serde_json::json!({ "resolvedPath": resolved })))
+}
+
+/// `LaunchDroidWorkstream`: New Workstream's Start initializes the lead's
+/// session now, as the Factory desktop app does (R:861300-861400).
+pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Worktree {
+        #[serde(default)]
+        base_branch: Option<String>,
+        prompt_slug: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        cwd: String,
+        title: String,
+        config: zeron_proto::ChatConfig,
+        #[serde(default)]
+        worktree: Option<Worktree>,
+    }
+    let p: Params = zeron_rpc::parse_params(params)?;
+    let launch = zeron_harness::droid::WorkstreamLaunch {
+        cwd: p.cwd,
+        title: p.title,
+        config: p.config,
+        worktree: p.worktree.map(|w| zeron_harness::droid::WorktreeLaunch {
+            base_branch: w.base_branch.filter(|b| !b.is_empty()),
+            prompt_slug: w.prompt_slug,
+        }),
+    };
+    let lead = zeron_harness::droid::launch_workstream(&launch)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(serde_json::json!({ "sessionId": lead.session_id, "cwd": lead.cwd, "branch": lead.branch }))
+}
+
+/// `CheckDroidFolder`: New Workstream's folder check (`validateCwd`, R:845523).
+pub(crate) async fn check_folder(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    struct Params {
+        path: String,
+    }
+    let Params { path } = zeron_rpc::parse_params(params)?;
+    let check = zeron_harness::droid::check_folder(&path)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(serde_json::json!({
+        "error": check.error,
+        "isGitRepository": check.is_git_repository,
+        "resolvedPath": check.resolved_path,
+    }))
+}
+
+/// `ListSharedFiles`: a workstream's shared folder, capped as the Files tab
+/// caps it (`o8o`).
+pub(crate) async fn list_shared_files(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        space_id: String,
+        /// The whole folder, for a download (`cap: void 0`).
+        #[serde(default)]
+        all: bool,
+    }
+    let Params { space_id, all } = zeron_rpc::parse_params(params)?;
+    let folder = zeron_harness::droid::SharedFolder::local();
+    let cap = if all { usize::MAX } else { zeron_harness::droid::FILES_TAB_CAP };
+    let listing = folder
+        .list(&space_id, cap)
+        .await
+        .map_err(|e| RpcError::Failed(zeron_harness::HarnessError::from(e).to_string()))?;
+    serde_json::to_value(listing).map_err(|e| RpcError::Failed(e.to_string()))
+}
+
+/// `ReadSharedFile`: one shared-folder file with its contents.
+pub(crate) async fn read_shared_file(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    use base64::Engine as _;
+    use zeron_harness::droid::{SharedContents, SharedFolderError};
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        space_id: String,
+        document_id: String,
+    }
+    let p: Params = zeron_rpc::parse_params(params)?;
+    match zeron_harness::droid::SharedFolder::local().read(&p.space_id, &p.document_id).await {
+        Ok((document, SharedContents::Text(text))) => Ok(serde_json::json!({"document": document, "text": text})),
+        Ok((document, SharedContents::Bytes { content_type, bytes })) => Ok(serde_json::json!({
+            "document": document,
+            "contentType": content_type,
+            "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+        })),
+        Err(SharedFolderError::NotFound) => Ok(serde_json::json!({"notFound": true})),
+        Err(e) => Err(RpcError::Failed(zeron_harness::HarnessError::from(e).to_string())),
+    }
+}
+
+/// `FindSharedFile`: the live document at a path.
+pub(crate) async fn find_shared_file(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        space_id: String,
+        path: String,
+    }
+    let p: Params = zeron_rpc::parse_params(params)?;
+    let document = zeron_harness::droid::SharedFolder::local()
+        .find(&p.space_id, &p.path)
+        .await
+        .map_err(|e| RpcError::Failed(zeron_harness::HarnessError::from(e).to_string()))?;
+    Ok(serde_json::json!({ "document": document }))
+}
+
+/// `AddSharedFile`: one file joins the shared folder, or the server's refusal.
+pub(crate) async fn add_shared_file(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    use base64::Engine as _;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Params {
+        space_id: String,
+        path: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        content_type: Option<String>,
+        #[serde(default)]
+        base64: Option<String>,
+        #[serde(default)]
+        replace: Option<zeron_harness::droid::SharedReplace>,
+    }
+    let p: Params = zeron_rpc::parse_params(params)?;
+    let folder = zeron_harness::droid::SharedFolder::local();
+    let result = match (p.text, p.content_type, p.base64) {
+        (Some(text), _, _) => folder.add_text(&p.space_id, &p.path, &text, p.replace.as_ref()).await,
+        (None, Some(content_type), Some(encoded)) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+            folder.add_binary(&p.space_id, &p.path, &content_type, bytes, p.replace.as_ref()).await
+        }
+        _ => return Err(RpcError::Failed("Neither text nor a file to add".into())),
+    };
+    Ok(match result {
+        Ok(()) => serde_json::json!({ "added": true }),
+        Err(refused) => serde_json::json!({ "refused": refused }),
+    })
 }
 
 /// `DroidSessionCwd`: where a Droid session works.

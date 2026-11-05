@@ -705,6 +705,14 @@ pub struct MissionV2Listing {
     /// app's PRs tab merges them (`jke`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<WorkstreamPullRequest>,
+    /// The workstream's shared folder, recorded on the lead's tag
+    /// (`metadata.spaceId`, the desktop app's `U7r`), once Droid made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    /// The workstream runs on the Ledger (`metadata.ledger` on the lead's
+    /// tag, the desktop app's `qwn`): its Migration tab shows.
+    #[serde(default)]
+    pub ledger: bool,
 }
 
 /// A pull request a workstream's sessions recorded (a `pull_request`
@@ -746,6 +754,29 @@ pub struct MissionV2Agent {
     /// Factory's `giu`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<WorkstreamPullRequest>,
+    /// The listener that started it, by the listener agent's session; a
+    /// listener agent carries its own (`listenerId` on its tag).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_id: Option<String>,
+    /// The item a listener started it for (`listenerItem`, Factory's `tbr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_item: Option<ListenerItem>,
+}
+
+/// What a listener picked up (`listenerItem`): an issue, an alert, a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerItem {
+    /// Where it came from (`github`, `linear`, `sentry`, …).
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

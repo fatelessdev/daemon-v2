@@ -422,6 +422,9 @@ pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DroidSessionAction {
+    /// The new session a spec's approval made for this client to start, once
+    /// (`spec_handoff_session_created`). Answers `SpecHandoff` or null.
+    TakeSpecHandoff,
     /// `/cwd`: move the session to another folder
     /// (`change_working_directory`), and its chat with it. Answers
     /// `{resolvedPath}`. Sent with the chat's id (`chatId`).

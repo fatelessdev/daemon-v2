@@ -266,6 +266,11 @@ impl Shell {
         if self.active_chat.is_empty() {
             return;
         }
+        // Daemon: a workstream's Files is its shared folder (`l6u.files`).
+        if self.state.read(cx).mode.is_harness() && self.mission_v2_chat(cx).is_some() {
+            self.open_harness_tab(crate::harness::tabs::HarnessTab::Files, window, cx);
+            return;
+        }
         let key = self.panel_key(cx);
         if !self.files.contains_key(&key) {
             let files = cx.new(|cx| {

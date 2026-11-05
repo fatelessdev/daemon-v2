@@ -31,6 +31,8 @@ const SEARCH_AGENTS: &str = "Search agents…";
 const NO_MATCHING_AGENTS: &str = "No agents match your search";
 const NO_AGENTS_YET: &str = "No agents yet";
 const LOADING_AGENTS: &str = "Loading agents…";
+/// `missionV2AgentsPanel.couldNotLoadAgents`: the team's read failed (R:896978).
+const COULD_NOT_LOAD_AGENTS: &str = "Could not load agents";
 const AGENTS_SHOW_UP: &str = "Agents show up here as the orchestrator delegates work.";
 
 /// How often the team is read from Droid's files besides the live triggers:
@@ -54,6 +56,8 @@ pub(super) struct MissionV2View {
     pub(super) listing: Option<MissionV2Listing>,
     /// A read of the files in flight.
     reading: bool,
+    /// The last read of the team failed (Factory's query `isError`).
+    read_failed: bool,
     /// Droid's models, for the workstream settings' model choices.
     pub(super) models: Vec<zeron_proto::Model>,
     /// The workstream settings dialog, while open.
@@ -73,6 +77,14 @@ pub(super) struct MissionV2View {
     _search_edits: gpui::Subscription,
     /// The PRs tab's provider reads and folds ([`super::workstream_prs`]).
     pub(super) prs: super::workstream_prs::PrsView,
+    /// The Files tab: the workstream's shared folder.
+    pub(super) files: Entity<crate::harness::shared_files_view::SharedFilesView>,
+    /// The Migration tab: the Ledger's report, read from that folder.
+    pub(super) progress: Entity<crate::harness::progress_view::ProgressView>,
+    /// New listener configs rename the listeners' badges.
+    _files_events: gpui::Subscription,
+    /// The roster's automation filter: one listener's agents (`filter.listenerId`).
+    pub(super) listener_filter: Option<String>,
     /// Titles the person just gave agents, shown until the files have them
     /// (or [`RENAME_HOLD`] passes, so a rename Droid refused falls back).
     renamed: std::collections::HashMap<String, (String, std::time::Instant)>,
@@ -187,6 +199,7 @@ impl Shell {
         }
         self.mission_v2 = None;
         let state = self.state.clone();
+        let state_for_files = self.state.clone();
         let chat = chat_id.to_owned();
         let watch = cx.spawn(async move |this, cx| {
             const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -242,17 +255,27 @@ impl Shell {
         });
         let models = self.load_mission_v2_models(chat_id, cx);
         let search = cx.new(|cx| ComposerInput::with_context(SEARCH_AGENTS, "PaletteSearch", cx));
+        let files = cx.new(|cx| crate::harness::shared_files_view::SharedFilesView::new(state_for_files, cx));
+        let progress = self.new_workstream_progress(files.clone(), cx);
         let search_edits = cx.subscribe(&search, |_, _, event, cx| {
             if matches!(event, ComposerInputEvent::Edited) {
                 cx.notify();
             }
         });
+        let files_events = cx.subscribe(&files, |_, _, _: &crate::harness::shared_files_view::ListenerConfigsChanged, cx| {
+            cx.notify();
+        });
+        // The marks name a listener by the automation aimed at it, whichever
+        // tab is on show.
+        let automations = crate::automations::store::AutomationsStore::global(&self.state, cx);
+        automations.update(cx, |store, cx| store.refresh(cx));
         self.mission_v2 = Some(MissionV2View {
             chat_id: chat_id.to_owned(),
             snapshot: None,
             broadcast: Default::default(),
             listing: None,
             reading: false,
+            read_failed: false,
             models: Vec::new(),
             settings: None,
             search,
@@ -264,6 +287,10 @@ impl Shell {
             order: Vec::new(),
             list_focus: cx.focus_handle(),
             prs: Default::default(),
+            files,
+            progress,
+            _files_events: files_events,
+            listener_filter: None,
             renamed: Default::default(),
             seen: Default::default(),
             _watch: watch,
@@ -404,19 +431,30 @@ impl Shell {
             params["targetDeviceId"] = serde_json::Value::String(target);
         }
         let task = cx.spawn(async move |this, cx| {
-            let listing = engine
+            let read = engine
                 .client()
                 .call(methods::LIST_MISSIONS_V2, params)
                 .await
                 .ok()
-                .and_then(|v| serde_json::from_value::<Vec<MissionV2Listing>>(v).ok())
-                .and_then(|all| all.into_iter().find(|m| m.session_id == lead));
+                .and_then(|v| serde_json::from_value::<Vec<MissionV2Listing>>(v).ok());
+            let read_failed = read.is_none();
+            let listing = read.and_then(|all| all.into_iter().find(|m| m.session_id == lead));
             this.update(cx, |shell, cx| {
+                let target = shell.mission_v2_target(&chat_id, cx);
+                let mut ledger_turned_on = false;
                 if let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat_id) {
                     view.reading = false;
+                    view.read_failed = read_failed;
                     if listing.is_some() {
+                        // `ledgerTurnedOn`: seen off, now on (R:903089).
+                        ledger_turned_on = view.listing.as_ref().is_some_and(|l| !l.ledger)
+                            && listing.as_ref().is_some_and(|l| l.ledger);
                         view.listing = listing;
                     }
+                    // The Files tab reads the folder the lead recorded (`U7r`).
+                    let space = view.listing.as_ref().and_then(|l| l.space_id.clone());
+                    let files = view.files.clone();
+                    files.update(cx, |files, cx| files.set_space(space, target, cx));
                     let listed = view.listing.as_ref();
                     // An agent no longer listed is no longer subscribed.
                     view.broadcast
@@ -430,6 +468,10 @@ impl Shell {
                         !landed && at.elapsed() < RENAME_HOLD
                     });
                     cx.notify();
+                }
+                // The Migration tab opens as the Ledger turns on (`Ixt`, R:907467).
+                if ledger_turned_on {
+                    shell.show_workstream_tab(crate::harness::tabs::HarnessTab::Progress, cx);
                 }
             })
             .ok();
@@ -476,14 +518,44 @@ impl Shell {
     /// agents opens in this run (as a mission's first open shows Mission
     /// Control).
     pub(super) fn prepare_mission_v2(&mut self, cx: &mut Context<Self>) {
-        if let Some(chat_id) = self.mission_v2_chat(cx) {
-            self.ensure_mission_v2(&chat_id, cx);
+        let chat_id = self.mission_v2_chat(cx);
+        if let Some(chat_id) = &chat_id {
+            self.ensure_mission_v2(chat_id, cx);
             if !self.active_chat.is_empty() && self.missions_opened.insert(self.active_chat.clone()) {
                 self.open_workstream_roster(cx);
             }
         }
+        self.publish_workstream_peers(chat_id.as_deref(), cx);
         self.prepare_harness_prompt(cx);
         self.offer_droid_subagents(cx);
+        self.sync_spec_review(cx);
+        // `abandon`: a download lasts while its tab shows.
+        if self.resolved_right_active(cx) != RightSurface::Harness(crate::harness::tabs::HarnessTab::Files)
+            && let Some(files) = self.mission_v2.as_ref().map(|view| view.files.clone())
+        {
+            files.update(cx, |files, cx| files.abandon_download(cx));
+        }
+    }
+
+    /// The names the transcript's agent rows give the workstream's agents
+    /// (`missionPeerNames`, R:875031): the roster's titles, and the lead's.
+    fn publish_workstream_peers(&mut self, chat_id: Option<&str>, cx: &mut Context<Self>) {
+        use crate::harness::agent_group::Peers;
+        let peers = chat_id
+            .and_then(|chat_id| {
+                let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+                let state = self.state.read(cx);
+                let lead = state.chats.iter().find(|c| c.id == chat_id)?;
+                let session = lead.harness_session_id.clone().filter(|s| !s.is_empty())?;
+                Some(Peers::new(
+                    view.team().into_iter().map(|agent| (agent.session, agent.name)),
+                    Some((session, lead.title.clone().filter(|t| !t.trim().is_empty()))),
+                ))
+            })
+            .unwrap_or_default();
+        if cx.try_global::<Peers>() != Some(&peers) {
+            cx.set_global(peers);
+        }
     }
 
     /// Show the workstream's Agents tab in the right pane (Ctrl+T), with its
@@ -551,6 +623,13 @@ impl Shell {
     }
 
     /// The workstream's PRs tab.
+    /// The Files tab: the workstream's shared folder.
+    pub(super) fn render_workstream_files(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let chat_id = self.mission_v2_chat(cx)?;
+        let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
+        Some(view.files.clone().into_any_element())
+    }
+
     pub(super) fn render_workstream_prs_tab(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
         self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
@@ -631,6 +710,7 @@ impl Shell {
     /// roster groups them. Picking one shows it in the conversation column.
     pub(super) fn render_workstream_roster(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat_id = self.mission_v2_chat(cx)?;
+        let listeners = self.workstream_listeners(cx);
         let view = self.mission_v2.as_ref().filter(|v| v.chat_id == chat_id)?;
         let theme = Theme::of(cx).clone();
         let selected = self.mission_v2_agent_on_show(cx);
@@ -684,8 +764,22 @@ impl Shell {
         let empty = team.is_empty();
         let now_ms = Utc::now().timestamp_millis();
         let window = view.idle_window;
+        // The automation filter, and the name on its chip (`d1o`: the
+        // badge's, else "Untitled automation", R:896819).
+        let listener_filter = view.listener_filter.clone();
+        let filter_name = listener_filter.as_ref().map(|id| {
+            listeners.badges.get(id).map_or_else(|| crate::harness::listeners::UNTITLED.to_owned(), |b| b.name.clone())
+        });
+        // Each row's mark (`Agn`), from what the listing says of the agent.
+        let marks: std::collections::HashMap<String, crate::harness::listeners::Mark> = view
+            .listing
+            .iter()
+            .flat_map(|l| &l.agents)
+            .filter_map(|agent| Some((agent.session_id.clone(), listeners.mark_of(agent)?)))
+            .collect();
         let team: Vec<roster::Agent> = team
             .into_iter()
+            .filter(|agent| roster::matches_listener(agent, listener_filter.as_deref()))
             .filter(|agent| roster::matches_search(agent, &query))
             .filter(|agent| agent.status != Status::Idle || window.admits(agent.changed_at_ms, now_ms))
             .collect();
@@ -722,6 +816,8 @@ impl Shell {
             let loading = view.listing.is_none() && view.reading;
             let (title, detail) = if loading {
                 (LOADING_AGENTS, None)
+            } else if view.read_failed {
+                (COULD_NOT_LOAD_AGENTS, None)
             } else if empty {
                 (NO_AGENTS_YET, Some(AGENTS_SHOW_UP))
             } else {
@@ -873,6 +969,20 @@ impl Shell {
                                 .when(member.unread && !active, |el| {
                                     el.child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.accent))
                                 })
+                                // Which listener it came from (`s1o`).
+                                .when_some(marks.get(&member.session).cloned(), |el, mark| {
+                                    let actions = self.listener_mark_actions(
+                                        &mark,
+                                        Some(super::workstream_listeners::FilterTarget::Agents),
+                                        cx,
+                                    );
+                                    el.child(crate::harness::listener_mark::row_mark(
+                                        format!("workstream-agent-origin-{}", member.session),
+                                        mark,
+                                        actions,
+                                        &theme,
+                                    ))
+                                })
                                 // Its newest pull request (Factory's row badge),
                                 // opening in the pane.
                                 .when_some(member.pull_request.clone(), |el, (url, label)| {
@@ -953,6 +1063,10 @@ impl Shell {
         if let Some(view) = self.mission_v2.as_mut() {
             view.order = order;
         }
-        Some(div().size_full().flex().flex_col().child(field).child(list).into_any_element())
+        // The automation filter's chip (`vju.clear`).
+        let chip = filter_name.map(|name| {
+            self.listener_filter_chip(super::workstream_listeners::FilterTarget::Agents, name, &theme, cx)
+        });
+        Some(div().size_full().flex().flex_col().child(field).children(chip).child(list).into_any_element())
     }
 }

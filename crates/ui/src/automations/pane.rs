@@ -4,7 +4,7 @@
 //! Paused filter; a row opens Factory's pane detail ("Back to automations",
 //! Overview with Run now / Pause / Delete and an edit form, Dashboard with
 //! the last 14 days' runs).
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
@@ -15,8 +15,11 @@ use zeron_proto::automation::{AutomationHistory, AutomationUpdate};
 use zeron_rpc::methods;
 
 use super::model::{self, PaneStatus, Row, RunStats};
-use super::page::{AutomationsPage, AutomationsPageEvent, Field};
+use super::page::{AutomationsPage, AutomationsPageEvent, Field, ListenerAction};
 use super::{parts, schedule};
+use crate::harness::listener_mark::source_glyph;
+use crate::harness::listeners::{self, Badge, Stage};
+use crate::harness::roster::Source;
 use crate::icons::{self, icon};
 use crate::popover;
 use crate::settings::widgets;
@@ -40,6 +43,8 @@ pub struct AutomationsPane {
     state: Entity<AppState>,
     /// The lead's and agents' sessions.
     sessions: HashSet<String>,
+    /// The workstream's listeners, by listener id (`n.badges`).
+    listeners: BTreeMap<String, Badge>,
     rows: Option<Result<Vec<Row>, String>>,
     search: Field,
     statuses: HashSet<PaneStatus>,
@@ -72,6 +77,7 @@ impl AutomationsPane {
         let mut pane = Self {
             state,
             sessions: HashSet::new(),
+            listeners: BTreeMap::new(),
             rows: None,
             search,
             statuses: HashSet::new(),
@@ -101,6 +107,181 @@ impl AutomationsPane {
             self.sessions = sessions;
             cx.notify();
         }
+    }
+
+    /// The workstream's listeners, each render.
+    pub fn set_listeners(&mut self, listeners: BTreeMap<String, Badge>, cx: &mut Context<Self>) {
+        if listeners != self.listeners {
+            self.listeners = listeners;
+            cx.notify();
+        }
+    }
+
+    /// Open one automation here (`onOpenAutomation`: `ct(id)` then the tab).
+    pub fn open(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select(Some(id), cx);
+    }
+
+    /// The listener an automation is aimed at, and its badge (R:883885).
+    fn listener_of(&self, row: &Row) -> Option<(String, Badge)> {
+        let session = row.listing.as_ref()?.target_session_id.clone()?;
+        let badge = self.listeners.get(&session)?.clone();
+        Some((session, badge))
+    }
+
+    /// The Listener card on an automation's Overview (`Ncc`).
+    fn render_listener_card(&self, session: String, badge: Badge, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let sources = listeners::distinct_sources(&badge.sources);
+        let action = |id: &'static str, glyph: &'static str, label: &'static str, action: ListenerAction, cx: &mut Context<Self>| {
+            popover::btn_ghost(theme, label, id)
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(AutomationsPageEvent::Listener(action.clone()))))
+                .child(icon(glyph).size(px(12.0)).text_color(theme.text_muted))
+        };
+        parts::card(theme)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .min_w_0()
+                    .child(div().flex_none().text_size(crate::typography::ui_rems(12.5)).child("Listener"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::typography::ui_rems(12.5))
+                            .text_color(theme.text_faint)
+                            .child(SharedString::from(badge.name.clone())),
+                    ),
+            )
+            .when_some(badge.description.clone(), |el, description| {
+                el.child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(crate::typography::ui_rems(12.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(description)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(parts::label("Data sources", theme))
+                    .when(sources.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(crate::typography::ui_rems(12.5))
+                                .text_color(theme.text_faint)
+                                .child("No data sources configured"),
+                        )
+                    })
+                    .children(sources.iter().map(|data| {
+                        let source = Source::of(&data.kind);
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .text_size(crate::typography::ui_rems(12.5))
+                            .child(source_glyph(&source.key).size(px(13.0)).text_color(theme.text_muted))
+                            .child(div().flex_none().child(SharedString::from(source.label.clone())))
+                            .children(data.label.clone().map(|label| {
+                                div().min_w_0().truncate().text_color(theme.text_faint).child(SharedString::from(label))
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(action(
+                        "pane-open-listener-agent",
+                        icons::BOT,
+                        "Open listener agent",
+                        ListenerAction::OpenAgent(session),
+                        cx,
+                    ))
+                    .when_some(badge.folder_path.clone(), |el, folder| {
+                        el.child(action("pane-open-skills", icons::FOLDER, "Open skills", ListenerAction::OpenSkills(folder), cx))
+                    }),
+            )
+    }
+
+    /// The data flow on a listener's Dashboard (`Occ`, `wcc`): Integrations →
+    /// Triage → Signals → Agents → PRs; the listener, its agents and their
+    /// pull requests open. Factory's is a diagonal diagram; this is the same
+    /// stages in order, in the pane's narrow column.
+    fn render_data_flow(&self, session: String, badge: &Badge, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let sources: Vec<String> = badge.sources.iter().map(|s| Source::of(&s.kind).label).collect();
+        let mut seen = HashSet::new();
+        let sources: Vec<String> = sources.into_iter().filter(|s| seen.insert(s.clone())).collect();
+        parts::card(theme)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(crate::typography::ui_rems(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(SharedString::from(format!("Data flow for {}", badge.name))),
+            )
+            .child(div().flex().flex_wrap().items_center().gap(px(4.0)).children(Stage::ALL.into_iter().enumerate().map(|(ix, stage)| {
+                let opens = match stage {
+                    Stage::Intake => Some(ListenerAction::OpenAgent(session.clone())),
+                    Stage::Worker => Some(ListenerAction::ShowAgents(session.clone())),
+                    Stage::Prs => Some(ListenerAction::ShowPullRequests(session.clone())),
+                    Stage::Integrations | Stage::Signals => None,
+                };
+                let detail = match stage {
+                    // `connectedIntegrations` and its list (R:565745, `Tcc`).
+                    Stage::Integrations if !sources.is_empty() => format!(
+                        "{}\n\nConnected integrations:\n{}",
+                        stage.detail(),
+                        sources.iter().map(|source| format!("\u{2022} {source}")).collect::<Vec<_>>().join("\n")
+                    ),
+                    _ => stage.detail().to_owned(),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(ix > 0, |el| el.child(icon(icons::ALT_ARROW_RIGHT).size(px(10.0)).text_color(theme.text_faint)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pane-data-flow-{}", stage.label())))
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_color(if opens.is_some() { theme.text } else { theme.text_muted })
+                            .tooltip(widgets::text_tooltip(detail))
+                            .when_some(opens, |el, action| {
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(theme.glass_hover()))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(AutomationsPageEvent::Listener(action.clone()))
+                                    }))
+                            })
+                            .child(stage.label()),
+                    )
+            })))
     }
 
     /// Factory refetches the automations list every 30 seconds (`m7o`, `U5d`),
@@ -508,11 +689,35 @@ impl AutomationsPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .text_size(crate::typography::ui_rems(11.5))
-                            .text_color(theme.text_faint)
-                            .child(icon(icons::CALENDAR).size(px(12.0)).text_color(theme.text_faint))
-                            .child("Scheduled trigger"),
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(theme.text_faint)
+                                    .child(icon(icons::CALENDAR).size(px(12.0)).text_color(theme.text_faint))
+                                    .child("Scheduled trigger"),
+                            )
+                            // Factory's header ExternalLink button (R:883450).
+                            .child({
+                                let (device, open_id) = (row.device.clone(), row.id.clone());
+                                div()
+                                    .id("pane-open-in-automations")
+                                    .p(px(3.0))
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.glass_hover()))
+                                    .tooltip(widgets::text_tooltip("Open in Automations"))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(AutomationsPageEvent::OpenAutomation {
+                                            device: device.clone(),
+                                            id: open_id.clone(),
+                                        })
+                                    }))
+                                    .child(icon(icons::ARROW_UP_RIGHT).size(px(12.0)).text_color(theme.text_muted))
+                            }),
                     ),
             )
             .child(div().text_size(crate::typography::ui_rems(14.0)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(row.name.clone())))
@@ -527,7 +732,18 @@ impl AutomationsPane {
             );
         let body = match self.tab {
             Tab::Overview => self.render_overview(&row, id, paused, theme, cx),
-            Tab::Dashboard => self.render_stats(theme),
+            Tab::Dashboard => {
+                let stats = self.render_stats(theme);
+                match self.listener_of(&row) {
+                    Some((session, badge)) => div()
+                        .flex()
+                        .flex_col()
+                        .child(div().px(px(14.0)).pt(px(14.0)).child(self.render_data_flow(session, &badge, theme, cx)))
+                        .child(stats)
+                        .into_any_element(),
+                    None => stats,
+                }
+            }
         };
         div().flex().flex_col().child(header).child(body).into_any_element()
     }
@@ -577,13 +793,18 @@ impl AutomationsPane {
             .map(|s| schedule::label(s).0)
             .unwrap_or_else(|| "Not configured".into());
         let edit_row = row.clone();
-        let (run_id, pause_id, delete_id) = (id.clone(), id.clone(), id);
+        let (run_id, pause_id) = (id.clone(), id);
         let button = |label: &'static str, key: &'static str| popover::btn_ghost(theme, label, key).id(key);
+        let listener = self
+            .listener_of(row)
+            .map(|(session, badge)| self.render_listener_card(session, badge, theme, cx));
         div()
             .p(px(14.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            // The card comes first (`[qe, Ze, ze]`, R:883706).
+            .children(listener)
             .child(
                 div()
                     .flex()
@@ -597,7 +818,12 @@ impl AutomationsPane {
                     .flex()
                     .flex_wrap()
                     .gap(px(6.0))
-                    .child(button("Run now", "pane-run-now").on_click(cx.listener(move |pane, _, _, cx| pane.run_now(run_id.clone(), cx))))
+                    .child(match row.run_now_unavailable() {
+                        // Disabled with Factory's tooltip (R:883372).
+                        Some(why) => button("Run now", "pane-run-now").opacity(0.5).tooltip(widgets::text_tooltip(why)),
+                        None => button("Run now", "pane-run-now")
+                            .on_click(cx.listener(move |pane, _, _, cx| pane.run_now(run_id.clone(), cx))),
+                    })
                     .child(
                         button(if paused { "Resume" } else { "Pause" }, "pane-pause")
                             .on_click(cx.listener(move |pane, _, _, cx| pane.act(pause_id.clone(), if paused { "resume" } else { "pause" }, cx))),
@@ -608,40 +834,42 @@ impl AutomationsPane {
                         cx.notify();
                     }))),
             )
-            .when(self.confirm_delete, |el| {
-                let name = row.name.clone();
-                el.child(
-                    parts::card(theme)
-                        .p(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(parts::muted(
-                            format!("Are you sure you want to delete \"{name}\"? This will permanently remove the automation and all its files."),
-                            theme,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    popover::btn_ghost(theme, "Cancel", "pane-delete-cancel")
-                                        .id("pane-delete-cancel")
-                                        .on_click(cx.listener(|pane, _, _, cx| {
-                                            pane.confirm_delete = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    popover::btn_danger(theme, "Delete")
-                                        .id("pane-delete-confirm")
-                                        .on_click(cx.listener(move |pane, _, _, cx| pane.act(delete_id.clone(), "delete", cx))),
-                                ),
-                        ),
-                )
-            })
             .into_any_element()
+    }
+
+    /// `i7o` (R:884080, R:753876): Delete asks in a dialog, as the Automations
+    /// page does.
+    fn render_delete_dialog(&self, row: &Row, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).for_popup();
+        let (id, name) = (row.id.clone(), row.name.clone());
+        let card = popover::dialog_card(&theme)
+            .child(popover::dialog_title(&theme, "Delete automation"))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(
+                &theme,
+                format!("Are you sure you want to delete \"{name}\"? This will permanently remove the automation and all its files."),
+            )))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(popover::btn_ghost(&theme, "Cancel", "pane-delete-cancel").id("pane-delete-cancel").on_click(
+                        cx.listener(|pane, _, _, cx| {
+                            pane.confirm_delete = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        popover::btn_danger(&theme, "Delete").id("pane-delete-confirm").on_click(cx.listener(
+                            move |pane, _, _, cx| {
+                                pane.confirm_delete = false;
+                                pane.act(id.clone(), "delete", cx);
+                            },
+                        )),
+                    ),
+            );
+        popover::modal("pane-delete-dialog", viewport, card.into_any_element())
     }
 
     /// `Ycc`: the last 14 days' runs.
@@ -719,15 +947,19 @@ impl AutomationsPane {
 }
 
 impl Render for AutomationsPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::toast::take_error(&mut self.error, cx);
         let theme = Theme::of(cx).clone();
         let selected = self.selected.clone().and_then(|id| self.mine().into_iter().find(|r| r.id == id));
+        let dialog = selected
+            .as_ref()
+            .filter(|_| self.confirm_delete)
+            .map(|row| self.render_delete_dialog(row, window.viewport_size(), cx));
         let body = match selected {
             Some(row) => self.render_detail(row, &theme, cx),
             None => self.render_list(&theme, cx),
         };
-        div().id("workstream-automations").size_full().overflow_y_scroll().child(body)
+        div().id("workstream-automations").size_full().overflow_y_scroll().child(body).children(dialog)
     }
 }
 

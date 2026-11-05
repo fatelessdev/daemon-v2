@@ -130,6 +130,26 @@ fn role(session: &Value) -> Option<(&str, &str)> {
     })
 }
 
+/// The shared folder on a lead's tag (`U7r`: `metadata.spaceId`).
+fn space_id(session: &Value) -> Option<String> {
+    tag_text(session, "spaceId")
+}
+
+/// The lead runs on the Ledger (`isMissionV2LedgerOn`,
+/// `droid/packages/utils/src/session/index.ts`).
+fn ledger(session: &Value) -> bool {
+    session["tags"]
+        .as_array()
+        .is_some_and(|tags| tags.iter().any(|tag| tag["name"] == TAG && tag["metadata"]["ledger"] == true))
+}
+
+/// A text field of the session's mission tag's metadata, when not empty.
+fn tag_text(session: &Value, key: &str) -> Option<String> {
+    session["tags"].as_array()?.iter().find(|tag| tag["name"] == TAG).and_then(|tag| {
+        tag["metadata"][key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    })
+}
+
 fn epoch(seconds: &Value) -> Option<String> {
     let seconds = seconds.as_f64()?;
     DateTime::<Utc>::from_timestamp(seconds as i64, 0).map(|t| t.to_rfc3339())
@@ -231,6 +251,9 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
             pending_questions: questions,
             pending_permissions: permissions,
             pull_requests: pull_requests(std::iter::once(&session["artifacts"])),
+            listener_id: tag_text(session, "listenerId"),
+            // `abr`: the item travels as JSON in a string.
+            listener_item: tag_text(session, "listenerItem").and_then(|item| serde_json::from_str(&item).ok()),
         };
         let updated = session["updatedAt"].as_f64().unwrap_or_default();
         agents.entry(mission).or_default().push((updated, agent));
@@ -261,6 +284,8 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
                         std::iter::once(&session["artifacts"])
                             .chain(artifacts.get(id).into_iter().flatten().copied()),
                     ),
+                    space_id: space_id(session),
+                    ledger: ledger(session),
                 },
             ))
         })

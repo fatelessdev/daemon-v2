@@ -63,6 +63,8 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
         rows.push(Row {
             listing: MissionV2Listing {
                 pull_requests: Vec::new(),
+                space_id: None,
+                ledger: false,
                 session_id: chat.harness_session_id.clone().unwrap_or_default(),
                 title: chat.title.clone(),
                 cwd: chat.cwd.clone(),
@@ -178,6 +180,8 @@ mod tests {
     fn listing(id: &str, updated: &str, agents: &[(MissionV2AgentStatus, u32, u32)]) -> MissionV2Listing {
         MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
             session_id: id.into(),
             title: Some(format!("ws {id}")),
             cwd: None,
@@ -194,6 +198,8 @@ mod tests {
                     pending_questions: *questions,
                     pending_permissions: *permissions,
                     pull_requests: Vec::new(),
+                    listener_id: None,
+                    listener_item: None,
                 })
                 .collect(),
         }

@@ -6,7 +6,13 @@
 use super::*;
 use std::collections::HashMap;
 
+use super::workstream_listeners::FilterTarget;
+use crate::harness::listener_mark;
+use crate::harness::listeners::{UNTITLED, agent_of_pull_request};
 use crate::harness::workstream_prs::{self as prs, Kind, Metadata};
+
+/// `missionV2PullRequestList.noAutomationPullRequests`.
+const NO_AUTOMATION_PULL_REQUESTS: &str = "No pull requests from this automation";
 
 #[derive(Default)]
 pub(super) struct PrsView {
@@ -14,6 +20,9 @@ pub(super) struct PrsView {
     metadata: HashMap<String, Option<Metadata>>,
     /// Groups the person opened or folded, over [`Kind::folded_at_first`].
     folded: HashMap<Kind, bool>,
+    /// The tab's automation filter: one listener's pull requests
+    /// (`filter.listenerId`, R:899847).
+    pub(super) listener_filter: Option<String>,
     _reads: Vec<Task<()>>,
 }
 
@@ -73,6 +82,7 @@ impl Shell {
 
     pub(super) fn render_workstream_prs(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         self.read_workstream_prs(cx);
+        let listeners = self.workstream_listeners(cx);
         let Some(view) = self.mission_v2.as_ref() else {
             return div().into_any_element();
         };
@@ -82,6 +92,43 @@ impl Shell {
             .as_ref()
             .map(|l| prs::groups(&l.pull_requests, |url| view.prs.metadata.get(url).cloned().flatten()))
             .unwrap_or_default();
+        let agents: Vec<zeron_proto::mission::MissionV2Agent> =
+            view.listing.as_ref().map(|l| l.agents.clone()).unwrap_or_default();
+        let filter = view.prs.listener_filter.clone();
+        let has_any = !groups.is_empty();
+        // Only the filtered listener's rows, in the groups left (R:899856).
+        let groups: Vec<_> = groups
+            .into_iter()
+            .filter_map(|(kind, rows)| {
+                let rows: Vec<_> = rows
+                    .into_iter()
+                    .filter(|row| {
+                        filter.as_deref().is_none_or(|id| {
+                            agent_of_pull_request(&agents, &row.url)
+                                .and_then(|agent| agent.listener_id.as_deref())
+                                == Some(id)
+                        })
+                    })
+                    .collect();
+                (!rows.is_empty()).then_some((kind, rows))
+            })
+            .collect();
+        let chip = filter.filter(|_| has_any).map(|id| {
+            let name = listeners.badges.get(&id).map_or_else(|| UNTITLED.to_owned(), |b| b.name.clone());
+            self.listener_filter_chip(FilterTarget::PullRequests, name, theme, cx)
+        });
+        // What each listener's mark does here.
+        let marks: HashMap<String, listener_mark::MarkActions> = agents
+            .iter()
+            .filter_map(|agent| listeners.mark_of(agent))
+            .map(|mark| {
+                let actions = self.listener_mark_actions(&mark, Some(FilterTarget::PullRequests), cx);
+                (mark.listener.clone(), actions)
+            })
+            .collect();
+        let Some(view) = self.mission_v2.as_ref() else {
+            return div().into_any_element();
+        };
         let mut list = div()
             .id("workstream-prs")
             .flex_1()
@@ -91,7 +138,17 @@ impl Shell {
             .flex_col()
             .px(px(8.0))
             .pb(px(12.0));
-        if groups.is_empty() {
+        if has_any && groups.is_empty() {
+            list = list.child(
+                div()
+                    .pt(px(48.0))
+                    .px(px(24.0))
+                    .text_center()
+                    .text_size(crate::typography::ui_rems(13.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(NO_AUTOMATION_PULL_REQUESTS),
+            );
+        } else if groups.is_empty() {
             return list
                 .child(
                     div()
@@ -143,6 +200,11 @@ impl Shell {
             for row in rows {
                 let url = row.url.clone();
                 let device = device.clone();
+                // Which listener it came from (`se`, R:899952).
+                let mark = agent_of_pull_request(&agents, &row.url).and_then(|agent| listeners.mark_of(agent)).map(|mark| {
+                    let actions = marks.get(&mark.listener).cloned().unwrap_or_default();
+                    listener_mark::row_mark(format!("workstream-pr-automation-{}", row.url), mark, actions, theme)
+                });
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("workstream-pr-{}", row.url)))
@@ -164,6 +226,7 @@ impl Shell {
                                 .text_color(theme.text)
                                 .child(SharedString::from(row.title.clone())),
                         )
+                        .children(mark)
                         .child(
                             div()
                                 .flex_none()
@@ -177,6 +240,6 @@ impl Shell {
                 );
             }
         }
-        list.into_any_element()
+        div().flex_1().min_h_0().size_full().flex().flex_col().children(chip).child(list).into_any_element()
     }
 }

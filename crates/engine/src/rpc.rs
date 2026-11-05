@@ -2292,6 +2292,12 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_DROID_SESSIONS
             | methods::DROID_SESSION_CWD
             | methods::BIND_DROID_SESSION
+            | methods::LAUNCH_DROID_WORKSTREAM
+            | methods::CHECK_DROID_FOLDER
+            | methods::LIST_SHARED_FILES
+            | methods::READ_SHARED_FILE
+            | methods::FIND_SHARED_FILE
+            | methods::ADD_SHARED_FILE
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -3634,6 +3640,12 @@ impl RpcService for EngineRpc {
                     .set_chat_harness_session(&p.chat_id, &p.session_id, &p.cwd, Some(HarnessId::Droid));
                 RpcReply::value(&serde_json::json!({}))
             }
+            methods::LAUNCH_DROID_WORKSTREAM => RpcReply::value(&crate::droid_session::launch_workstream(params).await?),
+            methods::CHECK_DROID_FOLDER => RpcReply::value(&crate::droid_session::check_folder(params).await?),
+            methods::LIST_SHARED_FILES => RpcReply::value(&crate::droid_session::list_shared_files(params).await?),
+            methods::READ_SHARED_FILE => RpcReply::value(&crate::droid_session::read_shared_file(params).await?),
+            methods::FIND_SHARED_FILE => RpcReply::value(&crate::droid_session::find_shared_file(params).await?),
+            methods::ADD_SHARED_FILE => RpcReply::value(&crate::droid_session::add_shared_file(params).await?),
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();
                 RpcReply::value(&crate::droid_session::defaults(Some(patch)).await?)

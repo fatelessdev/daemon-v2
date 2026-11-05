@@ -47,6 +47,17 @@ impl Row {
     pub fn paused(&self) -> bool {
         self.listing.as_ref().is_some_and(|l| l.paused)
     }
+
+    /// Why Run now is refused, if it is. Factory's workstream pane refuses it
+    /// for a local automation that delivers into a session
+    /// (`yx(n) && !!n.targetSessionId`, R:883346; `RTu.runNowUnavailableTooltip`).
+    /// Every automation Daemon lists is local, so the session target decides.
+    pub fn run_now_unavailable(&self) -> Option<&'static str> {
+        self.listing
+            .as_ref()
+            .and_then(|l| l.target_session_id.as_ref())
+            .map(|_| "Manual runs can't be delivered into the workstream session yet")
+    }
 }
 
 fn setup_is_pending(state: &str) -> bool {
@@ -538,6 +549,17 @@ mod tests {
             pending: None,
             listing: Some(listing),
         }
+    }
+
+    #[test]
+    fn run_now_is_refused_only_for_runs_delivered_into_a_session() {
+        let mut l = listing("poll");
+        assert_eq!(row(l.clone()).run_now_unavailable(), None, "a run of its own opens its own session");
+        l.target_session_id = Some("lead-session".into());
+        assert_eq!(
+            row(l).run_now_unavailable(),
+            Some("Manual runs can't be delivered into the workstream session yet"),
+        );
     }
 
     #[test]

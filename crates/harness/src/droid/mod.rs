@@ -42,6 +42,13 @@ mod subagent;
 pub mod system_blocks;
 pub mod thread;
 mod working_states;
+mod shared_folder;
+pub use permission::{SpecHandoff, SpecRequest, take_spec_handoff};
+pub use shared_folder::{
+    FILES_TAB_CAP, SharedBinary, SharedContents, SharedDocument, SharedFolder, SharedFolderError, SharedListing, SharedRefusal, SharedReplace, zip_files,
+};
+mod workstream_launch;
+pub use workstream_launch::{FolderCheck, LaunchedLead, WorkstreamLaunch, WorktreeLaunch, check_folder, launch_workstream};
 
 pub use automations::AutomationAction;
 pub use daemon::keep_running as keep_daemon_running;

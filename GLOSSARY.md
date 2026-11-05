@@ -77,6 +77,10 @@ _Avoid_: shared context, context space, the workstream's files (those are its ch
 A way of running a workstream in which the lead agrees an outcome with the user, then proves it with evidence.
 _Avoid_: mission, migration
 
+**Spec review**:
+Reading a spec Droid wrote in the Plan tab, commenting on it, and then approving it or asking for more work.
+_Avoid_: plan review, spec approval
+
 ### Software Factory
 
 **Software Factory**:

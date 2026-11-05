@@ -516,6 +516,28 @@ pub mod methods {
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";
+    /// `{targetDeviceId?, cwd, title, config, worktree?: {baseBranch?,
+    /// promptSlug}}` → `{sessionId, cwd, branch?}`: New Workstream's Start.
+    /// The lead's Droid session is initialized at once, Droid's daemon
+    /// cutting the worktree; its chat is made and bound after.
+    pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
+    /// `{targetDeviceId?, path}` → `{error?, isGitRepository, resolvedPath?}`:
+    /// a folder as Droid's daemon sees it (`validate_working_directory`).
+    pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
+    /// `{targetDeviceId?, spaceId}` → `{documents, truncated}`: a workstream's
+    /// shared folder, as its Files tab lists it (Droid's daemon serves it).
+    pub const LIST_SHARED_FILES: &str = "ListSharedFiles";
+    /// `{targetDeviceId?, spaceId, documentId}` → `{document, text?} | {document,
+    /// contentType, base64}`: one shared-folder file with its contents, or
+    /// `notFound: true`.
+    pub const READ_SHARED_FILE: &str = "ReadSharedFile";
+    /// `{targetDeviceId?, spaceId, path}` → `{document?}`: the live
+    /// shared-folder document at a path.
+    pub const FIND_SHARED_FILE: &str = "FindSharedFile";
+    /// `{targetDeviceId?, spaceId, path, text? | contentType + base64, replace?}`
+    /// → `{added: true} | {refused: {status, code?}}`: add a file to a
+    /// workstream's shared folder.
+    pub const ADD_SHARED_FILE: &str = "AddSharedFile";
     /// `{path, trust?}` → `{isTrusted, trustRootPath, promptRequired}`:
     /// whether this device's Droid trusts a folder; `trust: true` trusts it
     /// first.

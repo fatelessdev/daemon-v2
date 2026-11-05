@@ -8904,7 +8904,11 @@ impl Composer {
             let s = self.state.read(cx);
             (
                 s.selected_chat.clone().unwrap_or_default(),
-                pending_input_request(&s.transcript),
+                // A spec's question is the Plan tab's alone
+                // (`getComposerPendingPermissions`, R:870771).
+                pending_input_request(&s.transcript).filter(|(_, questions)| {
+                    !questions.first().is_some_and(|q| zeron_harness::droid::SpecRequest::of(q).is_some())
+                }),
                 editing_id
                     .as_ref()
                     .is_none_or(|id| s.queue.iter().any(|item| item.id == *id)),

@@ -71,6 +71,60 @@ pub struct Agent {
     pub pull_request: Option<(String, String)>,
     /// What it is doing now, from its own messages (`latestActivity`).
     pub step: Option<String>,
+    /// The listener that started it; a listener agent's is its own session.
+    pub listener: Option<String>,
+    /// What that listener started it for.
+    pub listener_item: Option<zeron_proto::mission::ListenerItem>,
+}
+
+/// A data source as Factory names it (`eRe`): its key and its label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub key: String,
+    pub label: String,
+}
+
+impl Source {
+    pub fn of(kind: &str) -> Source {
+        let key = kind.trim().to_lowercase().split(|c: char| c.is_whitespace() || c == '-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("_");
+        let key = if key.is_empty() { "integration".to_owned() } else { key };
+        let known = match key.as_str() {
+            "amazon_s3" => Some("Amazon S3"),
+            "bitbucket" => Some("Bitbucket"),
+            "datadog" => Some("Datadog"),
+            "email" => Some("Email"),
+            "git" => Some("Git"),
+            "github" => Some("GitHub"),
+            "gitlab" => Some("GitLab"),
+            "google_drive" => Some("Google Drive"),
+            "jira" => Some("Jira"),
+            "linear" => Some("Linear"),
+            "microsoft_teams" => Some("Microsoft Teams"),
+            "notion" => Some("Notion"),
+            "pager_duty" | "pagerduty" => Some("PagerDuty"),
+            "sentry" => Some("Sentry"),
+            "slack" => Some("Slack"),
+            "stripe" => Some("Stripe"),
+            _ => None,
+        };
+        let label = known.map(str::to_owned).unwrap_or_else(|| {
+            key.split('_')
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        Source { key, label }
+    }
+}
+
+/// The roster's automation filter (`filter.listenerId`): only the agents a
+/// listener started, and the listener itself.
+pub fn matches_listener(agent: &Agent, filter: Option<&str>) -> bool {
+    filter.is_none_or(|id| agent.listener.as_deref() == Some(id))
 }
 
 /// An agent's newest pull request, and its badge: `#12`, or `#12 +2` when
@@ -180,6 +234,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             updated_at: listed.updated_at.clone(),
             pull_request: pull_request_badge(&listed.pull_requests),
             step: snapshot.and_then(|s| s.worker_step.get(session).cloned()),
+            listener: listed.listener_id.clone(),
+            listener_item: listed.listener_item.clone(),
         });
     }
     // Live agents the listing doesn't have yet.
@@ -222,6 +278,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                 updated_at: None,
                 pull_request: None,
                 step: snapshot.worker_step.get(session).cloned(),
+                listener: None,
+                listener_item: None,
             });
         }
     }
@@ -459,6 +517,8 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
                 updated_at: None,
                 pull_request: None,
                 step: None,
+                listener: None,
+                listener_item: None,
             });
         }
     }
@@ -517,6 +577,8 @@ mod tests {
             pending_questions: 0,
             pending_permissions: 0,
             pull_requests: Vec::new(),
+            listener_id: None,
+            listener_item: None,
         }
     }
 
@@ -563,6 +625,8 @@ mod tests {
     fn grouped_and_sorted_as_the_desktop_roster() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -644,6 +708,8 @@ mod tests {
     fn live_state_wins_over_the_listing() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -693,6 +759,8 @@ mod tests {
     fn a_current_broadcast_is_live_and_the_newer_report_wins() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -728,6 +796,8 @@ mod tests {
     fn a_spawn_shows_as_a_new_agent_until_its_agent_is_listed() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -806,6 +876,8 @@ mod tests {
             updated_at: None,
             pull_request: None,
             step: None,
+            listener: None,
+            listener_item: None,
         };
         assert_eq!(activity_line(&agent(Status::Working, None, Some(true))), Some(("Starting".into(), true)));
         assert_eq!(
@@ -855,6 +927,8 @@ mod tests {
             updated_at: None,
             pull_request: None,
             step: None,
+            listener: None,
+            listener_item: None,
         };
         assert!(matches_search(&agent, "asker"));
         assert!(matches_search(&agent, "ABC1"));
@@ -866,6 +940,47 @@ mod tests {
         assert!(!LastActivity::OneHour.admits(0, hour + 1));
         assert!(LastActivity::SevenDays.admits(0, 7 * 24 * hour));
         assert_eq!(LastActivity::ALL.map(LastActivity::label).join(", "), "All, 1 hour, 4 hours, 8 hours, 1 day, 2 days, 7 days");
+    }
+
+    #[test]
+    fn listeners_and_what_they_started_carry_factorys_marks() {
+        let base = Agent {
+            session: "listener-1".into(),
+            name: "Triage".into(),
+            status: Status::Idle,
+            attention: None,
+            waiting_on: None,
+            attention_since_ms: None,
+            live: false,
+            changed_at_ms: 0,
+            spawn_index: 0,
+            unread: false,
+            pending_spawn: None,
+            updated_at: None,
+            pull_request: None,
+            step: None,
+            listener: Some("listener-1".into()),
+            listener_item: None,
+        };
+        let started = Agent {
+            session: "agent-2".into(),
+            listener_item: Some(zeron_proto::mission::ListenerItem {
+                source: "pager-duty".into(),
+                label: Some("P1".into()),
+                id: "INC-7".into(),
+                title: "Checkout is down".into(),
+                url: Some("javascript:alert(1)".into()),
+                details: None,
+            }),
+            ..base.clone()
+        };
+        let source = Source::of("pager-duty");
+        assert_eq!((source.key.as_str(), source.label.as_str()), ("pager_duty", "PagerDuty"));
+        assert_eq!(Source::of("custom feed").label, "Custom Feed");
+        let other = Agent { session: "agent-3".into(), listener: None, listener_item: None, ..base.clone() };
+        assert!(matches_listener(&started, Some("listener-1")));
+        assert!(!matches_listener(&other, Some("listener-1")));
+        assert!(matches_listener(&other, None));
     }
 
     #[test]

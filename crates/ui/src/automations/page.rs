@@ -25,6 +25,23 @@ pub enum AutomationsPageEvent {
     OpenSession { session_id: String, title: Option<String> },
     /// Create with Droid: a new Droid session with the composer filled.
     NewChatWithDraft(String),
+    /// Open in Automations: the Automations page on this automation, as the
+    /// workstream pane's ExternalLink button navigates to
+    /// `/automations/$automationId` (R:883311, `missionAutomationsPane.openInAutomations`).
+    OpenAutomation { device: String, id: String },
+    /// The Listener card and data flow on a workstream's automation.
+    Listener(ListenerAction),
+}
+
+/// What the workstream pane's Listener card and data flow ask of the
+/// workstream (`Ncc`, `Occ`; `n.onOpenAgentChat`, `onShowAgents`,
+/// `onShowPullRequests`, `R.openFolder` + `onShowFiles`, R:883888).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerAction {
+    OpenAgent(String),
+    OpenSkills(String),
+    ShowAgents(String),
+    ShowPullRequests(String),
 }
 
 /// Which screen of Factory's area shows.
@@ -343,6 +360,12 @@ impl AutomationsPage {
         }
         self.screen = screen;
         cx.notify();
+    }
+
+    /// Show one automation's Overview, as `/automations/$automationId` does.
+    pub fn open_automation(&mut self, device: String, id: String, cx: &mut Context<Self>) {
+        self.wizard = None;
+        self.show(Screen::Detail { device, id, tab: DetailTab::Overview }, cx);
     }
 
     /// The page's own back: from an automation or templates to the list.

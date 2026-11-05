@@ -90,28 +90,98 @@ pub fn summary(calls: &[Call], lead_working: bool) -> Option<String> {
     })
 }
 
-/// One call's own line in a lead's transcript (`missionToolRowV2`): what
-/// it does in Factory's words, pending, done or failed, and the agent it
-/// names (`LFe`: a spawn's title, else `Agent {id}` as `f$a` falls back).
-pub fn row_label(call: &ToolCall, resolved: bool, is_error: bool) -> Option<(&'static str, String)> {
-    let kind = tool(call)?;
-    let ToolCall::Unknown { input, .. } = call else {
+/// Who the workstream's agents are, as Factory's chat names them
+/// (`missionPeerNames`, R:875031): the roster's titles by session, plus the
+/// lead under its own title or "orchestrator". The lead is also who a
+/// message is "sent back to" (`orchestratorSessionId`, R:390518).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Peers {
+    names: std::collections::HashMap<String, String>,
+    lead: Option<String>,
+}
+
+impl gpui::Global for Peers {}
+
+impl Peers {
+    /// `agents` are (session, title); `lead` is the lead's session and title.
+    pub fn new(
+        agents: impl IntoIterator<Item = (String, String)>,
+        lead: Option<(String, Option<String>)>,
+    ) -> Self {
+        let mut names: std::collections::HashMap<String, String> = agents.into_iter().collect();
+        let lead = lead.map(|(session, title)| {
+            names.insert(session.clone(), title.unwrap_or_else(|| "orchestrator".to_owned()));
+            session
+        });
+        Self { names, lead }
+    }
+
+    /// `LFe`: the roster's name, else `Agent {id}` (`f$a`).
+    fn name(&self, session: &str) -> String {
+        self.names
+            .get(session)
+            .cloned()
+            .unwrap_or_else(|| format!("Agent {}", session.chars().take(8).collect::<String>()))
+    }
+}
+
+/// One call's row (`missionToolRowV2`): what it does, the agent it names, and
+/// the quiet words after the name (`preview`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowLabel {
+    pub verb: &'static str,
+    pub name: String,
+    pub preview: Option<&'static str>,
+}
+
+/// One call's own line in a workstream transcript (`oHa`/`sHa`, R:390465):
+/// pending, done or failed in Factory's words. `result` is the call's result
+/// text, which tells an agent that was already idle (`g$a`).
+pub fn row_label(call: &ToolCall, resolved: bool, is_error: bool, result: Option<&str>, peers: &Peers) -> Option<RowLabel> {
+    let ToolCall::Unknown { name, input } = call else {
         return None;
     };
+    let pick = |pending, done, failed| if is_error { failed } else if resolved { done } else { pending };
+    let row = |verb, name: String| Some(RowLabel { verb, name, preview: None });
+    // `sHa`: ListAgents names nobody and never joins a run.
+    if name == "ListAgents" {
+        return row(
+            pick("Listing available agents", "Listed available agents", "Failed to list available agents"),
+            String::new(),
+        );
+    }
+    let kind = tool(call)?;
     let input = input.as_ref();
     let field = |key: &str| input.and_then(|i| i[key].as_str()).unwrap_or_default().trim().to_owned();
-    let agent = || {
-        let id = field("sessionId");
-        format!("Agent {}", id.chars().take(8).collect::<String>())
-    };
-    let pick = |pending, done, failed| if is_error { failed } else if resolved { done } else { pending };
-    Some(match kind {
-        AgentTool::Spawn => (pick("Starting up", "New agent", "Failed to start"), field("title")),
-        AgentTool::SendMessage => (pick("Messaging", "Messaged", "Failed to message"), agent()),
-        AgentTool::Interrupt => (pick("Interrupting", "Interrupted", "Failed to interrupt"), agent()),
-        AgentTool::Rename => (pick("Renaming to", "Renamed to", "Failed to rename"), field("title")),
-        AgentTool::Archive => (pick("Archiving", "Archived", "Failed to archive"), agent()),
-    })
+    let agent = || peers.name(&field("sessionId"));
+    match kind {
+        AgentTool::Spawn => row(pick("Starting up", "New agent", "Failed to start"), field("title")),
+        AgentTool::SendMessage if peers.lead.as_deref() == Some(field("sessionId").as_str()) => row(
+            pick("Sending message back to", "Sent message back to", "Failed to send message back to"),
+            agent(),
+        ),
+        AgentTool::SendMessage => row(pick("Messaging", "Messaged", "Failed to message"), agent()),
+        // Done, and the result carries a message: the agent was idle.
+        AgentTool::Interrupt if resolved && !is_error && was_idle(result) => {
+            Some(RowLabel { verb: "Didn't interrupt", name: agent(), preview: Some("already idle") })
+        }
+        AgentTool::Interrupt => row(pick("Interrupting", "Interrupted", "Failed to interrupt"), agent()),
+        // A failed rename names the agent; otherwise the new title.
+        AgentTool::Rename => row(
+            pick("Renaming to", "Renamed to", "Failed to rename"),
+            if is_error { agent() } else { field("title") },
+        ),
+        AgentTool::Archive => row(pick("Archiving", "Archived", "Failed to archive"), agent()),
+    }
+}
+
+/// `g$a`: the result is a JSON object with a non-empty `message`.
+fn was_idle(result: Option<&str>) -> bool {
+    result
+        .map(str::trim)
+        .filter(|text| text.starts_with('{'))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .is_some_and(|value| value["message"].as_str().is_some_and(|m| !m.is_empty()))
 }
 
 #[cfg(test)]
@@ -154,12 +224,64 @@ mod tests {
     #[test]
     fn each_call_reads_as_factorys_row() {
         let message = call("SendMessage", serde_json::json!({"sessionId": "abcdef123456", "message": "go"}));
-        assert_eq!(row_label(&message, false, false), Some(("Messaging", "Agent abcdef12".into())));
-        assert_eq!(row_label(&message, true, false), Some(("Messaged", "Agent abcdef12".into())));
-        assert_eq!(row_label(&message, true, true), Some(("Failed to message", "Agent abcdef12".into())));
+        let none = Peers::default();
+        assert_eq!(row_label(&message, false, false, None, &none), label("Messaging", "Agent abcdef12", None));
+        assert_eq!(row_label(&message, true, false, None, &none), label("Messaged", "Agent abcdef12", None));
+        assert_eq!(row_label(&message, true, true, None, &none), label("Failed to message", "Agent abcdef12", None));
         let spawn = call("SpawnAgent", serde_json::json!({"title": "Scout"}));
-        assert_eq!(row_label(&spawn, true, false), Some(("New agent", "Scout".into())));
-        assert_eq!(row_label(&ToolCall::Exec { command: "ls".into() }, true, false), None);
+        assert_eq!(row_label(&spawn, true, false, None, &none), label("New agent", "Scout", None));
+        assert_eq!(row_label(&ToolCall::Exec { command: "ls".into() }, true, false, None, &none), None);
+    }
+
+    fn peers() -> Peers {
+        Peers::new([("worker-1".to_owned(), "Scout".to_owned())], Some(("lead-1".to_owned(), None)))
+    }
+
+    fn label(verb: &'static str, name: &str, preview: Option<&'static str>) -> Option<RowLabel> {
+        Some(RowLabel { verb, name: name.into(), preview })
+    }
+
+    #[test]
+    fn listing_agents_reads_as_factorys_row() {
+        let list = call("ListAgents", serde_json::json!({}));
+        assert_eq!(row_label(&list, false, false, None, &peers()), label("Listing available agents", "", None));
+        assert_eq!(row_label(&list, true, false, None, &peers()), label("Listed available agents", "", None));
+        assert_eq!(row_label(&list, true, true, None, &peers()), label("Failed to list available agents", "", None));
+        assert_eq!(tool(&list), None, "ListAgents never joins a run");
+    }
+
+    #[test]
+    fn agents_go_by_their_roster_names() {
+        let to_scout = call("SendMessage", serde_json::json!({"sessionId": "worker-1", "message": "go"}));
+        assert_eq!(row_label(&to_scout, true, false, None, &peers()), label("Messaged", "Scout", None));
+        let unknown = call("InterruptAgent", serde_json::json!({"sessionId": "abcdef123456"}));
+        assert_eq!(row_label(&unknown, false, false, None, &peers()), label("Interrupting", "Agent abcdef12", None));
+    }
+
+    #[test]
+    fn a_message_to_the_lead_is_sent_back() {
+        let back = call("SendMessage", serde_json::json!({"sessionId": "lead-1", "message": "done"}));
+        assert_eq!(row_label(&back, false, false, None, &peers()), label("Sending message back to", "orchestrator", None));
+        assert_eq!(row_label(&back, true, false, None, &peers()), label("Sent message back to", "orchestrator", None));
+        assert_eq!(row_label(&back, true, true, None, &peers()), label("Failed to send message back to", "orchestrator", None));
+        let titled = Peers::new([], Some(("lead-1".to_owned(), Some("Ship v2".to_owned()))));
+        assert_eq!(row_label(&back, true, false, None, &titled), label("Sent message back to", "Ship v2", None));
+    }
+
+    #[test]
+    fn an_idle_agent_was_not_interrupted() {
+        let stop = call("InterruptAgent", serde_json::json!({"sessionId": "worker-1"}));
+        let idle = Some(r#"{"sessionId":"worker-1","message":"Agent worker-1 is already idle; there was nothing to interrupt."}"#);
+        assert_eq!(row_label(&stop, true, false, idle, &peers()), label("Didn't interrupt", "Scout", Some("already idle")));
+        assert_eq!(row_label(&stop, true, false, Some(r#"{"sessionId":"worker-1"}"#), &peers()), label("Interrupted", "Scout", None));
+        assert_eq!(row_label(&stop, false, false, idle, &peers()), label("Interrupting", "Scout", None), "only once done");
+    }
+
+    #[test]
+    fn a_failed_rename_names_the_agent_not_the_title() {
+        let rename = call("RenameAgent", serde_json::json!({"sessionId": "worker-1", "title": "Builder"}));
+        assert_eq!(row_label(&rename, true, false, None, &peers()), label("Renamed to", "Builder", None));
+        assert_eq!(row_label(&rename, true, true, None, &peers()), label("Failed to rename", "Scout", None));
     }
 
     #[test]

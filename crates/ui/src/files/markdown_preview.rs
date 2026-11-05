@@ -158,7 +158,7 @@ pub(super) fn relative_target(document: &str, target: &str) -> Option<(String, O
     Some((parts.join("/"), anchor.and_then(|a| decode(&a))))
 }
 
-pub(super) struct MarkdownPreview {
+pub(crate) struct MarkdownPreview {
     pub focus: FocusHandle,
     pub version: Option<(u64, u64, Option<String>)>,
     path: String,
@@ -858,7 +858,7 @@ impl MarkdownPreview {
         cx.notify();
     }
 
-    fn owns_selection(&self) -> bool {
+    pub(crate) fn owns_selection(&self) -> bool {
         crate::markdown::selection::anchor_key().is_some_and(|key| key.starts_with(&self.scope))
     }
 

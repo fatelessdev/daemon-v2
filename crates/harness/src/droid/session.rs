@@ -1039,6 +1039,13 @@ impl Runner {
                     self.emit(event).await?;
                 }
             }
+            "spec_handoff_session_created" => permission::store_spec_handoff(
+                &self.session,
+                permission::SpecHandoff {
+                    new_session_id: string(n, "newSessionId").to_owned(),
+                    initial_prompt: string(n, "initialPrompt").to_owned(),
+                },
+            ),
             "child_session_available" => {
                 let (child, tool_use) = (string(n, "childSessionId"), string(n, "toolUseId"));
                 self.watch_child(child, tool_use)?;

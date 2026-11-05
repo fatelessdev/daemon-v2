@@ -31,16 +31,118 @@ pub(super) struct Choices {
 
 impl Choices {
     /// Droid's answer for what the person picked: the picked option, else a
-    /// cancel (no pick, free text, or the card closed).
+    /// cancel (no pick, free text, or the card closed). A spec's review adds
+    /// its comments, and starts a new session itself (`bPo`, R:856647:
+    /// `clientStartsHandoffSession`).
     pub(super) fn answer(&self, question: &UserInputQuestion, answers: &[UserInputAnswer]) -> Value {
-        answers
+        let Some(value) = answers
             .iter()
             .filter(|a| a.question_id == question.id)
             .flat_map(|a| &a.labels)
             .find_map(|label| self.options.iter().find(|(l, _)| l == label))
-            .map(|(_, value)| json!({"selectedOption": value}))
-            .unwrap_or_else(cancel)
+            .map(|(_, value)| value)
+        else {
+            return cancel();
+        };
+        let mut answer = json!({"selectedOption": value});
+        if SpecRequest::of(question).is_some() {
+            if let Some(comment) = answers
+                .iter()
+                .find(|a| a.question_id == spec_comment_id(&question.id))
+                .and_then(|a| a.labels.first())
+            {
+                answer["comment"] = json!(comment);
+            }
+            if value.starts_with(NEW_SESSION_OUTCOME) {
+                answer["clientStartsHandoffSession"] = json!(true);
+            }
+        }
+        answer
     }
+}
+
+/// `I8t`: the outcomes that build in a new session.
+const NEW_SESSION_OUTCOME: &str = "proceed_new_session";
+const SPEC_HEADER: &str = "Approve spec";
+
+/// A spec Droid wants approved, as the desktop app's review reads it (`PLo`,
+/// R:870690). It rides on its question's `prefill`, which only the Plan tab
+/// reads: a spec's question has no typed answer.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecRequest {
+    pub plan: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub context_savings_percent: Option<f64>,
+    /// Droid's options as (label, outcome): those a client that starts new
+    /// sessions itself may offer (`allowedOutcomes`, R:870745).
+    pub options: Vec<(String, String)>,
+}
+
+impl SpecRequest {
+    /// The spec a question asks about, when it does.
+    pub fn of(question: &UserInputQuestion) -> Option<Self> {
+        if question.header != SPEC_HEADER {
+            return None;
+        }
+        serde_json::from_str(question.prefill.as_deref()?).ok()
+    }
+
+    /// The answer that picks `outcome`, with the review's comments.
+    pub fn answers(&self, question_id: &str, outcome: &str, comment: Option<String>) -> Vec<UserInputAnswer> {
+        let Some((label, _)) = self.options.iter().find(|(_, value)| value == outcome) else {
+            return Vec::new();
+        };
+        let mut answers = vec![UserInputAnswer { question_id: question_id.to_owned(), labels: vec![label.clone()] }];
+        if let Some(comment) = comment {
+            answers.push(UserInputAnswer { question_id: spec_comment_id(question_id), labels: vec![comment] });
+        }
+        answers
+    }
+
+    fn from_details(details: &Value, options: &[(String, String)]) -> Option<Self> {
+        let plan = details["plan"].as_str()?.to_owned();
+        let handoff = details["supportsClientStartedHandoff"] == true;
+        Some(Self {
+            plan,
+            title: details["title"].as_str().map(str::to_owned),
+            context_savings_percent: details["contextSavingsPercent"].as_f64(),
+            options: options
+                .iter()
+                .filter(|(_, value)| handoff || !value.starts_with(NEW_SESSION_OUTCOME))
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+fn spec_comment_id(question_id: &str) -> String {
+    format!("{question_id}:comment")
+}
+
+/// The new session a spec's approval made, for its client to start
+/// (`spec_handoff_session_created`, `startSpecHandoffSession`, R:104331).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecHandoff {
+    pub new_session_id: String,
+    pub initial_prompt: String,
+}
+
+static SPEC_HANDOFFS: std::sync::Mutex<Option<std::collections::HashMap<String, SpecHandoff>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn store_spec_handoff(session: &str, handoff: SpecHandoff) {
+    let mut handoffs = SPEC_HANDOFFS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    handoffs.get_or_insert_with(Default::default).insert(session.to_owned(), handoff);
+}
+
+/// The handoff `session`'s approval made, once: reading it clears it.
+pub fn take_spec_handoff(session: &str) -> Option<SpecHandoff> {
+    let mut handoffs = SPEC_HANDOFFS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    handoffs.as_mut()?.remove(session)
 }
 
 /// Droid's refusal of a permission request.
@@ -63,9 +165,8 @@ pub(super) fn decide(params: &Value, read_only: bool) -> Decision {
         .filter_map(|o| {
             let value = o["value"].as_str()?;
             // Editing the spec first answers with the edited spec
-            // (`editedSpecContent`, which Factory requires with it); that
-            // is the spec review screen's (ranking 40), so it isn't offered
-            // until then.
+            // (`editedSpecContent`, which Factory requires with it), and the
+            // Plan tab has no editor (deviations 34, 84).
             if value == "proceed_edit" {
                 return None;
             }
@@ -83,6 +184,12 @@ pub(super) fn decide(params: &Value, read_only: bool) -> Decision {
     }
     let mut question = question(&uses);
     question.options = options.iter().map(|(label, _)| label.clone()).collect();
+    if let [single] = uses.as_slice()
+        && string(single, "confirmationType") == "exit_spec_mode"
+        && let Some(spec) = SpecRequest::from_details(&single["details"], &options)
+    {
+        question.prefill = serde_json::to_string(&spec).ok();
+    }
     Decision::Ask {
         question,
         choices: Choices { options },
@@ -112,7 +219,7 @@ fn question(uses: &[&Value]) -> UserInputQuestion {
                 .map(|t| format!(" ({t})"))
                 .unwrap_or_default();
             return approval::question(
-                "Approve spec",
+                SPEC_HEADER,
                 format!("Droid wrote a spec{title}. How should it go ahead?"),
             );
         }

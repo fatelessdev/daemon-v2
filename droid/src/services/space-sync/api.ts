@@ -18,6 +18,7 @@ import {
   updateContextDocument,
   uploadContextFilePart,
 } from '@factory/droid-sdk-ext/node';
+import { localContextApiOrigin } from '@factory/daemon-core/context-store/origin';
 import { MetaError } from '@factory/logging/errors';
 import { getAuthTokenOrThrow, getPremBaseHost } from '@factory/runtime/auth';
 
@@ -42,7 +43,13 @@ export async function resolveContextApiOptions(
   baseUrl?: string
 ): Promise<ContextApiOptions> {
   const runtimeAuthConfig = getRuntimeAuthConfig();
-  const host = baseUrl ?? (await getPremBaseHost(runtimeAuthConfig));
+  // Airgapped, the shared folders are this computer's: `droid daemon`
+  // serves the Context API (`packages/daemon-core/src/context-store`).
+  const host =
+    baseUrl ??
+    (runtimeAuthConfig.airgapEnabled
+      ? localContextApiOrigin()
+      : await getPremBaseHost(runtimeAuthConfig));
   if (!host) {
     throw new MetaError(
       'No Prem host is configured for this organization; pass --base-url',

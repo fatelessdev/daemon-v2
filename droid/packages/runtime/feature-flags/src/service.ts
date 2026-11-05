@@ -68,16 +68,19 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
 
 /**
  * Flags this build turns on in Airgap Mode whatever the account answered:
- * features that run on this machine alone. Missions 2.0's local half (lead
- * and agents on this machine); `missions_v2` stays the account's, since its
- * shared context spaces need Factory's Context API.
+ * features that run on this machine alone. Missions 2.0, lead and agents on
+ * this machine, with its shared folders served by `droid daemon` itself
+ * (`packages/daemon-core/src/context-store`); listeners and Ledger with it.
  */
 const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
+  [FactoryFeatureFlags.MissionsV2.statsigName]: true,
   [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
   // On in Factory's production flags. A workstream lead's automation delivers
   // into its session, which is what puts it in the workstream's Automations
   // tab (`iiu`), and listeners poll this way.
   [FactoryFeatureFlags.AutomationSharedSessionDelivery.statsigName]: true,
+  [FactoryFeatureFlags.Listeners.statsigName]: true,
+  [FactoryFeatureFlags.MissionLedger.statsigName]: true,
 };
 
 function withAirgapPins(

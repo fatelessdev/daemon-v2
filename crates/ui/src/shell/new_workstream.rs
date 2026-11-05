@@ -3,12 +3,19 @@
 //! workstream's name (required, 120 characters at most), its working
 //! directory, and whether it runs in a worktree, with Factory's note saying
 //! where the orchestrator starts. No machine choice: other machines are
-//! Factory computers (rank 47). Start (or ↵) makes the lead's chat, in a new
-//! worktree cut on `droid/<title>` when asked, and opens it; the lead's
-//! Droid session starts with its first message (Factory starts it at once,
-//! deviation 54). The steps show where the composer goes while it starts.
+//! Factory computers (rank 47). Droid's daemon checks the folder when it is
+//! picked ("Checking the folder…", `validateCwd` R:845523). Start (or ↵)
+//! initializes the lead's Droid session at once, Droid's daemon cutting the
+//! worktree when asked (R:861300-861400), then makes the lead's chat on that
+//! session and opens it.
 use super::*;
 use crate::harness::workstreams as words;
+
+/// `newMissionDialog.checkingWorkingDirectory` (R:1056749).
+const CHECKING_FOLDER: &str = "Checking the folder…";
+/// Droid's daemon didn't answer the check (`cwdValidation.daemonNotConnected`,
+/// worded for Daemon: deviation 80).
+const DAEMON_NOT_CONNECTED: &str = "Not connected to Droid's daemon.";
 
 /// Factory's longest workstream name (`titleCount`).
 const MAX_NAME: usize = 120;
@@ -46,6 +53,11 @@ pub(super) struct NewWorkstreamForm {
     worktree: bool,
     /// The branch a worktree is cut from (the folder's default), once read.
     base: Option<String>,
+    /// Droid's daemon is checking the folder (`isValidatingCwd`).
+    checking: bool,
+    /// Why the folder can't be used (`cwdValidationError`).
+    folder_error: Option<SharedString>,
+    _check: Option<Task<()>>,
     step: Option<Step>,
     error: Option<SharedString>,
     _events: Subscription,
@@ -114,12 +126,15 @@ impl Shell {
             folders_open: false,
             worktree: false,
             base: None,
+            checking: false,
+            folder_error: None,
+            _check: None,
             step: None,
             error: None,
             _events: events,
             _base: None,
         });
-        self.read_workstream_base(cx);
+        self.check_workstream_folder(cx);
         cx.notify();
     }
 
@@ -129,6 +144,58 @@ impl Shell {
         }
         self.new_workstream = None;
         cx.notify();
+    }
+
+    /// Droid's daemon checks the chosen folder, as Factory's `validateCwd`
+    /// does: whether it can be used, and whether it is a git repository (a
+    /// worktree needs one). Then its default branch is read.
+    fn check_workstream_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.new_workstream.as_mut() else {
+            return;
+        };
+        let Some(folder) = form.folders.get(form.folder).cloned() else {
+            return;
+        };
+        form.checking = true;
+        form.folder_error = None;
+        form.base = None;
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            form.checking = false;
+            form.folder_error = Some(DAEMON_NOT_CONNECTED.into());
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let check = engine
+                .client()
+                .call(methods::CHECK_DROID_FOLDER, serde_json::json!({ "path": folder.path }))
+                .await;
+            this.update(cx, |shell, cx| {
+                let Some(form) = shell.new_workstream.as_mut() else {
+                    return;
+                };
+                let Some(ix) = form.folders.iter().position(|f| f.path == folder.path).filter(|ix| *ix == form.folder)
+                else {
+                    return;
+                };
+                form.checking = false;
+                match check {
+                    Ok(check) => {
+                        form.folder_error = check["error"].as_str().map(|e| SharedString::from(e.to_owned()));
+                        form.folders[ix].git = check["isGitRepository"] == true;
+                    }
+                    Err(_) => form.folder_error = Some(DAEMON_NOT_CONNECTED.into()),
+                }
+                if !form.folders[ix].git {
+                    form.worktree = false;
+                }
+                shell.read_workstream_base(cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(form) = self.new_workstream.as_mut() {
+            form._check = Some(task);
+        }
     }
 
     /// The chosen folder's default branch, which a worktree is cut from.
@@ -175,13 +242,20 @@ impl Shell {
                 form.worktree = false;
             }
         }
-        self.read_workstream_base(cx);
+        self.check_workstream_folder(cx);
         cx.notify();
     }
 
-    /// Start: the lead's chat, in a new worktree when asked, then open it.
+    /// Start, as Factory's (R:861300-861400): the lead's Droid session is
+    /// initialized now, in a worktree Droid's daemon cuts when asked; then
+    /// its chat is made on that session, named, and opened. Refused while the
+    /// folder is being checked or can't be used (R:1056797).
     fn start_new_workstream(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.new_workstream.as_ref().filter(|f| f.step.is_none()) else {
+        let Some(form) = self
+            .new_workstream
+            .as_ref()
+            .filter(|f| f.step.is_none() && !f.checking && f.folder_error.is_none())
+        else {
             return;
         };
         let title = form.name.read(cx).text().trim().to_owned();
@@ -191,8 +265,14 @@ impl Shell {
         let Some(folder) = form.folders.get(form.folder).cloned() else {
             return;
         };
-        let worktree = form.worktree.then(|| form.base.clone()).flatten();
-        let wants_worktree = form.worktree;
+        // `worktreeInitFields`: the base branch when it was read (Droid's own
+        // choice otherwise) and the name's slug, which Droid prefixes `droid/`.
+        let worktree = (form.worktree && folder.git).then(|| {
+            serde_json::json!({
+                "baseBranch": form.base,
+                "promptSlug": words::worktree_branch(&title).trim_start_matches("droid/"),
+            })
+        });
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             if let Some(form) = self.new_workstream.as_mut() {
                 form.error = Some("The workstream could not start.".into());
@@ -200,13 +280,6 @@ impl Shell {
             cx.notify();
             return;
         };
-        if wants_worktree && worktree.is_none() {
-            if let Some(form) = self.new_workstream.as_mut() {
-                form.error = Some("The folder's branches couldn't be read, so no worktree can be cut yet.".into());
-            }
-            cx.notify();
-            return;
-        }
         // The lead: a Droid chat in workstream mode, on the composer's
         // current model and settings.
         let mut config = self.composer.read(cx).pickers().read(cx).resolved(cx).chat_config();
@@ -233,40 +306,35 @@ impl Shell {
             })
             .ok();
             let made: anyhow::Result<()> = async {
-                let (cwd, branch) = match &worktree {
-                    Some(base) => {
-                        let made = engine
-                            .client()
-                            .call(
-                                methods::CREATE_WORKTREE,
-                                serde_json::json!({
-                                    "repoPath": folder.path,
-                                    "branch": base,
-                                    "spaceId": folder.space_id,
-                                    "newBranch": words::worktree_branch(&title),
-                                }),
-                            )
-                            .await?;
-                        (
-                            made["path"].as_str().map(str::to_owned),
-                            made["branch"].as_str().map(str::to_owned),
-                        )
-                    }
-                    None => (None, None),
-                };
+                let mut launch = serde_json::json!({
+                    "cwd": folder.path,
+                    "title": title,
+                    "config": config,
+                });
+                if let Some(worktree) = worktree {
+                    launch["worktree"] = worktree;
+                }
+                let lead = engine.client().call(methods::LAUNCH_DROID_WORKSTREAM, launch).await?;
+                let session = lead["sessionId"].as_str().unwrap_or_default().to_owned();
+                let cwd = lead["cwd"].as_str().unwrap_or(&folder.path).to_owned();
                 let mut create = serde_json::json!({
                     "op": "createChat",
                     "chatId": chat_id,
                     "spaceId": folder.space_id,
                     "config": config,
+                    "cwd": cwd,
                 });
-                if let Some(cwd) = cwd {
-                    create["cwd"] = serde_json::json!(cwd);
-                }
-                if let Some(branch) = branch {
+                if let Some(branch) = lead["branch"].as_str() {
                     create["branch"] = serde_json::json!(branch);
                 }
                 engine.client().call(methods::MUTATE, create).await?;
+                engine
+                    .client()
+                    .call(
+                        methods::BIND_DROID_SESSION,
+                        serde_json::json!({ "chatId": chat_id, "sessionId": session, "cwd": cwd }),
+                    )
+                    .await?;
                 engine
                     .client()
                     .call(
@@ -312,6 +380,7 @@ impl Shell {
         let name = form.name.read(cx).text().to_string();
         let named = !name.trim().is_empty();
         let starting = form.step.is_some();
+        let startable = named && !starting && !form.checking && form.folder_error.is_none();
         let folder = form.folders.get(form.folder).cloned();
         let label = |text: &'static str| {
             div()
@@ -466,7 +535,9 @@ impl Shell {
                         field(form.folders_open)
                             .id("new-workstream-folder-field")
                             .cursor_pointer()
-                            .when(!starting, |el| {
+                            // Disabled while Droid's daemon checks it (R:1056730).
+                            .when(form.checking, |el| el.opacity(0.5))
+                            .when(!starting && !form.checking, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(form) = this.new_workstream.as_mut() {
                                         form.folders_open = !form.folders_open;
@@ -484,7 +555,24 @@ impl Shell {
                             )
                             .child(icon(icons::ALT_ARROW_DOWN).size(px(12.0)).text_color(theme.text_muted)),
                     )
-                    .child(folders),
+                    .child(folders)
+                    // Its error, else "Checking the folder…" (R:1056744-1056750).
+                    .children(match (&form.folder_error, form.checking) {
+                        (Some(error), _) => Some(
+                            div()
+                                .whitespace_normal()
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .text_color(theme.danger)
+                                .child(error.clone()),
+                        ),
+                        (None, true) => Some(
+                            div()
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .text_color(theme.text_muted)
+                                .child(CHECKING_FOLDER),
+                        ),
+                        (None, false) => None,
+                    }),
             )
             .child(
                 div()
@@ -531,8 +619,8 @@ impl Shell {
                     .child(
                         popover::btn_primary(&theme, "Start")
                             .id("new-workstream-start")
-                            .when(!named || starting, |el| el.opacity(0.5))
-                            .when(named && !starting, |el| {
+                            .when(!startable, |el| el.opacity(0.5))
+                            .when(startable, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| this.start_new_workstream(cx)))
                             }),
                     ),

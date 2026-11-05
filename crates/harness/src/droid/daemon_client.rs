@@ -39,7 +39,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// The air-gap identity's token (`runtime/auth/src/auth/common/constants.ts`).
 /// A non-`fk-` credential travels as `token` (`auth/utils.ts:429`).
-const AIRGAPPED_TOKEN: &str = "airgapped-token";
+pub(super) const AIRGAPPED_TOKEN: &str = "airgapped-token";
 /// The desktop app's caller id (`ClientType.WebDesktop`): an interactive
 /// connection, so questions and permission requests come to it.
 const CALLER: &str = "web-desktop";

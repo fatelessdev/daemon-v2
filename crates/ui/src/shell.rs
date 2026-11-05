@@ -91,6 +91,9 @@ mod harness_refocus;
 mod composer_banners;
 mod droid_loops;
 mod workstream_banners;
+mod workstream_listeners;
+mod spec_review;
+mod workstream_progress;
 mod workstream_settings;
 mod workstream_prs;
 mod droid_search;
@@ -2303,6 +2306,9 @@ pub struct Shell {
         Entity<crate::automations::AutomationsPage>,
         gpui::Subscription,
     )>,
+    /// An automation to open once the Automations page is made (Open in
+    /// Automations from a workstream before the page's first visit).
+    automations_open: Option<(String, String)>,
     /// Droid's Mission Control per mission chat, shown as the chat's Mission
     /// tab in the right pane (`RightSurface::Harness(HarnessTab::Mission)`).
     mission_tabs: std::collections::HashMap<
@@ -2315,6 +2321,7 @@ pub struct Shell {
     >,
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
+    spec_reviews: spec_review::SpecReviews,
     droid_session: Option<droid_session::DroidSessionWatch>,
     /// The sidebar's Workstreams section (`workstreams_section`).
     workstreams_section: Option<workstreams_section::WorkstreamsSection>,
@@ -2954,6 +2961,7 @@ impl Shell {
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
             mission_v2: None,
+            spec_reviews: Default::default(),
             droid_session: None,
             droid_defaults_page: None,
             droid_subagent_host: None,
@@ -2968,6 +2976,7 @@ impl Shell {
             mission_nav_targets: Vec::new(),
             missions_page: None,
             automations_page: None,
+            automations_open: None,
             workstream_automations: None,
             workstreams_section: None,
             new_workstream: None,
@@ -4782,6 +4791,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            TranscriptEvent::OpenSpecReview { plan, title } => {
+                self.open_spec_card(plan.clone(), title.clone(), cx);
+            }
             TranscriptEvent::OpenSubagent {
                 chat_id,
                 doc_id,
@@ -11577,7 +11589,8 @@ impl Shell {
         let interrupting = selected_chat
             .as_deref()
             .is_some_and(|chat_id| composer.read(cx).is_interrupting(chat_id));
-        let escape_stops_active_agent = self.settings.escape_stops_active_agent;
+        let escape_stops_active_agent =
+            self.settings.escape_stops_active_agent && !self.spec_question_waiting(cx);
 
         match resolve_shell_escape(
             &event.keystroke.key,
@@ -13242,9 +13255,12 @@ impl Shell {
                             .and_then(|orchestrator| self.mission_tabs.get(&orchestrator))
                             .map(|(mission, _, _)| mission.clone().into_any_element()),
                         HarnessTab::Agents => self.render_workstream_roster(cx),
+                        HarnessTab::Files => self.render_workstream_files(cx),
                         HarnessTab::Prs => self.render_workstream_prs_tab(cx),
                         HarnessTab::Subagents => self.render_droid_subagents(cx),
                         HarnessTab::Automations => self.render_workstream_automations(cx),
+                        HarnessTab::Progress => self.render_workstream_progress(cx),
+                        HarnessTab::Plan => self.render_spec_review(cx),
                     };
                     shown.unwrap_or_else(|| self.render_surface_picker(cx))
                 }
@@ -13349,6 +13365,7 @@ impl Shell {
     /// (icon + label). The old two-card grid clipped in narrow panes and
     /// wasted short ones.
     fn render_surface_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::harness::tabs::LauncherRow;
         let theme = Theme::of(cx).clone();
         let text = theme.text;
         let muted = theme.text_muted;
@@ -13358,11 +13375,15 @@ impl Shell {
             .harness_launcher_tabs(cx)
             .into_iter()
             .partition(|tab| *tab == crate::harness::tabs::HarnessTab::Automations);
-        let row = |id: &'static str, icon_path: &'static str, title: &'static str| {
+        // Harness mode: each row's line beneath, as Factory's launcher has.
+        let describe = self.launcher_describer(cx);
+        let row = |id: &'static str, icon_path: &'static str, title: &'static str, launcher: LauncherRow| {
+            let description = describe(launcher);
             div()
                 .id(id)
                 .w_full()
-                .h(px(44.0))
+                .min_h(px(44.0))
+                .when(description.is_some(), |el| el.py(px(8.0)))
                 .px(px(14.0))
                 .rounded(px(10.0))
                 .border_1()
@@ -13377,10 +13398,24 @@ impl Shell {
                 .child(icon(icon_path).size(px(15.0)).flex_none().text_color(muted))
                 .child(
                     div()
-                        .text_size(crate::typography::ui_rems(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(text)
-                        .child(SharedString::from(title)),
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(crate::typography::ui_rems(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(text)
+                                .child(SharedString::from(title)),
+                        )
+                        .when_some(description, |el, line| {
+                            el.child(
+                                div()
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(muted)
+                                    .child(SharedString::from(line)),
+                            )
+                        }),
                 )
         };
         div()
@@ -13398,16 +13433,16 @@ impl Shell {
                     .flex_col()
                     .gap(px(8.0))
                     .children(leading_tabs.into_iter().map(|tab| {
-                        row(tab.id(), tab.icon(), tab.label())
+                        row(tab.id(), tab.icon(), tab.label(), LauncherRow::Harness(tab))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
                     }))
                     .child(
-                        row("surface-card-browser", icons::GLOBE, "Browser").on_click(cx.listener(
+                        row("surface-card-browser", icons::GLOBE, "Browser", LauncherRow::Browser).on_click(cx.listener(
                             |this, _, window, cx| this.add_browser_surface(None, window, cx),
                         )),
                     )
                     .child(
-                        row("surface-card-terminal", icons::TERMINAL, "Terminal").on_click(
+                        row("surface-card-terminal", icons::TERMINAL, "Terminal", LauncherRow::Terminal).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.add_terminal_surface(cx);
                             }),
@@ -13416,13 +13451,13 @@ impl Shell {
                     // Git surfaces only where there IS git — the pane itself
                     // no longer gates on it (terminals work anywhere).
                     .when(self.space_git_detected(cx), |el| {
-                        el.child(row("surface-card-diffs", icons::LIST, "Diffs").on_click(
+                        el.child(row("surface-card-diffs", icons::LIST, "Diffs", LauncherRow::Diffs).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.add_diff_surface(window, cx);
                             }),
                         ))
                         .child(
-                            row("surface-card-history", icons::GIT_BRANCH, "History").on_click(
+                            row("surface-card-history", icons::GIT_BRANCH, "History", LauncherRow::History).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.add_history_surface(window, cx);
                                 }),
@@ -13430,7 +13465,7 @@ impl Shell {
                         )
                     })
                     .children(trailing_tabs.into_iter().map(|tab| {
-                        row(tab.id(), tab.icon(), tab.label())
+                        row(tab.id(), tab.icon(), tab.label(), LauncherRow::Harness(tab))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
                     })),
             )
@@ -13876,8 +13911,10 @@ impl Shell {
                 leading_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
             let trailing_rows: Vec<_> =
                 trailing_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
+            let describe = self.launcher_describer(cx);
+            let plus_label = |title: &'static str, row| harness_tab_launcher::launcher_label(title, describe(row), &theme);
             let menu = popover::popover_card(&theme)
-                .w(px(168.0))
+                .w(px(if self.state.read(cx).mode.is_harness() { 240.0 } else { 168.0 }))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_right_plus(cx)))
                 .child(
                     div()
@@ -13897,7 +13934,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Files")),
+                                .child(plus_label("Files", crate::harness::tabs::LauncherRow::Files)),
                         )
                         .child(
                             popover::menu_row(&theme, false, "right-plus-browser")
@@ -13911,7 +13948,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Browser")),
+                                .child(plus_label("Browser", crate::harness::tabs::LauncherRow::Browser)),
                         )
                         .child(
                             popover::menu_row(&theme, false, "right-plus-terminal")
@@ -13925,7 +13962,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Terminal")),
+                                .child(plus_label("Terminal", crate::harness::tabs::LauncherRow::Terminal)),
                         )
                         .when(self.space_git_detected(cx), |menu| {
                             menu.child(
@@ -13940,7 +13977,7 @@ impl Shell {
                                             .size(px(13.0))
                                             .text_color(theme.text_muted),
                                     )
-                                    .child(SharedString::from("Diffs")),
+                                    .child(plus_label("Diffs", crate::harness::tabs::LauncherRow::Diffs)),
                             )
                             .child(
                                 popover::menu_row(&theme, false, "right-plus-history")
