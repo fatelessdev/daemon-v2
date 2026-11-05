@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use zeron_doc::{MessagePart, SessionMessageEntry};
 use zeron_proto::{
     ToolCall,
-    mission::{AgentAttention, MissionSnapshot, MissionV2AgentStatus, MissionV2Listing},
+    mission::{AgentAttention, MissionSnapshot, MissionV2AgentStatus, MissionV2Listing, WorkerActivity},
 };
 
 /// The roster's groups, in the app's order (`missionV2Agents.group.*`).
@@ -92,6 +92,10 @@ const SPAWN_TOOL: &str = "SpawnAgent";
 pub struct Inputs<'a> {
     pub listing: Option<&'a MissionV2Listing>,
     pub snapshot: Option<&'a MissionSnapshot>,
+    /// The listed agents' working states Droid's daemon broadcast since the
+    /// connection to it last opened (`getBroadcastWorkingState` while
+    /// `isCurrent`).
+    pub broadcast: &'a HashMap<String, WorkerActivity>,
     /// The lead's transcript, for its spawns.
     pub lead: &'a [SessionMessageEntry],
     /// The lead's turn is running (`isOrchestratorWorking`).
@@ -114,7 +118,13 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             continue;
         }
         let session = listed.session_id.as_str();
-        let live = snapshot.and_then(|s| s.worker_activity.get(session));
+        // Live when the lead relays the agent's state or the daemon's
+        // broadcast of it is current (`wcu`: `s || a?.isCurrent`); the
+        // newer of the two when both are.
+        let live = newest(
+            snapshot.and_then(|s| s.worker_activity.get(session)),
+            inputs.broadcast.get(session),
+        );
         let waiting_on = snapshot
             .and_then(|s| s.agent_attention.get(session))
             .copied();
@@ -218,6 +228,14 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
     let pending = pending_spawns(inputs, &agents);
     agents.extend(pending);
     agents
+}
+
+/// The later of two reports of a working state.
+fn newest<'a>(a: Option<&'a WorkerActivity>, b: Option<&'a WorkerActivity>) -> Option<&'a WorkerActivity> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.changed_at_ms > a.changed_at_ms { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 /// A group folded until the person opens it: Archived (`Hru`).
@@ -482,7 +500,7 @@ pub fn activity_line(agent: &Agent) -> Option<(String, bool)> {
 mod tests {
     use super::*;
     use zeron_doc::MessageRole;
-    use zeron_proto::mission::{MissionV2Agent, WorkerActivity};
+    use zeron_proto::mission::MissionV2Agent;
 
     fn listed(
         session: &str,
@@ -595,6 +613,7 @@ mod tests {
             snapshot: Some(&snapshot),
             lead: &[],
             lead_working: true,
+            broadcast: &HashMap::new(),
             seen: &seen,
             now_ms: 0,
         };
@@ -655,6 +674,7 @@ mod tests {
         let all = agents(&Inputs {
             listing: Some(&listing),
             snapshot: Some(&snapshot),
+            broadcast: &HashMap::new(),
             lead: &[],
             lead_working: false,
             seen: &seen,
@@ -667,6 +687,41 @@ mod tests {
             all.iter().find(|a| a.session == "fresh").unwrap().name,
             "Agent fresh"
         );
+    }
+
+    #[test]
+    fn a_current_broadcast_is_live_and_the_newer_report_wins() {
+        let listing = MissionV2Listing {
+            pull_requests: Vec::new(),
+            session_id: "lead".into(),
+            title: None,
+            cwd: None,
+            updated_at: None,
+            agents: vec![
+                listed("a", "A", MissionV2AgentStatus::Idle, "2026-11-03T10:00:00Z"),
+                listed("b", "B", MissionV2AgentStatus::Working, "2026-11-03T10:00:00Z"),
+            ],
+        };
+        let activity = |state: &str, changed_at_ms| WorkerActivity { state: state.into(), changed_at_ms };
+        let mut snapshot = MissionSnapshot::default();
+        snapshot.worker_activity.insert("b".into(), activity("executing_tool", 5));
+        let broadcast = HashMap::from([
+            ("a".to_owned(), activity("streaming_assistant_message", 7)),
+            ("b".to_owned(), activity("idle", 9)),
+        ]);
+        let seen = HashMap::new();
+        let all = agents(&Inputs {
+            listing: Some(&listing),
+            snapshot: Some(&snapshot),
+            broadcast: &broadcast,
+            lead: &[],
+            lead_working: false,
+            seen: &seen,
+            now_ms: 0,
+        });
+        let of = |s: &str| all.iter().find(|a| a.session == s).unwrap();
+        assert_eq!((of("a").status, of("a").live, of("a").changed_at_ms), (Status::Working, true, 7));
+        assert_eq!((of("b").status, of("b").changed_at_ms), (Status::Idle, 9));
     }
 
     #[test]
@@ -699,9 +754,11 @@ mod tests {
             spawn("t6", "Failed", true, Some("error"), 1_000),
         ];
         let seen = HashMap::new();
+        let broadcast = HashMap::new();
         let inputs = |working| Inputs {
             listing: Some(&listing),
             snapshot: None,
+            broadcast: &broadcast,
             lead: &lead,
             lead_working: working,
             seen: &seen,

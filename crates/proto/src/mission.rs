@@ -535,6 +535,17 @@ pub struct WorkerActivity {
     pub changed_at_ms: i64,
 }
 
+/// A session's working state as Droid's daemon broadcasts it to every
+/// connection (`droid_working_state_changed`), stamped when it arrived, as
+/// the desktop app's runtime stamps `lastBroadcast` (`bindBroadcasts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingStateBroadcast {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub activity: WorkerActivity,
+}
+
 /// The phase Mission Control's worker activity line shows
 /// (`MissionWorkerActivityStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

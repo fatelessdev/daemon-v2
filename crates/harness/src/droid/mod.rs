@@ -41,6 +41,7 @@ pub mod store;
 mod subagent;
 pub mod system_blocks;
 pub mod thread;
+mod working_states;
 
 pub use automations::AutomationAction;
 pub use daemon::keep_running as keep_daemon_running;
@@ -134,6 +135,13 @@ pub async fn workstreams_on(
 /// daemon can't be reached, the error says so.
 pub async fn list_missions_v2() -> Result<Vec<zeron_proto::mission::MissionV2Listing>, HarnessError> {
     workstreams_on(daemon_client::port(&Default::default())).await
+}
+
+/// Every session's working-state change this device's Droid daemon
+/// broadcasts ([`working_states`]), until the connection to it drops.
+pub async fn working_states()
+-> Result<BoxStream<'static, zeron_proto::mission::WorkingStateBroadcast>, HarnessError> {
+    working_states::watch(daemon_client::port(&Default::default())).await
 }
 
 /// This device's automations, by name, as Droid's daemon hosts them.

@@ -43,7 +43,7 @@ const AIRGAPPED_TOKEN: &str = "airgapped-token";
 /// The desktop app's caller id (`ClientType.WebDesktop`): an interactive
 /// connection, so questions and permission requests come to it.
 const CALLER: &str = "web-desktop";
-const SESSION_NOTIFICATION: &str = "daemon.session_notification";
+pub(super) const SESSION_NOTIFICATION: &str = "daemon.session_notification";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session's frames wait here while its driver is busy.
 const SESSION_BUFFER: usize = 512;

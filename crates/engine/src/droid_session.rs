@@ -28,6 +28,15 @@ pub(crate) async fn watch(params: serde_json::Value) -> Result<BoxStream<'static
     .boxed())
 }
 
+/// `WatchDroidWorkingStates`: each working-state change Droid's daemon
+/// broadcasts, until the connection to it drops.
+pub(crate) async fn working_states() -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
+    let changes = zeron_harness::droid::working_states()
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))?;
+    Ok(changes.filter_map(|change| async move { serde_json::to_value(change).ok() }).boxed())
+}
+
 /// `DroidDefaults` (`patch` none) and `UpdateDroidDefaults`.
 pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_json::Value, RpcError> {
     match patch {

@@ -2285,6 +2285,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MISSIONS_V2
             | methods::MISSION_ENTRY
             | methods::WATCH_DROID_SESSION
+            | methods::WATCH_DROID_WORKING_STATES
             | methods::DROID_SESSION_ACTION
             | methods::DROID_DEFAULTS
             | methods::UPDATE_DROID_DEFAULTS
@@ -2431,6 +2432,7 @@ fn is_stream_method(method: &str) -> bool {
         methods::WATCH_DOC_MESSAGES
             | methods::WATCH_MISSION
             | methods::WATCH_DROID_SESSION
+            | methods::WATCH_DROID_WORKING_STATES
             | methods::WATCH_QUEUE
             | methods::SUBSCRIBE_TERMINAL
             | methods::WATCH_CHECKOUT_DIFFS
@@ -3593,6 +3595,9 @@ impl RpcService for EngineRpc {
             }
             methods::WATCH_DROID_SESSION => {
                 Ok(RpcReply::Stream(crate::droid_session::watch(params).await?))
+            }
+            methods::WATCH_DROID_WORKING_STATES => {
+                Ok(RpcReply::Stream(crate::droid_session::working_states().await?))
             }
             methods::DROID_SESSION_ACTION => {
                 match crate::droid_session::change_directory(&params, &self.workspace, &self.sessions).await? {

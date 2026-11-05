@@ -87,6 +87,7 @@ mod new_workstream;
 mod droid_stop;
 mod mission_header;
 mod mission_v2_view;
+mod harness_refocus;
 mod composer_banners;
 mod droid_loops;
 mod workstream_banners;
@@ -14740,6 +14741,9 @@ impl Render for Shell {
                             state.window_activated(cx);
                         }
                     });
+                    if active {
+                        this.harness_window_activated(cx);
+                    }
                     if window.is_window_active()
                         && let Some(update) = crate::app_update::AppUpdate::global(cx)
                     {

@@ -10,7 +10,8 @@ use super::*;
 use crate::harness::workstreams::{self as section, Corner, Row};
 use zeron_proto::mission::MissionV2Listing;
 
-/// How often the section reads the workstreams again.
+/// How often the section reads the workstreams again; the window coming
+/// back to the front reads them too ([`super::harness_refocus`]).
 const REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct WorkstreamsSection {
@@ -47,7 +48,7 @@ impl Shell {
 
     /// Read every device's workstreams (`ListMissionsV2`): this one and each
     /// device with a project.
-    fn read_workstreams(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
+    pub(super) fn read_workstreams(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
         let state = self.state.read(cx);
         let engine = state.engine().cloned()?;
         let local = state.local_device_id.clone();

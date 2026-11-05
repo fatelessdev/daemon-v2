@@ -12,6 +12,7 @@ pub mod page;
 mod pane;
 mod parts;
 pub mod schedule;
+pub mod store;
 pub mod templates;
 mod visual;
 mod welcome;

@@ -9,9 +9,15 @@
 //!   the lead chat's mission state like a mission worker's: activity per
 //!   agent, plus what an agent needs from you (`agent_attention`). The roster
 //!   watches that state (`WatchMission`).
+//! - Droid's daemon also broadcasts every session's working state to every
+//!   connection; the roster takes its listed agents' from there too, as the
+//!   desktop app's roster does (`_cu` subscribes `subscribeToBroadcastWorkingStates`
+//!   for `pYd(listedAgents)`), so an agent the lead doesn't relay still shows
+//!   live (`WatchDroidWorkingStates`).
 //! - The team as Droid's files list it (titles, last words) is read when the
-//!   chat opens, when an agent the files don't list yet shows up live, and
-//!   every half minute (`ListMissionsV2`).
+//!   chat opens, when an agent the files don't list yet shows up live, when
+//!   the window comes back to the front, and every 15 seconds
+//!   (`ListMissionsV2`).
 //! - Picking an agent opens its own session as a child chat of the lead
 //!   (docs/adr/0004): its transcript, composer and questions are its own,
 //!   and the roster stays on show beside it. Rename an agent by
@@ -27,8 +33,10 @@ const NO_AGENTS_YET: &str = "No agents yet";
 const LOADING_AGENTS: &str = "Loading agents…";
 const AGENTS_SHOW_UP: &str = "Agents show up here as the orchestrator delegates work.";
 
-/// How often the team is read from Droid's files besides the live triggers.
-const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the team is read from Droid's files besides the live triggers:
+/// the roster's agents query refetches every 15 seconds (`C1.agents`,
+/// `refetchInterval: M4e`, `M4e = 15e3`, R:855594).
+const LISTING_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
 /// After a rename, when the files are read again for the new title.
 const RENAME_REREAD: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a rename's title stands in for the files' before they have it.
@@ -38,6 +46,10 @@ pub(super) struct MissionV2View {
     pub(super) chat_id: String,
     /// The lead chat's mission state, live.
     snapshot: Option<MissionSnapshot>,
+    /// The listed agents' working states as Droid's daemon last broadcast
+    /// them, while the stream of them lasts (the desktop app's
+    /// `lastBroadcast` while `isCurrent`).
+    broadcast: std::collections::HashMap<String, zeron_proto::mission::WorkerActivity>,
     /// The team as Droid's files list it.
     pub(super) listing: Option<MissionV2Listing>,
     /// A read of the files in flight.
@@ -67,6 +79,7 @@ pub(super) struct MissionV2View {
     /// When the person last opened each agent (the unread dot).
     seen: std::collections::HashMap<String, i64>,
     _watch: Task<()>,
+    _broadcast: Task<()>,
     _refresh: Task<()>,
     _models: Task<()>,
     _listing: Option<Task<()>>,
@@ -79,6 +92,7 @@ impl MissionV2View {
         let mut team = roster::agents(&roster::Inputs {
             listing: self.listing.as_ref(),
             snapshot: self.snapshot.as_ref(),
+            broadcast: &self.broadcast,
             lead,
             lead_working,
             seen: &self.seen,
@@ -207,6 +221,7 @@ impl Shell {
                 cx.background_executor().timer(RETRY_DELAY).await;
             }
         });
+        let broadcast = self.watch_mission_v2_broadcasts(chat_id, cx);
         let chat = chat_id.to_owned();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
@@ -235,6 +250,7 @@ impl Shell {
         self.mission_v2 = Some(MissionV2View {
             chat_id: chat_id.to_owned(),
             snapshot: None,
+            broadcast: Default::default(),
             listing: None,
             reading: false,
             models: Vec::new(),
@@ -251,10 +267,83 @@ impl Shell {
             renamed: Default::default(),
             seen: Default::default(),
             _watch: watch,
+            _broadcast: broadcast,
             _refresh: refresh,
             _models: models,
             _listing: None,
         });
+    }
+
+    /// Follow the working states the lead's device's Droid daemon
+    /// broadcasts (`WatchDroidWorkingStates`), keeping the listed agents'
+    /// (`bindBroadcasts`). When the stream ends the connection to the daemon
+    /// dropped, and what it said is no longer current
+    /// (`markBroadcastWorkingStatesStale`); the stream opens again.
+    fn watch_mission_v2_broadcasts(&self, chat_id: &str, cx: &mut Context<Self>) -> Task<()> {
+        let state = self.state.clone();
+        let chat = chat_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+            loop {
+                let Some(engine) = state.read_with(cx, |state, _| state.engine().cloned()) else {
+                    return;
+                };
+                let Ok(target) = this.update(cx, |shell, cx| shell.mission_v2_target(&chat, cx)) else {
+                    return;
+                };
+                let mut params = serde_json::json!({});
+                if let Some(target) = target {
+                    params["targetDeviceId"] = serde_json::Value::String(target);
+                }
+                if let Ok(mut rx) = engine
+                    .client()
+                    .subscribe_checked(methods::WATCH_DROID_WORKING_STATES, params)
+                    .await
+                {
+                    while let Some(value) = rx.recv().await {
+                        let Ok(change) = serde_json::from_value::<zeron_proto::mission::WorkingStateBroadcast>(value)
+                        else {
+                            continue;
+                        };
+                        let alive = this
+                            .update(cx, |shell, cx| {
+                                let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat) else {
+                                    return false;
+                                };
+                                let listed = view
+                                    .listing
+                                    .as_ref()
+                                    .is_some_and(|l| l.agents.iter().any(|a| a.session_id == change.session_id));
+                                if listed {
+                                    view.broadcast.insert(change.session_id, change.activity);
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            return;
+                        }
+                    }
+                }
+                let alive = this
+                    .update(cx, |shell, cx| {
+                        let Some(view) = shell.mission_v2.as_mut().filter(|v| v.chat_id == chat) else {
+                            return false;
+                        };
+                        if !view.broadcast.is_empty() {
+                            view.broadcast.clear();
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+                cx.background_executor().timer(RETRY_DELAY).await;
+            }
+        })
     }
 
     /// A new mission state for `chat_id`; false once that chat is no longer
@@ -289,7 +378,7 @@ impl Shell {
     }
 
     /// Read the team from Droid's files (one read at a time).
-    fn read_mission_v2_listing(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_mission_v2_listing(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.mission_v2.as_ref() else {
             return;
         };
@@ -329,6 +418,9 @@ impl Shell {
                         view.listing = listing;
                     }
                     let listed = view.listing.as_ref();
+                    // An agent no longer listed is no longer subscribed.
+                    view.broadcast
+                        .retain(|session, _| listed.is_some_and(|l| l.agents.iter().any(|a| &a.session_id == session)));
                     view.renamed.retain(|session, (title, at)| {
                         let landed = listed.is_some_and(|l| {
                             l.agents

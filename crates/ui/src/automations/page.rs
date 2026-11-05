@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, Window};
 use zeron_proto::automation::{
     AutomationHistory, AutomationListing, AutomationPendingSetup, AutomationUpdate, AutomationVisual,
-    AutomationsListing,
 };
 use zeron_rpc::methods;
 
@@ -205,8 +204,11 @@ pub struct AutomationsPage {
     pub(super) data_dir: std::path::PathBuf,
     /// The browser environment the visual's page lives in.
     pub(super) browser: crate::browser::BrowserContext,
+    /// The app's automations, shared with the workstream tab; `listed` and
+    /// `loading` mirror it.
+    store: Entity<super::store::AutomationsStore>,
+    _store: Subscription,
     _poll: Task<()>,
-    pub(super) _load: Option<Task<()>>,
     pub(super) _models: Option<Task<()>>,
     pub(super) _action: Option<Task<()>>,
 }
@@ -223,12 +225,19 @@ impl AutomationsPage {
         let search = Self::field("Search automations", cx);
         let template_search = Self::field("Search templates", cx);
         let welcome_seen = super::welcome::seen(&data_dir);
+        let store = super::store::AutomationsStore::global(&state, cx);
+        let observe = cx.observe(&store, |page: &mut Self, store, cx| {
+            let store = store.read(cx);
+            page.listed = store.listed().clone();
+            page.loading = store.loading();
+            cx.notify();
+        });
         let mut page = Self {
             state,
             scroll: widgets::PageScroll::default(),
             screen: Screen::List,
-            listed: HashMap::new(),
-            loading: false,
+            listed: store.read(cx).listed().clone(),
+            loading: store.read(cx).loading(),
             search,
             template_search,
             trigger: TriggerFilter::All,
@@ -247,8 +256,9 @@ impl AutomationsPage {
             welcome_seen,
             data_dir,
             browser,
+            store,
+            _store: observe,
             _poll: Self::poll(cx),
-            _load: None,
             _models: None,
             _action: None,
         };
@@ -266,17 +276,6 @@ impl AutomationsPage {
         let text = text.to_owned();
         field.input.update(cx, |input, cx| input.set_text(text, cx));
         field
-    }
-
-    /// The devices to read: this one and every device with a project.
-    fn devices(state: &AppState) -> Vec<String> {
-        let mut devices: Vec<String> = state.local_device_id.iter().cloned().collect();
-        for space in &state.spaces {
-            if !devices.contains(&space.device_id) {
-                devices.push(space.device_id.clone());
-            }
-        }
-        devices
     }
 
     pub(super) fn target(&self, device: &str, cx: &App) -> Option<String> {
@@ -305,44 +304,10 @@ impl AutomationsPage {
         })
     }
 
+    /// Read every device's automations again, for this page and the
+    /// workstream tab alike.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        let Some(engine) = state.engine().cloned() else {
-            return;
-        };
-        let local = state.local_device_id.clone();
-        let devices = Self::devices(state);
-        self.loading = true;
-        self._load = Some(cx.spawn(async move |this, cx| {
-            let reads = devices.into_iter().map(|device| {
-                let engine = engine.clone();
-                let local = local.clone();
-                async move {
-                    let mut params = serde_json::json!({});
-                    if local.as_deref() != Some(device.as_str()) {
-                        params["targetDeviceId"] = serde_json::Value::String(device.clone());
-                    }
-                    let result = engine
-                        .client()
-                        .call(methods::LIST_AUTOMATIONS, params)
-                        .await
-                        .map_err(|err| err.to_string())
-                        .and_then(|value| {
-                            serde_json::from_value::<AutomationsListing>(value).map_err(|err| err.to_string())
-                        })
-                        .map(|listed| (listed.automations, listed.pending_setups));
-                    (device, result)
-                }
-            });
-            let results = futures::future::join_all(reads).await;
-            this.update(cx, |page, cx| {
-                page.listed = results.into_iter().collect();
-                page.loading = false;
-                cx.notify();
-            })
-            .ok();
-        }));
-        cx.notify();
+        self.store.update(cx, |store, cx| store.refresh(cx));
     }
 
     /// Every row, across devices.

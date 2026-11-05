@@ -7,11 +7,11 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    AnyElement, App, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use zeron_proto::automation::{AutomationHistory, AutomationUpdate, AutomationsListing};
+use zeron_proto::automation::{AutomationHistory, AutomationUpdate};
 use zeron_rpc::methods;
 
 use super::model::{self, PaneStatus, Row, RunStats};
@@ -50,8 +50,11 @@ pub struct AutomationsPane {
     edit: Option<PaneEdit>,
     confirm_delete: bool,
     error: Option<String>,
+    /// The app's automations, shared with the Automations page; `rows`
+    /// holds this device's.
+    store: Entity<super::store::AutomationsStore>,
+    _store: gpui::Subscription,
     _poll: Task<()>,
-    _load: Option<Task<()>>,
     _runs: Option<Task<()>>,
     _action: Option<Task<()>>,
 }
@@ -61,6 +64,11 @@ impl EventEmitter<AutomationsPageEvent> for AutomationsPane {}
 impl AutomationsPane {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let search = AutomationsPage::field_for(cx, "Search automations");
+        let store = super::store::AutomationsStore::global(&state, cx);
+        let observe = cx.observe(&store, |pane: &mut Self, _, cx| {
+            pane.rows = pane.local_rows(cx);
+            cx.notify();
+        });
         let mut pane = Self {
             state,
             sessions: HashSet::new(),
@@ -74,20 +82,23 @@ impl AutomationsPane {
             edit: None,
             confirm_delete: false,
             error: None,
+            store,
+            _store: observe,
             _poll: Self::poll(cx),
-            _load: None,
             _runs: None,
             _action: None,
         };
+        pane.rows = pane.local_rows(cx);
         pane.refresh(cx);
         pane
     }
 
-    /// The workstream's sessions, each render; a change re-reads the list.
+    /// The workstream's sessions, each render. The list is the app's, so a
+    /// change only filters it again (Factory's list query has no session in
+    /// its key, `Rh.list()`).
     pub fn set_sessions(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
         if sessions != self.sessions {
             self.sessions = sessions;
-            self.refresh(cx);
             cx.notify();
         }
     }
@@ -112,28 +123,20 @@ impl AutomationsPane {
         cx.notify();
     }
 
+    /// Read the automations again, for this tab and the Automations page
+    /// alike.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        let (Some(engine), Some(device)) = (state.engine().cloned(), state.local_device_id.clone()) else {
-            return;
-        };
-        self._load = Some(cx.spawn(async move |this, cx| {
-            let listed = engine
-                .client()
-                .call(methods::LIST_AUTOMATIONS, serde_json::json!({}))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|v| serde_json::from_value::<AutomationsListing>(v).map_err(|e| e.to_string()))
-                .map(|listed| {
-                    let map = std::collections::HashMap::from([(device.clone(), (listed.automations, listed.pending_setups))]);
-                    model::rows(&map, map.keys().collect())
-                });
-            this.update(cx, |pane, cx| {
-                pane.rows = Some(listed);
-                cx.notify();
-            })
-            .ok();
-        }));
+        self.store.update(cx, |store, cx| store.refresh(cx));
+    }
+
+    /// This device's rows, from the store: none until it has been read.
+    fn local_rows(&self, cx: &App) -> Option<Result<Vec<Row>, String>> {
+        let device = self.state.read(cx).local_device_id.clone()?;
+        let listed = self.store.read(cx).listed().get(&device)?.clone();
+        Some(listed.map(|listed| {
+            let map = std::collections::HashMap::from([(device, listed)]);
+            model::rows(&map, map.keys().collect())
+        }))
     }
 
     fn mine(&self) -> Vec<Row> {

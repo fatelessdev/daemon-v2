@@ -493,6 +493,11 @@ pub mod methods {
     /// state, retry, compaction cutoff, tools, hooks, background processes,
     /// queue, settings), the current one first, then each change.
     pub const WATCH_DROID_SESSION: &str = "WatchDroidSession";
+    /// `{targetDeviceId?}` → stream of `WorkingStateBroadcast`: every
+    /// session's working-state change that device's Droid daemon broadcasts
+    /// to all its connections, as it arrives. The stream ends when the
+    /// daemon connection drops; what it said is stale from then on.
+    pub const WATCH_DROID_WORKING_STATES: &str = "WatchDroidWorkingStates";
     /// `{targetDeviceId?, sessionId, action: DroidSessionAction}` → `{}`:
     /// one of the session's own actions on that device's Droid daemon.
     pub const DROID_SESSION_ACTION: &str = "DroidSessionAction";
