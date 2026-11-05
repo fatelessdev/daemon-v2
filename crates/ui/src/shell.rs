@@ -2294,9 +2294,11 @@ pub struct Shell {
         Entity<crate::mission_control::page::MissionsPage>,
         gpui::Subscription,
     )>,
+    /// A workstream's Automations tab, made on first show.
+    workstream_automations: Option<(Entity<crate::automations::AutomationsPane>, gpui::Subscription)>,
     /// Harness mode's Automations page, made on first visit.
     automations_page: Option<(
-        Entity<crate::automations_page::AutomationsPage>,
+        Entity<crate::automations::AutomationsPage>,
         gpui::Subscription,
     )>,
     /// Droid's Mission Control per mission chat, shown as the chat's Mission
@@ -2959,6 +2961,7 @@ impl Shell {
             mission_nav_targets: Vec::new(),
             missions_page: None,
             automations_page: None,
+            workstream_automations: None,
             workstreams_section: None,
             new_workstream: None,
             droid_stop_confirm: None,
@@ -5511,6 +5514,13 @@ impl Shell {
         }
         if matches!(self.route, Route::Settings(_)) && !matches!(route, Route::Settings(_)) {
             self.reset_settings_search(cx);
+        }
+        // The Automations Dashboard's visual is a native page: off the route,
+        // it hides (it would otherwise float over the next page).
+        if !matches!(route, Route::Automations)
+            && let Some((page, _)) = &self.automations_page
+        {
+            page.update(cx, |page, cx| page.hide_visual(cx));
         }
         let was_pull_requests = matches!(self.route, Route::PullRequests);
         let will_show_pull_requests = matches!(route, Route::PullRequests);
@@ -13177,6 +13187,7 @@ impl Shell {
                         HarnessTab::Agents => self.render_workstream_roster(cx),
                         HarnessTab::Prs => self.render_workstream_prs_tab(cx),
                         HarnessTab::Subagents => self.render_droid_subagents(cx),
+                        HarnessTab::Automations => self.render_workstream_automations(cx),
                     };
                     shown.unwrap_or_else(|| self.render_surface_picker(cx))
                 }

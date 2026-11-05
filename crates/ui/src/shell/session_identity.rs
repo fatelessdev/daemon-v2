@@ -56,7 +56,15 @@ impl Shell {
                         .text_color(theme.text_muted)
                         .hover(|style| style.bg(theme.glass_hover()).text_color(theme.text))
                         .child(SharedString::from(title))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_chat(id.clone(), cx))),
+                        // The crumb sits in the titlebar's drag strip: carve it
+                        // out as `header_icon_button` does, or Windows takes
+                        // the press as a window drag and the click never lands.
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_chat(id.clone(), cx)
+                        })),
                 )
                 .child(
                     icon(icons::ALT_ARROW_RIGHT)

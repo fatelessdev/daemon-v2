@@ -25,10 +25,10 @@ pub struct AutomationListing {
     /// Droid's `lastRunStatus` (`success`, `failed`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<String>,
+    /// The newest run (the first page of its history), for the list's
+    /// Running and Failed dots (`Xbr` reads `history[0]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_run_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_count: Option<u64>,
+    pub latest_run: Option<AutomationRun>,
     /// The automation's folder.
     pub path: String,
     /// Droid's stable id for it (`HEARTBEAT.md`'s `id`), when it has one.
@@ -49,6 +49,20 @@ pub struct AutomationListing {
     /// daemon reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// The session its runs are delivered to; a workstream's Automations tab
+    /// lists the ones aimed at its lead or agents (`iiu`, R:883084).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<String>,
+    /// The workstream it belongs to (a workstream's Automations tab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<String>,
+    /// Its setup session's state while Droid scaffolds it (`creating`,
+    /// `needs_input`, `complete`, `failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_state: Option<String>,
+    /// The template it was made from (`code-health`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
     /// `false` when Droid can't run it (its files don't parse).
     #[serde(default = "valid", skip_serializing_if = "is_valid")]
     pub valid: bool,
@@ -106,4 +120,56 @@ pub struct AutomationRunSpec {
 pub struct AutomationHistory {
     pub runs: Vec<AutomationRun>,
     pub total_count: u64,
+}
+
+/// What `daemon.list_automations` answers: the automations, and the setups
+/// Droid is still scaffolding.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationsListing {
+    pub automations: Vec<AutomationListing>,
+    #[serde(default)]
+    pub pending_setups: Vec<AutomationPendingSetup>,
+}
+
+/// A setup session Droid's daemon is tracking (`pendingSetups`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationPendingSetup {
+    pub automation_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// `creating`, `needs_input`, `complete` or `failed`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+/// The page a run drew (`VISUAL.html`, `daemon.get_automation_visual`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationVisual {
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub is_stale: bool,
+}
+
+/// What Save writes (`daemon.update_automation`): the whole editable
+/// configuration, as the desktop app's edit form sends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationUpdate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub schedule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
 }

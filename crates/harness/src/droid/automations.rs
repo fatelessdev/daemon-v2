@@ -1,15 +1,17 @@
 //! Droid's automations, driven through its daemon as the Factory desktop app
 //! drives them: `daemon.list_automations`, `pause_automation`,
-//! `resume_automation`, `run_automation` (Run now), `delete_automation` and
-//! `get_automation_history` (`droid-sdk-core/.../daemon/schemas/automations.ts`).
+//! `resume_automation`, `run_automation` (Run now), `update_automation`
+//! (Save), `delete_automation`, `get_automation_history` and
+//! `get_automation_visual` (`droid-sdk-core/.../daemon/schemas/automations.ts`).
 //! Every verb takes the automation's folder name (`getAutomationDirName`).
 //!
-//! The daemon is the only source, as it is for the desktop app. Its entry
-//! lacks the run count and the last run's session, so those come from the
-//! first page of the automation's history (`totalCount`, the newest run).
+//! The daemon is the only source, as it is for the desktop app. The list's
+//! Running and Failed dots read each automation's newest run (`Xbr` reads
+//! `history[0]`), so that comes from the first page of its history.
 use serde_json::{Value, json};
 use zeron_proto::automation::{
-    AutomationHistory, AutomationListing, AutomationRun, AutomationRunSpec,
+    AutomationHistory, AutomationListing, AutomationPendingSetup, AutomationRun, AutomationRunSpec,
+    AutomationUpdate, AutomationVisual, AutomationsListing,
 };
 
 use super::daemon_client::Connection;
@@ -24,21 +26,42 @@ pub enum AutomationAction {
     Delete,
 }
 
-/// The automations Droid's daemon hosts, by name.
-pub async fn list(port: u16) -> Result<Vec<AutomationListing>, HarnessError> {
+/// The automations Droid's daemon hosts, by name, and the setups it is
+/// still scaffolding.
+pub async fn list(port: u16) -> Result<AutomationsListing, HarnessError> {
     let listed = call(port, "daemon.list_automations", json!({})).await?;
-    let mut listings = Vec::new();
+    let mut automations = Vec::new();
     for entry in listed["automations"].as_array().into_iter().flatten() {
         let Some(mut listing) = from_entry(entry) else {
             continue;
         };
         let latest = history(&listing.id, 1, 0, port).await?;
-        listing.run_count = Some(latest.total_count);
-        listing.last_run_session_id = latest.runs.first().and_then(|run| run.session_id.clone());
-        listings.push(listing);
+        listing.latest_run = latest.runs.into_iter().next();
+        automations.push(listing);
     }
-    listings.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(listings)
+    automations.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(AutomationsListing {
+        automations,
+        pending_setups: pending_setups(&listed),
+    })
+}
+
+/// `pendingSetups`: the setup sessions the daemon tracks.
+fn pending_setups(listed: &Value) -> Vec<AutomationPendingSetup> {
+    listed["pendingSetups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let text = |key: &str| entry[key].as_str().map(str::to_owned);
+            Some(AutomationPendingSetup {
+                automation_uuid: text("automationUuid")?,
+                session_id: text("sessionId"),
+                state: text("state").unwrap_or_default(),
+                started_at: text("startedAt"),
+            })
+        })
+        .collect()
 }
 
 /// One `AutomationEntry`; its run count and last run come from its history.
@@ -55,8 +78,7 @@ fn from_entry(entry: &Value) -> Option<AutomationListing> {
         model: text("model"),
         last_run_at: text("lastRunAt"),
         last_run_status: text("lastRunStatus"),
-        last_run_session_id: None,
-        run_count: None,
+        latest_run: None,
         path: text("path").unwrap_or_default(),
         uuid: text("uuid"),
         prompt: text("prompt"),
@@ -64,6 +86,10 @@ fn from_entry(entry: &Value) -> Option<AutomationListing> {
         next_run_at: text("nextRunAt"),
         working_directory: text("workingDirectory"),
         status,
+        target_session_id: text("targetSessionId"),
+        workstream_id: text("workstreamId"),
+        setup_state: text("setupState"),
+        template_id: text("templateId"),
         valid: entry["isValid"].as_bool().unwrap_or(true),
     })
 }
@@ -90,6 +116,35 @@ pub async fn act(
         return Err(HarnessError::Protocol(error.to_owned()));
     }
     Ok(answer["sessionId"].as_str().map(str::to_owned))
+}
+
+/// Save `id`'s configuration (`daemon.update_automation`), as the desktop
+/// app's edit form saves it.
+pub async fn update(id: &str, update: &AutomationUpdate, port: u16) -> Result<(), HarnessError> {
+    let mut params = serde_json::to_value(update).map_err(|e| HarnessError::Protocol(e.to_string()))?;
+    params["automationId"] = json!(id);
+    params["automationDirName"] = json!(id);
+    let answer = call(port, "daemon.update_automation", params).await?;
+    if answer["success"] != true {
+        let error = answer["error"].as_str().unwrap_or("Factory daemon refused it");
+        return Err(HarnessError::Protocol(error.to_owned()));
+    }
+    Ok(())
+}
+
+/// The page `id`'s latest run drew, or one run's (`sessionId`)
+/// (`daemon.get_automation_visual`).
+pub async fn visual(id: &str, session: Option<&str>, port: u16) -> Result<AutomationVisual, HarnessError> {
+    let mut params = json!({"automationId": id, "automationDirName": id});
+    if let Some(session) = session {
+        params["sessionId"] = json!(session);
+    }
+    let answer = call(port, "daemon.get_automation_visual", params).await?;
+    Ok(AutomationVisual {
+        exists: answer["exists"] == true,
+        content: answer["content"].as_str().map(str::to_owned),
+        is_stale: answer["isStale"] == true,
+    })
 }
 
 /// What Run now opens for `id`, as the desktop app's `useRunAutomationV2`
@@ -237,6 +292,9 @@ mod tests {
             "path":"/x/nightly","prompt":"Summarise"});
         let listing = from_entry(&entry).unwrap();
         assert!(listing.paused);
+        assert!(pending_setups(&json!({"pendingSetups":[{"automationUuid":"u-2","sessionId":"s-1","state":"needs_input"}]}))
+            .first()
+            .is_some_and(|p| p.state == "needs_input" && p.session_id.as_deref() == Some("s-1")));
         assert_eq!(listing.path, "/x/nightly");
         assert_eq!(listing.next_run_at.as_deref(), Some("2026-11-04T02:00:00Z"));
         let history = read_history(&json!({"totalCount":2,"runs":[

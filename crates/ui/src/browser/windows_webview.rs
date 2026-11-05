@@ -311,6 +311,9 @@ pub(super) struct Host {
     data: BrowserData,
     page: RefCell<Option<Page>>,
     pending_url: RefCell<Option<String>>,
+    /// An inline page's document (`load_html`), sent again if the page is
+    /// rebuilt; its own `about:`/`data:` navigation passes the guard.
+    html: RefCell<Option<String>>,
     requested_url: RefCell<Option<String>>,
     error: RefCell<Option<String>>,
     loading: Cell<bool>,
@@ -345,6 +348,7 @@ impl NativePage {
             data: data.clone(),
             page: RefCell::new(None),
             pending_url: RefCell::new(None),
+            html: RefCell::new(None),
             requested_url: RefCell::new(None),
             error: RefCell::new(None),
             loading: Cell::new(true),
@@ -389,6 +393,19 @@ impl NativePage {
             None => {
                 *self.0.pending_url.borrow_mut() = Some(url.into());
                 Ok(())
+            }
+        }
+    }
+
+    /// Show `html` as the page's document (`NavigateToString`): an inline
+    /// page with no address of its own, as an iframe's `srcdoc`.
+    pub fn load_html(&self, html: String) {
+        self.0.error.borrow_mut().take();
+        self.0.loading.set(true);
+        *self.0.html.borrow_mut() = Some(html.clone());
+        if let Some(page) = &*self.0.page.borrow() {
+            unsafe {
+                let _ = page.webview.NavigateToString(&HSTRING::from(html));
             }
         }
     }
@@ -638,8 +655,11 @@ impl Host {
                         // Fail closed: an unreadable target is cancelled.
                         let mut uri = PWSTR::null();
                         let uri = args.Uri(&mut uri).map(|()| take_pwstr(uri));
+                        let inline = |uri: &str| {
+                            host.html.borrow().is_some() && (uri.starts_with("about:") || uri.starts_with("data:"))
+                        };
                         match uri {
-                            Ok(uri) if allowed_navigation(&uri) => {
+                            Ok(uri) if allowed_navigation(&uri) || inline(&uri) => {
                                 *host.requested_url.borrow_mut() = Some(uri);
                                 host.error.borrow_mut().take();
                                 host.loading.set(true);
@@ -911,6 +931,13 @@ impl Host {
         {
             unsafe {
                 let _ = page.webview.Navigate(&HSTRING::from(url));
+            }
+        }
+        if let Some(html) = host.html.borrow().clone()
+            && let Some(page) = &*host.page.borrow()
+        {
+            unsafe {
+                let _ = page.webview.NavigateToString(&HSTRING::from(html));
             }
         }
         host.changed();

@@ -2740,6 +2740,12 @@ impl Pickers {
         cx.notify();
     }
 
+    /// A page's own pick of the draft's harness (Create with Droid starts a
+    /// Droid session), as a click in the picker would make it.
+    pub(crate) fn use_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        self.pick_harness(harness, cx);
+    }
+
     fn pick_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         if self.harness_locked(cx) {
             return;

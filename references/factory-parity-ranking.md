@@ -119,7 +119,7 @@ That work turned up these gaps, now on the list:
 
 | Rank | Gap | Blocker |
 |---|---|---|
-| 47 | Computers and multi-machine workstreams | Factory's relay; the orchestrator-machine choice in the form. |
+| 47 | ~~Computers and multi-machine workstreams~~ | **Dropped** (user, 2026-11-05): Daemon runs on this machine only. |
 | 48 | Listeners and shared context spaces | Need a local Context API (row 10). |
 | 49 | Connectors | Factory's gateway. |
 | 50 | Software Factory | Needs a local version of Factory's backend first. |

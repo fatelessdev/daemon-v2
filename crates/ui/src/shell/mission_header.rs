@@ -10,14 +10,15 @@ use super::*;
 pub(super) const MISSION_HEADER_HEIGHT: f32 = 112.0;
 
 impl Shell {
-    /// The open mission's Mission Control, once it has read the mission.
-    fn mission_header_source(&self, cx: &App) -> Option<Entity<crate::mission_control::MissionControl>> {
+    /// The open mission's Mission Control. Factory draws the header as soon
+    /// as the session is a mission, its data loaded or not (`sy`, R:875737).
+    fn mission_header_source(&self, cx: &App) -> Option<(Entity<crate::mission_control::MissionControl>, String)> {
         if !matches!(self.route, Route::Chat) {
             return None;
         }
         let chat = self.mission_chat(cx)?;
         let (mc, _, _) = self.mission_tabs.get(&chat)?;
-        mc.read(cx).snapshot().is_some().then(|| mc.clone())
+        Some((mc.clone(), chat))
     }
 
     /// How much the header takes under the titlebar (0 without one).
@@ -28,8 +29,17 @@ impl Shell {
     /// The header, placed under the titlebar from the sidebar's edge to the
     /// window's.
     pub(super) fn render_mission_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mc = self.mission_header_source(cx)?;
-        let header = mc.update(cx, |mc, cx| mc.render_header(cx))?;
+        let (mc, chat) = self.mission_header_source(cx)?;
+        // Factory's loading title: the session's own (`Sm`), else "Mission".
+        let title = self
+            .state
+            .read(cx)
+            .chats
+            .iter()
+            .find(|c| c.id == chat)
+            .and_then(|c| c.title.clone())
+            .filter(|t| !t.trim().is_empty());
+        let header = mc.update(cx, |mc, cx| mc.render_header(title, cx))?;
         let theme = Theme::of(cx).clone();
         Some(
             div()

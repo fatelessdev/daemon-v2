@@ -454,12 +454,12 @@ fn hang_up(routes: &Mutex<Routes>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
     /// A stand-in daemon: authenticates, then answers per `serve`.
-    async fn fake_daemon(
+    pub(crate) async fn fake_daemon(
         serve: impl Fn(Value) -> Vec<Value> + Send + 'static,
     ) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

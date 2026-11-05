@@ -20,6 +20,7 @@
 //!   to on demand ([`proxy`]).
 //! - Droid's background service, which runs automations on schedule, is
 //!   kept running and told what the Automations page asks ([`daemon`]).
+pub mod automation_prompts;
 pub mod automations;
 mod activity;
 mod catalog;
@@ -65,12 +66,20 @@ pub async fn acknowledge_mission_entry(cwd: &Path) -> Result<(), HarnessError> {
 /// carries its mission's state, title, folder and progress), as the Factory
 /// desktop app lists sessions.
 pub async fn list_missions() -> Result<Vec<zeron_proto::mission::MissionListing>, HarnessError> {
-    let port = daemon_client::port(&Default::default());
+    missions_on(daemon_client::port(&Default::default())).await
+}
+
+/// The Missions 1.0 missions Droid's daemon on `port` lists.
+async fn missions_on(port: u16) -> Result<Vec<zeron_proto::mission::MissionListing>, HarnessError> {
     let mut missions = Vec::new();
     let mut cursor: Option<serde_json::Value> = None;
     loop {
+        // Factory's Mission Control asks for the mission records too
+        // (`includeMissionMetadata: version !== "v2"`, R:917541): without
+        // it the daemon lists the sessions bare and no row can be drawn.
         let mut params = json!({
             "limit": 100,
+            "includeMissionMetadata": true,
             "filter": {"missionSessions": true, "missionVersion": "v1"},
         });
         if let Some(cursor) = cursor.take() {
@@ -128,7 +137,7 @@ pub async fn list_missions_v2() -> Result<Vec<zeron_proto::mission::MissionV2Lis
 }
 
 /// This device's automations, by name, as Droid's daemon hosts them.
-pub async fn list_automations() -> Result<Vec<zeron_proto::automation::AutomationListing>, HarnessError> {
+pub async fn list_automations() -> Result<zeron_proto::automation::AutomationsListing, HarnessError> {
     automations::list(daemon_client::port(&Default::default())).await
 }
 
@@ -416,6 +425,46 @@ pub async fn prepare_automation_run(
     id: &str,
 ) -> Result<zeron_proto::automation::AutomationRunSpec, HarnessError> {
     automations::prepare_run(id, daemon_client::port(&Default::default())).await
+}
+
+/// What Create with session opens: the setup session for a new automation,
+/// in this device's home folder (the desktop app's machine `homedir`).
+pub fn prepare_automation_setup(
+    setup: &automation_prompts::AutomationSetup,
+) -> zeron_proto::automation::AutomationRunSpec {
+    let home = crate::executable::home_or_current_dir();
+    automation_prompts::setup_spec(setup, &home.to_string_lossy())
+}
+
+/// What Edit with session opens: a review session in the automation's
+/// folder, from Droid's `run_automation` answer as the desktop app builds it.
+pub async fn prepare_automation_review(
+    id: &str,
+    focus: Option<&str>,
+) -> Result<zeron_proto::automation::AutomationRunSpec, HarnessError> {
+    let run = automations::prepare_run(id, daemon_client::port(&Default::default())).await?;
+    let name = run.title.strip_prefix("[Automation] ").unwrap_or(&run.title).to_owned();
+    let automation_id = run.session["tags"][0]["metadata"]["automationId"]
+        .as_str()
+        .unwrap_or(id)
+        .to_owned();
+    Ok(automation_prompts::review_spec(&run, &automation_id, &name, focus))
+}
+
+/// Save an automation's configuration through Droid's daemon.
+pub async fn update_automation(
+    id: &str,
+    update: &zeron_proto::automation::AutomationUpdate,
+) -> Result<(), HarnessError> {
+    automations::update(id, update, daemon_client::port(&Default::default())).await
+}
+
+/// The page an automation's run drew (`VISUAL.html`).
+pub async fn automation_visual(
+    id: &str,
+    session: Option<&str>,
+) -> Result<zeron_proto::automation::AutomationVisual, HarnessError> {
+    automations::visual(id, session, daemon_client::port(&Default::default())).await
 }
 
 /// A page of an automation's runs, newest first.
@@ -800,4 +849,31 @@ fn factory_home(run_env: &std::collections::BTreeMap<String, String>) -> PathBuf
 
 fn launch_matches(live: &RunRequest, next: &RunRequest) -> bool {
     live.cwd == next.cwd && live.env == next.env && live.mcp == next.mcp
+}
+
+#[cfg(test)]
+mod mission_list_tests {
+    use super::*;
+
+    /// The daemon leaves each session's mission record out unless asked
+    /// (`includeMissionMetadata`), as Droid's daemon does; Mission Control
+    /// must ask, or it lists nothing.
+    #[tokio::test]
+    async fn mission_control_lists_missions_with_their_records() {
+        let port = daemon_client::tests::fake_daemon(|frame| {
+            let params = &frame["params"];
+            let mut session = json!({"sessionId":"m-1","title":"Session title","cwd":"C:/work"});
+            if params["includeMissionMetadata"] == true {
+                session["mission"] = json!({"state":"completed","title":"Test Mission Control",
+                    "updatedAt":"2026-11-05T00:36:18.585Z","completedFeatures":3,"totalFeatures":3});
+            }
+            vec![json!({"type":"response","id":frame["id"],"result":{"sessions":[session],"hasMore":false}})]
+        })
+        .await;
+        let missions = missions_on(port).await.unwrap();
+        assert_eq!(missions.len(), 1);
+        assert_eq!(missions[0].title.as_deref(), Some("Test Mission Control"));
+        assert_eq!(missions[0].state, zeron_proto::mission::MissionState::Completed);
+        assert_eq!(missions[0].total_features, Some(3));
+    }
 }

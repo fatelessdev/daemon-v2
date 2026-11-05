@@ -762,9 +762,17 @@ impl MissionControl {
     /// state bar with pause and resume), drawn by the shell across the
     /// mission's content as Factory draws it (shot `07`); `None` before the
     /// mission is read.
-    pub(crate) fn render_header(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The header across the mission's content. Before the mission's data
+    /// arrives it reads as Factory's does while loading (`Z1`, R:878393):
+    /// Planning, the session's title (else "Mission"), nothing counted yet,
+    /// so the view doesn't jump when the data lands.
+    pub(crate) fn render_header(&mut self, session_title: Option<String>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = Theme::of(cx).clone();
-        let snapshot = self.snapshot.clone()?;
+        let snapshot = self.snapshot.clone().unwrap_or_else(|| MissionSnapshot {
+            state: MissionState::Planning,
+            title: session_title,
+            ..MissionSnapshot::default()
+        });
         let palette = Palette::of(&theme);
         Some(
             panel::header(self, &snapshot, &palette, &theme, cx)

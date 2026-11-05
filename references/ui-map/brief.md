@@ -64,6 +64,14 @@ A spec card in the transcript (title, status "Not reviewed" / "Changes requested
 - **New / Edit:** Factory's 5-step wizard (shots `15`-`19`), ending in "Create with session". Dropped: service account, session privacy, Share.
 - **Create with Droid** (`oMu`): name plus "What should it do?" → "Continue in chat"; Droid sets it up in a session.
 - **Templates** (user): only the ones that work as they are, meaning scheduled and needing no connector. The rest go to `references/backlog.md`.
+- **Decisions (user, 2026-11-05, on the mockup "Daemon Automations"):**
+  - The list's **trigger-type filter** stays. Factory's (`Fec`, R:547240) is a fixed list of the trigger types the app supports (All, Scheduled, GitHub, Slack; Webhook and Automation behind flags), not built from the automations present. Daemon offers the ones it supports: today All and Scheduled; more as connectors and local triggers arrive.
+  - **Templates:** the one connector-free scheduled use case, **Code Health**, plus "Start from scratch". The other use cases wait for connectors (backlog).
+  - **Wizard step 3, "Where it runs"**, stays as a read-only step ("This machine"), keeping Factory's five steps.
+  - **The run's visual** (`VISUAL.html`) draws inline, Factory's way: a small web view primitive in the Dashboard tab, not Zeron's browser pane. Windows only (user, 2026-11-05).
+  - **Setup instructions**: Factory's text, minus its two Factory-web links (the session link for PR bodies, the automation's web link); the brand guide every visual follows is Zeron's look instead of Factory's.
+  - **Create with Droid**: Factory's words verbatim, the webhook sentence and the three examples included.
+  - **Welcome dialog**: built as Factory's, its trigger card listing what Daemon supports (Scheduled); updated when connectors land (backlog).
 - **Per-workstream Automations** tab (rank 44) after these.
 
 ## 8. Customize and MCP (ranks 43, 45)
@@ -94,7 +102,7 @@ Harness nav rows: All projects, Mission Control, Automations, Customize, Inbox. 
 
 ## Progress (updated 2026-11-04)
 
-The order changed once (user, by ease): Mission Control before Split.
+The order changed twice (user): Mission Control before Split, by ease; then (2026-11-05) Automations before Split, which waits on its scope decision.
 
 | Phase | State | Where |
 |---|---|---|
@@ -102,7 +110,7 @@ The order changed once (user, by ease): Mission Control before Split.
 | 2 Workstreams | **Done**: Agents and PRs tabs, roster rules (step line, search, folding, keys, PR badge), sidebar Workstreams section, New Workstream form; swept. | deviations 52-55; checklist §2 |
 | 4 Mission Control | **Done**: the list page, the mission header across chat and right pane, the sidebar (rows, phases, unread, filter, subagents, keys), the pinned message, the Mission tab; swept against the desktop app. | deviations 57-60; checklist §4 |
 | 3 Split | **Mockup done, waiting on your decision**: Factory's Tile Session (up to four tiles of any sessions) or the brief's parent + one child, or defer. Not built. | mockup "Daemon Split View" |
-| 5 Automations | Not started. | |
+| 5 Automations | **Built** (the inline visual on Windows; its Fullscreen still to come): list (filter, dots, menu, empty state), detail (Overview, Events, Dashboard, Edit), templates (Code Health, custom), the five-step wizard and its setup session, Create with Droid, Review & Improve, welcome cards, the workstream Automations tab. Behaviour in `references/ui-map/automations-factory.md`. | deviations 25 (closed), 61-68 |
 | 6 Plan tab | Not started. | |
 | 7 Customize and MCP | Not started. | |
 | 8 Inbox | Not started. | |

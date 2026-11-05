@@ -96,6 +96,11 @@ impl MissionV2View {
         self.roster(&[], false)
     }
 
+    /// The sessions of the workstream's agents (the lead's is its chat's).
+    pub(super) fn agent_sessions(&self) -> Vec<String> {
+        self.team().into_iter().map(|a| a.session).collect()
+    }
+
     fn name_of(&self, session: &str) -> String {
         self.team()
             .into_iter()
@@ -569,7 +574,9 @@ impl Shell {
                 .when(active, |el| el.bg(theme.glass_hover()))
                 .hover(|style| style.bg(theme.glass_hover()))
         };
-        let heading = |text: String| {
+        // A group's header: its chevron on the rows' dot edge, its label on
+        // their name edge (chevron 10 + gap 4 = dot 6 + gap 8).
+        let heading = || {
             div()
                 .mt(px(12.0))
                 .px(px(10.0))
@@ -578,7 +585,6 @@ impl Shell {
                 .items_center()
                 .text_size(crate::typography::ui_rems(12.0))
                 .text_color(theme.text_muted)
-                .child(text)
         };
         // Factory's search (`zru`): by name or session id; the Idle group
         // also keeps to its "Last activity" window.
@@ -662,9 +668,9 @@ impl Shell {
             // A group's header folds it (Factory's `Dsn`); Idle's carries
             // the last-activity window.
             list = list.child(
-                heading(String::new())
+                heading()
                     .id(SharedString::from(format!("workstream-group-{status:?}")))
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .cursor_pointer()
                     .rounded(px(6.0))
                     .hover(|el| el.bg(theme.glass_hover()))
@@ -680,7 +686,7 @@ impl Shell {
                             .text_color(theme.text_faint),
                     )
                     .child(status.label())
-                    .child(div().text_color(theme.text_faint).child(SharedString::from(group.len().to_string())))
+                    .child(div().ml(px(2.0)).text_color(theme.text_faint).child(SharedString::from(group.len().to_string())))
                     .when(status == Status::Idle, |el| {
                         el.child(div().flex_1()).child(
                             div()

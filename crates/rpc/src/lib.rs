@@ -447,8 +447,9 @@ pub mod methods {
     /// `{targetDeviceId?}` → `MissionListing[]`: the Droid missions on that
     /// device's disk, newest first (Droid's `/missions`).
     pub const LIST_MISSIONS: &str = "ListMissions";
-    /// `{targetDeviceId?}` → `AutomationListing[]`: the Droid automations on
-    /// that device's disk (`<factory home>/automations`), by name.
+    /// `{targetDeviceId?}` → `AutomationsListing`: the Droid automations on
+    /// that device's disk (`<factory home>/automations`), by name, and the
+    /// setups Droid is still scaffolding.
     pub const LIST_AUTOMATIONS: &str = "ListAutomations";
     /// `{targetDeviceId?}` → `MissionV2Listing[]`: the Missions 2.0 missions
     /// on that device's disk (leads and their agents), most recent first.
@@ -466,6 +467,18 @@ pub mod methods {
     /// the client opens a Droid chat with it, Full access, and sends its
     /// prompt.
     pub const PREPARE_AUTOMATION_RUN: &str = "PrepareAutomationRun";
+    /// `{targetDeviceId?, id, update: AutomationUpdate}` → `{}`: saves one of
+    /// that device's Droid automations (Droid's `update_automation`).
+    pub const UPDATE_AUTOMATION: &str = "UpdateAutomation";
+    /// `{targetDeviceId?, setup: AutomationSetup}` → `AutomationRunSpec`: the
+    /// setup session Create with session opens on that device.
+    pub const PREPARE_AUTOMATION_SETUP: &str = "PrepareAutomationSetup";
+    /// `{targetDeviceId?, id, focus?}` → `AutomationRunSpec`: the review
+    /// session Edit with session opens for one of that device's automations.
+    pub const PREPARE_AUTOMATION_REVIEW: &str = "PrepareAutomationReview";
+    /// `{targetDeviceId?, id, sessionId?}` → `AutomationVisual`: the page an
+    /// automation's latest run (or one run) drew (`get_automation_visual`).
+    pub const AUTOMATION_VISUAL: &str = "AutomationVisual";
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat resumes the
     /// mission whose orchestrator session is `sessionId` (one `/missions`
     /// found on disk). Routed to the chat's host device.

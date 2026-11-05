@@ -53,3 +53,23 @@ They spend tokens. The ones these phases depend on:
 6. The header reads "⛬ MISSION" and the folder, the title (or "Mission"), Time as `01:05:09` (hover: Active time, Avg per milestone, Avg per feature), Progress as completed/all features, Usage in tokens. The state word is the desktop app's (e.g. "ORCHESTRATOR TURN", "AWAITING INPUT" in the warning colour); Pause shows only while running or on the orchestrator's turn, Resume while paused, then a disabled "Resuming".
 7. The Mission tab's Features: completed/all, a heading for every milestone (including "Unassigned"), features completed first, then in progress, not started, cancelled. A feature page reads "Not started" and "Unassigned milestone" where those apply.
 8. A running worker can be messaged; a finished one shows Factory's lock line in place of the composer; the orchestrator is locked while the mission runs.
+
+## Fixes after the first live run (2026-11-05)
+
+1. In an agent's titlebar, click the lead's crumb: it opens the lead (it used to start a window drag).
+2. The roster's group headers ("Working 1") line up with the agent names under them.
+3. Start a new mission: its header shows at once, reading Planning and the session's title, and doesn't jump when the mission's data arrives.
+4. Mission Control lists your missions (it listed none before).
+
+## Phase 5: Automations
+
+1. Sidebar's **Automations**: the welcome cards the first time (three, Skip / Next / Browse templates); "How automations work" on Templates shows them again.
+2. The list: refresh, **+ New automation** (opens Templates), search, the filter (All · Scheduled), Title · Trigger type · Runs on. The dot's tooltip names the state (Active, Paused, Running, Failed, Degraded, Creating); a spinner while pausing or resuming. With none: "No automations yet", Browse templates, Create with Droid.
+3. A row's `···`: Run now (opens `[Automation] <name>` running), Edit with session (Review & Improve: focus, Start session opens `[Improve] <name>` in the automation's folder), Pause / Resume, Delete (Factory's confirm).
+4. A row opens the automation: breadcrumb back, Edit, `···`, chip. Overview: Schedule in words ("Weekdays at 6am UTC"), Runs on, Model (or Default), Last run ("Nov 5, 2026 · 04:06Z"), Success rate (7d), Prompt; Events ten a page with paging; ↗ opens the run's session.
+5. Dashboard: the visual's card ("Run the automation to generate a visual first" before a run), then Recent runs with Go to Session.
+6. Edit: Name; Frequency with the preview under it ("Runs every Monday at 9:00 AM PST (5:00 PM UTC)"); model and reasoning pickers; prompt; Description; Working directory; Delete. Save stays off until something changes; Cancel drops the edits.
+7. Templates: Code Health and Custom scheduled automation; search narrows them. Code Health opens the wizard filled (schedule `0 6 * * 1-5`, its prompt and memory).
+8. The wizard: five steps, Next refuses an empty name, an unreadable schedule, or no instructions, each with Factory's line; Where it runs reads "This machine"; the last step's **Create with session** opens `[Automation] <name>` in your home folder where Droid asks its questions and writes the files; the automation then lists (Creating until it's scaffolded).
+9. Create with Droid: the dialog's examples fill the field; Continue in chat opens a new Droid session with the draft in the composer, not sent.
+10. A workstream lead's right pane: the **Automations** tab lists automations aimed at the lead or its agents, with search and Active / Paused; a row opens its detail (Back to automations, Run now, Pause, Edit, Delete; Dashboard: Runs (14d), Success rate, Failed runs, Avg duration, Runs per day).

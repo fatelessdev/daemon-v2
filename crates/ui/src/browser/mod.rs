@@ -11,6 +11,8 @@ use macos as native;
 mod windows_webview;
 #[cfg(windows)]
 use windows_webview as native;
+mod inline_page;
+pub use inline_page::InlinePage;
 pub mod model;
 pub(crate) mod profile;
 mod view;

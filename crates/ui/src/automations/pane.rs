@@ -1,0 +1,710 @@
+//! A workstream's Automations tab (rank 44): Factory's pane (`automationsPane*`,
+//! R:562799-567000). It lists the automations aimed at the workstream's lead
+//! or agents (`targetSessionId`, `iiu` R:883084), with search and an Active /
+//! Paused filter; a row opens Factory's pane detail ("Back to automations",
+//! Overview with Run now / Pause / Delete and an edit form, Dashboard with
+//! the last 14 days' runs).
+use std::collections::HashSet;
+
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use zeron_proto::automation::{AutomationHistory, AutomationUpdate, AutomationsListing};
+use zeron_rpc::methods;
+
+use super::model::{self, PaneStatus, Row, RunStats};
+use super::page::{AutomationsPage, AutomationsPageEvent, Field};
+use super::{parts, schedule};
+use crate::icons::{self, icon};
+use crate::popover;
+use crate::settings::widgets;
+use crate::state::AppState;
+use crate::theme::Theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Dashboard,
+}
+
+struct PaneEdit {
+    name: Field,
+    description: Field,
+    schedule: Field,
+    saving: bool,
+}
+
+pub struct AutomationsPane {
+    state: Entity<AppState>,
+    /// The lead's and agents' sessions.
+    sessions: HashSet<String>,
+    rows: Option<Result<Vec<Row>, String>>,
+    search: Field,
+    statuses: HashSet<PaneStatus>,
+    filter_open: bool,
+    selected: Option<String>,
+    tab: Tab,
+    runs: Vec<zeron_proto::automation::AutomationRun>,
+    edit: Option<PaneEdit>,
+    confirm_delete: bool,
+    error: Option<String>,
+    _load: Option<Task<()>>,
+    _runs: Option<Task<()>>,
+    _action: Option<Task<()>>,
+}
+
+impl EventEmitter<AutomationsPageEvent> for AutomationsPane {}
+
+impl AutomationsPane {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let search = AutomationsPage::field_for(cx, "Search automations");
+        let mut pane = Self {
+            state,
+            sessions: HashSet::new(),
+            rows: None,
+            search,
+            statuses: HashSet::new(),
+            filter_open: false,
+            selected: None,
+            tab: Tab::Overview,
+            runs: Vec::new(),
+            edit: None,
+            confirm_delete: false,
+            error: None,
+            _load: None,
+            _runs: None,
+            _action: None,
+        };
+        pane.refresh(cx);
+        pane
+    }
+
+    /// The workstream's sessions, each render; a change re-reads the list.
+    pub fn set_sessions(&mut self, sessions: HashSet<String>, cx: &mut Context<Self>) {
+        if sessions != self.sessions {
+            self.sessions = sessions;
+            cx.notify();
+        }
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let (Some(engine), Some(device)) = (state.engine().cloned(), state.local_device_id.clone()) else {
+            return;
+        };
+        self._load = Some(cx.spawn(async move |this, cx| {
+            let listed = engine
+                .client()
+                .call(methods::LIST_AUTOMATIONS, serde_json::json!({}))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|v| serde_json::from_value::<AutomationsListing>(v).map_err(|e| e.to_string()))
+                .map(|listed| {
+                    let map = std::collections::HashMap::from([(device.clone(), (listed.automations, listed.pending_setups))]);
+                    model::rows(&map, map.keys().collect())
+                });
+            this.update(cx, |pane, cx| {
+                pane.rows = Some(listed);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn mine(&self) -> Vec<Row> {
+        let Some(Ok(rows)) = &self.rows else {
+            return Vec::new();
+        };
+        rows.iter()
+            .filter(|row| {
+                row.listing
+                    .as_ref()
+                    .and_then(|l| l.target_session_id.as_deref())
+                    .is_some_and(|s| self.sessions.contains(s))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.selected = id.clone();
+        self.tab = Tab::Overview;
+        self.edit = None;
+        self.confirm_delete = false;
+        self.runs.clear();
+        if let Some(id) = id {
+            let Some(engine) = self.state.read(cx).engine().cloned() else {
+                return;
+            };
+            self._runs = Some(cx.spawn(async move |this, cx| {
+                let history = engine
+                    .client()
+                    .call(methods::AUTOMATION_HISTORY, serde_json::json!({"id": id, "limit": 200, "offset": 0}))
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<AutomationHistory>(v).ok());
+                this.update(cx, |pane, cx| {
+                    pane.runs = history.map(|h| h.runs).unwrap_or_default();
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        cx.notify();
+    }
+
+    fn act(&mut self, id: String, action: &'static str, cx: &mut Context<Self>) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self._action = Some(cx.spawn(async move |this, cx| {
+            let done = engine
+                .client()
+                .call(methods::AUTOMATION_ACTION, serde_json::json!({"id": id, "action": action}))
+                .await;
+            this.update(cx, |pane, cx| {
+                if let Err(error) = done {
+                    pane.error = Some(error.to_string());
+                }
+                if action == "delete" {
+                    pane.select(None, cx);
+                }
+                pane.refresh(cx);
+            })
+            .ok();
+        }));
+    }
+
+    fn run_now(&mut self, id: String, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let (Some(engine), Some(host)) = (state.engine().cloned(), state.local_device_id.clone()) else {
+            return;
+        };
+        self._action = Some(cx.spawn(async move |this, cx| {
+            let opened = crate::harness::automation_run::run_now(&engine, &id, None, &host).await;
+            this.update(cx, |pane, cx| match opened {
+                Ok(chat) => cx.emit(AutomationsPageEvent::OpenChat(chat)),
+                Err(error) => {
+                    pane.error = Some(format!("Failed to run automation: {error}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// `fMu`: Name, Description, Schedule.
+    fn start_edit(&mut self, row: &Row, cx: &mut Context<Self>) {
+        let Some(listing) = &row.listing else {
+            return;
+        };
+        self.edit = Some(PaneEdit {
+            name: AutomationsPage::field_for_with(cx, "Name this automation", &listing.name),
+            description: AutomationsPage::field_for_with(
+                cx,
+                "What does this automation do?",
+                listing.description.as_deref().unwrap_or_default(),
+            ),
+            schedule: AutomationsPage::field_for_with(cx, schedule::INPUT_PLACEHOLDER, listing.schedule.as_deref().unwrap_or_default()),
+            saving: false,
+        });
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, row: &Row, cx: &mut Context<Self>) {
+        let (Some(listing), Some(form)) = (row.listing.clone(), self.edit.as_mut()) else {
+            return;
+        };
+        let name = form.name.text(cx).trim().to_owned();
+        let Some(schedule) = schedule::to_cron(&form.schedule.text(cx)) else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let description = form.description.text(cx).trim().to_owned();
+        form.saving = true;
+        let update = AutomationUpdate {
+            name,
+            description: (!description.is_empty()).then_some(description),
+            schedule,
+            model: listing.model.clone(),
+            reasoning_effort: listing.reasoning_effort.clone(),
+            prompt: listing.prompt.clone().unwrap_or_default(),
+            working_directory: listing.working_directory.clone(),
+        };
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        let id = row.id.clone();
+        self._action = Some(cx.spawn(async move |this, cx| {
+            let saved = engine
+                .client()
+                .call(methods::UPDATE_AUTOMATION, serde_json::json!({"id": id, "update": update}))
+                .await;
+            this.update(cx, |pane, cx| {
+                match saved {
+                    Ok(_) => pane.edit = None,
+                    Err(error) => {
+                        pane.error = Some(error.to_string());
+                        if let Some(form) = pane.edit.as_mut() {
+                            form.saving = false;
+                        }
+                    }
+                }
+                pane.refresh(cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn render_list(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.search.text(cx);
+        let mine = self.mine();
+        let shown: Vec<Row> = mine
+            .iter()
+            .filter(|r| self.statuses.is_empty() || self.statuses.contains(&PaneStatus::of(r)))
+            .filter(|r| model::matches_search(r, &query))
+            .cloned()
+            .collect();
+        let applied = self.statuses.len();
+        let toolbar = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.input_glass_bg())
+                    .child(icon(icons::MAGNIFER).size(px(13.0)).text_color(theme.text_faint))
+                    .child(div().flex_1().min_w_0().text_size(crate::typography::ui_rems(12.5)).child(self.search.input.clone())),
+            )
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("pane-automations-filter")
+                            .size(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .when(applied > 0, |el| el.bg(theme.glass_hover()))
+                            .tooltip(widgets::text_tooltip(if applied > 0 {
+                                format!("Filter by status, {applied} applied")
+                            } else {
+                                "Filter by status".to_owned()
+                            }))
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                pane.filter_open = !pane.filter_open;
+                                cx.notify();
+                            }))
+                            .child(icon(icons::TUNING).size(px(14.0)).text_color(theme.text_muted)),
+                    )
+                    .when(self.filter_open, |el| {
+                        el.child(
+                            popover::popover_card(theme)
+                                .id("pane-automations-filter-menu")
+                                .absolute()
+                                .top(px(38.0))
+                                .right_0()
+                                .w(px(160.0))
+                                .p(px(6.0))
+                                .children(PaneStatus::ALL.into_iter().map(|status| {
+                                    let on = self.statuses.contains(&status);
+                                    popover::menu_row(theme, on, format!("pane-status-{status:?}"))
+                                        .id(SharedString::from(format!("pane-status-{status:?}")))
+                                        .gap(px(8.0))
+                                        .child(div().flex_1().child(status.label()))
+                                        .when(on, |el| el.child(icon(icons::CHECK).size(px(12.0)).text_color(theme.text_muted)))
+                                        .on_click(cx.listener(move |pane, _, _, cx| {
+                                            if !pane.statuses.remove(&status) {
+                                                pane.statuses.insert(status);
+                                            }
+                                            cx.notify();
+                                        }))
+                                }))
+                                .on_mouse_down_out(cx.listener(|pane, _, _, cx| {
+                                    pane.filter_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        let empty = |title: &'static str, detail: Option<&'static str>| {
+            div()
+                .pt(px(36.0))
+                .px(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .text_center()
+                .child(div().text_size(crate::typography::ui_rems(13.0)).font_weight(gpui::FontWeight::MEDIUM).child(title))
+                .children(detail.map(|d| parts::muted(d, theme)))
+        };
+        let body = match &self.rows {
+            None => empty("Loading automations…", None).into_any_element(),
+            Some(Err(_)) => empty("Couldn't load automations", Some("Check your connection and try again."))
+                .child(
+                    popover::btn_ghost(theme, "Retry", "pane-automations-retry")
+                        .id("pane-automations-retry")
+                        .mt(px(8.0))
+                        .on_click(cx.listener(|pane, _, _, cx| pane.refresh(cx))),
+                )
+                .into_any_element(),
+            Some(Ok(_)) if mine.is_empty() => empty(
+                "No automations yet",
+                Some("Automations created for this workstream's orchestrator, agents, or linked Software Factory workstreams appear here."),
+            )
+            .into_any_element(),
+            Some(Ok(_)) if shown.is_empty() => empty("No automations match your search or filters", None)
+                .child(
+                    popover::btn_ghost(theme, "Clear filters", "pane-automations-clear")
+                        .id("pane-automations-clear")
+                        .mt(px(8.0))
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            pane.statuses.clear();
+                            pane.search.input.update(cx, |input, cx| input.set_text(String::new(), cx));
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            Some(Ok(_)) => div()
+                .px(px(6.0))
+                .children(shown.iter().enumerate().map(|(ix, row)| {
+                    let status = model::Status::of(row);
+                    let id = row.id.clone();
+                    let when = row
+                        .listing
+                        .as_ref()
+                        .and_then(|l| l.schedule.as_deref())
+                        .map(|s| schedule::label(s).0)
+                        .unwrap_or_default();
+                    div()
+                        .id(("pane-automation", ix))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.glass_hover()))
+                        .on_click(cx.listener(move |pane, _, _, cx| pane.select(Some(id.clone()), cx)))
+                        .child(parts::dot(parts::tone_color(status.tone(), theme)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().text_size(crate::typography::ui_rems(13.0)).child(SharedString::from(row.name.clone())))
+                                .child(div().truncate().text_size(crate::typography::ui_rems(11.5)).text_color(theme.text_faint).child(SharedString::from(when))),
+                        )
+                        .child(div().text_size(crate::typography::ui_rems(11.5)).text_color(theme.text_faint).child(PaneStatus::of(row).label()))
+                }))
+                .into_any_element(),
+        };
+        div().flex().flex_col().child(toolbar).child(body).into_any_element()
+    }
+
+    fn render_detail(&mut self, row: Row, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = row.id.clone();
+        let paused = row.paused();
+        let tab_button = |which: Tab, label: &'static str, on: bool, cx: &mut Context<Self>| {
+            div()
+                .id(SharedString::from(format!("pane-automation-tab-{label}")))
+                .pb(px(8.0))
+                .cursor_pointer()
+                .text_size(crate::typography::ui_rems(12.5))
+                .text_color(if on { theme.text } else { theme.text_muted })
+                .when(on, |el| el.border_b_2().border_color(theme.accent))
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    pane.tab = which;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        let header = div()
+            .px(px(14.0))
+            .pt(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("pane-automation-back")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_size(crate::typography::ui_rems(12.0))
+                            .text_color(theme.text_muted)
+                            .hover(|style| style.text_color(theme.text))
+                            .on_click(cx.listener(|pane, _, _, cx| pane.select(None, cx)))
+                            .child(icon(icons::ALT_ARROW_LEFT).size(px(11.0)).text_color(theme.text_muted))
+                            .child("Back to automations"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(crate::typography::ui_rems(11.5))
+                            .text_color(theme.text_faint)
+                            .child(icon(icons::CALENDAR).size(px(12.0)).text_color(theme.text_faint))
+                            .child("Scheduled trigger"),
+                    ),
+            )
+            .child(div().text_size(crate::typography::ui_rems(14.0)).font_weight(gpui::FontWeight::MEDIUM).child(SharedString::from(row.name.clone())))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(16.0))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(tab_button(Tab::Overview, "Overview", self.tab == Tab::Overview, cx))
+                    .child(tab_button(Tab::Dashboard, "Dashboard", self.tab == Tab::Dashboard, cx)),
+            );
+        let body = match self.tab {
+            Tab::Overview => self.render_overview(&row, id, paused, theme, cx),
+            Tab::Dashboard => self.render_stats(theme),
+        };
+        div().flex().flex_col().child(header).child(body).into_any_element()
+    }
+
+    fn render_overview(&mut self, row: &Row, id: String, paused: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(form) = self.edit.as_ref() {
+            let text = form.schedule.text(cx);
+            let preview = schedule::preview(&text);
+            let name_error = form.name.text(cx).trim().is_empty().then_some("Enter a name");
+            let schedule_error = (!text.trim().is_empty() && preview.is_none()).then_some(schedule::INPUT_ERROR);
+            let saving = form.saving;
+            let save_row = row.clone();
+            return div()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(parts::labelled("NAME", &form.name, false, None, name_error, theme))
+                .child(parts::labelled("DESCRIPTION", &form.description, false, None, None, theme))
+                .child(parts::labelled("SCHEDULE", &form.schedule, false, preview.map(SharedString::from), schedule_error, theme))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            popover::btn_ghost(theme, "Cancel", "pane-edit-cancel")
+                                .id("pane-edit-cancel")
+                                .on_click(cx.listener(|pane, _, _, cx| {
+                                    pane.edit = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            popover::btn_primary(theme, if saving { "Saving…" } else { "Save" })
+                                .id("pane-edit-save")
+                                .when(saving || name_error.is_some() || schedule_error.is_some(), |el| el.opacity(0.5))
+                                .when(!saving, |el| el.on_click(cx.listener(move |pane, _, _, cx| pane.save_edit(&save_row, cx)))),
+                        ),
+                )
+                .into_any_element();
+        }
+        let schedule_label = row
+            .listing
+            .as_ref()
+            .and_then(|l| l.schedule.as_deref())
+            .map(|s| schedule::label(s).0)
+            .unwrap_or_else(|| "Not configured".into());
+        let edit_row = row.clone();
+        let (run_id, pause_id, delete_id) = (id.clone(), id.clone(), id);
+        let button = |label: &'static str, key: &'static str| popover::btn_ghost(theme, label, key).id(key);
+        div()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(parts::caps("SCHEDULE", theme))
+                    .child(div().text_size(crate::typography::ui_rems(12.5)).child(SharedString::from(schedule_label))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(button("Run now", "pane-run-now").on_click(cx.listener(move |pane, _, _, cx| pane.run_now(run_id.clone(), cx))))
+                    .child(
+                        button(if paused { "Resume" } else { "Pause" }, "pane-pause")
+                            .on_click(cx.listener(move |pane, _, _, cx| pane.act(pause_id.clone(), if paused { "resume" } else { "pause" }, cx))),
+                    )
+                    .child(button("Edit", "pane-edit").on_click(cx.listener(move |pane, _, _, cx| pane.start_edit(&edit_row, cx))))
+                    .child(button("Delete", "pane-delete").on_click(cx.listener(|pane, _, _, cx| {
+                        pane.confirm_delete = true;
+                        cx.notify();
+                    }))),
+            )
+            .when(self.confirm_delete, |el| {
+                let name = row.name.clone();
+                el.child(
+                    parts::card(theme)
+                        .p(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(parts::muted(
+                            format!("Are you sure you want to delete \"{name}\"? This will permanently remove the automation and all its files."),
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    popover::btn_ghost(theme, "Cancel", "pane-delete-cancel")
+                                        .id("pane-delete-cancel")
+                                        .on_click(cx.listener(|pane, _, _, cx| {
+                                            pane.confirm_delete = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    popover::btn_danger(theme, "Delete")
+                                        .id("pane-delete-confirm")
+                                        .on_click(cx.listener(move |pane, _, _, cx| pane.act(delete_id.clone(), "delete", cx))),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// `Ycc`: the last 14 days' runs.
+    fn render_stats(&self, theme: &Theme) -> AnyElement {
+        let stats = RunStats::of(&self.runs, chrono::Utc::now());
+        let tile = |label: String, value: String| {
+            parts::card(theme)
+                .flex_1()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(parts::caps(label, theme))
+                .child(div().text_size(crate::typography::ui_rems(17.0)).child(SharedString::from(value)))
+        };
+        let peak = stats.days.iter().map(|d| d.succeeded + d.failed).max().unwrap_or(0).max(1) as f32;
+        let bars = div().h(px(70.0)).flex().items_end().gap(px(3.0)).children(stats.days.iter().map(|day| {
+            let scale = 66.0 / peak;
+            div()
+                .flex_1()
+                .flex()
+                .flex_col_reverse()
+                .gap(px(1.0))
+                .child(div().h(px(day.succeeded as f32 * scale)).rounded(px(2.0)).bg(theme.success.opacity(0.85)))
+                .when(day.failed > 0, |el| el.child(div().h(px(day.failed as f32 * scale)).rounded(px(2.0)).bg(theme.danger)))
+        }));
+        div()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(tile(format!("RUNS ({}D)", model::STATS_DAYS), stats.runs().to_string()))
+                    .child(tile("SUCCESS RATE".into(), model::success_rate_label(stats.success_rate()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(tile("FAILED RUNS".into(), stats.failed().to_string()))
+                    .child(tile(
+                        "AVG DURATION".into(),
+                        stats.average_duration_ms.map(model::duration_label).unwrap_or_else(|| "—".into()),
+                    )),
+            )
+            .child(
+                parts::card(theme)
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(div().text_size(crate::typography::ui_rems(12.5)).font_weight(gpui::FontWeight::MEDIUM).child("Runs per day"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.0))
+                                    .text_size(crate::typography::ui_rems(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(div().flex().items_center().gap(px(5.0)).child(parts::dot(theme.success)).child("Succeeded"))
+                                    .child(div().flex().items_center().gap(px(5.0)).child(parts::dot(theme.danger)).child("Failed")),
+                            ),
+                    )
+                    .child(bars)
+                    .child(parts::muted(stats.sample_label(), theme)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AutomationsPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::toast::take_error(&mut self.error, cx);
+        let theme = Theme::of(cx).clone();
+        let selected = self.selected.clone().and_then(|id| self.mine().into_iter().find(|r| r.id == id));
+        let body = match selected {
+            Some(row) => self.render_detail(row, &theme, cx),
+            None => self.render_list(&theme, cx),
+        };
+        div().id("workstream-automations").size_full().overflow_y_scroll().child(body)
+    }
+}
+
+impl AutomationsPage {
+    /// A field owned by another view (the pane's).
+    pub(super) fn field_for<V: 'static>(cx: &mut Context<V>, placeholder: &str) -> Field {
+        Field::new(placeholder, cx)
+    }
+
+    pub(super) fn field_for_with<V: 'static>(cx: &mut Context<V>, placeholder: &str, text: &str) -> Field {
+        let field = Field::new(placeholder, cx);
+        let text = text.to_owned();
+        field.input.update(cx, |input, cx| input.set_text(text, cx));
+        field
+    }
+}

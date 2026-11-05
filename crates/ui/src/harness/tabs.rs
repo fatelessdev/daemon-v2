@@ -16,6 +16,8 @@ pub enum HarnessTab {
     Prs,
     /// A session's subagents.
     Subagents,
+    /// A workstream's automations (rank 44).
+    Automations,
 }
 
 impl HarnessTab {
@@ -25,6 +27,7 @@ impl HarnessTab {
             HarnessTab::Agents => super::workstream_prs::AGENTS_TAB,
             HarnessTab::Prs => super::workstream_prs::TAB,
             HarnessTab::Subagents => super::subagents::TITLE,
+            HarnessTab::Automations => "Automations",
         }
     }
 
@@ -35,10 +38,11 @@ impl HarnessTab {
             HarnessTab::Agents => icons::USERS_GROUP_ROUNDED,
             HarnessTab::Prs => icons::PULL_REQUEST,
             HarnessTab::Subagents => icons::BOT,
+            HarnessTab::Automations => icons::CLOCK_CIRCLE,
         }
     }
 
     /// The tabs a workstream's lead and its agents open with, in Factory's
-    /// launcher order (Agents, then PRs).
-    pub const WORKSTREAM: [HarnessTab; 2] = [HarnessTab::Agents, HarnessTab::Prs];
+    /// launcher order (Agents, PRs, Automations; `l6u`, I:3697-3712).
+    pub const WORKSTREAM: [HarnessTab; 3] = [HarnessTab::Agents, HarnessTab::Prs, HarnessTab::Automations];
 }

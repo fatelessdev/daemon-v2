@@ -1439,8 +1439,8 @@ Say hello.
 ",
     )
     .unwrap();
-    let find = |listed: Vec<zeron_proto::automation::AutomationListing>| {
-        listed.into_iter().find(|a| a.id == "nightly").expect("listed")
+    let find = |listed: zeron_proto::automation::AutomationsListing| {
+        listed.automations.into_iter().find(|a| a.id == "nightly").expect("listed")
     };
     let listed = find(automations::list(port).await.unwrap());
     assert_eq!(listed.name, "Nightly check");
@@ -1460,11 +1460,30 @@ Say hello.
     let history = automations::history("nightly", 10, 0, port).await.unwrap();
     assert_eq!(history.total_count as usize, history.runs.len());
 
+    // Save, as the edit form saves it: the schedule reads back as cron.
+    let update = zeron_proto::automation::AutomationUpdate {
+        name: "Nightly check".into(),
+        description: Some("Says hello".into()),
+        schedule: "0 3 * * 1-5".into(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "Say hello twice.".into(),
+        working_directory: None,
+    };
+    automations::update("nightly", &update, port).await.unwrap();
+    let saved = find(automations::list(port).await.unwrap());
+    assert_eq!(saved.schedule.as_deref(), Some("0 3 * * 1-5"));
+    assert_eq!(saved.description.as_deref(), Some("Says hello"));
+    assert_eq!(saved.prompt.as_deref(), Some("Say hello twice."));
+    // No run has drawn a page yet.
+    assert!(!automations::visual("nightly", None, port).await.unwrap().exists);
+
     automations::act("nightly", AutomationAction::Delete, port).await.unwrap();
     assert!(
         automations::list(port)
             .await
             .unwrap()
+            .automations
             .iter()
             .all(|a| a.id != "nightly")
     );

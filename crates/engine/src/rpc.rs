@@ -2278,6 +2278,10 @@ fn forwardable(method: &str) -> bool {
             | methods::AUTOMATION_ACTION
             | methods::AUTOMATION_HISTORY
             | methods::PREPARE_AUTOMATION_RUN
+            | methods::UPDATE_AUTOMATION
+            | methods::AUTOMATION_VISUAL
+            | methods::PREPARE_AUTOMATION_SETUP
+            | methods::PREPARE_AUTOMATION_REVIEW
             | methods::LIST_MISSIONS_V2
             | methods::MISSION_ENTRY
             | methods::WATCH_DROID_SESSION
@@ -3651,6 +3655,53 @@ impl RpcService for EngineRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&spec)
+            }
+            methods::UPDATE_AUTOMATION => {
+                #[derive(Deserialize)]
+                struct Params {
+                    id: String,
+                    update: zeron_proto::automation::AutomationUpdate,
+                }
+                let Params { id, update } = parse_params(params)?;
+                zeron_harness::droid::update_automation(&id, &update)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({}))
+            }
+            methods::PREPARE_AUTOMATION_SETUP => {
+                #[derive(Deserialize)]
+                struct Params {
+                    setup: zeron_harness::droid::automation_prompts::AutomationSetup,
+                }
+                let Params { setup } = parse_params(params)?;
+                RpcReply::value(&zeron_harness::droid::prepare_automation_setup(&setup))
+            }
+            methods::PREPARE_AUTOMATION_REVIEW => {
+                #[derive(Deserialize)]
+                struct Params {
+                    id: String,
+                    #[serde(default)]
+                    focus: Option<String>,
+                }
+                let Params { id, focus } = parse_params(params)?;
+                let spec = zeron_harness::droid::prepare_automation_review(&id, focus.as_deref())
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&spec)
+            }
+            methods::AUTOMATION_VISUAL => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    id: String,
+                    #[serde(default)]
+                    session_id: Option<String>,
+                }
+                let Params { id, session_id } = parse_params(params)?;
+                let visual = zeron_harness::droid::automation_visual(&id, session_id.as_deref())
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&visual)
             }
             methods::AUTOMATION_HISTORY => {
                 #[derive(Deserialize)]

@@ -30,6 +30,54 @@ pub async fn run_now(
         .await
         .map_err(|e| e.to_string())
         .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+    open_spec(engine, &spec, host_device).await
+}
+
+/// Create with session: the setup session Droid scaffolds a new automation
+/// in (`PrepareAutomationSetup`), opened as a chat.
+pub async fn open_setup(
+    engine: &EngineHandle,
+    setup: &zeron_harness::droid::automation_prompts::AutomationSetup,
+    host_device: &str,
+) -> Result<String, String> {
+    let spec: AutomationRunSpec = engine
+        .client()
+        .call(methods::PREPARE_AUTOMATION_SETUP, json!({"setup": setup}))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+    open_spec(engine, &spec, host_device).await
+}
+
+/// Edit with session: Factory's review session for automation `id`
+/// (`PrepareAutomationReview`), opened as a chat.
+pub async fn open_review(
+    engine: &EngineHandle,
+    id: &str,
+    focus: Option<&str>,
+    device: Option<&str>,
+    host_device: &str,
+) -> Result<String, String> {
+    let mut params = json!({"id": id});
+    if let Some(focus) = focus {
+        params["focus"] = json!(focus);
+    }
+    if let Some(device) = device {
+        params["targetDeviceId"] = json!(device);
+    }
+    let spec: AutomationRunSpec = engine
+        .client()
+        .call(methods::PREPARE_AUTOMATION_REVIEW, params)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))?;
+    open_spec(engine, &spec, host_device).await
+}
+
+/// Open `spec` as a Droid chat at High autonomy and send its prompt.
+async fn open_spec(engine: &EngineHandle, spec: &AutomationRunSpec, host_device: &str) -> Result<String, String> {
+    let client = engine.client();
+    let spec = spec.clone();
     let config = config(&spec);
     let chat_id = uuid::Uuid::new_v4().to_string();
     client
