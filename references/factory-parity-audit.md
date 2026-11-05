@@ -102,8 +102,8 @@ Factory's renderer uses **154** `daemon.*` methods. Daemon uses about **20**. Gr
 
 **Missions (1.0)**
 - Your look-check.
-- "Set as mission default".
-- The readiness gate's R/F actions.
+- ~~"Set as mission default".~~ Done 2026-11-05: Factory's desktop has it as Settings rows and the model menu's gear (deviation 75).
+- ~~The readiness gate's R/F actions.~~ Done 2026-11-05 (deviation 74).
 - Readiness moved onto `inspect_mission_readiness`.
 
 **Automations**

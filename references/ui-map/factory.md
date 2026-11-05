@@ -115,7 +115,7 @@ Rule for Daemon (AGENTS.md): Factory decides structure, layout, shape, behaviour
 | Agents | bot | | workstreams |
 | File preview | file | | |
 
-- Workstream launcher (`l6u`, I:3697-3712): Agents, Files, Terminal, PRs, Automations, Browser, Progress ("Migration").
+- Workstream launcher (`l6u`, I:3697-3712): Agents, Files, Terminal, PRs, Automations, Browser, Progress ("Migration"). Files is the workstream's shared folder (I:16130-16262), not its checkout. Progress is Ledger's view of `ledger/progress.json` (I:16369-16399).
 - Session header: title, and for a child session a back link: "Back to workstream: {name}", "Back to parent session: {name}", "Back to automation: {name}" (I:3507-3513). Visuals: **to confirm on a screenshot.**
 
 ### 4a. Composer (**Code**, strings I:12250-12420)
@@ -150,7 +150,7 @@ Rule for Daemon (AGENTS.md): Factory decides structure, layout, shape, behaviour
 - **All Sessions** (`/sessions/all`): search, "Add filter" facets Type (Interactive, Workstream Orchestrators, Workstream Agents, Evaluations, Exec, Automations, Subagents), Project, Workstream/Mission, Machine, Activity (Last 24 hours … Over 30 days), Status (Working, Waiting for you, Unread, Idle), Artifacts. "Load more sessions".
 - **Inbox** (`/inbox`): a queue and a reader. Items: "asked you", "needs permission", "wants a spec approved", "wants a change approved", PR opened/merged/closed, "hit an error", "finished". Filters Needs your action / Unread / All; Mark all read, Archive resolved, Snooze, Restore. A question can be answered from the reader (`Sfu`). Whether it works without Factory's backend: **unknown**.
 - **Automations**: list, templates, new, detail (`/automations/$id`).
-- **Software Factory**: `/software-factory` and `/software-factory/$stageId`; redirects to Sessions while the Listeners flag is on. Its sessions are their own kind and are left out of the sidebar's Sessions.
+- **Software Factory**: `/software-factory` and `/software-factory/$stageId`. While the Listeners flag is on, listeners replace it: the nav entry hides (R:1063149, R:1066872), the routes redirect to Sessions (R:1072808, R:1072828), and Droid drops `ProposeWorkstream` for `CreateListener` (`droid/src/utils/toolAvailability.ts:164-177`). Its sessions are their own kind and are left out of the sidebar's Sessions.
 - **Settings**: Session defaults, Mission defaults, Workstream defaults, Custom models, Worktrees, Session management, Connectors, …
 
 ---

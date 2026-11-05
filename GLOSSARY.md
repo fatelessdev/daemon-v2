@@ -69,6 +69,14 @@ _Avoid_: worker, droid, subagent, area agent
 A permanent agent of a workstream that watches an outside source (Sentry, GitHub, Linear, Slack…) and hands what it finds to the lead.
 _Avoid_: watcher, workstream (an older name for these)
 
+**Shared folder**:
+A place for documents that all of a workstream's sessions read and write, such as plans and notes.
+_Avoid_: shared context, context space, the workstream's files (those are its checkout)
+
+**Ledger**:
+A way of running a workstream in which the lead agrees an outcome with the user, then proves it with evidence.
+_Avoid_: mission, migration
+
 ### Software Factory
 
 **Software Factory**:
@@ -95,6 +103,8 @@ _Avoid_: integration, app
 ## Relationships
 
 - A **mission** and a **workstream** are separate: neither contains the other.
-- A **workstream** can create a **Software Factory workstream** for its goal, which then names that workstream's lead; where **listeners** are on, they take that role instead.
+- A **workstream** can create a **Software Factory workstream** for its goal, which then names that workstream's lead.
+- **Listeners** and **Software Factory** are alternatives: while listeners are on, they replace Software Factory's entry points, and a workstream can't create a **Software Factory workstream**.
+- A **listener** and **Ledger** each need the workstream's **shared folder**; **Software Factory** needs neither.
 - **Software Factory** uses **automations** (scheduled triage) and takes its **signals** from outside services, the **connectors**' domain.
 - A **workstream** needs neither **Software Factory** nor **connectors** to run; its **listeners** watch the same outside services the **connectors** sign in to.

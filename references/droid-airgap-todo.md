@@ -7,7 +7,7 @@ Terms follow `GLOSSARY.md` at the repo root: a mission (1.0), a workstream
 From session "verify Droid client/server claims" (2026-11-02). Everything below is
 for our Droid build on `daemon/droid` and Daemon's Droid harness.
 
-## Done, not committed
+## Done and committed (`16fdc14f`)
 
 - Local automations under airgap (tools, `/automations`, poller, all backend
   write-backs skipped/vetoed, cloud list skipped). Verified end to end.
@@ -32,7 +32,7 @@ shared context spaces.
 
 ## Housekeeping
 
-- [ ] Commit the changes above (only this session's files; the branch has other
+- [x] Commit the changes above (only this session's files; the branch has other
       uncommitted work from earlier sessions).
 - [ ] End the leftover test daemon (`droid.exe daemon`, PID 2964) in Task
       Manager, then delete `~/bin/droid.exe.interim-2026-11-02`.
@@ -44,12 +44,12 @@ shared context spaces.
 - [x] Automations page in Daemon (harness mode sidebar, under Missions): lists
       every device's automations with schedule, status, run count, last run;
       opens the last run's chat. Read-only.
-- [ ] Automations actions in Daemon: create (schedule only), edit, pause,
+- [x] (Done, brief phase 5.) Automations actions in Daemon: create (schedule only), edit, pause,
       run now, delete, run history (from each automation's `memory/state.json`
       and `memory/runs.json`). Needs the Droid driver to call the daemon's
       automation methods over exec.
-- [ ] Missions 2.0 in Daemon's Mission tab next to Missions 1.0 (design below).
-- [ ] Open question: how both mission kinds are listed (see proposal).
+- [x] (Replaced: workstreams have their own sidebar section and Agents tab, brief §3.) Missions 2.0 in Daemon's Mission tab next to Missions 1.0 (design below).
+- [x] (Settled by brief §3 and §4; the proposal and storage notes below are history.) Open question: how both mission kinds are listed (see proposal).
 
 How Missions 2.0 is stored (checked 2026-11-02): no mission folder. The lead
 is an ordinary Droid session whose `.settings.json` carries the tag
@@ -81,7 +81,7 @@ kind. Confirm with the user before building.
 
 ## Airgap leaks
 
-- [ ] daemon-core `ApiClient` has no airgap veto ("left to the callers"):
+- [x] (Fixed: `ApiClient` now throws `AirgapBlockedError` for every backend request, `ApiClient.ts:274-280`.) daemon-core `ApiClient` has no airgap veto ("left to the callers"):
       decide whether to block every daemon call to Factory in airgap.
 
 ## Automations: what's left
@@ -92,19 +92,21 @@ kind. Confirm with the user before building.
 - [ ] Chained automations locally: start B when A's run ends (daemon already
       sees run end; dispatch already carries chain context).
 - [ ] Slack triggers: only with the user's own Slack app/token; most work.
-- [ ] Shared-session delivery (`deliverToSessionId`) fails in airgap
+- [ ] (In progress, uncommitted: airgap confirms the target locally; needs a live run.) Shared-session delivery (`deliverToSessionId`) fails in airgap
       (`readBackendSession`); decide whether to resolve it locally.
 - [ ] Tool descriptions still offer "remote"; consider airgap-only wording
       (parity impact).
 
 ## Workstreams (Missions 2.0): what's left
 
+The full list is `workstream-parity.md`.
+
 - [ ] Shared context spaces (`missions_v2`): local Context API server
       (`/api/context`, ~18 routes, schemas in
       `packages/droid-sdk-core/src/protocol/context/schemas.ts`). Hard part:
       the server's `auto` merge. Design-first card proposed (task_c4fa18bf).
 - [ ] Listeners (need shared spaces).
-- [ ] Multi-machine missions: need Factory computers; out of scope.
+- [x] (Dropped, user 2026-11-05, rank 47.) Multi-machine missions: need Factory computers; out of scope.
 
 ## Software Factory
 

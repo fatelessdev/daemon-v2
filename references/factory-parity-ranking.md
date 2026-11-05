@@ -37,7 +37,7 @@ These are the deep modules I'd put in place (codebase-design vocabulary). They a
 - **The UI.** `crates/ui/src/harness/` reads it for the selected Droid chat; small hooks put its pieces into Zeron's transcript and composer.
 - **Messages** reach the transcript from the store too since rank 36 (seam 1): `WatchDocMessages` serves a Droid chat from `droid/thread.rs`, joined with what its doc still holds (`engine/droid_transcript.rs`).
 
-Progress is ticked in the tables below as each rank lands.
+Progress is ticked in the tables below as each rank lands. For Workstreams as a whole, see `workstream-parity.md`.
 
 That work turned up these gaps, now on the list:
 
@@ -91,7 +91,7 @@ That work turned up these gaps, now on the list:
 | 26 | Background processes list with Kill | **Done**: the TUI's panel (the desktop app keeps the list but draws none): "(N) processes running" at the status strip's right, a list with PID, age, latest output and Kill (`harness/background_tasks.rs`). |
 | 27 | ~~"Edit the command first" (`proceed_edit`)~~ | **Re-scoped**: `proceed_edit` edits the *spec* before approving it (`editedSpecContent`, which Factory requires with it; renderer :80255-80266); Droid has no command edit. Sending it without the spec was an answer Droid can't take, so it is no longer offered; editing the spec is part of rank 40 (the spec review screen). |
 | 28 | Lead-chat cards: "N waiting · View Agent", "N agents working", folded agent lines | **Done**: Factory's attention card and agents-working line above the lead's composer (`harness/lead_cards.rs`, `shell/workstream_banners.rs`); the lead's agent tool calls fold as Factory's groups (`harness/agent_group.rs`). Deviations 35, 36. |
-| 29 | Workstream Defaults in settings | **Done where local**: the mission orchestrator model and reasoning are on Settings → Droid. Factory's Workstream Defaults page itself (remote delegation, environments, machines, the orchestrator compaction budget) is stored on Factory's backend, so it joins rank 47 (XL). |
+| 29 | Workstream Defaults in settings | **Done where local**: the mission orchestrator model and reasoning are on Settings → Droid. Factory's Workstream Defaults page itself is stored on Factory's backend. Its remote delegation, environments and machines went with rank 47 (dropped); the orchestrator compaction budget is still open (`workstream-parity.md` item 17). |
 | 30 | A queued-message list you can edit or cancel | **Done**: Zeron's queue carries Droid's two placements; a Droid chat sends as Factory does, Enter steering into the turn and Ctrl/Cmd+Enter waiting for its end (`harness/queue.rs`). Deviation 30. |
 | 31 | Session crons | **Done** as Factory has it: the "Scheduled loops" pill and list above the composer, with Pause, Resume and Stop (`harness/loops.rs`, `shell/droid_loops.rs`); loops are read from `list_crons` and follow `daemon.cron.state_changed`. Factory has no form: loops come from `/loop` and Droid's cron tool. Deviation 37. |
 | 32 | Workstream rename and archive | **Done**: Factory's "Workstream settings" dialog from the Workstream tab, Name and Models (`harness/workstream_settings.rs`, `shell/workstream_settings.rs`); archive is the lead's archive, as in Factory. Deviations 38, 39. |
@@ -106,12 +106,12 @@ That work turned up these gaps, now on the list:
 | 36 | **Seam 1: the daemon-native session driver** [21] | **Done (2026-11-04).** Every run and the model list are on the daemon, and the driver calls `daemon.*` itself (`droid exec` is gone; the replay tests host their recordings on a fake daemon, `tests/droid_fake_daemon`). A Droid chat's transcript is its session (`droid/thread.rs`, `engine/droid_transcript.rs`), and Droid holds its queue (`harness/droid_queue.rs`). Rest: deviations 30, 45-49. |
 | 37 | Agents as their own sessions and views; their questions answered there [3, row 6] | **Done (2026-11-04)**: an agent's view reads its own session from the daemon (`droid-session:{id}`), and its questions are answered there. |
 | 38 | Sidebar: a Workstreams section with agents folded under each, badges, auto-open | **Done (2026-11-05, brief phase 2)**: the Workstreams section above Sessions, one row per lead with its corner (question, approval, spinner, age); agents stay in the lead's Agents tab, not folded under it (deviation 53). |
-| 39 | A "New" entry and the New Workstream form | Folder, worktree or branch, Factory's live description, setup steps where the composer goes. No Machine choice: other machines are Factory computers on its relay (rank 47); check the live description runs on your own model, not Factory's backend, before building it. | **Done (2026-11-05, brief phase 2)**: the section's + opens it; name, folder, "Run in a worktree" (`droid/<slug>`), the launch steps (deviation 54).
+| 39 | A "New" entry and the New Workstream form | **Done (2026-11-05, brief phase 2)**: the section's + opens it; name, folder, "Run in a worktree" (`droid/<slug>`), the launch steps (deviation 54). No Machine choice (rank 47). Branch choice still open (deviation 76). |
 | 40 | The spec review screen [2] | Markdown spec, line comments, Approve Spec or Keep iterating, editing the spec first (`proceed_edit` + `editedSpecContent`, from rank 27), the autonomy choice, build in a new session (`spec_handoff_session_created`). |
-| 41 | Automations: detail page, create and edit form, run list opening runs as sessions, live running state | Several screens; daemon verbs already wrapped for half of it. |
+| 41 | Automations: detail page, create and edit form, run list opening runs as sessions, live running state | **Done (2026-11-05, brief phase 5)**; the inline visual's Fullscreen is still open (deviation 68). |
 | 42 | Rewind (`get_rewind_info` / `execute_rewind`) | **Done** as Factory's desktop app does it: `/rewind-conversation`, pick a message, confirm, a new chat on the fork with the message in the composer, the old chat archived; files are not reverted (`shell/droid_rewind.rs`). Deviation 42. |
 | 43 | MCP on Droid's side: list, status, toggles, sign-in (`mcp_auth_required`, …) | A settings screen plus a sign-in flow. |
-| 44 | Per-workstream Automations panel | After rank 41. |
+| 44 | Per-workstream Automations panel | **Done (2026-11-05)**: `automations/pane.rs`. Delivery into a session is rank 58. |
 | 45 | Skills, plugins and marketplaces screens | List, install, toggle. |
 | 46 | Custom models and providers screens | Low value while you run only proxy models. |
 
@@ -120,9 +120,12 @@ That work turned up these gaps, now on the list:
 | Rank | Gap | Blocker |
 |---|---|---|
 | 47 | ~~Computers and multi-machine workstreams~~ | **Dropped** (user, 2026-11-05): Daemon runs on this machine only. |
-| 48 | Listeners and shared context spaces | Need a local Context API (row 10). |
+| 48 | Listeners and their screens | Need the shared folder (rank 56) and delivery into a session (rank 58). They replace Software Factory's entry points while on, so they aren't part of rank 50. |
+| 56 | Shared folder and the Files tab | Need a local Context API (deviation 10). Ranks 48 and 57 depend on it. |
+| 57 | Ledger, `/migrate` and the Progress ("Migration") tab | Need the shared folder (rank 56) and the `mission_ledger` flag. |
+| 58 | Automations delivered into a session | Not blocked: airgap can confirm the target locally. In progress, uncommitted; needs a live run. |
 | 49 | Connectors | Factory's gateway. |
-| 50 | Software Factory | Needs a local version of Factory's backend first. |
+| 50 | Software Factory | Needs a local version of Factory's backend first. See `workstreams-listeners-software-factory.md` for how it relates to rank 48. |
 
 ---
 

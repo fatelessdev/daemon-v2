@@ -85,6 +85,10 @@ A spec card in the transcript (title, status "Not reviewed" / "Changes requested
 
 **Decision (user): build it.** Factory's Inbox (`/inbox`): a queue and a reader. Items: asked you, needs permission, wants a spec approved, finished, hit an error; filters Needs your action / Unread / All; answer in place. Built locally from every session's pending requests. PR items wait until PR watching exists. All Sessions and PR auto-fix: **no** (user).
 
+## 10. Not in this brief yet
+
+Listeners, the shared folder (with the Files tab) and Ledger (with `/migrate` and the Progress tab) are Factory workstream features this brief never covered, so no phase below builds them. Ranks 48, 56 and 57; the full list is `references/workstream-parity.md`.
+
 ## Navigation, after all of this
 
 Harness nav rows: All projects, Mission Control, Automations, Customize, Inbox. Then the Workstreams section, then Sessions. The titlebar names the open session or page; it stops showing the last chat's title on pages.
