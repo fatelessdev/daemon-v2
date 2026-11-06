@@ -14032,7 +14032,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-scene"
-version = "0.2.136"
+version = "0.2.137"
 dependencies = [
  "tiny-skia",
 ]
