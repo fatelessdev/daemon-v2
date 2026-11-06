@@ -4911,7 +4911,9 @@ export class SettingsService implements SettingsLike {
 
     // A Missions 2.0 orchestrator runs on the budget in the user's mission
     // defaults, whatever its model; the limits below are for other sessions.
-    const orchestratorLimit = getMissionOrchestratorCompactionTokenLimit();
+    const orchestratorLimit = getMissionOrchestratorCompactionTokenLimit(
+      this.settings.general?.orchestratorCompactionTokenLimit
+    );
     if (orchestratorLimit !== undefined) {
       return Math.min(orchestratorLimit, modelMax);
     }

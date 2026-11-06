@@ -3800,6 +3800,11 @@ impl ComposerInput {
         self.replace_text_in_range(None, newline, window, cx);
     }
 
+    /// A new line at the cursor, for a field whose Enter means that.
+    pub(crate) fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.newline(&Newline, window, cx);
+    }
+
     fn message_newline_or_accept(
         &mut self,
         _: &MessageNewlineOrAccept,

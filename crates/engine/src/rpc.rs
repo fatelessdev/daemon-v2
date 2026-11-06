@@ -2365,6 +2365,7 @@ fn forwardable(method: &str) -> bool {
             | methods::BIND_DROID_SESSION
             | methods::LAUNCH_DROID_WORKSTREAM
             | methods::CHECK_DROID_FOLDER
+            | methods::DROID_DAEMON_CALL
             | methods::LIST_SHARED_FILES
             | methods::READ_SHARED_FILE
             | methods::FIND_SHARED_FILE
@@ -3719,6 +3720,7 @@ impl RpcService for EngineRpc {
             }
             methods::LAUNCH_DROID_WORKSTREAM => RpcReply::value(&crate::droid_session::launch_workstream(params).await?),
             methods::CHECK_DROID_FOLDER => RpcReply::value(&crate::droid_session::check_folder(params).await?),
+            methods::DROID_DAEMON_CALL => RpcReply::value(&crate::droid_session::daemon_call(params).await?),
             methods::LIST_SHARED_FILES => RpcReply::value(&crate::droid_session::list_shared_files(params).await?),
             methods::READ_SHARED_FILE => RpcReply::value(&crate::droid_session::read_shared_file(params).await?),
             methods::FIND_SHARED_FILE => RpcReply::value(&crate::droid_session::find_shared_file(params).await?),

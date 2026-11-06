@@ -713,6 +713,10 @@ pub struct MissionV2Listing {
     /// tag, the desktop app's `qwn`): its Migration tab shows.
     #[serde(default)]
     pub ledger: bool,
+    /// The workstream's symbol (`metadata.symbol` on the lead's tag, the
+    /// desktop app's `V7r`), when one was chosen; Factory's name for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
 }
 
 /// A pull request a workstream's sessions recorded (a `pull_request`

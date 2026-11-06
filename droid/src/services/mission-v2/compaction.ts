@@ -24,12 +24,15 @@ export function setMissionSessionTagsSource(
  * read live from the user's mission defaults so a change applies on the next
  * check; undefined for every other session.
  */
-export function getMissionOrchestratorCompactionTokenLimit():
-  | number
-  | undefined {
+export function getMissionOrchestratorCompactionTokenLimit(
+  /** Daemon, airgapped: the budget saved in settings, no backend to ask. */
+  localLimit?: number
+): number | undefined {
   const identity = getMissionV2SessionTagMetadata(currentSessionTags?.());
   if (identity?.kind !== MissionV2SessionKind.Orchestrator) return undefined;
   return resolveMissionOrchestratorCompactionTokenLimit(
-    getCachedMissionDefaults()
+    getCachedMissionDefaults() ?? {
+      orchestratorCompactionTokenLimit: localLimit,
+    }
   );
 }

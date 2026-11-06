@@ -7,9 +7,8 @@
 //! The mission rows are Factory's Mission Defaults (`missionDefaultsSettings`,
 //! R:833146-833155).
 //!
-//! Factory's Workstream Defaults (remote delegation, environments, machines,
-//! the orchestrator compaction budget) live on Factory's backend, which an
-//! airgapped Droid has none of; they're not here (ranking: Tier XL).
+//! Factory's Workstream Defaults are their own page
+//! (`workstream_defaults_page`).
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,

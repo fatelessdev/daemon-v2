@@ -29,6 +29,7 @@ use super::{
     permission::{self, Decision},
     rpc::{Client, Failure, Inbound},
 };
+use super::stale_prompts::{Open, Prompt, Surface, concurrent_surfaces, surfaces_of};
 use crate::{HarnessError, SteerMessage, TurnControl};
 use serde_json::{Value, json};
 use std::{
@@ -67,8 +68,9 @@ enum Pending {
     Mission { surface: &'static str, method: &'static str },
     /// `get_context_breakdown` after a turn.
     Context,
-    /// The sessions listing a resumed lead's agents are read from.
-    Agents,
+    /// The sessions listing a resumed lead's agents are read from, with the
+    /// cursor it was asked from.
+    Agents(Option<Value>),
     /// A Task child's `load_session`, whose answer holds its messages so far.
     Child(String),
     /// `list_commands`, for the composer's `/` popup.
@@ -105,11 +107,13 @@ pub(super) struct Runner {
     pub input: Option<Arc<Input>>,
     dialogs: JoinSet<()>,
     /// Droid's requests waiting on the person, by request id.
-    asking: HashMap<String, AbortHandle>,
+    asking: HashMap<String, Asking>,
+    /// The ids this session's last load named (`isRestored`, R:103171).
+    restored: std::collections::HashSet<String>,
+    /// What decides which of `asking` each session moved on from.
+    surfaces: HashMap<String, Surface>,
     pub turn: TurnControl,
     lost_context: Option<String>,
-    /// A browser sign-in the model needs before the first prompt.
-    pub sign_in: Option<super::proxy::SignIn>,
     mission: Mission,
     /// The session is a mission orchestrator (Droid tagged it so).
     orchestrator: bool,
@@ -126,6 +130,21 @@ pub(super) struct Runner {
     /// The agents and workers this run listens to, by session, with their
     /// titles ([`Runner::watch`]).
     watched: HashMap<String, String>,
+    /// The workstream agents among them: followed, never answered for.
+    agents: HashSet<String>,
+    /// The roster's "Waiting on you" marks for agents' open requests, by
+    /// request id, with the session that asked (the agent, or one of its
+    /// Task subagents), until Droid settles each.
+    marks: HashMap<String, Mark>,
+    /// What decides which marks each session moved on from.
+    mark_surfaces: HashMap<String, Surface>,
+    /// The agents' Task subagents this run follows, with their agent: a
+    /// subagent waiting on the person shows on its agent's row (`sGe`,
+    /// R:200016).
+    agent_children: HashMap<String, String>,
+    /// A turn ended while a steer was still on its way: the run waits for
+    /// the turn that steer opens, and ends if the steer never lands.
+    awaiting_next: Option<DoneStatus>,
     /// The Task children this run listens to, by session.
     children: HashMap<String, super::subagent::DaemonChild>,
     /// The session's custom commands and skills, as last listed.
@@ -139,7 +158,8 @@ pub(super) struct Runner {
     reported_model: Option<String>,
 }
 
-/// A workstream agent waiting on the person for a relayed prompt.
+/// A workstream agent waiting on the person.
+#[derive(Clone)]
 struct AgentWaiting {
     tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     agent: String,
@@ -198,9 +218,11 @@ impl Runner {
             input: None,
             dialogs: JoinSet::new(),
             asking: HashMap::new(),
+            restored: Default::default(),
+            surfaces: HashMap::new(),
+            mark_surfaces: HashMap::new(),
             turn: TurnControl::default(),
             lost_context: None,
-            sign_in: None,
             mission: Mission::default(),
             orchestrator: false,
             tags: Value::Array(vec![]),
@@ -208,6 +230,10 @@ impl Runner {
             mission_commands: Default::default(),
             mission_inflight: false,
             watched: HashMap::new(),
+            agents: HashSet::new(),
+            marks: HashMap::new(),
+            agent_children: HashMap::new(),
+            awaiting_next: None,
             children: HashMap::new(),
             commands: Value::Null,
             skills: Value::Null,
@@ -291,7 +317,7 @@ impl Runner {
             Autonomy::of(&self.request.model_options, self.request.access)
         }
         .wire();
-        let mode = if self.mission_mode() || self.mission_v2() {
+        let mode = if self.mission_mode() || self.lead() {
             "mission"
         } else if self.request.plan {
             "spec"
@@ -332,26 +358,27 @@ impl Runner {
         zeron_proto::mission::mission_mode(&self.request.model_options)
     }
 
-    /// The model a workstream lead's agents spawn on: the chat's pick, else
-    /// its own model.
-    fn agent_model(&self) -> Option<&str> {
-        zeron_proto::mission::workstream_agent_model(&self.request.model_options)
-            .or_else(|| self.model_id())
-    }
-
     /// What a workstream lead's agents run on: the chat's model and
     /// reasoning picks for them (Factory's workstream settings).
     fn agent_settings(&self) -> mission_v2::AgentSettings {
-        mission_v2::AgentSettings {
-            model: self.agent_model().map(str::to_owned),
-            reasoning: zeron_proto::mission::workstream_agent_reasoning(&self.request.model_options)
-                .map(str::to_owned),
-        }
+        mission_v2::AgentSettings::inheriting(
+            &self.request.model_options,
+            self.model_id(),
+            catalog::effort(self.request.reasoning),
+        )
     }
 
     /// The chat is a Missions 2.0 lead.
     fn mission_v2(&self) -> bool {
         zeron_proto::mission::mission_v2(&self.request.model_options)
+    }
+
+    /// The session is a workstream's lead: the chat says so, or Droid's tag
+    /// does. A lead stays one whichever chat opens it (a search result's
+    /// carries no workstream option): nothing in Daemon or Factory turns a
+    /// lead back into a plain session.
+    fn lead(&self) -> bool {
+        self.mission_v2() || mission_v2::is_lead(&self.tags)
     }
 
     /// The chat's Script mode choice.
@@ -379,18 +406,15 @@ impl Runner {
             self.orchestrator = self.mission_mode();
             settings["tags"] = self.tags.clone();
         }
-        // Missions 2.0: the session becomes (or stops being) the lead of its
-        // own mission; its agents run on the chat's model.
-        let agents = self.agent_settings();
-        let retag = self.mission_v2() != mission_v2::is_lead(&self.tags)
-            || (self.mission_v2() && mission_v2::agent_settings(&self.tags) != agents);
-        if !self.session.is_empty() && retag {
-            self.tags = if self.mission_v2() {
-                mission_v2::lead_tags(&self.tags, &self.session, &agents)
-            } else {
-                mission_v2::without_tag(&self.tags)
-            };
-            settings["tags"] = self.tags.clone();
+        // Missions 2.0: the session becomes the lead of its own mission, its
+        // agents on the chat's picks. A chat without the workstream option
+        // that opened a lead leaves its tag, agent picks included, as it is.
+        if !self.session.is_empty() && self.mission_v2() {
+            let agents = self.agent_settings();
+            if !mission_v2::is_lead(&self.tags) || mission_v2::agent_settings(&self.tags) != agents {
+                self.tags = mission_v2::lead_tags(&self.tags, &self.session, &agents);
+                settings["tags"] = self.tags.clone();
+            }
         }
         settings
     }
@@ -427,6 +451,30 @@ impl Runner {
                         self.mission.enter();
                     }
                     self.loaded_mission = self.mission.loaded(&loaded);
+                    // What the session already waits on: Droid doesn't send
+                    // it again on a connection it asked, so the load is
+                    // where it's read, as the desktop app replays it
+                    // (`replayBufferedPermissionOnLoad`, R:103101).
+                    let pending = [
+                        ("pendingPermissions", "daemon.request_permission"),
+                        ("pendingAskUserRequests", "daemon.ask_user"),
+                        ("pendingPickOptionsRequests", "daemon.pick_options"),
+                    ];
+                    // A load makes the session active again (R:103313).
+                    self.surfaces.entry(self.session.clone()).or_default().loaded();
+                    for (key, method) in pending {
+                        for request in loaded[key].as_array().into_iter().flatten() {
+                            let own = request["sessionId"].as_str().is_none_or(|s| s == self.session);
+                            if let Some(request_id) = request["requestId"].as_str().filter(|_| own) {
+                                self.restored.insert(request_id.to_owned());
+                                backlog.push(Inbound::Request {
+                                    id: request_id.to_owned(),
+                                    method: method.to_owned(),
+                                    params: request.clone(),
+                                });
+                            }
+                        }
+                    }
                     let params = self.update_params();
                     self.call("daemon.update_session_settings", params, backlog)
                         .await?;
@@ -532,15 +580,6 @@ impl Runner {
         }
         if let Some(message) = self.lost_context.take() {
             self.emit(AgentEvent::Error { message }).await?;
-        }
-        // The model's provider lost its sign-in at the proxy: sign in
-        // through the browser before the prompt goes out.
-        if let Some(sign_in) = self.sign_in.take() {
-            let mut login = sign_in.start()?;
-            let url = login.url().await;
-            let message = sign_in.notice(url.as_deref());
-            self.emit(AgentEvent::Error { message }).await?;
-            login.finish().await?;
         }
         let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
@@ -691,14 +730,21 @@ impl Runner {
     }
 
     /// Listen to an agent's or worker's own session, as the Factory desktop
-    /// app does when it shows one: its stream comes to
-    /// this run, and its questions and permission requests (which the
-    /// daemon sends only to a session's listeners) with it.
-    fn watch(&mut self, session: &str, title: &str) -> Result<(), HarnessError> {
+    /// app does when it shows one: its stream comes to this run. A
+    /// mission worker's requests come with it, for Mission Control to ask.
+    /// A workstream agent's requests are the agent's own: this run only
+    /// marks the roster while one waits, and the agent's chat (or the
+    /// session store, with no chat open) asks the person, as the desktop
+    /// app answers one from the agent's view (`gYd`, R:864345).
+    fn watch(&mut self, session: &str, title: &str, agent: bool) -> Result<(), HarnessError> {
         if session.is_empty() || session == self.session || self.watched.contains_key(session) {
             return Ok(());
         }
         self.watched.insert(session.to_owned(), title.to_owned());
+        if agent {
+            self.agents.insert(session.to_owned());
+            self.client.observe(session);
+        }
         let id = self
             .client
             .request("daemon.load_session", json!({"sessionId": session}))?;
@@ -731,11 +777,12 @@ impl Runner {
             "limit": 100,
             "filter": {"missionSessions": true, "missionVersion": "v2"},
         });
+        let end_before_sent = end_before.clone();
         if let Some(cursor) = end_before {
             params["endBefore"] = cursor;
         }
         let id = self.client.request("daemon.list_available_sessions", params)?;
-        self.pending.insert(id, Pending::Agents);
+        self.pending.insert(id, Pending::Agents(end_before_sent));
         Ok(())
     }
 
@@ -748,12 +795,12 @@ impl Runner {
                     super::daemon_client::spawned_agent(name, input, &n["content"])
                 });
                 if let Some((agent, title)) = spawned {
-                    self.watch(&agent, &title)?;
+                    self.watch(&agent, &title, true)?;
                 }
             }
             "mission_worker_started" => {
                 let worker = string(n, "workerSessionId").to_owned();
-                self.watch(&worker, "")?;
+                self.watch(&worker, "", false)?;
             }
             _ => {}
         }
@@ -762,6 +809,7 @@ impl Runner {
 
     fn begin(&mut self) {
         self.active = true;
+        self.awaiting_next = None;
         self.stopping = false;
         self.error = None;
         self.opener = None;
@@ -858,8 +906,20 @@ impl Runner {
         .await;
     }
 
+    /// A steer that would have opened the next turn won't: with none left on
+    /// its way, the turn that ended before it ends now.
+    async fn steer_lost(&mut self) -> Result<(), HarnessError> {
+        if self.deliveries.is_empty()
+            && let Some(status) = self.awaiting_next.take()
+        {
+            return self.end(status).await;
+        }
+        Ok(())
+    }
+
     async fn confirm_delivery(&mut self, request: &str) -> Result<(), HarnessError> {
         if self.deliveries.remove(request) {
+            self.awaiting_next = None;
             let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
             self.emit(AgentEvent::Steered {
                 assistant_message_id: Some(old),
@@ -871,6 +931,12 @@ impl Runner {
     }
 
     async fn frame(&mut self, frame: Inbound) -> Result<(), HarnessError> {
+        // A dialog goes with the session that asked, which isn't always this
+        // run's: an orchestrator asks for its workers.
+        if let Inbound::Notification { session, notification } = &frame {
+            let asker = session.clone().unwrap_or_else(|| self.session.clone());
+            self.settle_dialogs(&asker, notification);
+        }
         match frame {
             Inbound::Response { id, result } => self.response(&id, result).await,
             Inbound::Request { id, method, params } => self.request(id, &method, &params),
@@ -890,12 +956,33 @@ impl Runner {
                 }
                 Ok(())
             }
+            // An agent's subagent: only its settling matters here.
+            Inbound::Notification {
+                session: Some(session),
+                notification,
+            } if self.agent_children.contains_key(&session) => {
+                self.settle_marks(&session, &notification).await;
+                Ok(())
+            }
             // A watched agent's or worker's own traffic reaches the mission
             // tagged with its session.
             Inbound::Notification {
                 session: Some(session),
                 notification,
             } if session != self.session && self.watched.contains_key(&session) => {
+                if self.agents.contains(&session) {
+                    self.settle_marks(&session, &notification).await;
+                    // A Task subagent of the agent: Droid sends its requests
+                    // to no one until something loads it, as the desktop app
+                    // loads each child it hears of (R:101843). This run
+                    // follows it to mark the agent's row; the session store
+                    // holds what it asks.
+                    if string(&notification, "type") == "child_session_available"
+                        && let Some(child) = notification["childSessionId"].as_str().filter(|c| !c.is_empty())
+                    {
+                        self.follow_agent_child(child, &session)?;
+                    }
+                }
                 let relayed = json!({
                     "type": "mission_worker_notification",
                     "workerSessionId": session,
@@ -927,6 +1014,7 @@ impl Runner {
                     return self.end(DoneStatus::Errored).await;
                 }
                 self.emit(AgentEvent::Error { message }).await?;
+                self.steer_lost().await?;
             }
             (Pending::Context, Ok(stats)) => {
                 let tokens = |key: &str| stats[key].as_f64().map(|n| n.max(0.0).round() as u64);
@@ -948,11 +1036,15 @@ impl Runner {
             (Pending::Commands | Pending::Skills, Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing commands: {}", failure.message);
             }
-            (Pending::Agents, Ok(listing)) => {
+            (Pending::Agents(sent), Ok(listing)) => {
                 for (agent, title) in super::daemon_client::lead_agents(&listing, &self.session) {
-                    self.watch(&agent, &title)?;
+                    self.watch(&agent, &title, true)?;
                 }
-                if listing["hasMore"] == true && !listing["nextCursor"].is_null() {
+                // A cursor that doesn't move would page forever (R:855503).
+                if listing["hasMore"] == true
+                    && !listing["nextCursor"].is_null()
+                    && sent.as_ref() != Some(&listing["nextCursor"])
+                {
                     self.list_agents(Some(listing["nextCursor"].clone()))?;
                 }
             }
@@ -966,7 +1058,7 @@ impl Runner {
             (Pending::Child(child), Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", %child, code = failure.code, "loading a subagent: {}", failure.message);
             }
-            (Pending::Agents, Err(failure)) => {
+            (Pending::Agents(_), Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing the lead's agents: {}", failure.message);
             }
             (Pending::Mission { surface, method }, result) => {
@@ -991,6 +1083,78 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// `session`'s frame settled some of its dialogs: Droid said so (timed
+    /// out, answered elsewhere, or the turn ended), or its working state moved
+    /// ([`super::stale_prompts`]). Their cards close; nothing answers them.
+    fn settle_dialogs(&mut self, session: &str, n: &Value) {
+        let kind = string(n, "type");
+        let settled: Vec<String> = match kind {
+            "permission_resolved" | "ask_user_resolved" => resolved_requests(n),
+            "droid_working_state_changed" => {
+                self.asking.retain(|_, asking| asking.counts());
+                let open: Vec<Open> = self
+                    .asking
+                    .iter()
+                    .filter(|(_, asking)| asking.session == session)
+                    .filter_map(|(id, asking)| Some(Open { id, prompt: asking.prompt?, restored: asking.restored }))
+                    .collect();
+                let relayed_here = self
+                    .asking
+                    .values()
+                    .filter(|asking| asking.session != session && asking.surfaces.iter().any(|s| s == session))
+                    .count();
+                self.surfaces
+                    .entry(session.to_owned())
+                    .or_default()
+                    .settled(string(n, "newState"), &open, relayed_here)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            "session_inactivity" | "session_process_exited" => {
+                self.surfaces.entry(session.to_owned()).or_default().went_inactive();
+                return;
+            }
+            _ => return,
+        };
+        let mut touched = vec![session.to_owned()];
+        for id in settled {
+            if let Some(asking) = self.asking.remove(&id) {
+                asking.task.abort();
+                touched.extend(asking.surfaces);
+            }
+        }
+        // `clearDrainedConcurrentPromptMarkers`, when Droid names one (R:101687).
+        if kind != "droid_working_state_changed" {
+            for surface in touched {
+                let pending = self.asking.values().any(|asking| {
+                    asking.counts() && (asking.session == surface || asking.surfaces.contains(&surface))
+                });
+                if !pending {
+                    self.surfaces.entry(surface).or_default().drained();
+                }
+            }
+        }
+    }
+
+    /// Keep a dialog for one of Droid's requests until it's settled.
+    fn keep_asking(&mut self, id: String, method: &str, params: &Value, task: AbortHandle) {
+        // Another session's request (a subagent's, a worker's) goes with that
+        // session's state, not this one's.
+        let session = params["sessionId"].as_str().unwrap_or(&self.session).to_owned();
+        let prompt = Prompt::of(method, params, &session);
+        let restored = self.restored.remove(&id);
+        let surfaces = surfaces_of(prompt, &session, params);
+        // It asks, so it's loaded (`markSessionActive`, R:103313).
+        self.surfaces.entry(session.clone()).or_default().loaded();
+        self.asking.insert(id, Asking { session, task, prompt, restored, surfaces });
+        // `markConcurrentPermissionSurfaces`, as a permission arrives (R:102187).
+        let permissions: Vec<&[String]> = self.asking.values().map(|asking| asking.surfaces.as_slice()).collect();
+        for surface in concurrent_surfaces(&permissions) {
+            self.surfaces.entry(surface).or_default().mark_concurrent();
+        }
     }
 
     async fn notification(&mut self, n: &Value) -> Result<(), HarnessError> {
@@ -1075,13 +1239,7 @@ impl Runner {
                 if let Some(request) = n["requestId"].as_str() {
                     self.deliveries.remove(request);
                 }
-            }
-            "permission_resolved" => {
-                // Settled without this run's answer (Droid timed out, or the
-                // turn ended): stop asking.
-                if let Some(task) = self.asking.remove(string(n, "requestId")) {
-                    task.abort();
-                }
+                self.steer_lost().await?;
             }
             // The daemon unloaded the session (`session_inactivity`,
             // `session_process_exited`, `session_closed`,
@@ -1094,16 +1252,6 @@ impl Runner {
                     self.end(DoneStatus::Errored).await?;
                 }
                 self.unloaded = true;
-            }
-            // Questions answered elsewhere, or withdrawn: their cards close,
-            // as the desktop app drops them from its pending store
-            // (`ask_user_resolved {requestIds}`).
-            "ask_user_resolved" => {
-                for request in n["requestIds"].as_array().into_iter().flatten() {
-                    if let Some(task) = request.as_str().and_then(|r| self.asking.remove(r)) {
-                        task.abort();
-                    }
-                }
             }
             // Droid backing off a failed model call: the turn stays visibly
             // alive, and the session store shows Factory's passing "Retrying
@@ -1182,8 +1330,10 @@ impl Runner {
         let (status, error) = terminal(string(n, "reason"), self.error.take(), self.stopping);
         if status == DoneStatus::Completed && !self.deliveries.is_empty() {
             // A prompt reached Droid after this turn ended: it runs as the
-            // next turn, which is still this run's.
+            // next turn, which is still this run's. Should it never land
+            // (refused, or dropped from the queue), the turn ends after all.
             self.norm.reset();
+            self.awaiting_next = Some(status);
             return Ok(());
         }
         self.error = error;
@@ -1192,6 +1342,7 @@ impl Runner {
 
     async fn end(&mut self, status: DoneStatus) -> Result<(), HarnessError> {
         self.active = false;
+        self.awaiting_next = None;
         self.first = false;
         self.stopping = false;
         self.deliveries.clear();
@@ -1210,8 +1361,122 @@ impl Runner {
         Ok(())
     }
 
-    /// A workstream agent's prompt its lead relayed (`agentSessionId`): the
-    /// roster shows the agent waiting on the person while the card is up.
+    /// Droid settled an agent's request (answered in the agent's chat,
+    /// timed out, or its turn ended): its roster mark goes, or moves to the
+    /// agent's next open request.
+    async fn settle_marks(&mut self, session: &str, n: &Value) {
+        let settled: Vec<String> = match string(n, "type") {
+            "permission_resolved" | "ask_user_resolved" => resolved_requests(n),
+            // A turn's end settles what it asked.
+            "agent_turn_completed" => self
+                .marks
+                .iter()
+                .filter(|(_, mark)| mark.origin == session)
+                .map(|(id, _)| id.clone())
+                .collect(),
+            // Droid 1.0.0 says nothing else when a question is settled
+            // ([`super::stale_prompts`]).
+            "droid_working_state_changed" => {
+                let open: Vec<Open> = self
+                    .marks
+                    .iter()
+                    .filter(|(_, mark)| mark.origin == session)
+                    .map(|(id, mark)| Open { id, prompt: mark.prompt, restored: false })
+                    .collect();
+                let relayed_here = self
+                    .marks
+                    .values()
+                    .filter(|mark| mark.origin != session && mark.surfaces.iter().any(|s| s == session))
+                    .count();
+                self.mark_surfaces
+                    .entry(session.to_owned())
+                    .or_default()
+                    .settled(string(n, "newState"), &open, relayed_here)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+            "session_inactivity" | "session_process_exited" => {
+                self.mark_surfaces.entry(session.to_owned()).or_default().went_inactive();
+                return;
+            }
+            _ => return,
+        };
+        let mut cleared = None;
+        let mut touched = vec![session.to_owned()];
+        for id in settled {
+            if let Some(mark) = self.marks.remove(&id) {
+                touched.extend(mark.surfaces);
+                cleared = Some(mark.waiting);
+            }
+        }
+        // `clearDrainedConcurrentPromptMarkers`, when Droid names one (R:101687).
+        if matches!(string(n, "type"), "permission_resolved" | "ask_user_resolved") {
+            for surface in touched {
+                let pending = self.marks.values().any(|mark| mark.origin == surface || mark.surfaces.contains(&surface));
+                if !pending {
+                    self.mark_surfaces.entry(surface).or_default().drained();
+                }
+            }
+        }
+        let Some(cleared) = cleared else {
+            return;
+        };
+        let next = self
+            .marks
+            .values()
+            .map(|mark| &mark.waiting)
+            .filter(|m| m.agent == cleared.agent)
+            .min_by_key(|m| m.since_ms)
+            .cloned();
+        match next {
+            Some(next) => next.set().await,
+            None => cleared.clear().await,
+        }
+    }
+
+    /// A workstream agent's request, or one of its subagent's, that this
+    /// run observes: the roster shows the agent waiting on the person until
+    /// Droid settles it. Nothing here answers it.
+    fn mark(&mut self, id: &str, method: &str, params: &Value) {
+        let attention = match method {
+            "daemon.request_permission" => AgentAttention::Permission,
+            "daemon.ask_user" => AgentAttention::Question,
+            _ => return,
+        };
+        let Some(waiting) = self.agent_waiting(params, attention) else {
+            return;
+        };
+        let origin = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let Some(prompt) = Prompt::of(method, params, &origin) else {
+            return;
+        };
+        // It asks, so it's loaded (`markSessionActive`, R:103313).
+        self.mark_surfaces.entry(origin.clone()).or_default().loaded();
+        let surfaces = surfaces_of(Some(prompt), &origin, params);
+        self.marks.insert(id.to_owned(), Mark { origin, waiting: waiting.clone(), prompt, surfaces });
+        // `markConcurrentPermissionSurfaces`, as a permission arrives (R:102187).
+        let permissions: Vec<&[String]> = self.marks.values().map(|mark| mark.surfaces.as_slice()).collect();
+        for surface in concurrent_surfaces(&permissions) {
+            self.mark_surfaces.entry(surface).or_default().mark_concurrent();
+        }
+        self.dialogs.spawn(async move { waiting.set().await });
+    }
+
+    /// Follow one of an agent's Task subagents, observing only.
+    fn follow_agent_child(&mut self, child: &str, agent: &str) -> Result<(), HarnessError> {
+        if self.agent_children.contains_key(child) || child == self.session {
+            return Ok(());
+        }
+        self.agent_children.insert(child.to_owned(), agent.to_owned());
+        self.client.observe(child);
+        let id = self.client.request("daemon.load_session", json!({"sessionId": child}))?;
+        self.pending.insert(id, Pending::Other("load_session"));
+        Ok(())
+    }
+
+    /// A workstream agent's prompt (`agentSessionId`): the roster shows the
+    /// agent waiting on the person while it's open.
     fn agent_waiting(&self, params: &Value, attention: AgentAttention) -> Option<AgentWaiting> {
         let agent = params["agentSessionId"].as_str().filter(|s| !s.is_empty())?;
         Some(AgentWaiting {
@@ -1228,7 +1493,9 @@ impl Runner {
         // An agent's request names its own session; it's labelled with the
         // agent.
         let agent_params;
-        let params = match params["sessionId"].as_str().and_then(|s| self.watched.get_key_value(s)) {
+        // A subagent's request shows on its agent's row.
+        let asker = params["sessionId"].as_str().map(|s| self.agent_children.get(s).map_or(s, String::as_str));
+        let params = match asker.and_then(|s| self.watched.get_key_value(s)) {
             Some((agent, title)) if *agent != self.session => {
                 let mut labelled = params.clone();
                 labelled["agentSessionId"] = json!(agent);
@@ -1238,22 +1505,16 @@ impl Runner {
             }
             _ => params,
         };
-        let input = self.input.clone();
-        // A workstream agent's question is answered in the agent's own view,
-        // as the desktop app answers it (R:864345-864377): the agent's
-        // session holds it, and the roster says it waits on the person. It
-        // stays pending on the daemon until answered there.
-        if method == "daemon.ask_user"
-            && let Some(agent) = params["agentSessionId"].as_str()
+        // A workstream agent's request is answered in the agent's own view,
+        // as the desktop app answers it (R:864345-864377): the agent's chat
+        // or its session store asks, and this run only marks the roster.
+        if let Some(agent) = params["agentSessionId"].as_str()
+            && self.agents.contains(agent)
         {
-            super::store::take_question(
-                super::daemon_client::port(&self.request.env),
-                agent,
-                &id,
-                permission::ask_user_questions(params),
-            );
+            self.mark(&id, method, params);
             return Ok(());
         }
+        let input = self.input.clone();
         match method {
             "daemon.request_permission" if permission::mission_proposal(params).is_some() => {
                 let question = permission::mission_proposal(params).expect("checked");
@@ -1300,7 +1561,7 @@ impl Runner {
                     };
                     let _ = client.reply(&reply_to, answer);
                 });
-                self.asking.insert(id, task);
+                self.keep_asking(id, method, params, task);
                 Ok(())
             }
             "daemon.request_permission" => {
@@ -1325,7 +1586,7 @@ impl Runner {
                                 waiting.clear().await;
                             }
                         });
-                        self.asking.insert(id, task);
+                        self.keep_asking(id, method, params, task);
                         Ok(())
                     }
                 }
@@ -1350,7 +1611,7 @@ impl Runner {
                         waiting.clear().await;
                     }
                 });
-                self.asking.insert(id, task);
+                self.keep_asking(id, method, params, task);
                 Ok(())
             }
             "daemon.pick_options" => {
@@ -1365,12 +1626,50 @@ impl Runner {
                     let answers = answers.await.unwrap_or_default();
                     let _ = client.reply(&reply_to, permission::pick_result(&rows, &answers));
                 });
-                self.asking.insert(id, task);
+                self.keep_asking(id, method, params, task);
                 Ok(())
             }
             other => self.client.reply_unknown(&id, other),
         }
     }
+}
+
+/// A dialog open for one of Droid's requests.
+struct Asking {
+    /// The session that asked.
+    session: String,
+    task: AbortHandle,
+    prompt: Option<Prompt>,
+    restored: bool,
+    /// A permission's surfaces ([`surfaces_of`]).
+    surfaces: Vec<String>,
+}
+
+impl Asking {
+    /// Whether it still counts as open. An answered question has finished; an
+    /// answered permission counts until Droid settles it, as Factory keeps it
+    /// (`respondToPermission`, R:104219; deviation 105).
+    fn counts(&self) -> bool {
+        !self.task.is_finished() || matches!(self.prompt, Some(Prompt::Permission { .. }))
+    }
+}
+
+/// A roster mark for an agent's open request.
+struct Mark {
+    /// The session that asked: the agent, or one of its Task subagents.
+    origin: String,
+    waiting: AgentWaiting,
+    prompt: Prompt,
+    /// A permission's surfaces ([`surfaces_of`]).
+    surfaces: Vec<String>,
+}
+
+/// The requests a settling frame names: `permission_resolved {requestId}`,
+/// `ask_user_resolved {requestIds}`.
+fn resolved_requests(n: &Value) -> Vec<String> {
+    let one = n["requestId"].as_str();
+    let many = n["requestIds"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    one.into_iter().chain(many).map(str::to_owned).collect()
 }
 
 /// The attachments Droid inlines as images.

@@ -443,6 +443,10 @@ pub enum DroidSessionAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_reasoning: Option<String>,
     },
+    /// A workstream's symbol, on its lead's tag (`changeSymbol`, the desktop
+    /// app's R:1060715).
+    #[serde(rename_all = "camelCase")]
+    SetWorkstreamSymbol { symbol: String },
     /// End a background process (`kill_background_process`).
     #[serde(rename_all = "camelCase")]
     KillBackgroundProcess { process_id: String },

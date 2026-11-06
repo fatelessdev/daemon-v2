@@ -90,6 +90,8 @@ pub(super) struct MissionV2View {
     renamed: std::collections::HashMap<String, (String, std::time::Instant)>,
     /// When the person last opened each agent (the unread dot).
     seen: std::collections::HashMap<String, i64>,
+    /// When the lead's spawns were first seen returned ([`roster::stamp_returned`]).
+    returned: std::cell::RefCell<std::collections::HashMap<String, i64>>,
     _watch: Task<()>,
     _broadcast: Task<()>,
     _refresh: Task<()>,
@@ -101,6 +103,9 @@ impl MissionV2View {
     /// The roster's agents (`lead` adds its pending spawns), with titles the
     /// person just gave them.
     pub(super) fn roster(&self, lead: &[zeron_doc::SessionMessageEntry], lead_working: bool) -> Vec<roster::Agent> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut returned = self.returned.borrow_mut();
+        roster::stamp_returned(lead, lead_working, &mut returned, now_ms);
         let mut team = roster::agents(&roster::Inputs {
             listing: self.listing.as_ref(),
             snapshot: self.snapshot.as_ref(),
@@ -108,8 +113,10 @@ impl MissionV2View {
             lead,
             lead_working,
             seen: &self.seen,
-            now_ms: Utc::now().timestamp_millis(),
+            returned: &returned,
+            now_ms,
         });
+        drop(returned);
         for agent in &mut team {
             if let Some((title, _)) = self.renamed.get(&agent.session) {
                 agent.name = title.clone();
@@ -293,6 +300,7 @@ impl Shell {
             listener_filter: None,
             renamed: Default::default(),
             seen: Default::default(),
+            returned: Default::default(),
             _watch: watch,
             _broadcast: broadcast,
             _refresh: refresh,

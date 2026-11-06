@@ -61,7 +61,6 @@ pub struct AutomationsPane {
     _store: gpui::Subscription,
     _poll: Task<()>,
     _runs: Option<Task<()>>,
-    _action: Option<Task<()>>,
 }
 
 impl EventEmitter<AutomationsPageEvent> for AutomationsPane {}
@@ -92,7 +91,6 @@ impl AutomationsPane {
             _store: observe,
             _poll: Self::poll(cx),
             _runs: None,
-            _action: None,
         };
         pane.rows = pane.local_rows(cx);
         pane.refresh(cx);
@@ -227,25 +225,26 @@ impl AutomationsPane {
         let sources: Vec<String> = badge.sources.iter().map(|s| Source::of(&s.kind).label).collect();
         let mut seen = HashSet::new();
         let sources: Vec<String> = sources.into_iter().filter(|s| seen.insert(s.clone())).collect();
-        parts::card(theme)
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(crate::typography::ui_rems(12.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(SharedString::from(format!("Data flow for {}", badge.name))),
-            )
-            .child(div().flex().flex_wrap().items_center().gap(px(4.0)).children(Stage::ALL.into_iter().enumerate().map(|(ix, stage)| {
+        let mut keys = HashSet::new();
+        let marks: Vec<String> = badge
+            .sources
+            .iter()
+            .map(|s| Source::of(&s.kind).key)
+            .filter(|key| keys.insert(key.clone()))
+            .take(crate::harness::listener_flow::MAX_SOURCES)
+            .collect();
+        let page = cx.entity().downgrade();
+        let diagram = super::data_flow::diagram(
+            "pane-data-flow",
+            marks,
+            |stage| {
                 let opens = match stage {
                     Stage::Intake => Some(ListenerAction::OpenAgent(session.clone())),
                     Stage::Worker => Some(ListenerAction::ShowAgents(session.clone())),
                     Stage::Prs => Some(ListenerAction::ShowPullRequests(session.clone())),
                     Stage::Integrations | Stage::Signals => None,
                 };
-                let detail = match stage {
+                let tooltip = match stage {
                     // `connectedIntegrations` and its list (R:565745, `Tcc`).
                     Stage::Integrations if !sources.is_empty() => format!(
                         "{}\n\nConnected integrations:\n{}",
@@ -254,34 +253,19 @@ impl AutomationsPane {
                     ),
                     _ => stage.detail().to_owned(),
                 };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .when(ix > 0, |el| el.child(icon(icons::ALT_ARROW_RIGHT).size(px(10.0)).text_color(theme.text_faint)))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pane-data-flow-{}", stage.label())))
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(if opens.is_some() { theme.text } else { theme.text_muted })
-                            .tooltip(widgets::text_tooltip(detail))
-                            .when_some(opens, |el, action| {
-                                el.cursor_pointer()
-                                    .hover(|style| style.bg(theme.glass_hover()))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(AutomationsPageEvent::Listener(action.clone()))
-                                    }))
-                            })
-                            .child(stage.label()),
-                    )
-            })))
+                let page = page.clone();
+                super::data_flow::StageHit {
+                    tooltip,
+                    on_click: opens.map(|action| {
+                        Box::new(move |_: &mut gpui::Window, cx: &mut gpui::App| {
+                            page.update(cx, |_, cx| cx.emit(AutomationsPageEvent::Listener(action.clone()))).ok();
+                        }) as Box<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>
+                    }),
+                }
+            },
+            theme,
+        );
+        parts::card(theme).child(diagram)
     }
 
     /// Factory refetches the automations list every 30 seconds (`m7o`, `U5d`),
@@ -366,7 +350,7 @@ impl AutomationsPane {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return;
         };
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let done = engine
                 .client()
                 .call(methods::AUTOMATION_ACTION, serde_json::json!({"id": id, "action": action}))
@@ -381,7 +365,7 @@ impl AutomationsPane {
                 pane.refresh(cx);
             })
             .ok();
-        }));
+        }).detach();
     }
 
     fn run_now(&mut self, id: String, cx: &mut Context<Self>) {
@@ -389,7 +373,7 @@ impl AutomationsPane {
         let (Some(engine), Some(host)) = (state.engine().cloned(), state.local_device_id.clone()) else {
             return;
         };
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let opened = crate::harness::automation_run::run_now(&engine, &id, None, &host).await;
             this.update(cx, |pane, cx| match opened {
                 Ok(chat) => cx.emit(AutomationsPageEvent::OpenChat(chat)),
@@ -399,7 +383,7 @@ impl AutomationsPane {
                 }
             })
             .ok();
-        }));
+        }).detach();
     }
 
     /// `fMu`: Name, Description, Schedule.
@@ -446,7 +430,7 @@ impl AutomationsPane {
             return;
         };
         let id = row.id.clone();
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let saved = engine
                 .client()
                 .call(methods::UPDATE_AUTOMATION, serde_json::json!({"id": id, "update": update}))
@@ -464,7 +448,7 @@ impl AutomationsPane {
                 pane.refresh(cx);
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 

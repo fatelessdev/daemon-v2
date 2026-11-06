@@ -31,6 +31,7 @@ use super::{
     permission,
     thread::{Piece, Thread, hook_commands},
 };
+use super::stale_prompts::{Open, Prompt, Surface, concurrent_surfaces, surfaces_of};
 use crate::HarnessError;
 
 /// Steps of a subagent kept per tool call.
@@ -61,11 +62,102 @@ pub struct Store {
     /// The session's tags (`settings.tags`), as the app's store keeps them
     /// (`setTags`): a workstream lead's settings change them in place.
     tags: Value,
-    /// Questions Droid is waiting on that no run took, by request id: the
-    /// app's pending AskUser requests (`pendingAskUserRequests`, and those it
-    /// is sent as the session's listener).
-    asked: Vec<(String, Vec<zeron_proto::UserInputQuestion>)>,
+    /// What Droid waits on the person for that no run took, oldest first:
+    /// the app's pending questions, permission requests and pickers
+    /// (`pendingAskUserRequests`, `pendingPermissions`,
+    /// `pendingPickOptionsRequests`, and those it's sent as the session's
+    /// listener).
+    asked: Vec<Held>,
+    /// What changed while `load_session` was on its way, until it answers.
+    loading: Option<LoadWindow>,
+    /// What decides which of `asked` the session moved on from.
+    surface: Surface,
 }
+
+/// Live frames that came while the session loaded. Droid's snapshot is taken
+/// before its answer goes (`handleLoadSession` awaits after the worker's
+/// `loadSession`), so what came meanwhile is newer than the answer
+/// (`DroidLoadRace.tla`). As Factory skips an ask-user request settled
+/// during the load (R:103214) and keeps a working state that moved
+/// (`getWorkingStateRevision`, R:102975), for every kind of request.
+#[derive(Debug, Clone, Default)]
+struct LoadWindow {
+    settled: std::collections::HashSet<String>,
+    work_moved: bool,
+    processes_moved: bool,
+    went_inactive: bool,
+}
+
+/// A request Droid waits on, held until it's answered or settled.
+#[derive(Debug, Clone)]
+struct Held {
+    id: String,
+    questions: Vec<zeron_proto::UserInputQuestion>,
+    kind: HeldKind,
+    prompt: Prompt,
+    /// A load named it (`isRestored`, R:103171).
+    restored: bool,
+    /// A permission's surfaces ([`surfaces_of`]).
+    surfaces: Vec<String>,
+    /// Answered here, and waiting for Droid to settle it: its card has closed,
+    /// but it counts until then (`respondToPermission`, R:104219; deviation 105).
+    answered: bool,
+}
+
+/// How a held request's answer is written back.
+#[derive(Debug, Clone)]
+enum HeldKind {
+    Ask,
+    Permission(permission::Choices, zeron_proto::UserInputQuestion),
+    Pick(Vec<(String, String)>),
+}
+
+impl Held {
+    /// Droid's request as one the person answers; none for one there is
+    /// nothing to ask (a mission proposal is its orchestrator run's own).
+    fn of(session: &str, id: &str, method: &str, params: &Value) -> Option<Self> {
+        let (questions, kind) = match method {
+            "daemon.ask_user" => (permission::ask_user_questions(params), HeldKind::Ask),
+            "daemon.request_permission" if permission::mission_proposal(params).is_none() => {
+                match permission::decide(params, false) {
+                    permission::Decision::Ask { question, choices } => {
+                        (vec![question.clone()], HeldKind::Permission(choices, question))
+                    }
+                    permission::Decision::Answer(_) => return None,
+                }
+            }
+            "daemon.pick_options" => {
+                let (question, rows) = permission::pick_question(params);
+                if rows.is_empty() {
+                    return None;
+                }
+                (vec![question], HeldKind::Pick(rows))
+            }
+            _ => return None,
+        };
+        let prompt = Prompt::of(method, params, session)?;
+        Some(Self {
+            id: id.to_owned(),
+            questions,
+            kind,
+            prompt,
+            restored: false,
+            surfaces: surfaces_of(Some(prompt), session, params),
+            answered: false,
+        })
+    }
+
+    fn answer(&self, answers: &[zeron_proto::UserInputAnswer]) -> Value {
+        match &self.kind {
+            HeldKind::Ask => permission::ask_user_result(&self.questions, answers),
+            HeldKind::Permission(choices, question) => choices.answer(question, answers),
+            HeldKind::Pick(rows) => permission::pick_result(rows, answers),
+        }
+    }
+}
+
+/// The methods Droid asks the person through.
+const ASKING: [&str; 3] = ["daemon.ask_user", "daemon.request_permission", "daemon.pick_options"];
 
 impl Store {
     pub fn new(session: &str) -> Self {
@@ -75,7 +167,29 @@ impl Store {
             revision: 0,
             tags: Value::Array(Vec::new()),
             asked: Vec::new(),
+            loading: Some(LoadWindow::default()),
+            surface: Surface::default(),
         }
+    }
+
+    /// The session's working state moved: drop the requests that settles
+    /// ([`super::stale_prompts`]), and keep a load on its way from showing
+    /// them again. `relayed_here`: other sessions' permissions surfacing here.
+    fn working_state_moved(&mut self, new_state: &str, relayed_here: usize) {
+        let open: Vec<Open> = self
+            .asked
+            .iter()
+            .map(|held| Open { id: &held.id, prompt: held.prompt, restored: held.restored })
+            .collect();
+        let settled: Vec<String> = self.surface.settled(new_state, &open, relayed_here).into_iter().map(str::to_owned).collect();
+        if settled.is_empty() {
+            return;
+        }
+        self.asked.retain(|held| !settled.contains(&held.id));
+        if let Some(window) = &mut self.loading {
+            window.settled.extend(settled);
+        }
+        self.revision += 1;
     }
 
     pub fn state(&self) -> &DroidSessionState {
@@ -96,22 +210,32 @@ impl Store {
             working: self.state.working(),
             loaded: self.state.loaded,
             stopped_at: self.thread.stopped_at().map(str::to_owned),
-            asked: self.asked.clone(),
+            asked: self
+                .asked
+                .iter()
+                .filter(|held| !held.answered)
+                .map(|held| (held.id.clone(), held.questions.clone()))
+                .collect(),
             subagents: self.state.subagents.clone(),
         }
     }
 
     /// The daemon's `load_session` answer: the session as it is now.
     pub fn loaded(&mut self, result: &Value) {
+        let window = self.loading.take().unwrap_or_default();
         let state = &mut self.state;
         state.loaded = true;
-        state.working_state = match result["workingState"].as_str() {
-            Some(working) => working.to_owned(),
-            None if result["isAgentLoopInProgress"] == true => "streaming_assistant_message".into(),
-            None => "idle".into(),
-        };
-        state.background_work = count(&result["backgroundWork"]);
-        state.background_processes = processes(&result["backgroundProcesses"]);
+        if !window.work_moved {
+            state.working_state = match result["workingState"].as_str() {
+                Some(working) => working.to_owned(),
+                None if result["isAgentLoopInProgress"] == true => "streaming_assistant_message".into(),
+                None => "idle".into(),
+            };
+            state.background_work = count(&result["backgroundWork"]);
+        }
+        if !window.processes_moved {
+            state.background_processes = processes(&result["backgroundProcesses"]);
+        }
         // What a stop paused is the app's own, so a load doesn't touch it.
         let paused = self.paused();
         let state = &mut self.state;
@@ -141,15 +265,34 @@ impl Store {
                 })
             })
             .collect();
-        // The daemon's pending questions, beside the ones this store was
-        // handed and still holds (one already sent to a listener may not be
-        // in the load); `ask_user_resolved` clears them.
-        for request in result["pendingAskUserRequests"].as_array().into_iter().flatten() {
-            let Some(id) = request["requestId"].as_str().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            if !self.asked.iter().any(|(held, _)| held == id) {
-                self.asked.push((id.to_owned(), permission::ask_user_questions(request)));
+        // What the daemon still waits on, beside what this store was handed
+        // and still holds (one already sent to a listener may not be in the
+        // load), as the desktop app restores it on load (R:103101).
+        // `ask_user_resolved` and `permission_resolved` clear them.
+        let pending = [
+            ("pendingAskUserRequests", "daemon.ask_user"),
+            ("pendingPermissions", "daemon.request_permission"),
+            ("pendingPickOptionsRequests", "daemon.pick_options"),
+        ];
+        // A load makes the session active again (R:103313), unless it was let
+        // go after the snapshot.
+        if !window.went_inactive {
+            self.surface.loaded();
+        }
+        let session = self.state.session_id.clone();
+        for (key, method) in pending {
+            for request in result[key].as_array().into_iter().flatten() {
+                let Some(id) = request["requestId"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                if let Some(held) = self.asked.iter_mut().find(|held| held.id == id) {
+                    held.restored = true;
+                } else if !window.settled.contains(id)
+                    && let Some(mut held) = Held::of(&session, id, method, request)
+                {
+                    held.restored = true;
+                    self.asked.push(held);
+                }
             }
         }
         if result["settings"]["tags"].is_array() {
@@ -171,6 +314,20 @@ impl Store {
     pub fn notification(&mut self, n: &Value) -> bool {
         let before = self.state.clone();
         let kind = string(n, "type");
+        if let Some(window) = &mut self.loading {
+            match kind {
+                "droid_working_state_changed" => window.work_moved = true,
+                "background_processes_changed" => window.processes_moved = true,
+                "session_inactivity" | "session_process_exited" => window.went_inactive = true,
+                "ask_user_resolved" | "permission_resolved" => window.settled.extend(
+                    n["requestIds"].as_array().into_iter().flatten().chain([&n["requestId"]]).filter_map(Value::as_str).map(str::to_owned),
+                ),
+                _ => {}
+            }
+        }
+        if matches!(kind, "session_inactivity" | "session_process_exited") {
+            self.surface.went_inactive();
+        }
         self.thread_notification(kind, n);
         if PROGRESS.contains(&kind) {
             self.state.retry = None;
@@ -217,10 +374,16 @@ impl Store {
                     }
                 }
             }
-            "ask_user_resolved" => {
-                let resolved: Vec<&str> = n["requestIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            "ask_user_resolved" | "permission_resolved" => {
+                let resolved: Vec<&str> = n["requestIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .chain(n["requestId"].as_str())
+                    .collect();
                 let before = self.asked.len();
-                self.asked.retain(|(id, _)| !resolved.contains(&id.as_str()));
+                self.asked.retain(|held| !resolved.contains(&held.id.as_str()));
                 if self.asked.len() != before {
                     self.revision += 1;
                 }
@@ -473,7 +636,13 @@ fn processes(snapshot: &Value) -> Vec<BackgroundProcess> {
         .collect()
 }
 
+/// One of Droid's queued messages as the person's, for the panel. One with a
+/// sender (an agent's report, a lead's reply) isn't the person's to edit or
+/// delete, and the desktop app leaves it out (R:97921).
 fn queued(message: &Value) -> Option<QueuedMessage> {
+    if !message["sender"].is_null() {
+        return None;
+    }
     Some(QueuedMessage {
         request_id: message["requestId"].as_str()?.to_owned(),
         text: string(message, "text").to_owned(),
@@ -581,6 +750,14 @@ pub struct ThreadView {
 pub struct ThreadWatch {
     pub revisions: tokio_watch::Receiver<u64>,
     _state: tokio_watch::Receiver<DroidSessionState>,
+}
+
+impl ThreadWatch {
+    /// The session was forgotten (its connection closed): watch it again to
+    /// follow it on the next connection.
+    pub fn closed(&self) -> bool {
+        self.revisions.has_changed().is_err()
+    }
 }
 
 /// The sessions someone watches, by daemon port and session id.
@@ -785,6 +962,20 @@ pub async fn call(port: u16, method: &str, params: Value) -> Result<Value, Harne
         .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
 }
 
+/// [`call`] with its own time limit.
+pub async fn call_for(
+    port: u16,
+    method: &str,
+    params: Value,
+    budget: std::time::Duration,
+) -> Result<Value, HarnessError> {
+    let connection = super::daemon_client::Connection::shared(port).await?;
+    connection
+        .call_for(method, params, budget)
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
+}
+
 /// Change what a watched session's state says.
 fn change_state(port: u16, session: &str, change: impl FnOnce(&mut Store)) {
     let registry = registry();
@@ -906,7 +1097,7 @@ pub async fn remove_queued(port: u16, session: &str, request_id: &str) -> Result
 /// Follow `connection`'s broadcast of session notifications into the
 /// watched stores, once per port; a dropped connection's feeder ends, and
 /// the next watch starts one on the new connection.
-fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
+pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
     {
         let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
         if fed.contains(&port) {
@@ -931,8 +1122,8 @@ fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
                         tokio::spawn(async move { refresh_loops(port, &session).await });
                     }
                 }
-                Ok(frame) if frame["type"] == "request" && frame["method"] == "daemon.ask_user" => {
-                    ask(&registry, port, &frame);
+                Ok(frame) if frame["type"] == "request" && ASKING.iter().any(|m| frame["method"] == *m) => {
+                    take_request(port, &frame);
                 }
                 Ok(frame) => apply(&registry, port, &frame),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
@@ -960,50 +1151,72 @@ fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
     });
 }
 
-/// A question no run took, for the session's watchers to show.
-fn ask(registry: &Registry, port: u16, frame: &Value) {
+/// A request no run took: the session's store holds it for whoever shows
+/// the session (an agent's chat, "View Agent"), opening the store if nobody
+/// does yet, so it waits there until answered. The daemon doesn't send it
+/// again on this connection; a later load names it too.
+fn take_request(port: u16, frame: &Value) {
     let params = &frame["params"];
-    let (Some(id), Some(session)) = (frame["id"].as_str(), params["sessionId"].as_str()) else {
+    let (Some(id), Some(session), Some(method)) =
+        (frame["id"].as_str(), params["sessionId"].as_str(), frame["method"].as_str())
+    else {
         return;
     };
-    hold_question(registry, port, session, id, permission::ask_user_questions(params));
-}
-
-/// A question for `session` to show while it's watched (a workstream agent's,
-/// which its lead's run hands over). One it doesn't hold now comes with the
-/// session's load (`pendingAskUserRequests`).
-pub(super) fn take_question(port: u16, session: &str, id: &str, questions: Vec<zeron_proto::UserInputQuestion>) {
-    if hold_question(&registry(), port, session, id, questions.clone()) {
+    let Some(held) = Held::of(session, id, method, params) else {
+        return;
+    };
+    if hold(&registry(), port, session, held.clone()) {
         return;
     }
-    // Nothing shows the session yet: open its store, which keeps the
-    // question until it's answered.
-    let (session, id) = (session.to_owned(), id.to_owned());
+    let session = session.to_owned();
     tokio::spawn(async move {
         if let Ok(state) = watch(port, &session).await {
-            hold_question(&registry(), port, &session, &id, questions);
+            hold(&registry(), port, &session, held);
             drop(state);
         }
     });
 }
 
-fn hold_question(
-    registry: &Registry,
-    port: u16,
-    session: &str,
-    id: &str,
-    questions: Vec<zeron_proto::UserInputQuestion>,
-) -> bool {
+fn hold(registry: &Registry, port: u16, session: &str, held: Held) -> bool {
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = watched.get_mut(&(port, session.to_owned())) else {
         return false;
     };
     let asked = &mut entry.store.asked;
-    asked.retain(|(held, _)| held != id);
-    asked.push((id.to_owned(), questions));
+    asked.retain(|h| h.id != held.id);
+    asked.push(held);
     entry.store.revision += 1;
     entry.publish_revision();
+    mark_concurrent(&mut watched, port);
     true
+}
+
+/// `markConcurrentPermissionSurfaces`, as a permission arrives (R:102187). A
+/// surface may be another session's, so this reads every store on the port.
+fn mark_concurrent(watched: &mut HashMap<(u16, String), Watched>, port: u16) {
+    let on_port = watched.iter().filter(|((p, _), _)| *p == port);
+    let permissions: Vec<&[String]> =
+        on_port.flat_map(|(_, entry)| &entry.store.asked).map(|held| held.surfaces.as_slice()).collect();
+    for session in concurrent_surfaces(&permissions) {
+        if let Some(entry) = watched.get_mut(&(port, session)) {
+            entry.store.surface.mark_concurrent();
+        }
+    }
+}
+
+/// `clearDrainedConcurrentPromptMarkers`, when Droid names what it settled (R:101687).
+fn drain_concurrent(watched: &mut HashMap<(u16, String), Watched>, port: u16) {
+    let surfaced: Vec<String> = watched
+        .iter()
+        .filter(|((p, _), _)| *p == port)
+        .flat_map(|(_, entry)| &entry.store.asked)
+        .flat_map(|held| held.surfaces.clone())
+        .collect();
+    for ((p, session), entry) in watched.iter_mut() {
+        if *p == port && entry.store.asked.is_empty() && !surfaced.contains(session) {
+            entry.store.surface.drained();
+        }
+    }
 }
 
 /// Answer a question no run took, as the desktop app answers one
@@ -1019,27 +1232,31 @@ pub async fn answer(
     let held = {
         let registry = registry();
         let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
-        let holds = |entry: &Watched| entry.store.asked.iter().find(|(id, _)| id == request).map(|(_, q)| q.clone());
+        let holds = |entry: &Watched| entry.store.asked.iter().find(|h| h.id == request && !h.answered).cloned();
         watched
             .get(&(port, session.to_owned()))
-            .and_then(|entry| holds(entry).map(|q| (session.to_owned(), q)))
+            .and_then(|entry| holds(entry).map(|h| (session.to_owned(), h)))
             .or_else(|| {
                 watched
                     .iter()
                     .filter(|((p, _), _)| *p == port)
-                    .find_map(|((_, s), entry)| holds(entry).map(|q| (s.clone(), q)))
+                    .find_map(|((_, s), entry)| holds(entry).map(|h| (s.clone(), h)))
             })
     };
-    let Some((session, questions)) = held else {
+    let Some((session, held)) = held else {
         return Ok(false);
     };
     let session = session.as_str();
     let connection = super::daemon_client::Connection::shared(port).await?;
-    connection.answer(request, session, permission::ask_user_result(&questions, answers))?;
+    connection.answer(request, session, held.answer(answers))?;
     let registry = registry();
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
-        entry.store.asked.retain(|(id, _)| id != request);
+        // A question has no settling frame on Droid 1.0.0, so it goes now.
+        entry.store.asked.retain(|h| h.id != request || matches!(h.prompt, Prompt::Permission { .. }));
+        if let Some(permission) = entry.store.asked.iter_mut().find(|h| h.id == request) {
+            permission.answered = true;
+        }
         entry.store.revision += 1;
         entry.publish_revision();
     }
@@ -1068,10 +1285,29 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
         return;
     }
     let notification = &params["notification"];
+    if notification["type"] == "droid_working_state_changed" {
+        // Counted as `getPendingPermissionCountForSession` counts (R:101652):
+        // a permission another session holds that surfaces on this one.
+        let relayed_here = watched
+            .iter()
+            .filter(|((p, s), _)| *p == port && s != session)
+            .flat_map(|(_, other)| &other.store.asked)
+            .filter(|held| held.surfaces.iter().any(|id| id == session))
+            .count();
+        if let Some(entry) = watched.get_mut(&key) {
+            entry.store.working_state_moved(notification["newState"].as_str().unwrap_or_default(), relayed_here);
+        }
+    }
+    let Some(entry) = watched.get_mut(&key) else {
+        return;
+    };
     if entry.store.notification(notification) {
         entry.tx.send_replace(entry.store.state().clone());
     }
     entry.publish_revision();
+    if matches!(notification["type"].as_str(), Some("permission_resolved" | "ask_user_resolved")) {
+        drain_concurrent(&mut watched, port);
+    }
     // A subagent started: follow its own session, as the app keeps a store
     // for each child it shows (`handleChildSessionAvailable`).
     if notification["type"] == "child_session_available"
@@ -1331,5 +1567,211 @@ mod tests {
         store.notification(&json!({"type": "session_inactivity"}));
         assert!(!store.state().working());
         assert_eq!(store.state().retry, None);
+    }
+
+    /// A daemon whose first connection closes when told. Every connection
+    /// answers `load_session`; a later one that loads `s` is asked what Droid
+    /// waits on, as Droid re-sends a pending request to a connection new to
+    /// the session (`dispatchPendingRequestsForListener`).
+    async fn droppable_daemon() -> (u16, Arc<tokio::sync::Notify>) {
+        scripted_daemon(|nth, id| {
+            let mut frames = vec![json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}})];
+            if nth > 1 {
+                frames.push(json!({"type": "request", "id": "ask-1", "method": "daemon.ask_user", "params": {
+                    "sessionId": "s", "toolCallId": "t", "questions": [{"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]}]
+                }}));
+            }
+            frames
+        })
+        .await
+    }
+
+    /// A daemon that sends `load(nth connection, request id)` for each
+    /// `load_session`, and closes its first connection when told.
+    async fn scripted_daemon(load: fn(usize, &Value) -> Vec<Value>) -> (u16, Arc<tokio::sync::Notify>) {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let close_first = Arc::new(tokio::sync::Notify::new());
+        let close = close_first.clone();
+        tokio::spawn(async move {
+            for nth in 1.. {
+                let (stream, _) = listener.accept().await.unwrap();
+                let close = close.clone();
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    loop {
+                        let frame = tokio::select! {
+                            _ = close.notified(), if nth == 1 => return,
+                            frame = socket.next() => frame,
+                        };
+                        let Some(Ok(Message::Text(text))) = frame else { return };
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        let id = frame["id"].clone();
+                        let mut replies = Vec::new();
+                        match frame["method"].as_str().unwrap_or_default() {
+                            "daemon.authenticate" => replies.push(json!({"type": "response", "id": id, "result": {"userId": "airgapped-user", "orgId": "airgapped-org"}})),
+                            "daemon.load_session" => replies.extend(load(nth, &id)),
+                            _ => replies.push(json!({"type": "response", "id": id, "result": {}})),
+                        }
+                        for reply in replies {
+                            socket.send(Message::text(reply.to_string())).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (port, close_first)
+    }
+
+    async fn within(what: &str, mut done: impl FnMut() -> bool) {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "{what}");
+    }
+
+    /// `DroidReconnect.tla`'s trace on the code before: the socket closes
+    /// while a chat is open, and the chat keeps following the dead
+    /// connection (`CloseSignal`); once watched again, it shows what Droid
+    /// asks on the new one (`Rewatch`).
+    #[tokio::test]
+    async fn a_closed_connection_closes_the_chats_watch_and_the_next_shows_the_ask() {
+        let (port, close_first) = droppable_daemon().await;
+        let watch = watch_thread(port, "s").await.unwrap();
+        assert!(!watch.closed());
+        close_first.notify_one();
+        within("the chat's watch closes with its connection", || watch.closed()).await;
+
+        let again = watch_thread(port, "s").await.unwrap();
+        within("Droid's request shows in the chat watched again", || {
+            thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())
+        })
+        .await;
+        assert!(!again.closed());
+    }
+
+    /// `DroidLoadRace.tla`'s trace: Droid re-sends its question to the new
+    /// listener, the worker takes its snapshot, the question is answered
+    /// elsewhere and the session goes idle, and only then does the reply come,
+    /// with the snapshot from before. The store must show what Droid has now.
+    #[tokio::test]
+    async fn a_load_keeps_what_changed_while_it_was_on_its_way() {
+        let (port, _) = scripted_daemon(|_, id| {
+            let question = json!({"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]});
+            let note = |notification: Value| {
+                json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": notification}})
+            };
+            vec![
+                json!({"type": "request", "id": "ask-1", "method": "daemon.ask_user", "params": {"sessionId": "s", "toolCallId": "t", "questions": [question]}}),
+                note(json!({"type": "ask_user_resolved", "requestIds": ["ask-1"]})),
+                note(json!({"type": "droid_working_state_changed", "newState": "idle"})),
+                json!({"type": "response", "id": id, "result": {
+                    "messages": [], "settings": {}, "workingState": "streaming_assistant_message",
+                    "pendingAskUserRequests": [{"requestId": "ask-1", "toolCallId": "t", "questions": [question]}],
+                }}),
+            ]
+        })
+        .await;
+        let _watch = watch_thread(port, "s").await.unwrap();
+        let view = thread_view(port, "s").unwrap();
+        assert!(view.asked.is_empty(), "a question answered during the load shows again: {:?}", view.asked);
+        assert!(!view.working, "the session went idle during the load, but shows working");
+    }
+
+    fn state_note(state: &str) -> Value {
+        json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": {
+            "type": "droid_working_state_changed", "newState": state,
+        }}})
+    }
+
+    fn ask_frame(id: &str) -> Value {
+        json!({"type": "request", "id": id, "method": "daemon.ask_user", "params": {
+            "sessionId": "s", "toolCallId": id, "questions": [{"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]}],
+        }})
+    }
+
+    /// Measured on real Droid (`journeys/question-elsewhere.ts`,
+    /// `stop-while-asking.ts`): nothing says a question was settled but the
+    /// session moving on, so the card goes then (`clearStalePromptsOnResume`,
+    /// R:101651).
+    #[tokio::test]
+    async fn a_question_settled_elsewhere_closes_when_the_session_moves_on() {
+        let (port, _) = scripted_daemon(|_, id| {
+            vec![
+                json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}),
+                state_note("waiting_for_tool_confirmation"),
+                ask_frame("ask-1"),
+            ]
+        })
+        .await;
+        let _watch = watch_thread(port, "s").await.unwrap();
+        within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
+        // The session keeps waiting: the card stays.
+        apply(&registry(), port, &state_note("waiting_for_tool_confirmation"));
+        assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
+        apply(&registry(), port, &state_note("streaming_assistant_message"));
+        assert!(thread_view(port, "s").unwrap().asked.is_empty(), "the card outlives the question");
+    }
+
+    /// Two open at once: which one the session moved on from isn't known, so
+    /// both stay (R:101660).
+    #[tokio::test]
+    async fn two_questions_open_stay_when_the_session_moves_on() {
+        let (port, _) = scripted_daemon(|_, id| {
+            vec![
+                json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}),
+                ask_frame("ask-1"),
+                ask_frame("ask-2"),
+            ]
+        })
+        .await;
+        let _watch = watch_thread(port, "s").await.unwrap();
+        within("both show", || thread_view(port, "s").is_some_and(|view| view.asked.len() == 2)).await;
+        apply(&registry(), port, &state_note("streaming_assistant_message"));
+        assert_eq!(thread_view(port, "s").unwrap().asked.len(), 2);
+    }
+
+    /// A load's pending request survives its tool's running state (R:101731):
+    /// the tool that asked is still the one executing.
+    #[tokio::test]
+    async fn a_loaded_question_survives_its_tool_still_executing() {
+        let (port, _) = scripted_daemon(|_, id| {
+            vec![json!({"type": "response", "id": id, "result": {
+                "messages": [], "settings": {},
+                "pendingAskUserRequests": [{"requestId": "ask-1", "toolCallId": "t", "questions": [
+                    {"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]},
+                ]}],
+            }})]
+        })
+        .await;
+        let _watch = watch_thread(port, "s").await.unwrap();
+        assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
+        apply(&registry(), port, &state_note("executing_tool"));
+        assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
+        apply(&registry(), port, &state_note("streaming_assistant_message"));
+        assert!(thread_view(port, "s").unwrap().asked.is_empty());
+    }
+
+    /// An unloaded session's questions wait for its next load (R:101652).
+    #[tokio::test]
+    async fn an_inactive_sessions_question_waits_for_its_next_load() {
+        let (port, _) = scripted_daemon(|_, id| {
+            vec![
+                json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}),
+                ask_frame("ask-1"),
+                json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": {"type": "session_process_exited"}}}),
+            ]
+        })
+        .await;
+        let _watch = watch_thread(port, "s").await.unwrap();
+        within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        apply(&registry(), port, &state_note("idle"));
+        assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
     }
 }

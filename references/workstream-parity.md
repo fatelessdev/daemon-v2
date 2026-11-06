@@ -47,11 +47,10 @@ Built, not committed, waiting for the user's test in the app: shared folder (1),
 
 Held by the user's decision, not built: PR auto-fix (9), side-by-side tiles (10), Inbox (11), PR live status (28).
 
+Built 2026-11-06, not committed, not yet used in the app: branch choice (12), symbol (16), Workstream Defaults (17, budget only, deviation 91), worktree settings (18, deviation 92), the isometric listener diagram (deviation 85).
+
 Not built, and the user's "do the rest" covers them:
 
-- **Branch choice (12) and worktree settings (18).** New Workstream has only a label and a worktree toggle. Factory's selector switches the folder's real checkout, with active-session warnings and a resolution dialog (`checkoutGitBranch`, R:844870), and creates branches. Its worktree options include copy or existing branch and setup profiles (`KOo`, R:849276). These two are one job, larger than the tiers below say.
-- **Workstream symbol (16).** 30 symbols kept in the session's metadata (`metadata.symbol`, R:200395), and shown wherever a workstream appears.
-- **Workstream Defaults page (17).**
 - **Session menu (19).** Fork is on the session card, not in the menu. Mark as Unread needs an unread state on chats, which Zeron's sidebar doesn't have. Open in New Window needs a second window with its own selection, and Zeron has one main window.
 - **Welcome card and first-run intro (14, 15).** Waiting on the wording decision below.
 
@@ -75,13 +74,13 @@ Not built, and the user's "do the rest" covers them:
 
 | # | Feature | What Factory has | Daemon today | Tier |
 |---|---|---|---|---|
-| 12 | Branch choice in New Workstream | Branch selector, "Worktree branch", five location notes, a guard while the folder switches branch (I:1744-1754, I:16301-16307) | Name, folder and a worktree toggle: always the default branch, named `droid/<title>`. Deviation 76. | S |
+| 12 | Branch choice in New Workstream | Branch selector, "Worktree branch", five location notes, a guard while the folder switches branch (I:1744-1754, I:16301-16307) | Built (`shell/workstream_branch.rs`). | S |
 | 13 | Session starts at once | Start initializes the lead's session (R:861300-861400) | It starts with the first message. Deviation 54. | S |
 | 14 | Welcome card in a new lead's chat | "Welcome to your workstream!", working directory, branch, "How this workstream works" (I:11514-11536) | None. Deviation 77. | S |
 | 15 | First-run intro | Four "Hand off a project, not a task" cards (I:13536-13553) | None. Deviation 77. | S |
-| 16 | Workstream symbol | A picker of symbols shown for the workstream (I:16298, R:464032) | None. Deviation 78. | S |
-| 17 | Workstream Defaults page | Orchestrator compaction budget, which also applies to running leads, and defaults (I:6887-6905) | Models only, on Settings → Droid. | M |
-| 18 | Worktree settings | Directory, ephemeral limit, setup profiles, managed worktrees (I:8820-8826, I:9453-9472) | None. | M |
+| 16 | Workstream symbol | A picker of symbols shown for the workstream (I:16298, R:464032) | Built (`shell/workstream_symbol.rs`). | S |
+| 17 | Workstream Defaults page | Orchestrator compaction budget, which also applies to running leads, and defaults (I:6887-6905) | Budget on its own page; the rest needs Factory's cloud. Deviation 91. | M |
+| 18 | Worktree settings | Directory, ephemeral limit, setup profiles, managed worktrees (I:8820-8826, I:9453-9472) | Built (`harness/worktrees_page.rs`). Deviation 92. | M |
 | 19 | Session menu | Mark as Unread, Fork, Open in New Window | Not there yet (deviation 56). | S to M |
 | 20 | Delete in the Automations tab | Factory's own confirmation, not yet read | Asks inline (deviation 67, open). | XS |
 

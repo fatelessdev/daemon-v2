@@ -70,6 +70,11 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
             .await
             .map(|()| serde_json::json!({}))
         }
+        DroidSessionAction::SetWorkstreamSymbol { symbol } => {
+            zeron_harness::droid::set_workstream_symbol(&session_id, &symbol)
+                .await
+                .map(|()| serde_json::json!({}))
+        }
         DroidSessionAction::KillBackgroundProcess { process_id } => {
             zeron_harness::droid::kill_background_process(&session_id, &process_id)
                 .await
@@ -180,6 +185,18 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         #[serde(default)]
         base_branch: Option<String>,
         prompt_slug: String,
+        #[serde(default)]
+        branch_mode: Option<String>,
+        #[serde(default)]
+        new_branch: Option<String>,
+        #[serde(default)]
+        lifecycle: Option<String>,
+        #[serde(default)]
+        setup_profile_id: Option<String>,
+        #[serde(default)]
+        setup_script: bool,
+        #[serde(default)]
+        initial_prompt: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -189,6 +206,8 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         config: zeron_proto::ChatConfig,
         #[serde(default)]
         worktree: Option<Worktree>,
+        #[serde(default)]
+        symbol: Option<String>,
     }
     let p: Params = zeron_rpc::parse_params(params)?;
     let launch = zeron_harness::droid::WorkstreamLaunch {
@@ -198,12 +217,24 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         worktree: p.worktree.map(|w| zeron_harness::droid::WorktreeLaunch {
             base_branch: w.base_branch.filter(|b| !b.is_empty()),
             prompt_slug: w.prompt_slug,
+            branch_mode: w.branch_mode,
+            new_branch: w.new_branch.filter(|b| !b.is_empty()),
+            lifecycle: w.lifecycle,
+            setup_profile_id: w.setup_profile_id,
+            setup_script: w.setup_script,
+            initial_prompt: w.initial_prompt.filter(|p| !p.trim().is_empty()),
         }),
+        symbol: p.symbol,
     };
     let lead = zeron_harness::droid::launch_workstream(&launch)
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))?;
-    Ok(serde_json::json!({ "sessionId": lead.session_id, "cwd": lead.cwd, "branch": lead.branch }))
+    Ok(serde_json::json!({
+        "sessionId": lead.session_id,
+        "cwd": lead.cwd,
+        "branch": lead.branch,
+        "autonomyLevel": lead.autonomy.wire(),
+    }))
 }
 
 /// `CheckDroidFolder`: New Workstream's folder check (`validateCwd`, R:845523).
@@ -221,6 +252,20 @@ pub(crate) async fn check_folder(params: serde_json::Value) -> Result<serde_json
         "isGitRepository": check.is_git_repository,
         "resolvedPath": check.resolved_path,
     }))
+}
+
+/// `DroidDaemonCall`: one of the desktop app's branch and worktree calls.
+pub(crate) async fn daemon_call(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    #[derive(Deserialize)]
+    struct Params {
+        method: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    }
+    let Params { method, params } = zeron_rpc::parse_params(params)?;
+    zeron_harness::droid::daemon_call(&method, params)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))
 }
 
 /// `ListSharedFiles`: a workstream's shared folder, capped as the Files tab

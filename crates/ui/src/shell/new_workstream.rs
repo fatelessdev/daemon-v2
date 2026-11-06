@@ -9,6 +9,7 @@
 //! worktree when asked (R:861300-861400), then makes the lead's chat on that
 //! session and opens it.
 use super::*;
+use crate::harness::workstream_symbol as symbols;
 use crate::harness::workstreams as words;
 
 /// `newMissionDialog.checkingWorkingDirectory` (R:1056749).
@@ -38,11 +39,11 @@ impl Step {
 
 /// One folder the workstream can start in: a project on this device.
 #[derive(Debug, Clone)]
-struct Folder {
+pub(super) struct Folder {
     space_id: String,
     name: String,
-    path: String,
-    git: bool,
+    pub(super) path: String,
+    pub(super) git: bool,
 }
 
 pub(super) struct NewWorkstreamForm {
@@ -50,9 +51,11 @@ pub(super) struct NewWorkstreamForm {
     folders: Vec<Folder>,
     folder: usize,
     folders_open: bool,
-    worktree: bool,
-    /// The branch a worktree is cut from (the folder's default), once read.
-    base: Option<String>,
+    /// The branch field (`workstream_branch`).
+    pub(super) branch: super::workstream_branch::BranchField,
+    /// Factory's name for the chosen symbol (`u`, R:1057179).
+    symbol: &'static str,
+    symbols_open: bool,
     /// Droid's daemon is checking the folder (`isValidatingCwd`).
     checking: bool,
     /// Why the folder can't be used (`cwdValidationError`).
@@ -61,7 +64,13 @@ pub(super) struct NewWorkstreamForm {
     step: Option<Step>,
     error: Option<SharedString>,
     _events: Subscription,
-    _base: Option<Task<()>>,
+}
+
+impl NewWorkstreamForm {
+    /// The folder chosen now.
+    pub(super) fn chosen(&self) -> Option<&Folder> {
+        self.folders.get(self.folder)
+    }
 }
 
 impl Shell {
@@ -119,20 +128,21 @@ impl Shell {
             }
         });
         window.focus(&name.focus_handle(cx), cx);
+        let branch = super::workstream_branch::BranchField::new(cx);
         self.new_workstream = Some(NewWorkstreamForm {
             name,
             folders,
             folder,
             folders_open: false,
-            worktree: false,
-            base: None,
+            branch,
+            symbol: crate::harness::workstream_symbol::DEFAULT,
+            symbols_open: false,
             checking: false,
             folder_error: None,
             _check: None,
             step: None,
             error: None,
             _events: events,
-            _base: None,
         });
         self.check_workstream_folder(cx);
         cx.notify();
@@ -148,7 +158,7 @@ impl Shell {
 
     /// Droid's daemon checks the chosen folder, as Factory's `validateCwd`
     /// does: whether it can be used, and whether it is a git repository (a
-    /// worktree needs one). Then its default branch is read.
+    /// worktree needs one). Then its branches are read.
     fn check_workstream_folder(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.new_workstream.as_mut() else {
             return;
@@ -158,7 +168,6 @@ impl Shell {
         };
         form.checking = true;
         form.folder_error = None;
-        form.base = None;
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             form.checking = false;
             form.folder_error = Some(DAEMON_NOT_CONNECTED.into());
@@ -185,10 +194,12 @@ impl Shell {
                     }
                     Err(_) => form.folder_error = Some(DAEMON_NOT_CONNECTED.into()),
                 }
-                if !form.folders[ix].git {
-                    form.worktree = false;
+                if form.folders[ix].git {
+                    shell.read_workstream_branches(cx);
+                } else {
+                    form.branch.choice.set_worktree(false);
+                    form.branch.choice.current = None;
                 }
-                shell.read_workstream_base(cx);
                 cx.notify();
             })
             .ok();
@@ -198,49 +209,11 @@ impl Shell {
         }
     }
 
-    /// The chosen folder's default branch, which a worktree is cut from.
-    fn read_workstream_base(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.new_workstream.as_mut() else {
-            return;
-        };
-        form.base = None;
-        let Some(folder) = form.folders.get(form.folder).filter(|f| f.git).cloned() else {
-            return;
-        };
-        let Some(engine) = self.state.read(cx).engine().cloned() else {
-            return;
-        };
-        let task = cx.spawn(async move |this, cx| {
-            let branches = engine
-                .client()
-                .call(methods::LIST_BRANCHES, serde_json::json!({ "repoPath": folder.path }))
-                .await
-                .ok()
-                .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-                .unwrap_or_default();
-            let base = crate::changes::default_base_ref(&branches, None);
-            this.update(cx, |shell, cx| {
-                if let Some(form) = shell.new_workstream.as_mut()
-                    && form.folders.get(form.folder).is_some_and(|f| f.path == folder.path)
-                {
-                    form.base = base;
-                    cx.notify();
-                }
-            })
-            .ok();
-        });
-        if let Some(form) = self.new_workstream.as_mut() {
-            form._base = Some(task);
-        }
-    }
-
     fn pick_workstream_folder(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(form) = self.new_workstream.as_mut() {
             form.folder = ix;
             form.folders_open = false;
-            if !form.folders.get(ix).is_some_and(|f| f.git) {
-                form.worktree = false;
-            }
+            form.branch.choice.set_worktree(false);
         }
         self.check_workstream_folder(cx);
         cx.notify();
@@ -249,12 +222,13 @@ impl Shell {
     /// Start, as Factory's (R:861300-861400): the lead's Droid session is
     /// initialized now, in a worktree Droid's daemon cuts when asked; then
     /// its chat is made on that session, named, and opened. Refused while the
-    /// folder is being checked or can't be used (R:1056797).
+    /// folder is being checked or can't be used (R:1056797), or while it is
+    /// switching branches (R:1056947).
     fn start_new_workstream(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self
             .new_workstream
             .as_ref()
-            .filter(|f| f.step.is_none() && !f.checking && f.folder_error.is_none())
+            .filter(|f| f.step.is_none() && !f.checking && f.folder_error.is_none() && f.branch.choice.refusal().is_none())
         else {
             return;
         };
@@ -265,14 +239,15 @@ impl Shell {
         let Some(folder) = form.folders.get(form.folder).cloned() else {
             return;
         };
-        // `worktreeInitFields`: the base branch when it was read (Droid's own
-        // choice otherwise) and the name's slug, which Droid prefixes `droid/`.
-        let worktree = (form.worktree && folder.git).then(|| {
-            serde_json::json!({
-                "baseBranch": form.base,
-                "promptSlug": words::worktree_branch(&title).trim_start_matches("droid/"),
-            })
-        });
+        if form.branch.switching {
+            if let Some(form) = self.new_workstream.as_mut() {
+                form.error = Some("The folder is still switching branches. Try again once it has finished.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let symbol = form.symbol;
+        let worktree = if folder.git { form.branch.launch_fields(&title) } else { None };
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             if let Some(form) = self.new_workstream.as_mut() {
                 form.error = Some("The workstream could not start.".into());
@@ -281,7 +256,9 @@ impl Shell {
             return;
         };
         // The lead: a Droid chat in workstream mode, on the composer's
-        // current model and settings.
+        // current model. Its autonomy is Droid's default, not the composer's
+        // (`gko` with nothing current or explicit, R:861347): the launch
+        // reports it and the chat takes it.
         let mut config = self.composer.read(cx).pickers().read(cx).resolved(cx).chat_config();
         if let Some(config) = config.as_mut() {
             config.harness = zeron_proto::HarnessId::Droid;
@@ -305,18 +282,35 @@ impl Shell {
                 cx.notify();
             })
             .ok();
+            // Once Droid's daemon has started the lead, the workstream exists
+            // (Factory's sidebar shows it from then on, R:861375): a failure
+            // after that says where to find it, not to start it again.
+            let mut started = false;
             let made: anyhow::Result<()> = async {
                 let mut launch = serde_json::json!({
                     "cwd": folder.path,
                     "title": title,
                     "config": config,
+                    "symbol": symbol,
                 });
                 if let Some(worktree) = worktree {
                     launch["worktree"] = worktree;
                 }
                 let lead = engine.client().call(methods::LAUNCH_DROID_WORKSTREAM, launch).await?;
+                started = true;
                 let session = lead["sessionId"].as_str().unwrap_or_default().to_owned();
                 let cwd = lead["cwd"].as_str().unwrap_or(&folder.path).to_owned();
+                let mut config = config;
+                if let (Some(config), Some(level)) = (
+                    config.as_mut(),
+                    lead["autonomyLevel"].as_str().and_then(zeron_proto::droid_session::Autonomy::from_wire),
+                ) {
+                    config.model_options.insert(
+                        zeron_proto::droid_session::AUTONOMY_OPTION.into(),
+                        serde_json::json!(level.wire()),
+                    );
+                    config.access = level.access();
+                }
                 let mut create = serde_json::json!({
                     "op": "createChat",
                     "chatId": chat_id,
@@ -351,6 +345,20 @@ impl Shell {
                         shell.new_workstream = None;
                         shell.open_chat(chat_id, cx);
                     }
+                    Err(error) if started => {
+                        if let Some(form) = shell.new_workstream.as_mut() {
+                            form.step = None;
+                            form.error = Some(
+                                format!(
+                                    "The workstream started, but its chat could not open ({error}). Open it from Workstreams in the sidebar."
+                                )
+                                .into(),
+                            );
+                        }
+                        if let Some(read) = shell.read_workstreams(cx) {
+                            read.detach();
+                        }
+                    }
                     Err(error) => {
                         if let Some(form) = shell.new_workstream.as_mut() {
                             form.step = None;
@@ -376,11 +384,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let form = self.new_workstream.as_ref()?;
+        // A pending branch switch asks in the form's place (R:1057100-1057110).
+        if let Some(pending) = form.branch.pending.clone() {
+            let dialog = self.workstream_switch_dialog(&pending, cx);
+            return Some(popover::modal("new-workstream-overlay", viewport, dialog.into_any_element()));
+        }
         let theme = Theme::of(cx).for_popup();
         let name = form.name.read(cx).text().to_string();
         let named = !name.trim().is_empty();
         let starting = form.step.is_some();
-        let startable = named && !starting && !form.checking && form.folder_error.is_none();
+        let startable = named
+            && !starting
+            && !form.checking
+            && form.folder_error.is_none()
+            && !form.branch.switching
+            && form.branch.choice.refusal().is_none();
         let folder = form.folders.get(form.folder).cloned();
         let label = |text: &'static str| {
             div()
@@ -402,9 +420,6 @@ impl Shell {
                 .bg(theme.input_glass_bg())
                 .text_size(crate::typography::ui_rems(13.0))
         };
-        let note = folder.as_ref().map(|f| {
-            words::location_note(&f.path, None, form.worktree.then(|| form.base.as_deref().unwrap_or("its default branch")), &name)
-        });
         let mut folders = div().flex().flex_col().gap(px(2.0));
         if form.folders_open {
             for (ix, f) in form.folders.iter().enumerate() {
@@ -433,40 +448,6 @@ impl Shell {
                 );
             }
         }
-        let git = folder.as_ref().is_some_and(|f| f.git);
-        let toggle = div()
-            .id("new-workstream-worktree")
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .when(!git, |el| el.opacity(0.5))
-            .when(git && !starting, |el| {
-                el.on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(form) = this.new_workstream.as_mut() {
-                        form.worktree = !form.worktree;
-                    }
-                    cx.notify();
-                }))
-            })
-            .child(
-                div()
-                    .size(px(16.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(form.worktree, |el| {
-                        el.bg(theme.accent).child(icon(icons::CHECK).size(px(11.0)).text_color(theme.on_accent))
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(crate::typography::ui_rems(13.0))
-                    .child("Run in a worktree"),
-            );
         let steps = form.step.map(|current| {
             div().flex().flex_col().gap(px(6.0)).children([Step::Connect, Step::Start].into_iter().map(|step| {
                 let done = current == Step::Start && step == Step::Connect;
@@ -514,7 +495,35 @@ impl Shell {
                     .child(label("Workstream name *"))
                     .child(
                         field(true)
-                            .child(icon(icons::USERS_GROUP_ROUNDED).size(px(14.0)).text_color(theme.text_muted))
+                            .child(
+                                div()
+                                    .id("new-workstream-symbol")
+                                    .flex_none()
+                                    .role(gpui::Role::Button)
+                                    .aria_label(SharedString::from(symbols::trigger_label(Some(form.symbol))))
+                                    .size(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .cursor_pointer()
+                                    .when(form.symbols_open, |el| el.bg(theme.glass_hover()))
+                                    .hover(|el| el.bg(theme.glass_hover()))
+                                    .tooltip(crate::settings::widgets::text_tooltip(symbols::LABEL))
+                                    .when(!starting, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(form) = this.new_workstream.as_mut() {
+                                                form.symbols_open = !form.symbols_open;
+                                            }
+                                            cx.notify();
+                                        }))
+                                    })
+                                    .child(
+                                        icon(symbols::of(Some(form.symbol)).glyph)
+                                            .size(px(14.0))
+                                            .text_color(theme.text_muted),
+                                    ),
+                            )
                             .child(div().flex_1().min_w_0().cursor_text().child(form.name.clone()))
                             .child(
                                 div()
@@ -523,7 +532,23 @@ impl Shell {
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(format!("{}/{MAX_NAME}", name.chars().count()))),
                             ),
-                    ),
+                    )
+                    .when(form.symbols_open, |el| {
+                        el.child(super::workstream_symbol::symbol_grid(
+                            Some(form.symbol),
+                            &theme,
+                            |ix| ("new-workstream-symbol-choice", ix).into(),
+                            |value, cell| {
+                                cell.on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) = this.new_workstream.as_mut() {
+                                        form.symbol = value;
+                                        form.symbols_open = false;
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -574,21 +599,7 @@ impl Shell {
                         (None, false) => None,
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(label("Branch"))
-                    .child(toggle)
-                    .children(note.map(|note| {
-                        div()
-                            .whitespace_normal()
-                            .text_size(crate::typography::ui_rems(12.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(note))
-                    })),
-            )
+            .children(self.render_workstream_branch(&name, starting, &theme, cx))
             .children(steps)
             .children(form.error.clone().map(|error| {
                 div()

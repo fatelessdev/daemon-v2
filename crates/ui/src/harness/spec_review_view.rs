@@ -6,29 +6,35 @@
 //! takes (`RespondInput`).
 //!
 //! - The spec renders through Zeron's Markdown preview; selected text takes a
-//!   comment, kept with its line until Droid hears it (deviation 83).
+//!   comment (`Qco`, R:435507): a bar floats over the selection, the text stays
+//!   marked, and the comment's card sits beside it in the margin
+//!   ([`super::spec_comment_rail`]), kept until Droid hears it.
 //! - "Keep iterating" refuses the spec and sends the comments as a message,
 //!   and only that message is retried; "Approve Spec" answers with the
 //!   comments, in this chat or a new one, and a failure stays on its bar
 //!   (`Plu`, R:900965).
 //! - A spec no longer pending shows without its comments or approval bar
 //!   (`allowComments`, R:540283).
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task, Window, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AppContext as _, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Task, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use zeron_harness::droid::SpecRequest;
 use zeron_doc::SessionCommandPayload;
 use zeron_proto::droid_session::{Autonomy, DroidSessionAction};
 use zeron_rpc::methods;
 
+use super::spec_comment_rail::{self as rail, DRAFT};
 use super::spec_review::{self, Comment};
 use crate::composer::{ComposerInput, ComposerInputEvent};
 use crate::files::markdown_preview::MarkdownPreview;
 use crate::icons::{self, icon};
+use crate::markdown::{marks, render as markdown_render, selection};
 use crate::settings::widgets;
 use crate::state::AppState;
 use crate::theme::Theme;
@@ -49,13 +55,12 @@ const NEW_CHAT: &str = "New chat";
 const NEW_CHAT_DESCRIPTION: &str = "Start fresh with only the approved spec";
 const STARTING_NEW_CHAT: &str = "Starting new chat…";
 const AUTONOMY: &str = "Autonomy";
-const COMMENT: &str = "Comment";
+const ADD_COMMENT: &str = "Add comment";
 const LEAVE_COMMENT_ON_SELECTION: &str = "Leave a comment on the selected text";
 const LEAVE_A_COMMENT: &str = "Leave a comment...";
 const CANCEL_COMMENT: &str = "Cancel comment (Esc)";
 const SAVE_COMMENT: &str = "Save comment (Enter)";
 const DELETE_COMMENT: &str = "Delete comment";
-const EDIT_COMMENT: &str = "Edit comment";
 const NO_SPEC_CONTENT: &str = "No spec content.";
 const FILE_NAME: &str = "specification.md";
 // `chat.v3DeliverableCard`.
@@ -63,6 +68,8 @@ const DOWNLOAD: &str = "Download";
 const DEFAULT_APP: &str = "Default App";
 // `Prt`.
 const REVEAL: &str = if cfg!(target_os = "macos") { "Finder" } else { "File Explorer" };
+/// The header's height: the selection's bar may float up over it, not past it.
+const HEADER_HEIGHT: f32 = 40.0;
 
 /// The question a review answers (`permissionId`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,13 +120,32 @@ pub enum SpecReviewEvent {
     KeptIterating,
 }
 
+/// A new comment being written, on the text it marks.
 struct Draft {
-    /// The comment being edited, else a new one on `anchor`.
-    editing: Option<u64>,
     anchor: String,
+    spans: Vec<selection::Span>,
     input: Entity<ComposerInput>,
     focus: FocusHandle,
     _events: gpui::Subscription,
+}
+
+/// A saved comment's card: its text's place and its body, edited in place.
+struct Card {
+    id: u64,
+    spans: Vec<selection::Span>,
+    input: Entity<ComposerInput>,
+    focus: FocusHandle,
+    _events: gpui::Subscription,
+}
+
+/// Where the last paint put things, from the top left of the spec's area.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RailLayout {
+    /// The cards whose text is painted, placed.
+    cards: Vec<(u64, f32)>,
+    /// The selection's bar: the middle of its bottom edge's width, and its top.
+    bar: Option<(f32, f32)>,
+    room_below: f32,
 }
 
 pub struct SpecReviewView {
@@ -127,8 +153,16 @@ pub struct SpecReviewView {
     review: Review,
     preview: Entity<MarkdownPreview>,
     comments: Vec<Comment>,
+    cards: Vec<Card>,
     next_comment: u64,
     draft: Option<Draft>,
+    /// `x`: the comment the pointer last picked, on its card or its text.
+    picked: Option<u64>,
+    /// The pointer is on commented text, which takes a click.
+    over_commented_text: bool,
+    layout: Rc<RefCell<RailLayout>>,
+    /// `L`: each card's measured height.
+    heights: Rc<RefCell<HashMap<u64, f32>>>,
     /// The level the person picked, over the session's (`u ?? l`).
     autonomy: Option<Autonomy>,
     default_autonomy: Autonomy,
@@ -153,13 +187,20 @@ impl SpecReviewView {
             preview.set_source(plan, false, cx);
             preview
         });
+        let scope = preview.read(cx).scope().to_owned();
+        cx.on_release(move |_, _| marks::clear(&scope)).detach();
         Self {
             state,
             review,
             preview,
             comments: Vec::new(),
+            cards: Vec::new(),
             next_comment: 1,
             draft: None,
+            picked: None,
+            over_commented_text: false,
+            layout: Rc::default(),
+            heights: Rc::default(),
             autonomy: None,
             default_autonomy,
             approve_menu_open: false,
@@ -318,25 +359,31 @@ impl SpecReviewView {
         cx.notify();
     }
 
-    fn start_draft(&mut self, editing: Option<u64>, anchor: String, body: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            let mut input = ComposerInput::new(LEAVE_A_COMMENT, cx).with_text_metrics(12.5, crate::composer::INPUT_LINE_HEIGHT);
-            input.set_text(body, cx);
-            input
-        });
-        let events = cx.subscribe(&input, |view: &mut Self, _, event, cx| match event {
-            ComposerInputEvent::Submitted => view.save_draft(cx),
+    /// `J`: the selection becomes a draft, its text staying marked.
+    fn start_draft(&mut self, anchor: String, window: &mut Window, cx: &mut Context<Self>) {
+        let spans = selection::selected_spans();
+        selection::clear();
+        let input = cx.new(|cx| ComposerInput::new(LEAVE_A_COMMENT, cx).with_text_metrics(12.5, crate::composer::INPUT_LINE_HEIGHT));
+        let events = cx.subscribe_in(&input, window, |view: &mut Self, _, event, window, cx| match event {
+            ComposerInputEvent::Submitted => view.save_draft(window, cx),
             ComposerInputEvent::Edited => cx.notify(),
             _ => {}
         });
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
-        self.draft = Some(Draft { editing, anchor, input, focus, _events: events });
+        self.draft = Some(Draft { anchor, spans, input, focus, _events: events });
         cx.notify();
     }
 
-    /// `onAddComment`, `onEditComment`: an empty body saves nothing.
-    fn save_draft(&mut self, cx: &mut Context<Self>) {
+    /// `K`.
+    fn cancel_draft(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.heights.borrow_mut().remove(&DRAFT);
+        cx.notify();
+    }
+
+    /// `ee`: an empty body saves nothing.
+    fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.draft.as_ref() else {
             return;
         };
@@ -344,21 +391,75 @@ impl SpecReviewView {
         if body.is_empty() {
             return;
         }
-        match draft.editing {
-            Some(id) => {
-                if let Some(comment) = self.comments.iter_mut().find(|c| c.id == id) {
+        let Some(draft) = self.draft.take() else {
+            return;
+        };
+        self.heights.borrow_mut().remove(&DRAFT);
+        let id = self.next_comment;
+        self.next_comment += 1;
+        let line_number = spec_review::line_number(&self.review.spec.plan, &draft.anchor);
+        self.comments.push(Comment { id, anchor_text: draft.anchor, body: body.clone(), line_number });
+        let card = self.card(id, draft.spans, body, window, cx);
+        self.cards.push(card);
+        cx.notify();
+    }
+
+    /// A card's body is the comment: what's typed there is what Droid hears
+    /// (`onEditComment`), and Enter makes a new line, as in Factory's textarea.
+    fn card(&mut self, id: u64, spans: Vec<selection::Span>, body: String, window: &mut Window, cx: &mut Context<Self>) -> Card {
+        let input = cx.new(|cx| {
+            let mut input = ComposerInput::new(LEAVE_A_COMMENT, cx).with_text_metrics(12.5, crate::composer::INPUT_LINE_HEIGHT);
+            input.set_text(body, cx);
+            input
+        });
+        let events = cx.subscribe_in(&input, window, move |view: &mut Self, input, event, window, cx| match event {
+            ComposerInputEvent::Edited => {
+                let body = input.read(cx).text().to_owned();
+                if let Some(comment) = view.comments.iter_mut().find(|comment| comment.id == id) {
                     comment.body = body;
                 }
+                cx.notify();
             }
-            None => {
-                let anchor = draft.anchor.clone();
-                let line_number = spec_review::line_number(&self.review.spec.plan, &anchor);
-                self.comments.push(Comment { id: self.next_comment, anchor_text: anchor, body, line_number });
-                self.next_comment += 1;
-            }
+            ComposerInputEvent::Submitted => input.update(cx, |input, cx| input.insert_newline(window, cx)),
+            _ => {}
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        Card { id, spans, input, focus, _events: events }
+    }
+
+    /// `te`.
+    fn delete_comment(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.comments.retain(|comment| comment.id != id);
+        self.cards.retain(|card| card.id != id);
+        self.heights.borrow_mut().remove(&id);
+        if self.picked == Some(id) {
+            self.picked = None;
         }
-        self.draft = None;
         cx.notify();
+    }
+
+    /// The comment whose text is under the pointer: the earliest, when comments
+    /// overlap (`data-comment-id-primary`).
+    fn comment_at(&self, position: Point<Pixels>, cx: &gpui::App) -> Option<u64> {
+        if !self.commenting() || self.cards.is_empty() {
+            return None;
+        }
+        let (key, ix) = markdown_render::text_at(self.preview.read(cx).scope(), position)?;
+        let on_text = |card: &&Card| card.spans.iter().any(|span| span.key == key && span.range.contains(&ix));
+        self.cards.iter().find(on_text).map(|card| card.id)
+    }
+
+    /// What the spec shows marked, while comments are open.
+    fn show_marks(&self, theme: &crate::theme::Theme, cx: &gpui::App) {
+        let preview = self.preview.read(cx);
+        if !self.commenting() {
+            marks::clear(preview.scope());
+            return;
+        }
+        let spans = self.cards.iter().flat_map(|card| &card.spans).chain(self.draft.iter().flat_map(|draft| &draft.spans));
+        let shown = spans.map(|span| marks::Mark { key: span.key.clone(), range: span.range.clone() }).collect();
+        let style = marks::Style { wash: Hsla { a: 0.18, ..theme.accent }, line: theme.accent };
+        marks::set(preview.scope(), shown, style);
     }
 
     fn header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -418,153 +519,204 @@ impl SpecReviewView {
             .into_any_element()
     }
 
-    /// The selection's button (`comment`, `leaveACommentOnSelectedText`).
-    fn selection_button(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// `wpl`: the bar floating over the selection. Pressing it keeps the
+    /// selection (`onMouseDown: preventDefault`), so the press itself takes the
+    /// comment.
+    fn selection_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.commenting() || self.draft.is_some() || !self.preview.read(cx).owns_selection() {
             return None;
         }
-        let anchor = crate::markdown::selection::selected_text().map(|text| text.trim().to_owned()).filter(|t| !t.is_empty())?;
+        let (x, y) = self.layout.borrow().bar?;
+        let anchor = selection::selected_text().map(|text| text.trim().to_owned()).filter(|t| !t.is_empty())?;
         Some(
             div()
-                .id("spec-comment-selection")
                 .absolute()
-                .top(px(8.0))
-                .right(px(16.0))
-                .h(px(26.0))
-                .px(px(8.0))
+                .left(px(x))
+                .top(px(y))
+                .w(px(0.0))
                 .flex()
-                .items_center()
-                .gap(px(5.0))
-                .rounded(px(Theme::CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.composer_surface_bg())
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.glass_hover()))
-                .text_size(crate::typography::ui_rems(12.0))
-                .tooltip(widgets::text_tooltip(LEAVE_COMMENT_ON_SELECTION))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.start_draft(None, anchor.clone(), String::new(), window, cx);
-                }))
-                .child(icon(icons::CHAT_ROUND_LINE).size(px(12.0)).text_color(theme.text_muted))
-                .child(COMMENT)
+                .justify_center()
+                .child(
+                    crate::popover::popover_card(theme)
+                        .flex_none()
+                        .p(px(4.0))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("spec-toolbar-add-comment")
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .rounded(px(Theme::CONTROL_RADIUS))
+                                .cursor_pointer()
+                                .hover(|el| el.bg(theme.glass_hover()))
+                                .text_size(crate::typography::ui_rems(12.0))
+                                .whitespace_nowrap()
+                                .tooltip(widgets::text_tooltip(LEAVE_COMMENT_ON_SELECTION))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.start_draft(anchor.clone(), window, cx);
+                                    }),
+                                )
+                                .child(icon(icons::CHAT_ROUND_LINE).size(px(12.0)).text_color(theme.text_muted))
+                                .child(ADD_COMMENT),
+                        ),
+                )
                 .into_any_element(),
         )
     }
 
-    fn quote(text: &str, theme: &Theme) -> gpui::Div {
+    /// A card in the rail (`rQn`), measuring itself for the stack.
+    fn card_shell(&self, id: u64, top: f32, active: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+        let heights = self.heights.clone();
         div()
-            .pl(px(8.0))
-            .border_l_2()
-            .border_color(theme.border)
-            .truncate()
-            .text_size(crate::typography::ui_rems(11.5))
-            .text_color(theme.text_faint)
-            .child(SharedString::from(text.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .id(SharedString::from(format!("spec-comment-card-{id}")))
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(top))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.composer_surface_bg())
+            .border_1()
+            .border_color(if active { theme.border_strong } else { theme.border })
+            .hover(|el| el.border_color(theme.border_strong))
+            .text_size(crate::typography::ui_rems(12.5))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        heights.borrow_mut().insert(id, f32::from(bounds.size.height));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
     }
 
-    fn comment_row(&self, comment: &Comment, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let id = comment.id;
-        let (anchor, body) = (comment.anchor_text.clone(), comment.body.clone());
-        let action = |key: String, glyph: &'static str, label: &'static str| {
-            div()
-                .id(SharedString::from(key))
-                .size(px(22.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.glass_hover()))
-                .tooltip(widgets::text_tooltip(label))
-                .child(icon(glyph).size(px(12.0)).text_color(theme.text_muted))
-        };
-        div()
-            .p(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .rounded(px(8.0))
-            .bg(theme.wash(0.04))
-            .child(Self::quote(&comment.anchor_text, theme))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(crate::typography::ui_rems(12.5))
-                            .child(SharedString::from(comment.body.clone())),
-                    )
-                    .child(action(format!("spec-comment-edit-{id}"), icons::PEN, EDIT_COMMENT).on_click(cx.listener(
-                        move |view, _, window, cx| {
-                            view.start_draft(Some(id), anchor.clone(), body.clone(), window, cx);
-                        },
-                    )))
-                    .child(action(format!("spec-comment-delete-{id}"), icons::CLOSE, DELETE_COMMENT).on_click(cx.listener(
-                        move |view, _, _, cx| {
-                            view.comments.retain(|c| c.id != id);
-                            cx.notify();
-                        },
-                    ))),
-            )
+    /// A saved comment's card: its body in place, and its delete on the card
+    /// that's picked, hovered or being typed in (`ae`).
+    fn comment_card(&self, card: &Card, top: f32, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let id = card.id;
+        let active = self.picked == Some(id) || card.focus.is_focused(window);
+        self.card_shell(id, top, active, theme)
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                if *hovered {
+                    view.picked = Some(id);
+                } else if view.picked == Some(id) {
+                    view.picked = None;
+                }
+                cx.notify();
+            }))
+            .child(div().pr(px(26.0)).child(card.input.clone()))
+            .when(active, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("spec-comment-delete-{id}")))
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .size(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|el| el.bg(theme.glass_hover()))
+                        .tooltip(widgets::text_tooltip(DELETE_COMMENT))
+                        .on_click(cx.listener(move |view, _, _, cx| view.delete_comment(id, cx)))
+                        .child(icon(icons::CLOSE).size(px(12.0)).text_color(theme.text_muted)),
+                )
+            })
             .into_any_element()
     }
 
-    fn draft_row(&self, draft: &Draft, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The draft's card: Enter saves, Esc cancels.
+    fn draft_card(&self, draft: &Draft, top: f32, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let empty = draft.input.read(cx).text().trim().is_empty();
-        let button = |id: &'static str, glyph: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .size(px(24.0))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.glass_hover()))
-                .tooltip(widgets::text_tooltip(label))
-                .child(icon(glyph).size(px(12.0)).text_color(theme.text_muted))
-        };
-        div()
-            .id("spec-comment-draft")
-            .p(px(8.0))
+        let cancel = div()
+            .id("spec-comment-cancel")
+            .size(px(24.0))
             .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .hover(|el| el.bg(theme.glass_hover()))
+            .tooltip(widgets::text_tooltip(CANCEL_COMMENT))
+            .on_click(cx.listener(|view, _, _, cx| view.cancel_draft(cx)))
+            .child(icon(icons::CLOSE).size(px(12.0)).text_color(theme.text_muted));
+        let save = div()
+            .id("spec-comment-save")
+            .size(px(24.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .bg(theme.accent)
+            .tooltip(widgets::text_tooltip(SAVE_COMMENT))
+            .child(icon(icons::ALT_ARROW_RIGHT).size(px(12.0)).text_color(theme.on_accent))
+            .when(empty, |el| el.opacity(0.5))
+            .when(!empty, |el| {
+                el.cursor_pointer().on_click(cx.listener(|view, _, window, cx| view.save_draft(window, cx)))
+            });
+        self.card_shell(DRAFT, top, true, theme)
             .track_focus(&draft.focus)
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    view.draft = None;
-                    cx.notify();
+                    view.cancel_draft(cx);
                     cx.stop_propagation();
                 }
             }))
-            .child(Self::quote(&draft.anchor, theme))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(div().flex_1().min_w_0().text_size(crate::typography::ui_rems(12.5)).child(draft.input.clone()))
-                    .child(button("spec-comment-cancel", icons::CLOSE, CANCEL_COMMENT).on_click(cx.listener(|view, _, _, cx| {
-                        view.draft = None;
-                        cx.notify();
-                    })))
-                    .when(!empty, |el| {
-                        el.child(button("spec-comment-save", icons::CHECK, SAVE_COMMENT).on_click(cx.listener(|view, _, _, cx| {
-                            view.save_draft(cx);
-                        })))
-                    }),
-            )
+            .child(draft.input.clone())
+            .child(div().mt(px(4.0)).flex().justify_end().gap(px(4.0)).child(cancel).child(save))
             .into_any_element()
+    }
+
+    /// `he`: run after the spec has painted, reading where its text landed. A
+    /// change draws again, as Factory's next animation frame does.
+    fn tracker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut spans: Vec<(u64, Vec<selection::Span>)> = self.cards.iter().map(|card| (card.id, card.spans.clone())).collect();
+        spans.extend(self.draft.iter().map(|draft| (DRAFT, draft.spans.clone())));
+        if !self.commenting() {
+            spans.clear();
+        }
+        let wants_bar = self.commenting() && self.draft.is_none();
+        let preview = self.preview.clone();
+        let (stored, heights) = (self.layout.clone(), self.heights.clone());
+        let over_commented_text = self.over_commented_text;
+        let view = cx.weak_entity();
+        canvas(
+            |bounds, _, _| bounds,
+            move |_, bounds, window, cx| {
+                if over_commented_text {
+                    window.set_window_cursor_style(CursorStyle::PointingHand);
+                }
+                let bar = wants_bar && preview.read(cx).owns_selection();
+                let measured = measure(bounds, &spans, &heights.borrow(), bar);
+                if *stored.borrow() == measured {
+                    return;
+                }
+                let room_below = measured.room_below;
+                *stored.borrow_mut() = measured;
+                let view = view.clone();
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |view, cx| {
+                        view.preview.update(cx, |preview, cx| preview.set_bottom_room(room_below, cx));
+                        cx.notify();
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     /// `QJl`: the level's bars; a click moves to the next one offered.
@@ -776,6 +928,37 @@ impl SpecReviewView {
     }
 }
 
+/// Where the cards and the selection's bar go, from where the spec's text was
+/// last painted. A card's text is its first painted line; a card with none
+/// isn't placed, except the draft, which waits in view.
+fn measure(body: Bounds<Pixels>, spans: &[(u64, Vec<selection::Span>)], heights: &HashMap<u64, f32>, bar: bool) -> RailLayout {
+    let natural: Vec<(u64, f32)> = spans
+        .iter()
+        .filter_map(|(id, spans)| {
+            let top = spans
+                .iter()
+                .find_map(|span| markdown_render::painted_rects(&span.key, &span.range).first().map(|rect| f32::from(rect.top() - body.top())));
+            top.or((*id == DRAFT).then_some(rail::DRAFT_PINNED_TOP)).map(|top| (*id, top))
+        })
+        .collect();
+    let ids: Vec<u64> = spans.iter().map(|(id, _)| *id).collect();
+    let bar = bar.then(|| selection_bar_place(body)).flatten();
+    RailLayout { cards: rail::stack(&natural, heights), bar, room_below: rail::room_below(&ids, heights) }
+}
+
+/// `A`: over the middle of the selection's painted lines, kept on the panel.
+fn selection_bar_place(body: Bounds<Pixels>) -> Option<(f32, f32)> {
+    let rects: Vec<_> = selection::selected_spans()
+        .iter()
+        .flat_map(|span| markdown_render::painted_rects(&span.key, &span.range))
+        .collect();
+    let top = rects.iter().map(|rect| rect.top()).min()?;
+    let left = rects.iter().map(|rect| rect.left()).min()?;
+    let right = rects.iter().map(|rect| rect.right()).max()?;
+    let y = f32::from(top - body.top()) - rail::BAR_ABOVE;
+    Some((f32::from((left + right) / 2.0 - body.left()), y.max(8.0 - HEADER_HEIGHT)))
+}
+
 /// `dge`, or the saved file itself (`Etl`'s `j`), wherever the person says
 /// (deviation 87).
 fn save_spec(plan: String, saved: Option<String>, cx: &mut gpui::App) {
@@ -803,22 +986,28 @@ fn save_spec(plan: String, saved: Option<String>, cx: &mut gpui::App) {
 }
 
 impl Render for SpecReviewView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let pending = self.pending();
         let has_plan = !self.review.spec.plan.trim().is_empty();
         let header = self.header(&theme, cx);
-        let selection = self.selection_button(&theme, cx);
-        let commenting = self.commenting();
-        let comments: Vec<AnyElement> = self
-            .comments
-            .clone()
+        self.show_marks(&theme, cx);
+        let bar_over_selection = self.selection_bar(&theme, cx);
+        let tracker = self.tracker(cx);
+        // `ie`.
+        let rail_open = self.commenting() && (!self.comments.is_empty() || self.draft.is_some());
+        let placed = self.layout.borrow().cards.clone();
+        let cards: Vec<AnyElement> = placed
             .iter()
-            .filter(|comment| commenting && self.draft.as_ref().is_none_or(|draft| draft.editing != Some(comment.id)))
-            .map(|comment| self.comment_row(comment, &theme, cx))
+            .filter(|_| rail_open)
+            .filter_map(|(id, top)| {
+                if *id == DRAFT {
+                    return self.draft.as_ref().map(|draft| self.draft_card(draft, *top, &theme, cx));
+                }
+                let card = self.cards.iter().find(|card| card.id == *id)?;
+                Some(self.comment_card(card, *top, window, &theme, cx))
+            })
             .collect();
-        let draft = self.draft.as_ref().filter(|_| commenting).map(|draft| self.draft_row(draft, &theme, cx));
-        let has_notes = !comments.is_empty() || draft.is_some();
         // `showApprovalBar: u ? !1 : l || isPendingApproval`.
         let bar = if self.feedback_unsent {
             Some(self.failure_bar(&theme, cx))
@@ -843,7 +1032,28 @@ impl Render for SpecReviewView {
                     .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.notify()))
                     .map(|el| {
                         if has_plan {
-                            el.child(self.preview.clone())
+                            el.child(
+                                div()
+                                    .size_full()
+                                    // The spec's own gutter counts toward `$hasRail`'s padding.
+                                    .when(rail_open, |el| el.pr(px(rail::WIDTH + rail::GAP)))
+                                    // `onMouseDown`: its text picks a comment, anywhere else lets go.
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                                            view.picked = view.comment_at(event.position, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                                        let over = view.comment_at(event.position, cx).is_some();
+                                        if over != view.over_commented_text {
+                                            view.over_commented_text = over;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.preview.clone()),
+                            )
                         } else {
                             el.child(
                                 div()
@@ -856,26 +1066,25 @@ impl Render for SpecReviewView {
                             )
                         }
                     })
-                    .children(selection),
+                    .when(rail_open, |el| {
+                        el.child(
+                            div()
+                                .id("spec-comments-column")
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(rail::EDGE))
+                                .w(px(rail::WIDTH))
+                                .overflow_hidden()
+                                .on_scroll_wheel(cx.listener(|view, event: &gpui::ScrollWheelEvent, window, cx| {
+                                    view.preview.update(cx, |preview, cx| preview.scroll_wheel(event, window, cx));
+                                }))
+                                .children(cards),
+                        )
+                    })
+                    .child(tracker)
+                    .children(bar_over_selection),
             )
-            .when(has_notes, |el| {
-                el.child(
-                    div()
-                        .id("spec-comments")
-                        .flex_none()
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .children(comments)
-                        .children(draft),
-                )
-            })
             .children(bar)
             .children(menu)
     }
@@ -891,7 +1100,9 @@ pub fn card(
 ) -> AnyElement {
     let openable = !card.plan.trim().is_empty();
     let awaiting = card.state == super::spec_review::CardState::AwaitingReview;
-    // `Prt`: the "Open in" menu's other places, as this row's own buttons.
+    // `Prt`'s "Open in" places as Zeron's one-click icon buttons, like the
+    // Changes file header's (deviation 89, the user's call: better UX, close
+    // to Zeron).
     let action = |key: &str, glyph: &'static str, label: &'static str| {
         div()
             .id(SharedString::from(format!("{id}-{key}")))
@@ -965,3 +1176,113 @@ pub fn card(
         .into_any_element()
 }
 
+#[cfg(test)]
+mod margin_tests {
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::settings::UiSettings;
+
+    const PLAN: &str = "# Title
+
+First paragraph of words.
+
+Second paragraph.
+";
+
+    fn review() -> Review {
+        Review {
+            chat_id: "chat".into(),
+            session: None,
+            question: Some(PendingQuestion { request_id: "request".into(), question_id: "question".into() }),
+            spec: SpecRequest { plan: PLAN.into(), title: None, context_savings_percent: None, options: Vec::new() },
+        }
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        // The preview's parse waits on a timer that starts once its task runs.
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_comment_marks_its_text_and_sits_beside_it(cx: &mut TestAppContext) {
+        let _selection = selection::test_state_lock();
+        let settings = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::settings::init(UiSettings::default(), settings.path(), cx);
+            cx.set_global(Theme::dark());
+        });
+        let state = cx.new(|_| AppState::new());
+        let (view, cx) = cx.add_window_view(|_, cx| SpecReviewView::new(state, review(), Autonomy::Off, cx));
+        settle(cx);
+
+        // Select "First" in the paragraph, the document's second block.
+        let scope = view.read_with(cx, |view, cx| view.preview.read(cx).scope().to_owned());
+        let first = markdown_render::selection_test_position("First") + gpui::point(px(1.0), px(1.0));
+        let (key, _) = markdown_render::text_at(&scope, first).expect("the paragraph is painted");
+        selection::begin_with_span(&key, "First paragraph of words.", 0..5);
+        selection::end_active_drag();
+        settle(cx);
+        let bar = view.read_with(cx, |view, _| view.layout.borrow().bar);
+        assert!(bar.is_some(), "the bar floats over the selection");
+        assert!(view.read_with(cx, |view, _| view.layout.borrow().cards.is_empty()));
+
+        // The bar's press: a draft on the marked text, the selection let go.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.start_draft("First".into(), window, cx)));
+        assert_eq!(selection::selected_text(), None);
+        settle(cx);
+        assert_eq!(marks::on(&key).map(|(ranges, _)| ranges), Some(vec![0..5]));
+        let beside_text = |view: &SpecReviewView| view.layout.borrow().cards.first().copied();
+        let (slot, draft_top) = view.read_with(cx, |view, _| beside_text(view)).expect("the draft has a card");
+        assert_eq!(slot, DRAFT);
+        assert_ne!(draft_top, rail::DRAFT_PINNED_TOP, "the draft sits at its text");
+        assert!(view.read_with(cx, |view, _| view.layout.borrow().bar.is_none()));
+
+        // An empty draft saves nothing; a written one becomes a card in its place.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.save_draft(window, cx)));
+        assert!(view.read_with(cx, |view, _| view.draft.is_some()));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let input = view.draft.as_ref().unwrap().input.clone();
+                input.update(cx, |input, cx| input.set_text("Too vague", cx));
+                view.save_draft(window, cx);
+            })
+        });
+        settle(cx);
+        let (id, top) = view.read_with(cx, |view, _| beside_text(view)).expect("the comment has a card");
+        assert_eq!((id, top), (1, draft_top));
+        assert_eq!(view.read_with(cx, |view, _| view.feedback()), Some("> First (@line:3)
+Too vague".to_owned()));
+
+        // Its body is the comment.
+        view.update(cx, |view, cx| {
+            let input = view.cards[0].input.clone();
+            input.update(cx, |input, cx| input.set_text("Say more", cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.comments[0].body.clone()), "Say more");
+
+        // Its text picks it; other text doesn't.
+        let rect = markdown_render::painted_rects(&key, &(0..5)).remove(0);
+        assert_eq!(view.read_with(cx, |view, cx| view.comment_at(rect.center(), cx)), Some(1));
+        let other = markdown_render::painted_rects(&key, &(6..15)).remove(0);
+        assert_eq!(view.read_with(cx, |view, cx| view.comment_at(other.center(), cx)), None);
+
+        // Deleted, it leaves its card, its mark and the room under the spec.
+        view.update(cx, |view, cx| view.delete_comment(1, cx));
+        settle(cx);
+        assert!(marks::on(&key).is_none());
+        assert_eq!(view.read_with(cx, |view, _| view.layout.borrow().clone()), RailLayout::default());
+    }
+}

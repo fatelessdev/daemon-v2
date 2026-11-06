@@ -362,7 +362,8 @@ impl Watch {
             Source::Chat { chat_id, workspace, .. } => workspace.chat(chat_id).ok().flatten().as_ref().and_then(session_of),
             Source::Session(id) => Some(id.clone()),
         };
-        if self.session.as_ref().map(|(id, _)| id) == wanted.as_ref() && !self.unread {
+        let following = self.session.as_ref().map(|(id, watch)| (id.as_str(), watch.closed()));
+        if !watch_again(following, wanted.as_deref(), self.unread) {
             return;
         }
         self.unread = false;
@@ -518,6 +519,18 @@ impl Watch {
     }
 }
 
+/// Whether the chat watches its session afresh: it moved to another session,
+/// the last try couldn't read it, or the watch it follows closed with its
+/// connection, so the chat follows the session on the next one
+/// (`DroidReconnect.tla`, `Rewatch`). `following` is the session watched now
+/// and whether its watch closed.
+fn watch_again(following: Option<(&str, bool)>, wanted: Option<&str>, unread: bool) -> bool {
+    match following {
+        Some((id, closed)) => Some(id) != wanted || unread || closed,
+        None => wanted.is_some() || unread,
+    }
+}
+
 /// A person's image from the session as a file in the uploads store.
 fn keep_image(uploads: &crate::uploads::Uploads, session: &str, part: &str, name: &str) -> Option<String> {
     use base64::Engine as _;
@@ -590,6 +603,15 @@ mod tests {
 
     fn text(id: &str, body: &str) -> MessagePart {
         MessagePart::Text { id: id.into(), text: body.into() }
+    }
+
+    #[test]
+    fn a_chat_watches_its_session_again_once_the_watch_closes() {
+        assert!(!watch_again(Some(("s", false)), Some("s"), false), "a live watch is kept");
+        assert!(watch_again(Some(("s", true)), Some("s"), false), "a closed watch is watched again");
+        assert!(watch_again(Some(("s", false)), Some("t"), false), "a chat that moved follows its new session");
+        assert!(watch_again(None, None, true), "an unread session is looked for again");
+        assert!(!watch_again(None, None, false));
     }
 
     fn piece(id: &str, user: bool, at: i64, parts: Vec<MessagePart>) -> Piece {

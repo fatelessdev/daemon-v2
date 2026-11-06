@@ -84,6 +84,8 @@ mod harness_updates;
 mod automations_page;
 mod workstreams_section;
 mod new_workstream;
+mod workstream_branch;
+mod workstream_symbol;
 mod droid_stop;
 mod mission_header;
 mod mission_v2_view;
@@ -691,11 +693,16 @@ pub enum SettingsSection {
     Archived,
     /// Harness mode: Droid's session defaults (`harness::defaults_page`).
     Droid,
+    /// Harness mode: the budget of workstream orchestrators
+    /// (`harness::workstream_defaults_page`).
+    WorkstreamDefaults,
+    /// Harness mode: Droid's worktrees (`harness::worktrees_page`).
+    Worktrees,
 }
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 15] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -709,6 +716,8 @@ impl SettingsSection {
         SettingsSection::Appshots,
         SettingsSection::Archived,
         SettingsSection::Droid,
+        SettingsSection::WorkstreamDefaults,
+        SettingsSection::Worktrees,
     ];
 
     /// The former Accounts page is folded into Providers. Keep its route alias
@@ -733,7 +742,8 @@ impl SettingsSection {
 
     /// [`Self::shown_in_nav`] in a mode: Droid's page is harness mode's alone.
     fn shown_in_mode(self, cloud_offered: bool, harness: bool) -> bool {
-        self.shown_in_nav(cloud_offered) && (self != Self::Droid || harness)
+        self.shown_in_nav(cloud_offered)
+            && (!matches!(self, Self::Droid | Self::WorkstreamDefaults | Self::Worktrees) || harness)
     }
 
     /// Pages about the signed-in account (they open General when signed out).
@@ -770,6 +780,8 @@ impl SettingsSection {
             SettingsSection::Appshots => "appshots",
             SettingsSection::Archived => "archived",
             SettingsSection::Droid => "droid",
+            SettingsSection::WorkstreamDefaults => "workstream-defaults",
+            SettingsSection::Worktrees => "worktrees",
         }
     }
 
@@ -790,6 +802,8 @@ impl SettingsSection {
             "appshots" => SettingsSection::Appshots,
             "archived" => SettingsSection::Archived,
             "droid" => SettingsSection::Droid,
+            "workstream-defaults" => SettingsSection::WorkstreamDefaults,
+            "worktrees" => SettingsSection::Worktrees,
             _ => return None,
         })
     }
@@ -818,6 +832,8 @@ impl SettingsSection {
             SettingsSection::Appshots => "Appshots",
             SettingsSection::Archived => "Archived sessions",
             SettingsSection::Droid => "Droid",
+            SettingsSection::WorkstreamDefaults => "Workstream Defaults",
+            SettingsSection::Worktrees => "Worktrees",
         }
     }
 
@@ -838,6 +854,8 @@ impl SettingsSection {
             SettingsSection::Appshots => icons::MONITOR,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
             SettingsSection::Droid => icons::DROID_MARK,
+            SettingsSection::WorkstreamDefaults => icons::SYMBOL_LAYERS,
+            SettingsSection::Worktrees => icons::WORKTREE,
         }
     }
 }
@@ -2327,12 +2345,17 @@ pub struct Shell {
     workstreams_section: Option<workstreams_section::WorkstreamsSection>,
     /// The New Workstream form, while open (`new_workstream`).
     new_workstream: Option<new_workstream::NewWorkstreamForm>,
+    /// The symbol grid, open over a workstream's row.
+    workstream_symbol_menu: Option<workstream_symbol::SymbolMenu>,
     /// Escape's "Stop agent?" for a Droid chat, while it asks (`droid_stop`).
     droid_stop_confirm: Option<droid_stop::StopConfirm>,
     /// The parent's subagents while one of them is on show
     /// (`droid_subagents`).
     droid_subagent_host: Option<droid_subagents::SubagentHost>,
     droid_defaults_page: Option<Entity<crate::harness::defaults_page::DroidDefaultsPage>>,
+    workstream_defaults_page: Option<Entity<crate::harness::workstream_defaults_page::WorkstreamDefaultsPage>>,
+    worktrees_page: Option<Entity<crate::harness::worktrees_page::WorktreesPage>>,
+    _worktrees_page_events: Option<Subscription>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2964,6 +2987,9 @@ impl Shell {
             spec_reviews: Default::default(),
             droid_session: None,
             droid_defaults_page: None,
+            workstream_defaults_page: None,
+            worktrees_page: None,
+            _worktrees_page_events: None,
             droid_subagent_host: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
@@ -2980,6 +3006,7 @@ impl Shell {
             workstream_automations: None,
             workstreams_section: None,
             new_workstream: None,
+            workstream_symbol_menu: None,
             droid_stop_confirm: None,
             mission_onboarding: None,
             _mission_requests: None,
@@ -5960,6 +5987,10 @@ impl Shell {
         self.command_palette = None;
         // Recreate per visit: the page's ListHarnesses load re-probes which
         // CLIs are installed, so installing one shows up on the next open.
+        // Worktrees come and go between visits (`hpn` reads them on mount).
+        if section == SettingsSection::Worktrees {
+            self.worktrees_page = None;
+        }
         if section == SettingsSection::Harnesses {
             self.harnesses_page = None;
         }
@@ -6458,6 +6489,40 @@ impl Shell {
                         Some(cx.new(|cx| crate::harness::defaults_page::DroidDefaultsPage::new(state, cx)));
                 }
                 match &self.droid_defaults_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::WorkstreamDefaults => {
+                let state = self.state.clone();
+                self.workstream_defaults_page
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| crate::harness::workstream_defaults_page::WorkstreamDefaultsPage::new(state, cx))
+                    })
+                    .clone()
+                    .into_any_element()
+            }
+            SettingsSection::Worktrees => {
+                if self.worktrees_page.is_none() {
+                    let state = self.state.clone();
+                    let preferred = self.settings.space_filter.clone().or_else(|| {
+                        self.state.read(cx).selected_chat_row().and_then(|c| c.space_id.clone())
+                    });
+                    let page = cx.new(|cx| crate::harness::worktrees_page::WorktreesPage::new(state, preferred, cx));
+                    self._worktrees_page_events = Some(cx.subscribe(&page, |this: &mut Shell, _, event, cx| {
+                        use crate::harness::worktrees_page::WorktreesPageEvent as Event;
+                        match event {
+                            Event::OpenChat(chat) => this.open_chat(chat.clone(), cx),
+                            Event::ArchiveChats(chats) => {
+                                for chat in chats {
+                                    this.set_chat_archived(chat.clone(), true, cx);
+                                }
+                            }
+                        }
+                    }));
+                    self.worktrees_page = Some(page);
+                }
+                match &self.worktrees_page {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
@@ -9223,6 +9288,12 @@ impl Shell {
                 .child(icon)
                 .into_any_element()
         });
+        // A workstream's lead wears its symbol there instead.
+        let project_icon = search_query
+            .is_none()
+            .then(|| self.workstream_row_symbol(&id, cx))
+            .flatten()
+            .or(project_icon);
         let content_id = id.clone();
         // Send-truth overrides: a send unadopted past the grace window is
         // FAILED (explicit, with the transcript's retry affordance); a send
@@ -12512,6 +12583,7 @@ impl Shell {
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
             .children(self.droid_create_skill_overlay(window.viewport_size(), cx))
             .children(self.new_workstream_overlay(window.viewport_size(), cx))
+            .children(self.workstream_symbol_overlay(cx))
             .children(self.droid_stop_overlay(window.viewport_size(), cx))
             .into_any_element()
     }

@@ -16,8 +16,6 @@
 //! - The model catalog comes from the daemon too (`daemon.list_models`).
 //! - Droid's own settings (`~/.factory`, or `FACTORY_HOME_OVERRIDE`) decide
 //!   its models and providers, so a BYOK or airgapped build works unchanged.
-//! - Custom models served by a local CLIProxyAPI get it started and signed in
-//!   to on demand ([`proxy`]).
 //! - Droid's background service, which runs automations on schedule, is
 //!   kept running and told what the Automations page asks ([`daemon`]).
 pub mod automation_prompts;
@@ -34,9 +32,9 @@ mod mission_v2;
 pub mod readiness;
 mod normalize;
 mod permission;
-mod proxy;
 mod rpc;
 mod session;
+mod stale_prompts;
 pub mod store;
 mod subagent;
 pub mod system_blocks;
@@ -55,7 +53,6 @@ pub use daemon::keep_running as keep_daemon_running;
 
 /// A run's env: the id Droid files its opening message under (`messageId`).
 pub const MESSAGE_ID_ENV: &str = "ZERON_DROID_MESSAGE_ID";
-pub use proxy::prewarm as prewarm_model_proxy;
 
 /// What entering Mission mode in `cwd` shows first on this device.
 pub async fn mission_entry(cwd: &Path) -> Result<readiness::MissionEntry, HarnessError> {
@@ -90,8 +87,8 @@ async fn missions_on(port: u16) -> Result<Vec<zeron_proto::mission::MissionListi
             "includeMissionMetadata": true,
             "filter": {"missionSessions": true, "missionVersion": "v1"},
         });
-        if let Some(cursor) = cursor.take() {
-            params["endBefore"] = cursor;
+        if let Some(cursor) = &cursor {
+            params["endBefore"] = cursor.clone();
         }
         let page = store::call(port, "daemon.list_available_sessions", params).await?;
         missions.extend(
@@ -102,7 +99,8 @@ async fn missions_on(port: u16) -> Result<Vec<zeron_proto::mission::MissionListi
                 .filter(|s| s["archivedAt"].is_null())
                 .filter_map(mission_listing),
         );
-        if page["hasMore"] != true || page["nextCursor"].is_null() {
+        // A cursor that doesn't move would page forever (R:855503).
+        if page["hasMore"] != true || page["nextCursor"].is_null() || cursor.as_ref() == Some(&page["nextCursor"]) {
             break;
         }
         cursor = Some(page["nextCursor"].clone());
@@ -252,7 +250,17 @@ pub async fn answer_question(
     request: &str,
     answers: &[zeron_proto::UserInputAnswer],
 ) -> Result<bool, HarnessError> {
-    store::answer(daemon_client::port(&Default::default()), session, request, answers).await
+    answer_question_on(daemon_client::port(&Default::default()), session, request, answers).await
+}
+
+/// [`answer_question`] on the daemon on `port`.
+pub async fn answer_question_on(
+    port: u16,
+    session: &str,
+    request: &str,
+    answers: &[zeron_proto::UserInputAnswer],
+) -> Result<bool, HarnessError> {
+    store::answer(port, session, request, answers).await
 }
 
 /// A person's image in a watched session, by its part's id: (media type,
@@ -359,6 +367,26 @@ pub async fn apply_workstream_models(
     store::call(port, "daemon.update_session_settings", params).await.map(drop)
 }
 
+/// Change a workstream's symbol on its lead's tag, as the desktop app's
+/// `changeSymbol` does (R:1060715): a lead not being watched is loaded first
+/// for its tags.
+pub async fn set_workstream_symbol(session: &str, symbol: &str) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let tags = match store::tags(port, session) {
+        Some(tags) => tags,
+        None => {
+            let connection = daemon_client::Connection::shared(port).await?;
+            connection
+                .load_session(session)
+                .await?
+                .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))?["settings"]["tags"]
+                .clone()
+        }
+    };
+    let params = json!({"sessionId": session, "tags": mission_v2::with_symbol(&tags, symbol)});
+    store::call(port, "daemon.update_session_settings", params).await.map(drop)
+}
+
 /// End one of a Droid session's background processes, as the TUI's
 /// background tasks panel does (`kill_background_process`).
 pub async fn kill_background_process(session: &str, process: &str) -> Result<(), HarnessError> {
@@ -388,13 +416,17 @@ pub async fn session_cwd(session: &str) -> Result<Option<String>, HarnessError> 
         if let Some(cursor) = end_before.take() {
             params["endBefore"] = cursor;
         }
+        let sent = params.get("endBefore").cloned();
         let page = store::call(port, "daemon.list_available_sessions", params).await?;
         let sessions = page["sessions"].as_array().cloned().unwrap_or_default();
         if let Some(found) = sessions.iter().find(|s| s["sessionId"] == session) {
             return Ok(found["cwd"].as_str().map(str::to_owned));
         }
+        // A cursor that doesn't move would page forever (R:855503).
         match (page["hasMore"].as_bool(), page.get("nextCursor")) {
-            (Some(true), Some(cursor)) if !cursor.is_null() => end_before = Some(cursor.clone()),
+            (Some(true), Some(cursor)) if !cursor.is_null() && sent.as_ref() != Some(cursor) => {
+                end_before = Some(cursor.clone())
+            }
             _ => return Ok(None),
         }
     }
@@ -424,6 +456,27 @@ pub async fn session_defaults() -> Result<serde_json::Value, HarnessError> {
 /// (`daemon.update_session_defaults`, the fields Factory's page sends).
 pub async fn update_session_defaults(patch: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
     defaults_call("daemon.update_session_defaults", patch).await
+}
+
+/// The desktop app's branch and worktree calls, which a client may pass to
+/// Droid's daemon as they are (`daemon.*`, R:86353-86380, R:103634-103664).
+const CLIENT_CALLS: [&str; 8] = [
+    "daemon.list_git_branches",
+    "daemon.checkout_git_branch",
+    "daemon.list_worktree_setup_profiles",
+    "daemon.save_worktree_setup_profile",
+    "daemon.delete_worktree_setup_profile",
+    "daemon.list_managed_worktrees",
+    "daemon.inspect_worktree_deletion",
+    "daemon.cleanup_worktree",
+];
+
+/// One of [`CLIENT_CALLS`]. A failure carries Droid's own message.
+pub async fn daemon_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    if !CLIENT_CALLS.contains(&method) {
+        return Err(HarnessError::Protocol(format!("not a client call: {method}")));
+    }
+    defaults_call(method, params).await
 }
 
 async fn defaults_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
@@ -704,7 +757,6 @@ impl DroidHarness {
     /// desktop app lists them.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
-        proxy::ensure_running(factory_home(&Default::default())).await?;
         let env = Default::default();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             drop(daemon_host(&exe, &env).await?);
@@ -743,13 +795,7 @@ impl DroidHarness {
                     return;
                 }
             };
-            let sign_in = {
-                let model = request.model.as_deref().map(str::trim);
-                let model = model.filter(|m| !m.is_empty() && *m != "default");
-                proxy::sign_in_needed(&factory_home(&request.env), model).await
-            };
             let mut runner = session::Runner::new(host, tx, request);
-            runner.sign_in = sign_in;
             // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
                 realtime: _,
@@ -877,7 +923,6 @@ impl Harness for DroidHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        proxy::ensure_running(factory_home(&request.env)).await?;
         self.start(request, controls)
     }
 }

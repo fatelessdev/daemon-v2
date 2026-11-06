@@ -77,17 +77,32 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// The session as `load_session` gave it.
+    /// The session as `load_session` gave it. A message that arrived live
+    /// while the load was on its way, and that the load doesn't name, stays
+    /// after it, as the desktop app's `loadSession` keeps one (R:99938).
     pub fn load(&mut self, messages: &[Value]) {
+        let named: std::collections::HashSet<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
+        let live: Vec<(String, Message)> = std::mem::take(&mut self.order)
+            .into_iter()
+            .filter(|id| !named.contains(id.as_str()))
+            .filter_map(|id| self.messages.remove(&id).map(|message| (id, message)))
+            .collect();
         let (calls, results) = (std::mem::take(&mut self.calls), std::mem::take(&mut self.results));
+        let (asks, images) = (std::mem::take(&mut self.asks), std::mem::take(&mut self.images));
         *self = Self {
             calls,
             results,
+            asks,
+            images,
             cutoff: self.cutoff.take(),
             ..Self::default()
         };
         for message in messages {
             self.upsert(message);
+        }
+        for (id, message) in live {
+            self.order.push(id.clone());
+            self.messages.insert(id, message);
         }
     }
 

@@ -7,7 +7,7 @@ use serde_json::Value;
 /// A run's session on Droid's daemon: its scope on the shared connection.
 pub(super) struct DaemonHost {
     client: Client,
-    incoming: tokio::sync::mpsc::Receiver<Result<Inbound, HarnessError>>,
+    incoming: super::daemon_client::Incoming,
 }
 
 impl DaemonHost {

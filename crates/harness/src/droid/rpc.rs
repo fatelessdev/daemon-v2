@@ -72,6 +72,12 @@ impl Client {
             .map_err(|_| HarnessError::Protocol("Factory daemon disconnected".into()))
     }
 
+    /// Follow `session` without answering its requests
+    /// ([`super::daemon_client::Scope::observe`]); then load it.
+    pub fn observe(&self, session: &str) {
+        self.scope.observe(session);
+    }
+
     /// Send `method`; returns the id its response will answer.
     pub fn request(&self, method: &str, params: Value) -> Result<String, HarnessError> {
         let id = format!("zeron-{}", self.next_id.fetch_add(1, Ordering::Relaxed));

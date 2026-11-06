@@ -1521,6 +1521,7 @@ pub(super) fn flat_text_presented_element(
                     ));
                 }
             }
+            paint_marks(window, &sel_key, &layout, offsets.as_ref());
             if let Some(range) = super::selection::wash_range(surface, &sel_key) {
                 let range = offsets
                     .as_ref()
@@ -1677,6 +1678,7 @@ fn paint_text_selection_with_wash(
     wash: Hsla,
 ) {
     let surface = PAINTING_SURFACE.with(Cell::get);
+    paint_marks(window, key, layout, None);
     if let Some(range) = super::selection::wash_range(surface, key) {
         for rect in range_rects(layout, &range, 0.0, 0.0) {
             window.paint_quad(quad(
@@ -1699,6 +1701,68 @@ fn paint_text_selection_with_wash(
         })
     });
     register_selection_listeners(window, hitbox, key, surface, text, layout, None);
+}
+
+/// The element's standing marks (see `marks.rs`): a wash with a line along its
+/// foot, per visual line, as the spec reviewer's `[data-comment-id-primary]`
+/// (R:435393).
+fn paint_marks(
+    window: &mut Window,
+    key: &str,
+    layout: &gpui::TextLayout,
+    offsets: Option<&super::link_presentation::OffsetMap>,
+) {
+    let Some((ranges, style)) = super::marks::on(key) else {
+        return;
+    };
+    for range in ranges {
+        let range = offsets.map_or_else(|| range.clone(), |map| map.displayed_range(range.clone()));
+        for rect in range_rects(layout, &range, 0.0, 0.0) {
+            let foot = Bounds::new(
+                gpui::point(rect.left(), rect.bottom() - px(1.0)),
+                gpui::size(rect.size.width, px(1.0)),
+            );
+            for (bounds, radius, color) in [(rect, 3.0, style.wash), (foot, 0.0, style.line)] {
+                window.paint_quad(quad(
+                    bounds,
+                    px(radius),
+                    color,
+                    px(0.0),
+                    gpui::transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+        }
+    }
+}
+
+/// Where `range` of the element `key` was last painted, per visual line in
+/// window coordinates. Empty while the element isn't painted.
+pub(crate) fn painted_rects(key: &str, range: &Range<usize>) -> Vec<Bounds<gpui::Pixels>> {
+    REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        let Some(entry) = registry.iter().find(|entry| entry.key.as_ref() == key) else {
+            return Vec::new();
+        };
+        let range = entry.offsets.as_ref().map_or_else(|| range.clone(), |map| map.displayed_range(range.clone()));
+        range_rects(&entry.layout, &range, 0.0, 0.0)
+    })
+}
+
+/// The element under a window position among those keyed `prefix`, and the byte
+/// offset of the glyph there.
+pub(crate) fn text_at(prefix: &str, position: gpui::Point<gpui::Pixels>) -> Option<(String, usize)> {
+    REGISTRY.with(|registry| {
+        let registry = registry.borrow();
+        registry
+            .iter()
+            .filter(|entry| entry.key.starts_with(prefix) && entry.layout.bounds().contains(&position))
+            .find_map(|entry| {
+                let ix = entry.layout.index_for_position(position).ok()?;
+                let ix = entry.offsets.as_ref().map_or(ix, |map| map.original(ix));
+                Some((entry.key.to_string(), ix))
+            })
+    })
 }
 
 /// The wrapping div shared by every selectable text region: markdown

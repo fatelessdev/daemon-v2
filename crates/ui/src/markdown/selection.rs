@@ -309,6 +309,20 @@ pub fn selected_text() -> Option<String> {
     Some(join_spans(&sel.spans))
 }
 
+/// The selection's non-empty spans, document order.
+pub(crate) fn selected_spans() -> Vec<Span> {
+    let guard = state().lock().unwrap();
+    let Some(selection) = guard.as_ref() else {
+        return Vec::new();
+    };
+    selection.spans.iter().filter(|span| !span.range.is_empty()).cloned().collect()
+}
+
+/// Let go of the selection, whoever owns it.
+pub(crate) fn clear() {
+    *state().lock().unwrap() = None;
+}
+
 fn join_spans(spans: &[Span]) -> String {
     spans
         .iter()

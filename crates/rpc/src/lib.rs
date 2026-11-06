@@ -524,6 +524,10 @@ pub mod methods {
     /// `{targetDeviceId?, path}` → `{error?, isGitRepository, resolvedPath?}`:
     /// a folder as Droid's daemon sees it (`validate_working_directory`).
     pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
+    /// `{method, params}` -> the answer: one of the calls the desktop app
+    /// makes for branches and worktrees to Droid's daemon, as they are
+    /// (`zeron_harness::droid::daemon_call` lists them).
+    pub const DROID_DAEMON_CALL: &str = "DroidDaemonCall";
     /// `{targetDeviceId?, spaceId}` → `{documents, truncated}`: a workstream's
     /// shared folder, as its Files tab lists it (Droid's daemon serves it).
     pub const LIST_SHARED_FILES: &str = "ListSharedFiles";

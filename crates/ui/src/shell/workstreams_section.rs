@@ -22,6 +22,20 @@ pub(super) struct WorkstreamsSection {
     _refresh: Task<()>,
 }
 
+impl WorkstreamsSection {
+    /// The listing of the workstream `session` leads, on any device.
+    pub(super) fn lead_listing(&self, session: &str) -> Option<&MissionV2Listing> {
+        self.listings.values().flatten().find(|l| l.session_id == session)
+    }
+
+    /// Show a symbol ahead of the next read.
+    pub(super) fn set_symbol(&mut self, session: &str, symbol: Option<String>) {
+        if let Some(listing) = self.listings.values_mut().flatten().find(|l| l.session_id == session) {
+            listing.symbol = symbol;
+        }
+    }
+}
+
 impl Shell {
     /// Start reading the workstreams in harness mode (once).
     fn ensure_workstreams_section(&mut self, cx: &mut Context<Self>) {
@@ -99,7 +113,19 @@ impl Shell {
         self.ensure_workstreams_section(cx);
         let section_state = self.workstreams_section.as_ref()?;
         let (open, show_all) = (section_state.open, section_state.show_all);
-        let rows: Vec<Row> = section::rows(&section_state.listings, &self.state.read(cx).chats);
+        // Every workstream under All projects; under a project, only its own.
+        let rows: Vec<Row> = {
+            let state = self.state.read(cx);
+            let mut rows = section::rows(&section_state.listings, &state.chats);
+            if let Some(filter) = self.settings.space_filter.as_deref() {
+                let members = state.space_row(filter).map(|space| state.project_members(space)).unwrap_or_default();
+                let checkouts: Vec<(&str, &str)> =
+                    members.iter().map(|space| (space.device_id.as_str(), space.path.as_str())).collect();
+                let in_filter = state.project_filter(Some(filter));
+                rows.retain(|row| section::in_project(row, &state.chats, &in_filter, &checkouts));
+            }
+            rows
+        };
         let lead_on_show = self.mission_v2_chat(cx);
         let plus = div()
             .id("workstreams-new")
@@ -244,6 +270,12 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.resume_mission(listing.as_listing(), Some(device.clone()), cx)
                     }))
+                    .child(
+                        icon(crate::harness::workstream_symbol::of(row.listing.symbol.as_deref()).glyph)
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(SharedString::from(name)))
                     .into_any_element()
             }

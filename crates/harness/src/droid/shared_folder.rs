@@ -128,7 +128,13 @@ impl SharedFolder {
     }
 
     pub(super) fn on(port: u16) -> Self {
-        Self { base: format!("http://127.0.0.1:{port}/api/context"), http: reqwest::Client::new() }
+        // A daemon that stops answering ends the call, as the desktop app's
+        // HTTP client gives up after 30 s.
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self { base: format!("http://127.0.0.1:{port}/api/context"), http }
     }
 
     async fn get(&self, path: &str, query: &[(&str, String)]) -> Result<reqwest::Response, SharedFolderError> {
