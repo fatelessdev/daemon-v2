@@ -8215,6 +8215,28 @@ impl Transcript {
         )
     }
 
+    /// The gap a row leaves above its content.
+    fn row_top_gap(&self, ix: usize, row: &Row) -> f32 {
+        if ix == 0 {
+            if self.doc_override.is_some() {
+                Theme::SPACE_LG
+            } else {
+                Theme::TITLEBAR_HEIGHT + self.top_extra + Theme::SPACE_LG + 10.0
+            }
+        } else {
+            top_gap_for(ix.checked_sub(1).and_then(|i| self.rows.get(i)), row)
+        }
+    }
+
+    /// The room the last row leaves under its content.
+    fn row_bottom_pad(&self, ix: usize) -> f32 {
+        if ix + 1 == self.rows.len() {
+            self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND + 8.0
+        } else {
+            0.0
+        }
+    }
+
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
             return gpui::Empty.into_any_element();
@@ -8227,25 +8249,12 @@ impl Transcript {
         // rests below the chrome it fades under. The right pane already pads
         // for the titlebar — an override instance's first row keeps only the
         // ordinary turn gap, or the content sits double-chrome low.
-        let top_gap = if ix == 0 {
-            if self.doc_override.is_some() {
-                Theme::SPACE_LG
-            } else {
-                Theme::TITLEBAR_HEIGHT + self.top_extra + Theme::SPACE_LG + 10.0
-            }
-        } else {
-            top_gap_for(ix.checked_sub(1).and_then(|i| self.rows.get(i)), &row)
-        };
+        let top_gap = self.row_top_gap(ix, &row);
         // The last row must clear the composer/status stack the transcript
         // scrolls under PLUS the fade band above it, or the timestamp strip
         // (the row's lowest content) renders half-faded (or hidden) when the
         // transcript is pinned to the bottom.
-        let is_last = ix + 1 == self.rows.len();
-        let bottom_pad = if is_last {
-            self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND + 8.0
-        } else {
-            0.0
-        };
+        let bottom_pad = self.row_bottom_pad(ix);
         // Live-run loader rides under the LAST row's content (above its
         // clearance pad), so it sits right beneath the working reply.
         let trailer = (ix + 1 == self.rows.len())

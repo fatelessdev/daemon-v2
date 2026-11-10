@@ -557,6 +557,17 @@ pub mod methods {
     /// whether this device's Droid trusts a folder; `trust: true` trusts it
     /// first.
     pub const DROID_FOLDER_TRUST: &str = "DroidFolderTrust";
+    /// `{}` → `{configured, usage: {meters: [{label, percent, limited,
+    /// resetsAt}]} | null, error?}`: the OpenCode Go allowance behind this
+    /// device's OpenCode Go custom models (5 hours, weekly, monthly).
+    pub const OPENCODE_GO_USAGE: &str = "OpenCodeGoUsage";
+    /// `{apiKey?, env?}` → `{}`: the Go credential the allowance is read
+    /// with, kept when Settings › Custom Models saves an OpenCode Go model;
+    /// neither field forgets it. This device's alone.
+    pub const SET_OPENCODE_GO_KEY: &str = "SetOpenCodeGoKey";
+    /// `{url, apiKey?}` → `{models: [id]}`: an OpenCode endpoint's model
+    /// list, for the custom model editor's suggestions.
+    pub const LIST_PROVIDER_MODELS: &str = "ListProviderModels";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.
@@ -782,6 +793,9 @@ pub fn local_only(method: &str) -> bool {
             | methods::SET_BUILTIN_PLUGINS
             | methods::POST_NOTIFICATION
             | methods::EXPORT_PLUGIN
+            // An OpenCode key, and what it can see.
+            | methods::SET_OPENCODE_GO_KEY
+            | methods::OPENCODE_GO_USAGE
     )
 }
 

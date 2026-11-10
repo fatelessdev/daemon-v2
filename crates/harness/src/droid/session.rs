@@ -476,6 +476,16 @@ impl Runner {
                         }
                     }
                     let params = self.update_params();
+                    // The session runs on what this run just asked for, not
+                    // on what the load answered with before that: reported as
+                    // loaded, the chat's model flipped back to the session's
+                    // old one and then forward again.
+                    let mut settings = loaded["settings"].clone();
+                    for key in ["modelId", "reasoningEffort"] {
+                        if let Some(asked) = params.get(key).filter(|v| !v.is_null()) {
+                            settings[key] = asked.clone();
+                        }
+                    }
                     self.call("daemon.update_session_settings", params, backlog)
                         .await?;
                     // A resumed session keeps the directory it was created
@@ -488,7 +498,7 @@ impl Runner {
                         self.call("daemon.change_working_directory", params, backlog)
                             .await?;
                     }
-                    return Ok(loaded["settings"].clone());
+                    return Ok(settings);
                 }
                 Err(failure) if failure.not_found() => {
                     self.lost_context = Some(format!(

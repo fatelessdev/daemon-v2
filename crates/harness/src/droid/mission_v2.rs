@@ -373,6 +373,7 @@ fn listings_from_daemon(sessions: &[Value]) -> Vec<MissionV2Listing> {
                     space_id: space_id(session),
                     ledger: ledger(session),
                     symbol: tag_text(session, "symbol"),
+                    archived: !session["archivedAt"].is_null(),
                 },
             ))
         })

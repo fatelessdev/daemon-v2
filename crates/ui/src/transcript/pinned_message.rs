@@ -7,21 +7,34 @@
 //! ("Scroll to pinned message"). A mission worker's messages come from its
 //! orchestrator (Factory's carry no sender there), so in a worker chat the
 //! orchestrator's message is the one that pins.
+//!
+//! Factory measures the message's bubble, not its row (`yvl`,
+//! `[data-user-message-bubble]`, R:447245), and draws the pin in the bubble's
+//! own style (`_Zt`, R:446994), so a message sticks at the top as it leaves:
+//! the pin takes over where the bubble's last line is. Here that's Zeron's
+//! bubble: right-aligned, as wide as its text, one line tall.
 use gpui::{AnyElement, Context, ListOffset, SharedString, div, prelude::*, px};
 use zeron_proto::droid_session::DroidSender;
 
 use super::{RowKind, Transcript};
 use crate::theme::Theme;
 
-/// `vvl`: the pinned bubble's height before it has laid out once.
-const HEIGHT: f32 = 41.0;
+/// The gap between the transcript's top edge and the pinned bubble.
+const GAP: f32 = 6.0;
+/// The pinned bubble: one line of a user bubble, with its padding.
+const BUBBLE: f32 = super::USER_LINE_HEIGHT + 20.0;
+/// What the pin takes under the top edge (Factory's `vvl`, its bubble's
+/// height).
+const HEIGHT: f32 = GAP + BUBBLE;
+/// The lane under a message's bubble for its time and actions.
+const STRIP: f32 = Theme::SPACE_SM + Theme::SPACE_MD * 2.0;
 /// `chat.droidSessionChat.scrollToPinnedMessage`.
 const LABEL: &str = "Scroll to pinned message";
 
 /// The pinned row: the last pinnable row whose bottom is less than a
 /// bubble's height below `line` (`bvl`), and how far the next pinnable row,
 /// arriving under it, pushes it up. `rows` gives each pinnable row's index
-/// and its top and bottom on screen.
+/// and its bubble's top and bottom on screen.
 pub(super) fn pick(rows: &[(usize, (f32, f32))], line: f32) -> Option<(usize, f32)> {
     let at = rows.iter().rposition(|(_, (_, bottom))| bottom - HEIGHT <= line)?;
     let push = rows
@@ -93,7 +106,16 @@ impl Transcript {
                 let at = viewport_top - scrolled;
                 let row_top = f32::from(self.list.offset_for_item(ix));
                 let row_bottom = f32::from(self.list.offset_for_item(ix + 1));
-                (ix, (at + row_top, at + row_bottom))
+                // The bubble inside the row: under the row's gap, over its
+                // time lane and the last row's clearance. A row not laid out
+                // yet has no height, and is all above or all below the edge.
+                let row = &self.rows[ix];
+                let above = self.row_top_gap(ix, row);
+                let below = self.row_bottom_pad(ix) + if row.timestamp.is_some() { STRIP } else { 0.0 };
+                if row_bottom - row_top <= above + below {
+                    return (ix, (at + row_top, at + row_bottom));
+                }
+                (ix, (at + row_top + above, at + row_bottom - below))
             })
             .collect();
         let (ix, push) = pick(&rows, line)?;
@@ -108,9 +130,9 @@ impl Transcript {
         let glass = theme.is_frost();
         let bubble = div()
             .id("pinned-message")
-            .w_full()
             .min_w_0()
-            .h(px(HEIGHT - 6.0))
+            .max_w(px(self.content_width * 0.8))
+            .h(px(BUBBLE))
             .flex()
             .items_center()
             .px(px(16.0))
@@ -127,7 +149,6 @@ impl Transcript {
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
                     .truncate()
                     .text_size(crate::typography::ui_rems(14.0))
                     .text_color(theme.text)
@@ -149,7 +170,16 @@ impl Transcript {
                         .pl(px(48.0))
                         .pr(px(48.0 + self.right_reserve))
                         .mt(px(push))
-                        .child(div().w_full().max_w(px(self.content_width)).min_w_0().pt(px(6.0)).child(bubble)),
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(self.content_width))
+                                .min_w_0()
+                                .pt(px(GAP))
+                                .flex()
+                                .justify_end()
+                                .child(bubble),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -179,7 +209,7 @@ mod tests {
         // in place.
         assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (400.0, 440.0))], 100.0), Some((1, 0.0)));
         // The next one arriving under it pushes it up.
-        assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (120.0, 160.0))], 100.0), Some((1, -21.0)));
+        assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (120.0, 160.0))], 100.0), Some((1, 20.0 - HEIGHT)));
         // Once the next one has scrolled under, it pins instead.
         assert_eq!(pick(&[(1, (-90.0, -50.0)), (5, (40.0, 120.0))], 100.0), Some((5, 0.0)));
     }

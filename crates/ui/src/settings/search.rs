@@ -384,6 +384,7 @@ fn page_terms(section: SettingsSection) -> &'static str {
         SettingsSection::Droid => "droid session defaults model reasoning autonomy spec mode compaction orchestrator mission",
         SettingsSection::WorkstreamDefaults => "workstream defaults orchestrator compaction budget",
         SettingsSection::Worktrees => "worktree directory ephemeral limit setup profiles managed delete",
+        SettingsSection::CustomModels => "custom models byok api key provider opencode go zen deepseek openrouter ollama openai anthropic base url usage limits",
     }
 }
 

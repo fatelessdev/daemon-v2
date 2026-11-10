@@ -54,8 +54,10 @@ To go the other way (from a Factory line to the Daemon file that mirrors it), se
 | Workstream side panels (tabs) | R:904309-906833 | `hc`, `l2`, `mi` | `workstream_listeners.rs`, `workstream_progress.rs`, `harness_tab_launcher.rs` |
 | Mission Control (1.0) | R:862053-863960, R:878393, R:917398 | `Z1` | `ui/src/mission_control/*` |
 | Session search | R:923560-923640 | | `droid_search.rs` |
-| Sidebar: workstreams, missions | R:1000438, R:1053730-1054520 | | `workstreams.rs`, `mission_sidebar.rs` |
+| Sidebar: workstreams, missions | R:1000438, R:1053730-1054520, R:1058036-1058140, R:1060685-1060820 | The Workstreams rows are `utf`'s `missionV2Sessions` (via `Ftf`/`Ntf`), which drops any session with `archivedAt` or in `archivedSessionIds` (R:1058106). The desktop app has no session delete. `daemon.sf.delete_workstream` (`sfDeleteWorkstream`, R:86577) is defined but nothing calls it | `workstreams.rs`, `mission_sidebar.rs` |
+| Session defaults › Subagent Task Models | R:1018210-1018250 (save `$e`), R:1018890-1019030 (section), R:1017582 (one tier, `Ozu`), R:798250-798320 (search operations), R:655219-655275 (constants) | Tiers `dfe` light/medium/heavy, keys `UL`/`Ope`, Inherit `Ite` sends `subagentInheritTiers`, inherited reasoning `lXn`, autonomy `N`/`He` (falls back to the last option) | `ui/harness/subagent_defaults.rs`, `defaults_page.rs` |
 | Workstream settings (per workstream) | R:1056260-1056505, R:1060715-1060745 | model change, `changeSymbol` | `workstream_settings.rs` |
+| Settings › Custom Models (BYOK) | R:951822-951990 (page), R:608745-610387 (editor), R:138540-139550 (helpers), R:133211 (presets), R:792079-792420 (hooks) | `ZFo` page, `Fyu` row, `Nyu` remove dialog; `dEc` editor layout, `cEc` provider-change confirm; `pMi` fields, `gMi` edit rules, `Ldr` initial state, `uMi` auth, `VIe` form-supported, `Mdr`/`Odr` validation; `RQ` presets; `FDo` list/upsert/delete; `Nxt` error text, a `CONFLICT` save gets `staleRevisionError`. `testCustomModel` (`vPd`) is used by BYOK onboarding (`wLd`), not this page | `ui/harness/custom_models_page.rs`, `custom_model_form.rs`, `go_usage_ring.rs` |
 
 ## Facts learned by running Droid's daemon
 

@@ -2156,6 +2156,13 @@ impl EngineRpc {
                 } else {
                     Vec::new()
                 };
+                // Droid's daemon has no session delete, so a deleted Droid
+                // chat's session is archived there (forced, as the chat is
+                // gone whatever it was doing), and Droid's lists — the
+                // Workstreams section among them — drop it. Read before the
+                // chat goes (deviation 111).
+                let change = ChatChange::Archived { archived: true, force: true };
+                crate::droid_sync::follow(&self.workspace, &chat_id, change);
                 self.voice.retire_chat(&chat_id);
                 self.workspace.delete_chat(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);
@@ -3425,6 +3432,13 @@ impl RpcService for EngineRpc {
                         crate::droid_child::seed(config, &state.settings);
                     }
                 }
+                // Daemon: the read above can take seconds, and a second open
+                // of the same session (a double click, another window) may
+                // have made its chat meanwhile. One session, one chat.
+                let chats = self.workspace.read_chats().map_err(failed)?;
+                if let Some(existing) = crate::droid_child::existing(&chats, &parent.id, &p.session_id) {
+                    return RpcReply::value(existing);
+                }
                 let cwd = p
                     .cwd
                     .filter(|cwd| !cwd.is_empty())
@@ -3530,6 +3544,8 @@ impl RpcService for EngineRpc {
                     .ok()
                     .flatten()
                     .filter(crate::droid_transcript::is_droid_chat);
+                let was_droid = droid.is_some();
+                let bare_session = p.chat_id.starts_with(crate::droid_transcript::SESSION_PREFIX);
                 let session = p.chat_id.strip_prefix(crate::droid_transcript::SESSION_PREFIX);
                 let stream = if let Some(session) = session {
                     // A bare Droid session (a subagent's, a workstream agent's).
@@ -3545,13 +3561,35 @@ impl RpcService for EngineRpc {
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                     crate::droid_transcript::watch(&chat, &handle, self.workspace.clone(), self.uploads.clone())
                 } else if opening_tail {
-                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id).await?
+                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id.clone()).await?
                 } else {
                     let handle = self
                         .doc_host
                         .open(&p.chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                     doc_messages_stream(handle.watch_messages(), handle.doc_arc())
+                };
+                // A chat's own transcript follows it to another provider
+                // (a new chat is a Droid chat only once its first message is
+                // dispatched).
+                let stream = if bare_session {
+                    stream
+                } else {
+                    let (doc_host, workspace, uploads) = (self.doc_host.clone(), self.workspace.clone(), self.uploads.clone());
+                    crate::droid_transcript::following_provider(
+                        p.chat_id.clone(),
+                        was_droid,
+                        stream,
+                        &self.workspace,
+                        move |chat| {
+                            let handle = doc_host.open(&chat.id).ok()?;
+                            Some(if crate::droid_transcript::is_droid_chat(chat) {
+                                crate::droid_transcript::watch(chat, &handle, workspace.clone(), uploads.clone())
+                            } else {
+                                doc_messages_stream(handle.watch_messages(), handle.doc_arc())
+                            })
+                        },
+                    )
                 };
                 Ok(RpcReply::Stream(
                     stream
@@ -3737,6 +3775,9 @@ impl RpcService for EngineRpc {
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
             methods::SEARCH_DROID_SESSIONS => RpcReply::value(&crate::droid_session::search(params).await?),
             methods::DROID_SESSION_CWD => RpcReply::value(&crate::droid_session::cwd(params).await?),
+            methods::OPENCODE_GO_USAGE => RpcReply::value(&crate::opencode_go::usage(self.repos.data_dir()).await?),
+            methods::SET_OPENCODE_GO_KEY => RpcReply::value(&crate::opencode_go::set_key(self.repos.data_dir(), params)?),
+            methods::LIST_PROVIDER_MODELS => RpcReply::value(&crate::opencode_go::list_models(params).await?),
             methods::DROID_FOLDER_TRUST => {
                 #[derive(Deserialize)]
                 struct Params {

@@ -30,15 +30,15 @@ pub enum AutomationAction {
 /// still scaffolding.
 pub async fn list(port: u16) -> Result<AutomationsListing, HarnessError> {
     let listed = call(port, "daemon.list_automations", json!({})).await?;
-    let mut automations = Vec::new();
-    for entry in listed["automations"].as_array().into_iter().flatten() {
-        let Some(mut listing) = from_entry(entry) else {
-            continue;
-        };
+    // Each automation's newest run, asked for together: one after another,
+    // the page waited a round trip per automation.
+    let entries = listed["automations"].as_array().into_iter().flatten().filter_map(from_entry);
+    let mut automations = futures::future::try_join_all(entries.map(|mut listing| async move {
         let latest = history(&listing.id, 1, 0, port).await?;
         listing.latest_run = latest.runs.into_iter().next();
-        automations.push(listing);
-    }
+        Ok::<_, HarnessError>(listing)
+    }))
+    .await?;
     automations.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(AutomationsListing {
         automations,

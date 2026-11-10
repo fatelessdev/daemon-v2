@@ -2,6 +2,10 @@
 
 Daemon is a Zeron fork (`crates/`) with a rebuilt Factory Droid (`droid/`); harness mode brings Droid's features into Daemon's UI. Terms (mission, workstream, Software Factory, automation, Droid's daemon) are fixed in `GLOSSARY.md`.
 
+## Project memory
+
+`MEMORY.md` (repo root) holds what earlier sessions learned here: the user's decisions and preferences, environment facts, pointers. Read its index before working, and the entries that bear on the task. It is the only place project memory is kept: save or update a memory there, never in your own memory folder.
+
 ## Factory is the spec
 
 Whenever Daemon shows or drives a Droid feature (missions, workstreams, Software Factory, automations, rosters, prompts, statuses, actions), Factory's code is the spec for its behaviour: which states exist, how they group, what an action does and guards against, what it asks to confirm, what text it shows. Daemon supplies the look; Factory supplies the behaviour.

@@ -575,12 +575,22 @@ impl SessionsEngine {
             return;
         }
         let snapshot = zeron_harness::droid::mission_snapshot(session_id).await;
-        let mut workers: Vec<(String, Vec<AgentEvent>)> = Vec::new();
-        for worker in snapshot.iter().flat_map(|s| s.worker_session_ids.clone()) {
-            if let Some(history) = zeron_harness::droid::session_history(&worker).await {
-                workers.push((worker, history));
-            }
-        }
+        // A few at a time: one after another made a mission with many
+        // workers slow to open, and all at once would have Droid's daemon
+        // load every session together.
+        let worker_ids: Vec<String> = snapshot
+            .as_ref()
+            .map(|s| s.worker_session_ids.clone())
+            .unwrap_or_default();
+        let workers: Vec<(String, Vec<AgentEvent>)> = futures::stream::iter(worker_ids)
+        .map(|worker| async move {
+            let history = zeron_harness::droid::session_history(&worker).await?;
+            Some((worker, history))
+        })
+        .buffered(4)
+        .filter_map(|read| async move { read })
+        .collect()
+        .await;
         let history = zeron_harness::droid::session_history(session_id).await;
         let device_id = self.inner.device_id.clone();
         let write = |doc_id: String, events: &[AgentEvent]| write_history(&host, &device_id, doc_id, events);
@@ -3918,7 +3928,6 @@ async fn drive_run(
     let device_id = inner.device_id.clone();
     // Captured for post-run auto-titling (the request moves into the harness).
     let harness_id = harness.id();
-    // Daemon: a Droid run on a Google model keeps its quota reading fresh.
     let user_prompt = request.prompt.clone();
     let run_cwd = request.cwd.clone();
     let resumed_session = request.resume.clone();

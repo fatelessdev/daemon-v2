@@ -10,7 +10,10 @@
 //! The words are Factory's, with the user's changes (brief §7, 2026-11-05):
 //! the setup instructions drop Factory's two web links (the session link for
 //! pull request bodies and the automation's details link), and the visual's
-//! guide is Zeron's look instead of Factory's brand guide.
+//! guide is Zeron's look instead of Factory's brand guide. Both sessions also
+//! leave out Factory's "Files that carry over to runs" section (`yfn`), which
+//! describes Factory's backup to a fresh Computer and its size limits: nothing
+//! backs an automation up here (the user, 2026-11-10; deviation 113).
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeron_proto::automation::AutomationRunSpec;
@@ -18,16 +21,8 @@ use zeron_proto::automation::AutomationRunSpec;
 /// Droid's automation file names (`packages/common/src/automations/constants.ts`).
 const HEARTBEAT: &str = "HEARTBEAT.md";
 const VISUAL: &str = "VISUAL.html";
-const MEMORY: &str = "memory";
-const REPORTS: &str = "reports";
-const SKILLS: &str = "skills";
 /// The factory home's folder name (`yN()`).
 const FACTORY_DIR: &str = ".factory";
-/// `$Ar`, `HAr`, `UAr`, `QAr`: what Factory backs up.
-const MAX_FILE_KIB: u64 = 256;
-const MAX_TOTAL_MIB: u64 = 1;
-const MAX_MEMORY_FILES: u64 = 499;
-const MAX_SKILL_FILES: u64 = 2000;
 
 /// `axe`: the automation's folder name from its name.
 pub fn slug(name: &str, id: &str) -> String {
@@ -134,27 +129,6 @@ pub fn summary(setup: &AutomationSetup) -> String {
 
 fn quoted(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
-}
-
-/// `yfn`: the files a run can rely on.
-fn carried_files() -> Vec<String> {
-    let skills = format!("{SKILLS}/");
-    let memory = format!("{MEMORY}/");
-    vec![
-        "## Files that carry over to runs".into(),
-        String::new(),
-        format!("Factory backs up only `{HEARTBEAT}`, `{skills}`, and `{memory}` from the automation directory, and only those are restored when a run starts on a fresh Computer. Every run of an automation on a Factory Environment starts on a fresh Computer, and so can a run after the automation is forked or its Computer is replaced. Anything else you create in the automation directory is missing on that Computer."),
-        String::new(),
-        format!("- Put every script, helper, config, or data file a run needs in `{skills}<name>/`, next to a `SKILL.md` whose `name` and `description` frontmatter say what the files are for. A folder under `{skills}` without a `SKILL.md` is not backed up."),
-        format!("- Keep state files that runs read and update in `{memory}`."),
-        format!("- Reference these files from {HEARTBEAT} by their `./{skills}<name>/...` or `./{memory}...` path. Run scripts through their interpreter (for example `node ./{skills}<name>/check.mjs`), because restored files are not executable."),
-        format!("- Keep each file as text under {MAX_FILE_KIB} KiB, and `{skills}` and `{memory}` together under {MAX_TOTAL_MIB} MiB. A binary file, a larger file, or a file past that total is not restored."),
-        format!("- Keep `{memory}` under {MAX_MEMORY_FILES} files and all of `{skills}` under {MAX_SKILL_FILES} files, counting every file at any depth. Past either count, nothing in that directory is backed up, not even the files under the count, so keep state in a few files (one file per kind of thing, not one per entity) and consolidate before a directory nears its count."),
-        format!("- Keep installed dependencies and build output out of the automation directory; they exceed these limits. Write helpers that need only the language's standard library, or have {HEARTBEAT} install packages outside the automation directory at the start of each run."),
-        "- Do NOT create any other directory or top-level file for a run to read or execute: no `scripts/`, `bin/`, `lib/`, or `tools/`, and no top-level `.mjs`, `.js`, `.py`, or `.sh` file.".into(),
-        format!("- `{VISUAL}` and `{REPORTS}/` are outputs. A run must still work when they are missing."),
-        String::new(),
-    ]
 }
 
 /// `h7o` / `p7o`: a frontmatter line the user's choice requires.
@@ -415,7 +389,6 @@ fn setup_instructions(setup: &AutomationSetup) -> String {
     ]
     .into_iter()
     .collect();
-    lines.extend(carried_files());
     if let Some(dir_choice) = setup.working_directory.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
         lines.extend([
             "## Working directory (REQUIRED for this automation)".into(),
@@ -629,7 +602,6 @@ pub fn review_prompt(name: &str, id: &str, focus: Option<&str>) -> String {
         .into_iter()
         .map(str::to_owned),
     );
-    lines.extend(carried_files());
     lines.extend(
         [
             "## Important",

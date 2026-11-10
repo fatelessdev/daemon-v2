@@ -714,7 +714,8 @@ impl SharedFilesView {
         let name = shared_files::file_name(&open.document.path).to_owned();
         let downloads = dirs_downloads();
         let chosen = cx.prompt_for_new_path(&downloads, Some(&name));
-        cx.spawn(async move |_, _| {
+        // Off the UI thread: a shared file can be large.
+        cx.background_executor().spawn(async move {
             if let Ok(Ok(Some(path))) = chosen.await
                 && let Err(error) = std::fs::write(&path, bytes)
             {

@@ -347,6 +347,7 @@ export class ContextStore {
     if (max === undefined || request.sizeBytes > max) {
       throw new ContextStoreError(413, 'file_too_large', 'The file is larger than this type allows.');
     }
+    this.dropExpiredUploads();
     const id = randomUUID();
     const partCount = Math.ceil(request.sizeBytes / CONTEXT_FILE_PART_MAX_BYTES);
     const expiresAt = new Date(Date.now() + CONTEXT_FILE_PENDING_TTL_SECONDS * 1000).toISOString();
@@ -381,6 +382,21 @@ export class ContextStore {
     this.db.transaction(() => {
       this.db.query('DELETE FROM file_parts WHERE file_id = ?').run(fileId);
       this.db.query('DELETE FROM files WHERE id = ?').run(fileId);
+    })();
+  }
+
+  /**
+   * Uploads nobody committed in time can never be committed (`commitFile`
+   * refuses them), so their bytes go: without this an abandoned upload of up
+   * to 10 MB stayed in the database for good.
+   */
+  private dropExpiredUploads(): void {
+    const at = now();
+    this.db.transaction(() => {
+      this.db
+        .query('DELETE FROM file_parts WHERE file_id IN (SELECT id FROM files WHERE committed = 0 AND expires_at < ?)')
+        .run(at);
+      this.db.query('DELETE FROM files WHERE committed = 0 AND expires_at < ?').run(at);
     })();
   }
 

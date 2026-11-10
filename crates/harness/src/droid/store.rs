@@ -72,6 +72,8 @@ pub struct Store {
     loading: Option<LoadWindow>,
     /// What decides which of `asked` the session moved on from.
     surface: Surface,
+    /// Frames were missed: it shows what it has until it loads again.
+    stale: bool,
 }
 
 /// Live frames that came while the session loaded. Droid's snapshot is taken
@@ -169,6 +171,7 @@ impl Store {
             asked: Vec::new(),
             loading: Some(LoadWindow::default()),
             surface: Surface::default(),
+            stale: false,
         }
     }
 
@@ -194,6 +197,11 @@ impl Store {
 
     pub fn state(&self) -> &DroidSessionState {
         &self.state
+    }
+
+    /// Loaded, and nothing missed since.
+    fn current(&self) -> bool {
+        self.state.loaded && !self.stale
     }
 
     /// Messages a stop paused. They live only here, so the session is kept
@@ -223,6 +231,12 @@ impl Store {
     /// The daemon's `load_session` answer: the session as it is now.
     pub fn loaded(&mut self, result: &Value) {
         let window = self.loading.take().unwrap_or_default();
+        // A store that missed frames can't tell which of its messages are
+        // still Droid's: the load replaces them all, and the older ones are
+        // read again after it.
+        if std::mem::take(&mut self.stale) {
+            self.thread.forget();
+        }
         let state = &mut self.state;
         state.loaded = true;
         if !window.work_moved {
@@ -312,8 +326,14 @@ impl Store {
     /// Apply one of the session's notifications. True when what it shows
     /// changed.
     pub fn notification(&mut self, n: &Value) -> bool {
-        let before = self.state.clone();
         let kind = string(n, "type");
+        // Streamed text only ends a retry notice: the hot path doesn't copy
+        // and compare the whole state for it.
+        if matches!(kind, "assistant_text_delta" | "thinking_text_delta") {
+            self.thread_notification(kind, n);
+            return self.state.retry.take().is_some();
+        }
+        let before = self.state.clone();
         if let Some(window) = &mut self.loading {
             match kind {
                 "droid_working_state_changed" => window.work_moved = true,
@@ -719,6 +739,10 @@ struct Watched {
     store: Store,
     tx: tokio_watch::Sender<DroidSessionState>,
     revisions: tokio_watch::Sender<u64>,
+    /// Held by whoever is loading the session, so it loads once however many
+    /// watch it at the same moment: only the first answer has a
+    /// [`LoadWindow`], and a later one would put its older snapshot back.
+    load: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Watched {
@@ -793,13 +817,24 @@ pub async fn watch(
             }
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
-            Watched { store, tx, revisions }
+            Watched { store, tx, revisions, load: Default::default() }
         });
-        if entry.store.state().loaded {
+        if entry.store.current() {
             return Ok(entry.tx.subscribe());
         }
-        entry.tx.subscribe()
+        (entry.tx.subscribe(), entry.load.clone())
     };
+    let (rx, load) = rx;
+    let _loading = load.lock().await;
+    // Someone else loaded it while this waited.
+    if registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|entry| entry.store.current())
+    {
+        return Ok(rx);
+    }
     let loaded = connection.load_session(session).await?;
     let older = {
         let registry = registry();
@@ -1128,6 +1163,29 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
                 Ok(frame) => apply(&registry, port, &frame),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!(target: "zeron_harness::droid", missed, "session store fell behind the daemon");
+                    // The frames it missed are gone, and one of them may be
+                    // a message or the turn's end. Every store on the port
+                    // loads again, with a load window for what comes
+                    // meanwhile, as a store new to the session would.
+                    let sessions: Vec<String> = {
+                        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+                        watched
+                            .iter_mut()
+                            .filter(|((p, _), entry)| *p == port && entry.store.current())
+                            .map(|((_, session), entry)| {
+                                entry.store.stale = true;
+                                entry.store.loading = Some(LoadWindow::default());
+                                session.clone()
+                            })
+                            .collect()
+                    };
+                    for session in sessions {
+                        tokio::spawn(async move {
+                            if let Err(error) = watch(port, &session).await {
+                                tracing::warn!(target: "zeron_harness::droid", %session, %error, "reloading a session the store fell behind on");
+                            }
+                        });
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1397,7 +1455,7 @@ mod tests {
             });
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
-            Watched { store, tx, revisions }
+            Watched { store, tx, revisions, load: Default::default() }
         };
         registry.lock().unwrap().insert((1, "held".into()), watched(true));
         registry.lock().unwrap().insert((1, "queued".into()), watched(false));
@@ -1455,6 +1513,29 @@ mod tests {
         assert_eq!(ids(&store), ["u2", "a2"]);
         store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
         assert_eq!(ids(&store), ["u2"]);
+    }
+
+    /// A store that missed frames loads again. Its older messages aren't in
+    /// the load's tail; kept, they would land after it as if they were live.
+    #[test]
+    fn a_store_that_missed_frames_takes_the_load_as_the_whole_conversation() {
+        let mut store = store();
+        let message = |id: &str, role: &str, text: &str| json!({"id": id, "role": role, "content": [{"type": "text", "text": text}]});
+        let load = |ids: &[&str]| {
+            let messages: Vec<Value> = ids.iter().map(|id| message(id, "assistant", id)).collect();
+            json!({"settings": {}, "session": {"messages": messages}})
+        };
+        store.loaded(&load(&["a2", "a3"]));
+        store.older(&[message("a1", "assistant", "a1")]);
+        let ids = |store: &Store| store.view().pieces.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&store), ["a1", "a2", "a3"]);
+        store.stale = true;
+        assert!(!store.current());
+        store.loaded(&load(&["a3", "a4"]));
+        assert!(store.current());
+        assert_eq!(ids(&store), ["a3", "a4"], "the tail's older messages moved after it");
+        store.older(&[message("a1", "assistant", "a1"), message("a2", "assistant", "a2")]);
+        assert_eq!(ids(&store), ["a1", "a2", "a3", "a4"]);
     }
 
     #[test]
@@ -1681,6 +1762,32 @@ mod tests {
         let view = thread_view(port, "s").unwrap();
         assert!(view.asked.is_empty(), "a question answered during the load shows again: {:?}", view.asked);
         assert!(!view.working, "the session went idle during the load, but shows working");
+    }
+
+    /// A chat opening watches its session from several places at once (its
+    /// transcript, its state). Each used to send its own `load_session`, and
+    /// only the first answer had a load window: a later answer, its snapshot
+    /// older than a frame already applied, put the old state back (here
+    /// "working" over the idle that came between).
+    #[tokio::test]
+    async fn watchers_opening_a_session_together_load_it_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let (port, _) = scripted_daemon(|_, id| {
+            let answer = json!({"type": "response", "id": id, "result": {
+                "messages": [], "settings": {}, "workingState": "streaming_assistant_message",
+            }});
+            if LOADS.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![answer]
+            } else {
+                vec![state_note("idle"), answer]
+            }
+        })
+        .await;
+        let (first, second) = tokio::join!(watch_thread(port, "s"), watch_thread(port, "s"));
+        let _watches = (first.unwrap(), second.unwrap());
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1, "each watcher loaded the session");
+        assert!(thread_view(port, "s").unwrap().loaded);
     }
 
     fn state_note(state: &str) -> Value {

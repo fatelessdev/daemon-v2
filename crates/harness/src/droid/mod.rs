@@ -31,6 +31,7 @@ mod mission;
 mod mission_v2;
 pub mod readiness;
 mod normalize;
+pub mod opencode;
 mod permission;
 mod rpc;
 mod session;
@@ -458,9 +459,10 @@ pub async fn update_session_defaults(patch: serde_json::Value) -> Result<serde_j
     defaults_call("daemon.update_session_defaults", patch).await
 }
 
-/// The desktop app's branch and worktree calls, which a client may pass to
-/// Droid's daemon as they are (`daemon.*`, R:86353-86380, R:103634-103664).
-const CLIENT_CALLS: [&str; 8] = [
+/// The desktop app's branch, worktree and custom-model calls, which a client
+/// may pass to Droid's daemon as they are (`daemon.*`, R:86353-86380,
+/// R:103634-103664; Settings › Custom Models, `FDo`, R:792279).
+const CLIENT_CALLS: [&str; 11] = [
     "daemon.list_git_branches",
     "daemon.checkout_git_branch",
     "daemon.list_worktree_setup_profiles",
@@ -469,6 +471,9 @@ const CLIENT_CALLS: [&str; 8] = [
     "daemon.list_managed_worktrees",
     "daemon.inspect_worktree_deletion",
     "daemon.cleanup_worktree",
+    "daemon.list_custom_models",
+    "daemon.upsert_custom_model",
+    "daemon.delete_custom_model",
 ];
 
 /// One of [`CLIENT_CALLS`]. A failure carries Droid's own message.

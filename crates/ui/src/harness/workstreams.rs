@@ -44,10 +44,14 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
             })
         })
         .filter(|row| {
-            // An archived lead's workstream leaves the list with it.
-            row.chat
-                .as_ref()
-                .is_none_or(|id| chats.iter().any(|chat| &chat.id == id && !chat.archived))
+            // An archived lead's workstream leaves the list with it: archived
+            // in Droid (`!archivedAt`, the desktop app's `utf`, R:1058106) or
+            // its chat archived here.
+            !row.listing.archived
+                && row
+                    .chat
+                    .as_ref()
+                    .is_none_or(|id| chats.iter().any(|chat| &chat.id == id && !chat.archived))
         })
         .collect();
     // A lead whose Droid session hasn't started yet (a new workstream waits
@@ -66,6 +70,7 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
                 space_id: None,
                 ledger: false,
                 symbol: None,
+                archived: false,
                 session_id: chat.harness_session_id.clone().unwrap_or_default(),
                 title: chat.title.clone(),
                 cwd: chat.cwd.clone(),
@@ -188,6 +193,7 @@ mod tests {
             space_id: None,
             ledger: false,
             symbol: None,
+            archived: false,
             session_id: id.into(),
             title: Some(format!("ws {id}")),
             cwd: None,
@@ -240,6 +246,8 @@ mod tests {
                 listing("new", "2026-11-04", &[]),
                 listing("gone", "2026-11-05", &[]),
                 listing("tui", "2026-11-02", &[]),
+                // Archived in Droid, its chat deleted here: gone too.
+                MissionV2Listing { archived: true, ..listing("deleted", "2026-11-06", &[]) },
             ],
         )]);
         let chats = vec![chat("c-old", "old", false), chat("c-new", "new", false), chat("c-gone", "gone", true)];

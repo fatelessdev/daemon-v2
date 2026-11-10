@@ -717,6 +717,11 @@ pub struct MissionV2Listing {
     /// desktop app's `V7r`), when one was chosen; Factory's name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// The lead's session is archived in Droid (`archivedAt`); the sidebar
+    /// leaves such a workstream out, as the desktop app's does (`utf`,
+    /// R:1058106).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 /// A pull request a workstream's sessions recorded (a `pull_request`
@@ -947,6 +952,9 @@ impl MissionSnapshot {
                 }
                 if snapshot.worker_activity.is_empty() {
                     snapshot.worker_activity = std::mem::take(&mut self.worker_activity);
+                }
+                if snapshot.worker_step.is_empty() {
+                    snapshot.worker_step = std::mem::take(&mut self.worker_step);
                 }
                 if snapshot.agent_attention.is_empty() {
                     snapshot.agent_attention = std::mem::take(&mut self.agent_attention);

@@ -191,6 +191,7 @@ import {
   MODEL_INFERENCE_POLICY_BLOCKED_MESSAGE,
   MODEL_CONFIGURATION_UNAVAILABLE_MESSAGE,
 } from './constants';
+import { resolveCustomModelHeaders } from './customModelHeaders';
 import {
   convertDroidToOpenAIMessages,
   convertAnthropicToOpenAITools,
@@ -1261,7 +1262,10 @@ export function createSendMessageClient(
     customHeaders: Record<string, string>;
   }): Promise<Record<string, string>> =>
     customModel
-      ? { ...customHeaders, 'User-Agent': deps.platform.userAgent() }
+      ? {
+          ...resolveCustomModelHeaders(customHeaders, proxy.sessionId),
+          'User-Agent': deps.platform.userAgent(),
+        }
       : await deps.platform.createProxyHeaders(proxy);
 
   let activeModelInit:

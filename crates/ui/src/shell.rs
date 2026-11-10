@@ -698,11 +698,13 @@ pub enum SettingsSection {
     WorkstreamDefaults,
     /// Harness mode: Droid's worktrees (`harness::worktrees_page`).
     Worktrees,
+    /// Harness mode: Droid's custom models (`harness::custom_models_page`).
+    CustomModels,
 }
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 15] = [
+    pub const ALL: [SettingsSection; 16] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -718,6 +720,7 @@ impl SettingsSection {
         SettingsSection::Droid,
         SettingsSection::WorkstreamDefaults,
         SettingsSection::Worktrees,
+        SettingsSection::CustomModels,
     ];
 
     /// The former Accounts page is folded into Providers. Keep its route alias
@@ -743,7 +746,7 @@ impl SettingsSection {
     /// [`Self::shown_in_nav`] in a mode: Droid's page is harness mode's alone.
     fn shown_in_mode(self, cloud_offered: bool, harness: bool) -> bool {
         self.shown_in_nav(cloud_offered)
-            && (!matches!(self, Self::Droid | Self::WorkstreamDefaults | Self::Worktrees) || harness)
+            && (!matches!(self, Self::Droid | Self::WorkstreamDefaults | Self::Worktrees | Self::CustomModels) || harness)
     }
 
     /// Pages about the signed-in account (they open General when signed out).
@@ -782,6 +785,7 @@ impl SettingsSection {
             SettingsSection::Droid => "droid",
             SettingsSection::WorkstreamDefaults => "workstream-defaults",
             SettingsSection::Worktrees => "worktrees",
+            SettingsSection::CustomModels => "custom-models",
         }
     }
 
@@ -804,6 +808,7 @@ impl SettingsSection {
             "droid" => SettingsSection::Droid,
             "workstream-defaults" => SettingsSection::WorkstreamDefaults,
             "worktrees" => SettingsSection::Worktrees,
+            "custom-models" => SettingsSection::CustomModels,
             _ => return None,
         })
     }
@@ -834,6 +839,7 @@ impl SettingsSection {
             SettingsSection::Droid => "Droid",
             SettingsSection::WorkstreamDefaults => "Workstream Defaults",
             SettingsSection::Worktrees => "Worktrees",
+            SettingsSection::CustomModels => "Custom Models",
         }
     }
 
@@ -856,6 +862,7 @@ impl SettingsSection {
             SettingsSection::Droid => icons::DROID_MARK,
             SettingsSection::WorkstreamDefaults => icons::SYMBOL_LAYERS,
             SettingsSection::Worktrees => icons::WORKTREE,
+            SettingsSection::CustomModels => icons::BOT,
         }
     }
 }
@@ -2356,6 +2363,7 @@ pub struct Shell {
     workstream_defaults_page: Option<Entity<crate::harness::workstream_defaults_page::WorkstreamDefaultsPage>>,
     worktrees_page: Option<Entity<crate::harness::worktrees_page::WorktreesPage>>,
     _worktrees_page_events: Option<Subscription>,
+    custom_models_page: Option<Entity<crate::harness::custom_models_page::CustomModelsPage>>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2990,6 +2998,7 @@ impl Shell {
             workstream_defaults_page: None,
             worktrees_page: None,
             _worktrees_page_events: None,
+            custom_models_page: None,
             droid_subagent_host: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
@@ -5991,6 +6000,10 @@ impl Shell {
         if section == SettingsSection::Worktrees {
             self.worktrees_page = None;
         }
+        // Custom models change from the CLI too (`ZFo` reads them on mount).
+        if section == SettingsSection::CustomModels {
+            self.custom_models_page = None;
+        }
         if section == SettingsSection::Harnesses {
             self.harnesses_page = None;
         }
@@ -6526,6 +6539,13 @@ impl Shell {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
+            }
+            SettingsSection::CustomModels => {
+                let state = self.state.clone();
+                self.custom_models_page
+                    .get_or_insert_with(|| cx.new(|cx| crate::harness::custom_models_page::CustomModelsPage::new(state, cx)))
+                    .clone()
+                    .into_any_element()
             }
             SettingsSection::Archived => {
                 if self.archived_page.is_none() {

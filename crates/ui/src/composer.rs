@@ -6528,6 +6528,7 @@ pub struct Composer {
     /// The footer's rings: plan usage of the session harness's live
     /// account, and context occupancy — each opening a popover.
     account_usage: Entity<crate::account_usage::AccountUsage>,
+    go_usage: Entity<crate::harness::go_usage_ring::GoUsageRing>,
     /// A side chat's composer: its footer keeps only the context ring.
     side_chat: bool,
     _picker_focus: Subscription,
@@ -6614,6 +6615,7 @@ impl Composer {
         });
         let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
         let account_usage = cx.new(|cx| crate::account_usage::AccountUsage::new(state.clone(), cx));
+        let go_usage = cx.new(|cx| crate::harness::go_usage_ring::GoUsageRing::new(state.clone(), cx));
         // The footer toolbar (checkout kind + ref picker) is rendered INLINE
         // by the composer from picker state — a pickers-side notify (refs
         // loaded, popover toggled, pick made) must repaint the composer too.
@@ -6798,6 +6800,7 @@ impl Composer {
             _observe: observe,
             _pickers_observe: pickers_observe,
             account_usage,
+            go_usage,
             side_chat: false,
             _picker_focus: picker_focus,
             _input_events: input_events,
@@ -12378,6 +12381,7 @@ impl Render for Composer {
                 let resolved = (!self.side_chat).then(|| self.pickers.read(cx).resolved(cx));
                 let harness = resolved.as_ref().and_then(|run| run.harness);
                 let model = resolved.and_then(|run| run.model);
+                self.go_usage.update(cx, |ring, cx| ring.track(harness, model.clone(), cx));
                 let target = {
                     let state = self.state.read(cx);
                     state
@@ -12426,6 +12430,9 @@ impl Render for Composer {
                                         .flex_none()
                                         .pl(px(4.0))
                                         .pr(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(self.go_usage.clone())
                                         .child(self.account_usage.clone()),
                                 ),
                         )

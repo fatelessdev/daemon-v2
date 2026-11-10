@@ -23,6 +23,12 @@ use super::system_blocks;
 
 const HOOK_PREFIX: &str = "hook-";
 
+/// The id of the reply opened for a streamed call that no message holds yet
+/// (`pendingAssistantMessageId`); the saved reply takes its place.
+pub fn stand_in_id(call: &str) -> String {
+    format!("pending-assistant-{call}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     User,
@@ -74,6 +80,9 @@ pub struct Thread {
     /// A person's images, as Droid keeps them in the message (base64), by
     /// the id of the part that shows each: (media type, data).
     images: HashMap<String, (String, String)>,
+    /// The part each streamed thinking block went to, by (message, Droid's
+    /// block index), until the message is saved.
+    thinking_blocks: HashMap<(String, u64), String>,
 }
 
 impl Thread {
@@ -104,6 +113,13 @@ impl Thread {
             self.order.push(id.clone());
             self.messages.insert(id, message);
         }
+    }
+
+    /// Drop every message, before a load that stands for all of them.
+    pub fn forget(&mut self) {
+        self.order.clear();
+        self.messages.clear();
+        self.pending = None;
     }
 
     /// Messages older than what's held (`hasOlderMessages`), oldest first.
@@ -164,6 +180,7 @@ impl Thread {
                 );
             }
         }
+        self.thinking_blocks.retain(|(held, _), _| held != id);
         let hidden = message["hiddenFromUserViews"] == true || string(message, "visibility") == "llm_only";
         let parts = if hidden { Vec::new() } else { self.parts_of(id, role, message, blocks) };
         // The streamed call's stand-in gives way to the saved reply, which
@@ -306,17 +323,27 @@ impl Thread {
         if id.is_empty() || delta.is_empty() {
             return;
         }
-        let part = format!("r{block}@{id}");
+        // Named as the saved message will name it: by its place among the
+        // message's thoughts, not by Droid's block index, which also counts
+        // the text and calls between them (Factory keeps the same map,
+        // `rememberThinkingBlockContentIndex`). Named by the index, a thought
+        // changed name when its message was saved and was drawn again.
+        let known = self.thinking_blocks.get(&(id.to_owned(), block)).cloned();
         let message = self.message_mut(id, Role::Assistant);
+        let part = known.unwrap_or_else(|| {
+            let nth = message.parts.iter().filter(|p| matches!(p, MessagePart::Reasoning { .. })).count();
+            format!("r{nth}@{id}")
+        });
         let held = message.parts.iter_mut().find_map(|p| match p {
             MessagePart::Reasoning { id, text } if *id == part => Some(text),
             _ => None,
         });
         match held {
             Some(text) => text.push_str(delta),
-            None => message.parts.push(MessagePart::Reasoning { id: part, text: delta.to_owned() }),
+            None => message.parts.push(MessagePart::Reasoning { id: part.clone(), text: delta.to_owned() }),
         }
         message.updated_at = now_ms();
+        self.thinking_blocks.insert((id.to_owned(), block), part);
     }
 
     /// `assistant_message_retracted`: the message goes, and any stand-in with
@@ -362,7 +389,7 @@ impl Thread {
         if held {
             return;
         }
-        let pending = format!("pending-assistant-{id}");
+        let pending = stand_in_id(id);
         let message = self.message_mut(&pending, Role::Assistant);
         fold_event_into_parts(&mut message.parts, &call);
         self.pending = Some(pending);
@@ -420,7 +447,13 @@ impl Thread {
 
     /// `agent_turn_completed`.
     pub fn turn_completed(&mut self, reason: &str) {
-        self.stopped = (reason == "cancelled").then(|| self.order.last().cloned()).flatten();
+        // The last message that shows anything: a tool's result is a message
+        // too and shows on its call's card, so the last in order is often one
+        // no piece is named for, and the stop would mark nothing.
+        let shown = || {
+            self.order.iter().rev().find(|id| self.messages.get(*id).is_some_and(|m| !m.parts.is_empty()))
+        };
+        self.stopped = (reason == "cancelled").then(shown).flatten().cloned();
     }
 
     /// A person's image by its part's id: (media type, base64 data).
@@ -883,9 +916,12 @@ mod tests {
         let mut thread = Thread::default();
         thread.thinking_delta("a1", 0, "first ");
         thread.thinking_delta("a1", 0, "thought");
-        thread.thinking_delta("a1", 1, "second");
+        thread.thinking_delta("a1", 5, "second");
         thread.text_delta("a1", "text");
         assert_eq!(body(&thread.pieces(&state())[0]), "first thought|second|text");
+        // Droid's block 5 is the message's second thought, as its saved
+        // message will name it.
+        assert!(thread.pieces(&state())[0].parts.iter().any(|p| p.id() == "r1@a1"));
         thread.retract("a1");
         assert!(thread.pieces(&state()).is_empty());
     }
@@ -906,6 +942,20 @@ mod tests {
             _ => None,
         });
         assert_eq!(spawn, Some(("SpawnAgent".into(), Some(json!({"title": "Scout"})), false)));
+    }
+
+    #[test]
+    fn a_stop_after_a_tool_ran_marks_the_reply_that_called_it() {
+        let mut thread = Thread::default();
+        thread.upsert(&json!({"id": "a1", "role": "assistant", "content": [
+            {"type": "text", "text": "Reading."},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.rs"}},
+        ]}));
+        thread.upsert(&json!({"id": "r1", "role": "tool", "content": [
+            {"type": "tool_result", "toolUseId": "t1", "content": "ok"},
+        ]}));
+        thread.turn_completed("cancelled");
+        assert_eq!(thread.stopped_at(), Some("a1"));
     }
 
     #[test]

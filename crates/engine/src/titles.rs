@@ -29,6 +29,10 @@ struct Inner {
     in_flight: Mutex<HashSet<String>>,
     /// Chats named by the prompt-words fallback, with that title.
     fallbacks: Mutex<HashMap<String, String>>,
+    /// Held while a title is checked and written ([`TitleGenerator::apply`]),
+    /// so a chat's fallback and its harness title can't both find it untitled
+    /// and leave whichever wrote last.
+    applying: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -45,6 +49,7 @@ impl TitleGenerator {
                 repos,
                 in_flight: Mutex::new(HashSet::new()),
                 fallbacks: Mutex::new(HashMap::new()),
+                applying: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -159,6 +164,7 @@ impl TitleGenerator {
         title: &str,
         replaceable: Option<&str>,
     ) -> Result<bool, EngineError> {
+        let _one_at_a_time = self.inner.applying.lock().await;
         // Re-read: a user may have named the chat or checked out another
         // branch while a throwaway generation was live.
         let Some(latest) = self.inner.workspace.chat(chat_id)? else {
