@@ -44,6 +44,9 @@ Rules for this file (the user, 2026-11-10):
 - [whole-app-sweep](#whole-app-sweep): Whole-app sweep (Factory gaps, bugs, frontend glitches, performance, sloppy code) started 2026-11-10; read and keep updating references/sweep/HANDOFF.md
 - [stop-at-95-percent](#stop-at-95-percent): On long autonomous work, stop at 90% of the 5-hour plan limit (was 95%); check with the ccd get_usage tool
 - [zgx-wait-for-windows](#zgx-wait-for-windows): LIFTED 2026-11-14: zgx shipped for Windows in Zeron 0.3.x and the user asked for a plan to move Daemon to it; plan lives in docs/zgx-migration.md
+- [daemon-only-droid-client](#daemon-only-droid-client): 2026-11-14 the user uses Droid only through Daemon; don't design for Factory's desktop app or the droid CLI touching the same sessions
+- [test-it-yourself](#test-it-yourself): Do the checking yourself (scripts, a real droid daemon, driving the app); hand the user a manual test only when there is no other way
+- [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
 
 ## pwsh7-audit-gate
 
@@ -545,3 +548,31 @@ Don't build, launch, fix or plan a move to zgx (`apps/zgx`) until Zeron official
 **Why:** it compiles on Windows after a one-line fix (a `HarnessId::Droid` arm in `apps/zgx/src/updates.rs`) and opens a window, but the user finds it full of problems there. A debug build also looks for a staging engine and staging data, not Daemon's.
 
 **How to apply:** zgx being parked does not put the GPUI side back in scope: the user said the same day to keep GPUI out of the sweep ("still dont work on GPUI part remove it from the scope only all the rest"). Sweep the driver, the engine, Droid and the shared crates only; fix GPUI code only for a bug the user reports. On each upstream merge, check whether zgx's Windows support has been announced before raising it again. See [[whole-app-sweep]].
+
+## daemon-only-droid-client
+
+*project*
+
+The user, 2026-11-14, asked about a Droid chat's queue on zgx: "forget about factory desktop app or cli compatability ... we're only using the harness through zeron now". Droid's daemon has one client that matters, Daemon. Factory's code is still the spec for how a Droid feature behaves.
+
+**Why:** I had framed a design question around messages queued from Factory's app or the CLI; the user doesn't use either on these sessions.
+
+**How to apply:** don't count "another client changed the session" as a requirement or a risk, and don't raise it in questions. My reading, not the user's words: this covers Factory's app and the `droid` CLI used by hand; Droid's own background work (automations, workstream agents) is still Daemon's to follow. Related: [[droid-native-not-wrapper]].
+
+## test-it-yourself
+
+*feedback*
+
+The user, 2026-11-14, handed a five-step in-app checklist for the Droid mirror: "i aint doing this shit you run a script to manually monitor or if possible to do it all yourself ... i want to do as less as possible only if there's no way shall you tell me what to do then".
+
+**Why:** manual test passes cost the user time they don't want to spend; they had just done one for session 3.
+
+**How to apply:** before listing anything "to try", do it: drive a real `droid daemon` (the `verify-droid-harness` skill), script the engine's RPC, read the doc, logs and process list, drive zgx (`--inspect`) where a window is needed. Tell the user only the steps nothing here can reach (their phone, a process I'm not permitted to stop), each with why. Whether my own run stands in for the in-app try before a commit ([[commit-after-in-app-test]]) was not said: ask once when it first comes up.
+
+## research-in-parallel
+
+*feedback*
+
+The user, 2026-11-14: "can you not proceed with the other research stuff that is left from the doc and keep updating it cause checks and tests and builds or even subagents implementing take too much time so to parallize the work".
+
+**How to apply:** on the zgx move (`docs/zgx-migration.md`), never idle on a background build, test run or implementing subagent: take the next unticked research item (R8 groups in 5.1, then the rest of section 7), write it into the plan file and commit that file as each batch lands. Related: [[zgx-wait-for-windows]].
