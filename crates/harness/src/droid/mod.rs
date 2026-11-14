@@ -433,6 +433,43 @@ pub async fn session_cwd(session: &str) -> Result<Option<String>, HarnessError> 
     }
 }
 
+/// When each of this device's sessions last moved, in Unix seconds, for the
+/// sessions that moved at `since` or later: Droid's listing (newest first, as
+/// the desktop app's sidebar pages it) has each session's `updatedAt`, its
+/// file's last write, so this reads only as many pages as reach back that
+/// far.
+pub async fn sessions_moved_since(since: i64) -> Result<std::collections::HashMap<String, i64>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let mut moved = std::collections::HashMap::new();
+    let mut end_before: Option<serde_json::Value> = None;
+    loop {
+        let mut params = json!({"limit": 100});
+        if let Some(cursor) = end_before.take() {
+            params["endBefore"] = cursor;
+        }
+        let sent = params.get("endBefore").cloned();
+        let page = store::call(port, "daemon.list_available_sessions", params).await?;
+        let mut reached = false;
+        for session in page["sessions"].as_array().into_iter().flatten() {
+            let (Some(id), Some(at)) = (session["sessionId"].as_str(), session["updatedAt"].as_i64()) else {
+                continue;
+            };
+            if at < since {
+                reached = true;
+                continue;
+            }
+            moved.insert(id.to_owned(), at);
+        }
+        // A cursor that doesn't move would page forever (R:855503).
+        match (page["hasMore"].as_bool(), page.get("nextCursor")) {
+            (Some(true), Some(cursor)) if !reached && !cursor.is_null() && sent.as_ref() != Some(cursor) => {
+                end_before = Some(cursor.clone())
+            }
+            _ => return Ok(moved),
+        }
+    }
+}
+
 /// Pause, resume (`update_cron` with the new `status`) or stop
 /// (`delete_cron`) one of a session's scheduled loops, as the desktop app's
 /// loop indicator does, then read its loops again.

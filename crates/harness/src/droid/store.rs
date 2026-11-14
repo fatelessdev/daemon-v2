@@ -10,8 +10,13 @@
 //!   a session), then follows that connection's broadcast of every session
 //!   notification, run or no run. Nothing here goes through the doc.
 //! - SHAPE. [`Store`] is the state machine; it knows nothing of the wire.
-//!   [`watch`] hands out a `watch::Receiver` per session, and a session nobody
-//!   watches any more is forgotten. The conversation changes far more often
+//!   [`watch`] hands out a `watch::Receiver` per session. A session nobody
+//!   watches any more stays cached, following its frames, until more than
+//!   [`CACHED`] are kept on its port and it's the least recently touched that
+//!   may go, as the desktop app keeps its session stores (`KHs`,
+//!   `findEvictionTarget`). One the daemon let go (inactivity, process exit,
+//!   close, unsubscribe) or whose frames were missed loads again on its next
+//!   watch. The conversation changes far more often
 //!   than anything is drawn, so [`watch_thread`] says only that it changed;
 //!   [`thread_view`] reads it when the reader is ready.
 use std::{
@@ -499,13 +504,18 @@ impl Store {
                     state.returned_draft = Some(ReturnedDraft { revision, text: text.to_owned() });
                 }
             }
-            // The daemon let the session go: it loads again on next use.
+            // The daemon let the session go: it loads again on next use, as
+            // the app's store goes `NotLoaded` on each of these
+            // (`SessionStateManager.ts:1760-1809`). A load on its way stands.
             "session_inactivity" | "session_process_exited" | "session_closed"
             | "session_unsubscribed" => {
                 state.working_state = "idle".into();
                 state.background_processes.clear();
                 state.tools.clear();
                 state.retry = None;
+                if self.loading.is_none() && state.loaded {
+                    self.stale = true;
+                }
             }
             _ => {}
         }
@@ -743,9 +753,46 @@ struct Watched {
     /// watch it at the same moment: only the first answer has a
     /// [`LoadWindow`], and a later one would put its older snapshot back.
     load: Arc<tokio::sync::Mutex<()>>,
+    /// When it was last watched or loaded, by [`TOUCHES`]: Factory's
+    /// `lastAccessTime`, set by `touchSession` as a session is shown, made or
+    /// loaded (`setActiveSessionId`, `ensureSessionManager`,
+    /// `initializeSession`), never by its notifications.
+    touched: u64,
+}
+
+/// Sessions kept per daemon port once nobody watches them, as the desktop app
+/// keeps up to 20 session stores (`KHs`, `evictIfNeeded`, R:105465-105481).
+const CACHED: usize = 20;
+
+/// The order sessions were touched in ([`Watched::touched`]).
+static TOUCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn touch() -> u64 {
+    TOUCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl Watched {
+    /// Whether the session holds what lives only in this store: a question
+    /// waiting on the person, or messages a stop paused. Factory's store isn't
+    /// evicted while it holds a client-only queued message, and keeps a
+    /// session's pending prompts apart from its evictable cache
+    /// (`findEvictionTarget`, R:105466-105481; `evictCachedSession`,
+    /// R:105968).
+    fn keeps_for_person(&self) -> bool {
+        !self.store.paused().is_empty() || !self.store.asked.is_empty()
+    }
+
+    /// It may be evicted: nobody watches it (Factory's active session), no
+    /// load is on its way, it's idle, and it keeps nothing for the person
+    /// (`findEvictionTarget`, R:105466-105481). It loads again on the next
+    /// watch.
+    fn evictable(&self) -> bool {
+        self.tx.receiver_count() == 0
+            && !self.keeps_for_person()
+            && !self.store.state.working()
+            && self.load.try_lock().is_ok()
+    }
+
     /// Tell the conversation's readers if it moved.
     fn publish_revision(&self) {
         self.revisions.send_if_modified(|sent| {
@@ -770,10 +817,13 @@ pub struct ThreadView {
     pub subagents: Vec<Subagent>,
 }
 
-/// A watch of a session's conversation; the session stays held while it lives.
+/// A watch of a session's conversation; the session stays held while it lives,
+/// and is cached once the last watch drops, until [`evict_if_needed`] lets it go.
 pub struct ThreadWatch {
     pub revisions: tokio_watch::Receiver<u64>,
-    _state: tokio_watch::Receiver<DroidSessionState>,
+    state: Option<tokio_watch::Receiver<DroidSessionState>>,
+    port: u16,
+    session: String,
 }
 
 impl ThreadWatch {
@@ -781,6 +831,43 @@ impl ThreadWatch {
     /// follow it on the next connection.
     pub fn closed(&self) -> bool {
         self.revisions.has_changed().is_err()
+    }
+
+    /// The session holds what lives only in this store (a question waiting
+    /// on the person, messages a stop paused), so letting this watch go
+    /// wouldn't free it.
+    pub fn keeps_for_person(&self) -> bool {
+        let registry = registry();
+        let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        watched.get(&(self.port, self.session.clone())).is_some_and(Watched::keeps_for_person)
+    }
+}
+
+impl Drop for ThreadWatch {
+    fn drop(&mut self) {
+        drop(self.state.take());
+        evict_if_needed(&mut registry().lock().unwrap_or_else(|e| e.into_inner()), self.port);
+    }
+}
+
+/// While more than [`CACHED`] sessions on `port` are kept, forget the least
+/// recently touched one that may go ([`Watched::evictable`]), as the desktop
+/// app's `evictIfNeeded` does. One that can't go stays, over the count. The
+/// daemon isn't told (`evictCachedSession`, R:105968): it reaps the session's
+/// process after its own inactivity timeout.
+fn evict_if_needed(watched: &mut HashMap<(u16, String), Watched>, port: u16) {
+    while watched.keys().filter(|(p, _)| *p == port).count() > CACHED {
+        let oldest = watched
+            .iter()
+            .filter(|((p, _), entry)| *p == port && entry.evictable())
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(key) => {
+                watched.remove(&key);
+            }
+            None => break,
+        }
     }
 }
 
@@ -817,23 +904,32 @@ pub async fn watch(
             }
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
-            Watched { store, tx, revisions, load: Default::default() }
+            Watched { store, tx, revisions, load: Default::default(), touched: 0 }
         });
+        entry.touched = touch();
+        let rx = entry.tx.subscribe();
         if entry.store.current() {
-            return Ok(entry.tx.subscribe());
+            return Ok(rx);
         }
-        (entry.tx.subscribe(), entry.load.clone())
+        let load = entry.load.clone();
+        evict_if_needed(&mut watched, port);
+        (rx, load)
     };
     let (rx, load) = rx;
     let _loading = load.lock().await;
-    // Someone else loaded it while this waited.
-    if registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .is_some_and(|entry| entry.store.current())
     {
-        return Ok(rx);
+        let registry = registry();
+        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+        match watched.get_mut(&key) {
+            // Someone else loaded it while this waited.
+            Some(entry) if entry.store.current() => return Ok(rx),
+            // A cached session the daemon let go loads again: what comes
+            // meanwhile is newer than the answer.
+            Some(entry) => {
+                entry.store.loading.get_or_insert_with(LoadWindow::default);
+            }
+            None => {}
+        }
     }
     let loaded = connection.load_session(session).await?;
     let older = {
@@ -845,6 +941,7 @@ pub async fn watch(
                 Ok(result) => {
                     older = result["hasOlderMessages"] == true;
                     entry.store.loaded(&result);
+                    entry.touched = touch();
                 }
                 Err(failure) => {
                     return Err(HarnessError::Protocol(format!(
@@ -856,6 +953,7 @@ pub async fn watch(
             entry.tx.send_replace(entry.store.state().clone());
             entry.publish_revision();
         }
+        evict_if_needed(&mut watched, port);
         older
     };
     if older {
@@ -920,7 +1018,9 @@ pub async fn watch_thread(port: u16, session: &str) -> Result<ThreadWatch, Harne
         .ok_or_else(|| HarnessError::Protocol("Factory daemon disconnected".into()))?;
     Ok(ThreadWatch {
         revisions: entry.revisions.subscribe(),
-        _state: state,
+        state: Some(state),
+        port,
+        session: session.to_owned(),
     })
 }
 
@@ -1165,17 +1265,20 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
                     tracing::warn!(target: "zeron_harness::droid", missed, "session store fell behind the daemon");
                     // The frames it missed are gone, and one of them may be
                     // a message or the turn's end. Every store on the port
-                    // loads again, with a load window for what comes
-                    // meanwhile, as a store new to the session would.
+                    // is stale; a watched one loads again now, with a load
+                    // window for what comes meanwhile, as a store new to the
+                    // session would, and a cached one on its next watch.
                     let sessions: Vec<String> = {
                         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
                         watched
                             .iter_mut()
                             .filter(|((p, _), entry)| *p == port && entry.store.current())
-                            .map(|((_, session), entry)| {
+                            .filter_map(|((_, session), entry)| {
                                 entry.store.stale = true;
-                                entry.store.loading = Some(LoadWindow::default());
-                                session.clone()
+                                (entry.tx.receiver_count() > 0).then(|| {
+                                    entry.store.loading = Some(LoadWindow::default());
+                                    session.clone()
+                                })
                             })
                             .collect()
                     };
@@ -1331,15 +1434,9 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
     };
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     let key = (port, session.to_owned());
-    let Some(entry) = watched.get_mut(&key) else {
-        return;
-    };
-    // Nobody watches it any more: forgotten, unless it holds what a stop
-    // paused, which lives nowhere else (Factory's `findEvictionTarget` skips
-    // such a session, R:105466-105481).
-    // A session waiting on the person isn't idle, so it isn't evicted either.
-    if entry.tx.receiver_count() == 0 && entry.store.paused().is_empty() && entry.store.asked.is_empty() {
-        watched.remove(&key);
+    // A cached session nobody watches follows its frames too, so it's
+    // current when shown again ([`evict_if_needed`] decides when it goes).
+    if !watched.contains_key(&key) {
         return;
     }
     let notification = &params["notification"];
@@ -1385,6 +1482,7 @@ fn follow_child(port: u16, parent: String, child: String) -> std::pin::Pin<Box<d
             return;
         };
         let mut worked = false;
+        // Until it settles, or its parent is evicted.
         loop {
             let (working_state, failed) = {
                 let state = rx.borrow_and_update();
@@ -1405,10 +1503,10 @@ fn follow_child(port: u16, parent: String, child: String) -> std::pin::Pin<Box<d
             {
                 let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = watched.get_mut(&(port, parent.clone())) else {
-                    return;
+                    break;
                 };
                 let Some(subagent) = entry.store.state.subagents.iter_mut().find(|s| s.session_id == child) else {
-                    return;
+                    break;
                 };
                 if subagent.working_state.as_deref() != Some(working_state.as_str()) {
                     if working_state != "idle" && subagent.started_at_ms.is_none() {
@@ -1424,9 +1522,12 @@ fn follow_child(port: u16, parent: String, child: String) -> std::pin::Pin<Box<d
                 }
             }
             if settled || rx.changed().await.is_err() {
-                return;
+                break;
             }
         }
+        // The child's store stays cached like any other ([`evict_if_needed`]).
+        drop(rx);
+        evict_if_needed(&mut registry().lock().unwrap_or_else(|e| e.into_inner()), port);
     })
 }
 
@@ -1444,7 +1545,7 @@ mod tests {
     #[test]
     fn an_unwatched_session_is_kept_while_it_holds_a_paused_message() {
         let registry: Registry = Default::default();
-        let watched = |paused: bool| {
+        let watched = |paused: bool, touched: u64| {
             let mut store = store();
             store.state.queued_messages.push(QueuedMessage {
                 request_id: "q".into(),
@@ -1455,17 +1556,65 @@ mod tests {
             });
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
-            Watched { store, tx, revisions, load: Default::default() }
+            Watched { store, tx, revisions, load: Default::default(), touched }
         };
-        registry.lock().unwrap().insert((1, "held".into()), watched(true));
-        registry.lock().unwrap().insert((1, "queued".into()), watched(false));
-        let note = |session: &str| {
-            json!({"method": "daemon.session_notification", "params": {"sessionId": session, "notification": {"type": "session_token_usage_changed"}}})
+        let mut watched_now = registry.lock().unwrap();
+        watched_now.insert((1, "held".into()), watched(true, 0));
+        watched_now.insert((1, "queued".into()), watched(false, 1));
+        for n in 2..=20 {
+            watched_now.insert((1, format!("other{n}")), watched(false, n));
+        }
+        evict_if_needed(&mut watched_now, 1);
+        assert!(watched_now.contains_key(&(1, "held".into())), "a paused message was evicted");
+        assert!(!watched_now.contains_key(&(1, "queued".into())), "Droid holds this one's queue; it may go");
+        assert_eq!(watched_now.len(), CACHED);
+    }
+
+    /// `findEvictionTarget` (R:105465-105481) skips the shown session, one
+    /// loading and one not idle; with nothing that may go, the cache stays
+    /// over the count. Another port's sessions don't count.
+    #[test]
+    fn a_watched_working_or_loading_session_is_never_evicted() {
+        let entry = |touched: u64| {
+            let store = store();
+            let (tx, _) = tokio_watch::channel(store.state().clone());
+            let (revisions, _) = tokio_watch::channel(0);
+            Watched { store, tx, revisions, load: Default::default(), touched }
         };
-        apply(&registry, 1, &note("held"));
-        apply(&registry, 1, &note("queued"));
-        let left: Vec<String> = registry.lock().unwrap().keys().map(|(_, s)| s.clone()).collect();
-        assert_eq!(left, ["held"], "Droid holds the other's queue; only a paused message keeps a session");
+        let mut watched: HashMap<(u16, String), Watched> = HashMap::new();
+        let shown = entry(0);
+        let _reader = shown.tx.subscribe();
+        watched.insert((1, "shown".into()), shown);
+        let mut working = entry(1);
+        working.store.state.working_state = "streaming_assistant_message".into();
+        watched.insert((1, "working".into()), working);
+        let loading = entry(2);
+        let _load = loading.load.clone().try_lock_owned().unwrap();
+        watched.insert((1, "loading".into()), loading);
+        for n in 3..CACHED as u64 {
+            let mut busy = entry(n);
+            busy.store.state.working_state = "executing_tool".into();
+            watched.insert((1, format!("busy{n}")), busy);
+        }
+        for n in 0..5 {
+            watched.insert((2, format!("elsewhere{n}")), entry(n));
+        }
+        watched.insert((1, "idle".into()), entry(100));
+        watched.insert((1, "idle2".into()), entry(101));
+        assert_eq!(watched.keys().filter(|(p, _)| *p == 1).count(), CACHED + 2);
+        evict_if_needed(&mut watched, 1);
+        assert!(!watched.contains_key(&(1, "idle".into())) && !watched.contains_key(&(1, "idle2".into())), "the idle ones went");
+        assert!(["shown", "working", "loading"].iter().all(|s| watched.contains_key(&(1, (*s).to_owned()))));
+        assert_eq!(watched.keys().filter(|(p, _)| *p == 1).count(), CACHED, "only down to the count");
+        // Over the count, nothing may go: it stays over.
+        watched.insert((1, "one-more-busy".into()), {
+            let mut busy = entry(200);
+            busy.store.state.working_state = "executing_tool".into();
+            busy
+        });
+        evict_if_needed(&mut watched, 1);
+        assert_eq!(watched.keys().filter(|(p, _)| *p == 1).count(), CACHED + 1);
+        assert_eq!(watched.keys().filter(|(p, _)| *p == 2).count(), 5, "another port's cache untouched");
     }
 
     #[test]
@@ -1862,6 +2011,109 @@ mod tests {
         assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
         apply(&registry(), port, &state_note("streaming_assistant_message"));
         assert!(thread_view(port, "s").unwrap().asked.is_empty());
+    }
+
+    fn plain_daemon() -> impl std::future::Future<Output = (u16, Arc<tokio::sync::Notify>)> {
+        scripted_daemon(|_, id| vec![json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}})])
+    }
+
+    /// Watch and let go of `count` sessions named `{prefix}{n}`, one after the other.
+    async fn show_and_leave(port: u16, prefix: &str, count: std::ops::RangeInclusive<usize>) {
+        for n in count {
+            drop(watch_thread(port, &format!("{prefix}{n}")).await.unwrap());
+        }
+    }
+
+    /// The last watch dropping keeps the session cached, as the app keeps a
+    /// session's store after it's left (`KHs`).
+    #[tokio::test]
+    async fn the_last_watch_dropping_keeps_the_session_cached() {
+        let (port, _) = plain_daemon().await;
+        let first = watch_thread(port, "s").await.unwrap();
+        let second = watch_thread(port, "s").await.unwrap();
+        drop(first);
+        drop(second);
+        assert!(thread_view(port, "s").is_some(), "nobody watches it, and it was dropped");
+        apply(&registry(), port, &state_note("idle"));
+        assert!(thread_view(port, "s").is_some(), "its next frame dropped it");
+    }
+
+    /// The 21st session evicts the least recently touched one nobody watches
+    /// (`evictIfNeeded`, `findEvictionTarget`); one watched stays, and
+    /// showing a cached one touches it.
+    #[tokio::test]
+    async fn the_twenty_first_session_evicts_the_least_recently_touched() {
+        let (port, _) = plain_daemon().await;
+        let held = watch_thread(port, "s0").await.unwrap();
+        show_and_leave(port, "s", 1..=19).await;
+        assert!((0..=19).all(|n| thread_view(port, &format!("s{n}")).is_some()), "twenty fit");
+        show_and_leave(port, "s", 20..=20).await;
+        assert!(thread_view(port, "s1").is_none(), "the oldest left one stayed");
+        assert!(thread_view(port, "s0").is_some(), "the watched one was evicted");
+        show_and_leave(port, "s", 2..=2).await;
+        show_and_leave(port, "s", 21..=21).await;
+        assert!(thread_view(port, "s2").is_some(), "showing it again didn't touch it");
+        assert!(thread_view(port, "s3").is_none());
+        drop(held);
+    }
+
+    /// What lives only in the store keeps it from eviction: a question waiting
+    /// on the person, messages a stop paused.
+    #[tokio::test]
+    async fn a_session_keeping_something_for_the_person_is_not_evicted() {
+        let (port, _) = scripted_daemon(|_, id| {
+            vec![json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}), ask_frame("ask-1")]
+        })
+        .await;
+        let watch = watch_thread(port, "s").await.unwrap();
+        within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
+        assert!(watch.keeps_for_person());
+        drop(watch);
+        show_and_leave(port, "o", 1..=20).await;
+        assert!(thread_view(port, "s").is_some(), "the question was evicted");
+        assert!(thread_view(port, "o1").is_none());
+
+        let (port, _) = plain_daemon().await;
+        let watch = watch_thread(port, "s").await.unwrap();
+        assert!(!watch.keeps_for_person());
+        registry().lock().unwrap().get_mut(&(port, "s".to_owned())).unwrap().store.state.queued_messages.push(QueuedMessage {
+            request_id: "r1".into(),
+            text: "later".into(),
+            image_paths: vec![],
+            placement: "end_of_turn".into(),
+            paused: true,
+        });
+        assert!(watch.keeps_for_person());
+        drop(watch);
+        show_and_leave(port, "o", 1..=20).await;
+        assert!(thread_view(port, "s").is_some(), "the paused message was evicted");
+        assert!(thread_view(port, "o1").is_none());
+    }
+
+    /// A cached session shows again without a load while its frames come; one
+    /// the daemon let go (`session_inactivity`) loads again, as the app's
+    /// store goes `NotLoaded`.
+    #[tokio::test]
+    async fn a_cached_session_the_daemon_let_go_loads_again() {
+        static LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = scripted_daemon(|_, id| {
+            LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}})]
+        })
+        .await;
+        let loads = || LOADS.load(std::sync::atomic::Ordering::SeqCst);
+        drop(watch_thread(port, "s").await.unwrap());
+        drop(watch_thread(port, "s").await.unwrap());
+        assert_eq!(loads(), 1, "a cached session loaded again");
+        apply(
+            &registry(),
+            port,
+            &json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": {"type": "session_inactivity"}}}),
+        );
+        drop(watch_thread(port, "s").await.unwrap());
+        assert_eq!(loads(), 2, "a session the daemon let go showed its cache");
+        drop(watch_thread(port, "s").await.unwrap());
+        assert_eq!(loads(), 2);
     }
 
     /// An unloaded session's questions wait for its next load (R:101652).

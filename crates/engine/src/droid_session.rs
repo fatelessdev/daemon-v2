@@ -81,7 +81,14 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
                 .map(|()| serde_json::json!({}))
         }
         DroidSessionAction::Compact { instructions, handoff } => {
-            zeron_harness::droid::compact_session(&session_id, instructions.as_deref(), handoff).await
+            let done = zeron_harness::droid::compact_session(&session_id, instructions.as_deref(), handoff).await;
+            // Compacting in place rewrites the session with no working-state
+            // broadcast (`handleCompactSession`); a handoff writes only the
+            // new session, which its new chat follows.
+            if done.is_ok() && !handoff {
+                crate::droid_mirror::nudge(&session_id);
+            }
+            done
         }
         DroidSessionAction::ContextBreakdown => zeron_harness::droid::context_breakdown(&session_id).await,
         DroidSessionAction::PauseLoop { cron_id } => loop_done(

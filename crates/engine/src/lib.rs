@@ -23,6 +23,8 @@ mod droid_transcript;
 mod droid_sync;
 mod droid_child;
 mod droid_mirror;
+#[doc(hidden)]
+pub use droid_mirror::{keepers_running as droid_mirror_keepers_running, keepers_started as droid_mirror_keepers_started};
 
 /// Which build this engine is: its git commit and when its executable was
 /// built (the file's modification time, in seconds), as
@@ -316,7 +318,7 @@ impl EngineCore {
         doc_host.set_workspace(workspace.clone());
         doc_host.set_sessions(sessions.clone());
         sessions.follow_chat_deletions(workspace.watch_chats());
-        droid_mirror::spawn(workspace.clone(), doc_host.clone(), sessions.clone());
+        droid_mirror::spawn(workspace.clone(), doc_host.clone(), sessions.clone(), data_dir);
         let plugins = plugins::Plugins::new(data_dir, &device_id);
         plugins.set_workspace(workspace.clone());
         // A service's `zeron.folders()`: where this device's chats and

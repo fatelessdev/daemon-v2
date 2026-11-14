@@ -3514,6 +3514,7 @@ impl Inner {
                 .and_then(|seen| entries.iter().position(|entry| entry.id == seen))
                 .map_or(0, |ix| ix + 1);
             entries.drain(..start);
+            entries.retain(|entry| !crate::droid_mirror::held_by_provider_session(harness_id, &entry.id));
         }
         entries.retain(|entry| Some(entry.id.as_str()) != current);
         let end = match provider {
