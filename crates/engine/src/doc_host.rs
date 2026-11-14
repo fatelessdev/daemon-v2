@@ -1259,6 +1259,15 @@ impl ChatDocHandle {
     }
 }
 
+/// Daemon: whether a doc id has a sync room. A bare Droid session's transcript
+/// id (`droid-session:{id}`, a subagent chip's ref) names no chat on the edge:
+/// its messages are read from Droid's daemon (`droid_transcript::watch_session`).
+/// Opened like a child doc it gets a local handle and no sync client, which
+/// dialed a room the edge answered 404 for, forever.
+fn has_room(chat_id: &str) -> bool {
+    !chat_id.starts_with(zeron_proto::droid_session::SESSION_TRANSCRIPT_PREFIX)
+}
+
 impl DocHost {
     pub(crate) fn downgrade(&self) -> WeakDocHost {
         WeakDocHost(Arc::downgrade(&self.inner))
@@ -2301,6 +2310,9 @@ impl DocHost {
     }
 
     pub fn activate_sync(&self, handle: &Arc<ChatDocHandle>) {
+        if !has_room(&handle.chat_id) {
+            return;
+        }
         handle.sync_background.store(false, Ordering::Release);
         if !handle.sync_started.load(Ordering::Acquire) {
             let _ = handle.sync_wait_since.compare_exchange(
@@ -2332,6 +2344,10 @@ impl DocHost {
         handle: &ChatDocHandle,
         wake_version: Option<i64>,
     ) -> Result<Option<SyncAdmission>, EngineError> {
+        if !has_room(&handle.chat_id) {
+            handle.sync_requested.store(false, Ordering::Release);
+            return Ok(None);
+        }
         if handle.room_gen >= 2 {
             return Ok(Some(SyncAdmission::Join));
         }
@@ -2368,6 +2384,9 @@ impl DocHost {
         chat_id: &str,
         wake_version: Option<i64>,
     ) -> Result<Option<SyncAdmission>, EngineError> {
+        if !has_room(chat_id) {
+            return Ok(None);
+        }
         if self.inner.store.snapshot_epoch(chat_id)? >= crate::chat2_host::CHAT2_DOC_EPOCH {
             return Ok(Some(SyncAdmission::Join));
         }
@@ -8015,6 +8034,30 @@ mod publication_eviction_tests {
         let same = host.open("local").unwrap();
         assert!(Arc::ptr_eq(&handle, &same));
         assert!(handle.sync_requested.load(Ordering::Acquire));
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn a_droid_session_transcript_id_never_asks_for_sync() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store,
+            DocHostConfig {
+                device_id: "writer".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let id = zeron_proto::droid_session::session_transcript_id("s1");
+        let handle = host.open(&id).unwrap();
+        assert!(!handle.sync_requested.load(Ordering::Acquire));
+        assert!(host.prepare_sync_admission(&handle, None).unwrap().is_none());
+        assert!(host.prepare_stored_sync_admission(&id, None).unwrap().is_none());
+        // An ordinary chat still asks.
+        let chat = host.open("chat").unwrap();
+        assert!(chat.sync_requested.load(Ordering::Acquire));
         host.shutdown_workers().await;
     }
 
