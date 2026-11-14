@@ -546,6 +546,8 @@ pub(crate) fn mark(id: &str) -> Option<&'static str> {
         "hermes" => "hermes",
         "antigravity" => "antigravity",
         "muse" => "muse",
+        // Daemon: Droid is driven here, not a registry agent (Factory's mark).
+        zeron_proto::DROID_SLUG => "droid",
         _ => return None,
     })
 }
