@@ -10,6 +10,10 @@
 >
 > Work in this order: (1) apply any answers in section 8 that changed the plan; (2) do the first unticked step in section 7; (3) write what you found into the section it belongs to and tick the step, **before** starting the next one. The user is on a small plan and sessions end without warning, so save after every step, keep tool output short (grep and `sed -n` ranges, never whole large files), and spawn no subagents. When a choice is the user's, add it to section 8 and ask.
 >
+> **Stop at 90% of the 5-hour usage limit.** Check usage after each finished step (in the Claude desktop app, the `mcp__ccd_session_mgmt__get_usage` tool; elsewhere, whatever the client offers, or ask the user). At 90%, start nothing new: write where you are into "Status" (what is done, what is half-done and how far, the exact next step), tick or untick section 7 and 5.1 to match, commit this file, and tell the user to hand off. Never let the limit cut you off with findings only in the conversation.
+>
+> Say things in plain words to the user. Terms like "lead" (a workstream's orchestrator session, the one chat the user talks to; its agents are its children) need a few words of explanation the first time.
+>
 > The user uses "plugin" and "template" interchangeably. They are different (section 2.1, 2.2): when the user says one, work out which they mean from context and say so, never take the word at face value.
 
 Living document. Each session appends what it found and ticks what it finished, so a fresh session can continue from this file alone. If a fact here looks stale, check it against `upstream/main` and correct it in place.
