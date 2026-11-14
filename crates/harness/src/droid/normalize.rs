@@ -234,6 +234,8 @@ pub(super) fn result_event(id: &str, name: &str, input: &Value, is_error: bool, 
         output,
         diff: (!is_error).then(|| diff(name, input)).flatten(),
         exit_code,
+        preview_paths: Vec::new(),
+        image_payloads: Vec::new(),
     }
 }
 

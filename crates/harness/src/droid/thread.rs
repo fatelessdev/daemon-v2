@@ -814,6 +814,7 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
         output_lines: None,
         output,
         diff: None,
+        preview_paths: Vec::new(),
         output_ref: None,
         diff_ref: None,
         diff_stats: None,

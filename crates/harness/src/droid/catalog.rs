@@ -103,6 +103,8 @@ pub(super) fn models(result: &Value) -> Vec<Model> {
                 description: (row["isCustom"] == true).then(|| "Your own model (BYOK)".into()),
                 reasoning_levels: levels,
                 options: vec![script_mode(row)],
+                provider: None,
+                default: false,
             })
         })
         .collect()

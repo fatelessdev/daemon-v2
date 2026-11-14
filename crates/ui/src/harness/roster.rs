@@ -640,6 +640,7 @@ mod tests {
                 resolved,
                 output: output.map(str::to_owned),
                 diff: None,
+                preview_paths: Vec::new(),
                 output_ref: None,
                 output_bytes: None,
                 diff_ref: None,

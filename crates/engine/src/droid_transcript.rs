@@ -414,8 +414,8 @@ impl Watch {
             .session
             .as_ref()
             .and_then(|(id, _)| zeron_harness::droid::thread_view(id));
-        let doc = match &self.source {
-            Source::Chat { snapshots, .. } => snapshots.borrow().entries.clone(),
+        let doc: Vec<SessionMessageEntry> = match &self.source {
+            Source::Chat { snapshots, .. } => snapshots.borrow().entries.iter().map(|entry| (**entry).clone()).collect(),
             Source::Session(_) => Default::default(),
         };
         let mut entries = join_view(view, &doc, &self.device);
@@ -767,6 +767,7 @@ mod tests {
             resolved: true,
             output: None,
             diff: None,
+            preview_paths: Vec::new(),
             output_ref: None,
             output_bytes: None,
             diff_ref: None,
