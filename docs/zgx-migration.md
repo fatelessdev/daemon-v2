@@ -749,6 +749,12 @@ The `droid` permission (the six touches in 4.1), `apps/zgx/src/plugins/droid.rs`
 - **Q4 Extras: decided.** Drop the lagoon scene (`crates/scene/lagoon.rs`, `ui/theme_scene.rs`). Keep the chat wallpaper option: zgx has its own (`settings/wallpaper.luau`, `#new-chat-background`, the `wallpaper` plugin setting), so check whether zgx's already covers Daemon's before porting anything. Extra themes: the user isn't sure Daemon added any; R12 shrinks to checking `crates/theme/src/builtins` and `browser/inline_page.rs`.
 - **Q6 Sign-in: confirmed.** No Zeron account; Daemon goes straight to the local profile, no intro or sign-in screen.
 
+### Answered 2026-11-14 (session 5)
+
+- **Archiving a working Droid chat: keep Zeron's** (Archive is disabled until the chat is stopped). The user: when the behaviour is almost the same, change Zeron as little as possible. Needs a row in `references/factory-deviations.md` when the zgx sidebar work lands (Factory asks and offers "Stop and archive").
+- **Autonomy: Droid's levels go in Zeron's own access chip** ("can't we show our droid's permissions level the same way"), not in the model menu. Fact for the builder: in zgx the chip's three choices are fixed for every agent (`ui/ds/composer.luau:369`, `src/chat.rs:5746`, `:3315`); it was the GPUI app whose chip followed the agent (`access_modes()`). So this is the small hook of 5.8's way (2): the host sends a Droid chat's four levels and the chip draws what it is given.
+- **Queue: asked again with pros and cons, the planning model recommending Zeron's queue as it is.** Not answered yet.
+
 ### Still open
 
 - Q8. Answered 2026-11-14: one sidebar for every harness, no Droid-only filter ("nah im cool").
