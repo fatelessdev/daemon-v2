@@ -51,10 +51,46 @@ What changes for the user: Droid transcripts are stored twice and travel through
 - **To try, by the user, before the commit:** (1) start with many old Droid chats: few `droid` processes, and they go about 30 minutes later; (2) run an old chat from the `droid` CLI or let an automation fire in one: its reply reaches the phone; (3) a turn in a recent chat shows whole on the phone, last message included; (4) an unanswered question stays answerable from the phone; (5) Droid, another provider, back to Droid: Droid is not handed its own last reply.
 - **Not run:** the supervisor and keeper against a real daemon, `verify-droid-harness`, the TLA+ routing models (store load and eviction changed, so `verify-droid-routing-formal` is due).
 
-### Session 4, rounds 2 and 3 (handed to the same subagent 2026-11-14; nothing reported back yet)
+### Session 4, rounds 2 and 3 (handed to the same subagent 2026-11-14; built, see "Session 6" below)
 
 - **Round 2:** (1) the caught-up stamps saved to one small file in the engine's data dir, so a restart loads only chats whose session moved while the engine was off; (2) Factory's idle cache in `store.rs`: an unwatched entry stays until more than 20 are cached for the port, then the least recently touched forgettable one goes (`KHs`, `findEvictionTarget`), and a cached entry the daemon let go must load again on the next watch; (3) a `droid_mirror` nudge called from Daemon's own code after each call that changes a session without a working-state broadcast (manual compress, `add_user_message` with `skipAgentLoop`, whatever else it finds); (4) a deviation row for the skipped pinned message.
 - **Round 3, the test that replaces the user's hand checks:** `mirror_on_real_droid.rs` beside `.claude/skills/verify-droid-routing-formal/confirm/wider/engine_on_real_droid.rs`: the real engine and driver against the isolated Droid and scripted model of `verify-droid-harness/wider/serve.ts` (own port and home, never 37643; `DROID_EXECUTABLE` = the main checkout's `droid/dist/droid.exe`). Seven journeys: a turn's copies; the keeper going and coming back; a lead made to speak by its agent after its turn; a restart that does not reload, and one that does after a change; a waiting question keeps its keeper; compress nudges; one load per changed chat, not per chat.
 - **What nothing here can check:** the phone showing the copies (the doc holding them is checked instead; the phone read the same doc in session 3's hand test), and the 30-minute reaping of Droid's per-session processes (Droid's own timer, read not run).
 - **The old test engine is still running** (`zeron-engine.exe` from the worktree's `target\debug`, started 2026-11-14 for the session 3 hand test, with Droid's daemon on 37643). It locks its exe, so a rebuild fails at the link with "Access is denied" (one 8-minute build lost to this). Stopping it from a tool call was refused; the subagent renames the exe aside before building. The user can end it in Task Manager whenever convenient.
 
+### Session 6 (2026-11-14, evening): rounds 2 and 3 reviewed by the planning model
+
+**Read:** the whole worktree diff (`droid_mirror.rs`, `store.rs`, `droid/mod.rs`, `droid_session.rs`, `lib.rs`, `sessions.rs`, rows 114 and 115, `factory-map.md`). **Verdict: sound, nothing to send back.** What was checked and holds:
+
+- `store.rs`: an entry with a receiver is never evictable, so the `watch()` that is loading can't lose its own entry; eviction runs where an entry is added, after a load, when a `ThreadWatch` drops and when a followed child settles; a cached entry keeps taking its frames (`apply` no longer forgets an unwatched one); `session_inactivity` and its three siblings mark a loaded store stale, so the next watch loads again (before this, a session Droid's daemon had let go was served from the old copy for good); a lagging feed reloads only watched stores now and marks cached ones stale.
+- `droid_mirror.rs`: a keeper's end always reaches the supervisor (`Drop`), which ignores one it already replaced (keeper ids) and starts a new one if a broadcast came after the keeper's last look (the pokes counter), so no wake-up is lost between "caught up" and "gone"; stamps are a second early on purpose (a load too many, never a change missed), dropped when a chat leaves the mirror or changes session, and a stamp ahead of the clock is ignored.
+- The nudge: `handleCompactSession` (`droid/src/exec/streamingJsonRpcExecRunner.ts:7340-7424`) was re-read; it refuses unless the session is idle and never sets a working state, so nothing is broadcast.
+
+**Small things noted, none blocking:**
+1. `nudge`'s doc comment names "a change of folder" as a caller; only an in-place compress calls it (the table below says why a folder change needs none). Comment to be corrected before the commit.
+2. `sessions_moved_since` reads Droid's listing back to the oldest stamp of any chat, 100 rows a call. With every chat stamped that is the whole listing at each engine start or reconnect (about 20 calls for 2000 sessions). Cheap next to what it replaced; a single "broadcasts were last followed at" time would cut it to the sessions that moved since, if it ever shows up in a profile.
+3. A keeper that is not caught up and has nothing to write (Droid working, a run holding the chat, a question waiting) looks again every 5 s, and each look opens the doc and plans over the whole transcript. For a waiting question that is right. For a parked run it is the open question below.
+4. A load that fails leaves a not-loaded entry in the cache until it is evicted or watched again (it used to go at the session's next frame). Harmless.
+
+**Open, for the user (the parked-run question).** After a turn run by this engine, Zeron keeps the run parked for up to 30 minutes (`ZERON_SESSION_IDLE_MS`), and `caught_up` wants no run, so the keeper stays that long: the session's watch is held, the doc is read every 5 s, and the chat's stamp isn't written until the run is reaped. Nothing is gained by it: a new turn makes Droid's daemon broadcast, which starts a keeper again. Planning model's lean: a run that is parked between turns should not count; only a run in a turn should.
+
+**Which of Daemon's own calls need a nudge (the subagent's table, from its report; Droid's lines read by it, the compress row re-read in review):**
+
+| Action | Working-state broadcast? | Changes messages? | Nudge? | Decided by |
+|---|---|---|---|---|
+| Compact, in place | No (the handler never sets a working state) | Yes (summary plus cutoff in the same session) | **Yes** | `droid/src/exec/streamingJsonRpcExecRunner.ts:7340-7424`; `hooks/compaction/flows.ts:157-198` |
+| Compact, handoff | No | Only the new session | No: the GPUI binds a new chat to it, which the supervisor sees as a new session | `flows.ts:157-168`; `crates/ui/src/shell/droid_session.rs:588-604` |
+| ChangeDirectory | No | No (cwd, settings, MCP only) | No | `streamingJsonRpcExecRunner.ts:6413-6455`; `utils/sessionCwd.ts:207-245` |
+| Rewind | n/a | New session | No: new chat via `BIND_DROID_SESSION`, seen as a session change | `droid-request-handler.ts:17018`; `crates/ui/src/shell/droid_rewind.rs:134-145`; `rpc.rs:4187` |
+| Fork | n/a | New session | No: same path as Rewind (side chat) | `droid-request-handler.ts:17068` |
+| QueueMessage / SendQueuedNow | It runs as a turn, so yes | Only when it runs | No | `streamingJsonRpcExecRunner.ts:3060-3091` (UpdateQueue goes to `processRequestQueue`) |
+| RemoveQueued | No | No | No | same lines (the `releaseAdmittedTurn` branch) |
+| Pause/Resume/StopLoop | No | No (cron config) | No | `update_cron` / `delete_cron` |
+| KillBackgroundProcess, ApplyWorkstreamModels, SetWorkstreamSymbol | No | No | No | process kill / `update_session_settings` |
+| `add_user_message` with `skipAgentLoop` (only `workstream_launch.rs:141`) | No | Yes, but llm_only and before the chat exists | No: the chat's first keeper loads it | `streamingJsonRpcExecRunner.ts:4616-4661` |
+
+Not covered: `DROID_DAEMON_CALL` passes any daemon method through; its only caller today is the read-only `daemon.list_custom_models`.
+
+**Round 3 as built.** `mirror_on_real_droid.rs` lives only in the skill folder (`.claude/skills/verify-droid-routing-formal/confirm/wider/`, gitignored; copied to the main checkout in session 6 with `SKILL.md`, `confirm-wider.ps1` and `verify-droid-harness/wider/serve.ts`). Journey 3 uses a scripted move `REPORT_TO <session>`: a finished agent does not wake its lead by itself in Droid, it reaches it through `SendMessage`. Journey 6 goes red with the nudge disabled; journeys 4 and 7 go red without the stamps (3 loads, not 1).
+
+**Tests re-run in session 6:** harness `droid::store` 23, engine `droid_mirror` 17, `droid_return` 1, all pass. `confirm-wider.ps1 -RealDroid`: RESULT PENDING (running as this was written).
