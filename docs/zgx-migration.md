@@ -12,7 +12,7 @@
 >
 > **Stop at 90% of the 5-hour usage limit.** Check usage after each finished step (in the Claude desktop app, the `mcp__ccd_session_mgmt__get_usage` tool; elsewhere, whatever the client offers, or ask the user). At 90%, start nothing new: write where you are into "Status" (what is done, what is half-done and how far, the exact next step), tick or untick section 7 and 5.1 to match, commit this file, and tell the user to hand off. Never let the limit cut you off with findings only in the conversation.
 >
-> Say things in plain words to the user. Terms like "lead" (a workstream's orchestrator session, the one chat the user talks to; its agents are its children) need a few words of explanation the first time.
+> Say things in plain words to the user. Terms like "lead" (a workstream's main session, the one chat the user talks to, which spawns the workstream's agents; `GLOSSARY.md`. A mission's equivalent is its orchestrator, a different thing) need a few words of explanation the first time.
 >
 > The user uses "plugin" and "template" interchangeably. They are different (section 2.1, 2.2): when the user says one, work out which they mean from context and say so, never take the word at face value.
 
