@@ -399,6 +399,8 @@ Daemon's GPUI code was written in two layers: modules that decide, "as the Facto
 
 Keeping it in Rust changes neither behaviour nor look: it is the same code that decides today, and the drawing is Luau either way. Trade-offs: a rule change needs a Rust rebuild (Luau hot-reloads); Daemon's plugins then need Daemon's host, so they are not installable on stock Zeron (already true once they ask the `droid` permission). **Per file, not all 45:** rules over data (roster grouping, PR grouping, lead cards, listeners, Ledger, worktree rules) stay in Rust; logic that is really the live state of a form being typed into (`custom_model_form.rs`, parts of `automations/schedule.rs`) may be better in Luau beside its inputs, with validation still callable in Rust. Sort the 45 on that line during the 5.4 checks.
 
+**Decided 2026-11-14 (the user leaned to keeping it and asked for the long-run call): rules stay in Rust.** The "one language, one folder" cost is answered by layout, not by a rewrite: one Rust module per feature in the UI-free crate, one plugin folder per feature, the same names on both sides (`roster.rs` ↔ `roster.luau`), and the proxy between them thin (no rules in it). Long-run reasons: Factory changes its rules and Daemon must re-sync them, which is safest where each rule cites Factory's line and has a test; Rust rules can run off the UI thread and can later serve the engine, other devices and the mobile apps, which share the Rust crates; and it matches how upstream's own core is split, so upstream's future changes to the host keep fitting.
+
 ### 5.5 R8 checked: listeners, Ledger, PRs, and the lead's transcript pieces (first pass 2026-11-14)
 
 What each is, from Daemon's module headers (Factory's renderer lines are cited there):
