@@ -43,7 +43,7 @@ Rules for this file (the user, 2026-11-10):
 - [opencode-providers](#opencode-providers): 2026-11-07 decisions for DeepSeek via OpenCode in Daemon: Factory's Custom Models page + provider presets, OpenCode Go plan, {sessionId} header placeholder in Droid, Go 5h/week/month meters
 - [whole-app-sweep](#whole-app-sweep): Whole-app sweep (Factory gaps, bugs, frontend glitches, performance, sloppy code) started 2026-11-10; read and keep updating references/sweep/HANDOFF.md
 - [stop-at-95-percent](#stop-at-95-percent): On long autonomous work, stop at 90% of the 5-hour plan limit (was 95%); check with the ccd get_usage tool
-- [zgx-wait-for-windows](#zgx-wait-for-windows): LIFTED 2026-11-14: zgx shipped for Windows in Zeron 0.3.x and the user asked for a plan to move Daemon to it; plan lives in docs/zgx-migration.md
+- [zgx-wait-for-windows](#zgx-wait-for-windows): LIFTED 2026-11-14: zgx shipped for Windows in Zeron 0.3.x and the user asked for a plan to move Daemon to it; plan lives in docs/zgx/HANDOFF.md
 - [daemon-only-droid-client](#daemon-only-droid-client): 2026-11-14 the user uses Droid only through Daemon; don't design for Factory's desktop app or the droid CLI touching the same sessions
 - [test-it-yourself](#test-it-yourself): Do the checking yourself (scripts, a real droid daemon, driving the app); hand the user a manual test only when there is no other way
 - [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
@@ -539,7 +539,7 @@ On long autonomous work (the whole-app sweep), stop at 90% of the 5-hour usage l
 
 ## zgx-wait-for-windows
 
-**Lifted 2026-11-14.** Upstream v0.3.0 is "the zgx app's first stable release" and 0.3.4 ships Windows terminal tabs; the user asked for a plan to move everything Daemon built on GPUI to zgx. The findings, plan, open questions and the handoff prompt are in `docs/zgx-migration.md`: read it before any zgx work, and write findings into it as you go (the user runs short sessions across several accounts and resumes from that file). What follows is history. The user says "plugin" and "template" interchangeably (their words, 2026-11-14: "make sure to correct me and not take it at face value"): in zgx a plugin is a sandboxed add-on and a template is Zeron's own interface files replaced one by one, so work out which is meant and say so.
+**Lifted 2026-11-14.** Upstream v0.3.0 is "the zgx app's first stable release" and 0.3.4 ships Windows terminal tabs; the user asked for a plan to move everything Daemon built on GPUI to zgx. The notes are the folder `docs/zgx/`: `HANDOFF.md` is the short page that is always true as of now (the handoff prompt, where it stands, what to do next, an index); findings, briefs, decisions and the dated log each have their own file, so sessions on several accounts don't edit the same one. Read `HANDOFF.md` before any zgx work, then only the files its step names, and write findings into the file the index gives as you go (the user runs short sessions across several accounts and resumes from that folder; they chose the folder over one big file on 2026-11-14, when the single `docs/zgx-migration.md` had grown to 171 KB). What follows is history. The user says "plugin" and "template" interchangeably (their words, 2026-11-14: "make sure to correct me and not take it at face value"): in zgx a plugin is a sandboxed add-on and a template is Zeron's own interface files replaced one by one, so work out which is meant and say so.
 
 *project*
 
@@ -575,4 +575,4 @@ The user, 2026-11-14, handed a five-step in-app checklist for the Droid mirror: 
 
 The user, 2026-11-14: "can you not proceed with the other research stuff that is left from the doc and keep updating it cause checks and tests and builds or even subagents implementing take too much time so to parallize the work".
 
-**How to apply:** on the zgx move (`docs/zgx-migration.md`), never idle on a background build, test run or implementing subagent: take the next unticked research item (R8 groups in 5.1, then the rest of section 7), write it into the plan file and commit that file as each batch lands. Related: [[zgx-wait-for-windows]].
+**How to apply:** on the zgx move (`docs/zgx/HANDOFF.md`), never idle on a background build, test run or implementing subagent: take the next unticked research item (R8 groups in 5.1, then the rest of section 7), write it into the plan file and commit that file as each batch lands. Related: [[zgx-wait-for-windows]].

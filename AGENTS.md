@@ -30,7 +30,7 @@ Every place Daemon differs from Factory gets a row in `references/factory-deviat
 
 ## Native, not a wrapper
 
-Daemon is moving from GPUI to zgx, Zeron's Luau interface (`apps/zgx`). On zgx, Droid is an ordinary harness in Zeron's own window and its features are added there as Daemon plugins and small hooks; there is no separate mode (`docs/adr/0005-droid-lives-in-zerons-zgx-interface.md`, which supersedes ADR 0003). Read `docs/zgx-migration.md` before any interface work: it holds the plan, the findings and where each piece goes. The goal is still 1:1 parity in behaviour: whatever Factory's app can do, Daemon can do.
+Daemon is moving from GPUI to zgx, Zeron's Luau interface (`apps/zgx`). On zgx, Droid is an ordinary harness in Zeron's own window and its features are added there as Daemon plugins and small hooks; there is no separate mode (`docs/adr/0005-droid-lives-in-zerons-zgx-interface.md`, which supersedes ADR 0003). Read `docs/zgx/HANDOFF.md` before any interface work: it holds the plan, the findings and where each piece goes. The goal is still 1:1 parity in behaviour: whatever Factory's app can do, Daemon can do.
 
 The GPUI harness mode (`crates/ui/src/harness/` and its hooks) is frozen: keep it compiling as the behaviour reference, add nothing to it, fix only a bug the user reports. The rules below that speak of "harness mode" apply to Droid's features wherever they are drawn.
 

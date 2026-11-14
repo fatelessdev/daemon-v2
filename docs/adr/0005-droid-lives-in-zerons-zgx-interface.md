@@ -13,7 +13,7 @@ Where each piece goes:
 
 What does not change from ADR 0003: no feature is cut, shrunk or bent to keep the diff small or to fit a Zeron shape. When Zeron has no shape for a Factory feature, Daemon builds one as a plugin or a hook; it does not drop the feature. Everything drawn keeps Zeron's design language. Every departure from Factory's behaviour still gets a row in `references/factory-deviations.md`. No backward compatibility.
 
-The GPUI harness mode (`crates/ui/src/harness/` and the rest) is frozen: it stays compiling as the behaviour reference and the daily app, gets no new features, and is deleted when zgx reaches parity. The plan and its findings are in `docs/zgx-migration.md`.
+The GPUI harness mode (`crates/ui/src/harness/` and the rest) is frozen: it stays compiling as the behaviour reference and the daily app, gets no new features, and is deleted when zgx reaches parity. The plan and its findings are in `docs/zgx/HANDOFF.md`.
 
 ## Considered options
 
@@ -24,5 +24,5 @@ The GPUI harness mode (`crates/ui/src/harness/` and the rest) is frozen: it stay
 ## Consequences
 
 - Droid chats share the sidebar with every other harness's chats; the old rule that each mode hides the other's sessions is gone.
-- Daemon edits a handful of upstream lines for the `droid` permission (`apps/zgx/src/plugins/grants.rs`, `crates/engine/src/plugins/manifest.rs` and `capability.rs`, the consent words) and adds hooks one at a time; each is listed in `docs/zgx-migration.md`.
+- Daemon edits a handful of upstream lines for the `droid` permission (`apps/zgx/src/plugins/grants.rs`, `crates/engine/src/plugins/manifest.rs` and `capability.rs`, the consent words) and adds hooks one at a time; each is listed in `docs/zgx/HANDOFF.md`.
 - The 2026-11-01 design's failure (features "sandbagged" into Zeron shapes) is guarded by the mockup step and by the rule above that nothing is cut.
