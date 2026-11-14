@@ -37,7 +37,7 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// Whether a part goes in a Droid chat's doc: everything but what the session
 /// itself holds (its text, thinking and tool calls). A subagent's chip stays,
 /// since the doc holds its transcript's ref and lifecycle.
-fn doc_keeps(part: &MessagePart) -> bool {
+pub(crate) fn doc_keeps(part: &MessagePart) -> bool {
     match part {
         MessagePart::Text { .. } | MessagePart::Reasoning { .. } => false,
         MessagePart::Tool { call, .. } => call.is_subagent_spawn(),
@@ -96,8 +96,14 @@ pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], devic
 /// [`join`] of a view that's the caller's to use up: every frame joins the
 /// whole conversation, so it isn't copied a second time on the way.
 pub(crate) fn join_view(view: Option<ThreadView>, doc: &[SessionMessageEntry], device: &str) -> Vec<SessionMessageEntry> {
+    // The doc's copies of Droid's messages are for readers that have only
+    // the synced doc (`droid_mirror`); here the session itself is read. Left
+    // in, they'd show twice, and a copy a compaction hid from the session
+    // would come back as another provider's history (older than the
+    // session's first message).
+    let doc: Vec<&SessionMessageEntry> = doc.iter().filter(|e| !crate::droid_mirror::is_mirrored(&e.id)).collect();
     let Some(mut view) = view.filter(|view| view.loaded) else {
-        return doc.to_vec();
+        return doc.into_iter().cloned().collect();
     };
     let view = &mut view;
     // The person's messages show as Droid stored them, as the app draws them
@@ -106,7 +112,7 @@ pub(crate) fn join_view(view: Option<ThreadView>, doc: &[SessionMessageEntry], d
     let view = &*view;
     for piece in &mut pieces {
         for part in &mut piece.parts {
-            take_chip(part, doc);
+            take_chip(part, &doc);
             open_from_session(part, &view.subagents);
         }
     }
@@ -132,7 +138,7 @@ pub(crate) fn join_view(view: Option<ThreadView>, doc: &[SessionMessageEntry], d
         _ => false,
     };
     let mut extra = Vec::new();
-    for entry in doc {
+    for &entry in &doc {
         if pieces.iter().any(|p| p.id == entry.id) {
             continue;
         }
@@ -234,7 +240,7 @@ fn open_from_session(part: &mut MessagePart, subagents: &[zeron_proto::droid_ses
 }
 
 /// A subagent's ref, status and tail, which its chip in the doc keeps.
-fn take_chip(part: &mut MessagePart, doc: &[SessionMessageEntry]) {
+fn take_chip(part: &mut MessagePart, doc: &[&SessionMessageEntry]) {
     let MessagePart::Tool { id, subagent_ref, subagent_status, subagent_tail, .. } = part else {
         return;
     };
@@ -339,7 +345,7 @@ pub(crate) fn is_droid_chat(chat: &Chat) -> bool {
 }
 
 /// The Droid session a chat runs on, if it has one yet.
-fn session_of(chat: &Chat) -> Option<String> {
+pub(crate) fn session_of(chat: &Chat) -> Option<String> {
     let owner = chat.harness_session_harness.as_deref();
     chat.harness_session_id
         .clone()
@@ -568,7 +574,7 @@ impl Watch {
 /// connection, so the chat follows the session on the next one
 /// (`DroidReconnect.tla`, `Rewatch`). `following` is the session watched now
 /// and whether its watch closed.
-fn watch_again(following: Option<(&str, bool)>, wanted: Option<&str>, unread: bool) -> bool {
+pub(crate) fn watch_again(following: Option<(&str, bool)>, wanted: Option<&str>, unread: bool) -> bool {
     match following {
         Some((id, closed)) => Some(id) != wanted || unread || closed,
         None => wanted.is_some() || unread,
@@ -966,6 +972,20 @@ mod tests {
             entry("a1", MessageRole::Assistant, 2, vec![text("t", "codex says")]),
         ];
         assert_eq!(shape(&join(Some(&view), &doc, "d")), [("u1".into(), 1), ("a1".into(), 1), ("u2".into(), 1)]);
+    }
+
+    #[test]
+    fn the_docs_copies_of_droids_messages_stay_out_of_the_join() {
+        // After a compaction the session starts after the copies: left in,
+        // they'd read as another provider's history above it.
+        let compacted = view(vec![piece("a5", false, 50, vec![text("t0@a5", "after")])]);
+        let doc = [
+            entry("u1", MessageRole::User, 1, vec![text("t", "hi")]),
+            entry("droid-msg:a1", MessageRole::Assistant, 2, vec![text("t0@a1", "before")]),
+            entry("droid-msg:a5", MessageRole::Assistant, 50, vec![text("t0@a5", "after")]),
+        ];
+        assert_eq!(shape(&join(Some(&compacted), &doc, "d")), [("u1".into(), 1), ("a5".into(), 1)]);
+        assert_eq!(shape(&join(None, &doc, "d")), [("u1".into(), 1)], "nor with no session read");
     }
 
     #[test]

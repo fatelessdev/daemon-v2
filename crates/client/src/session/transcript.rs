@@ -449,4 +449,53 @@ mod tests {
         assert_eq!(entries[0].message.parts.len(), 2);
         assert!(rig.tracker.contains_id("c1"));
     }
+
+    #[test]
+    fn a_mirrored_droid_turn_reads_as_one_entry_with_its_roots_status() {
+        // As the host's Droid mirror (`droid_mirror`) writes a turn: a root
+        // that shows the turn's status, each later message continuing it.
+        let mut rig = Rig::new();
+        rig.doc.push_message(&user("u1", "go")).unwrap();
+        let reply = |id: &str, root: Option<&str>, status| SessionMessageEntry {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Text {
+                id: format!("t0@{id}"),
+                text: id.into(),
+            }],
+            created_at: 2,
+            device_id: "host".into(),
+            status: Some(status),
+            continuation_of: root.map(Into::into),
+            duration_ms: None,
+        };
+        let root = "droid-msg:a1";
+        rig.doc
+            .push_message(&reply(root, None, MessageStatus::Streaming))
+            .unwrap();
+        rig.doc
+            .push_message(&reply("droid-msg:a2", Some(root), MessageStatus::Complete))
+            .unwrap();
+        rig.doc
+            .push_message(&reply("droid-msg:a3", Some(root), MessageStatus::Streaming))
+            .unwrap();
+        rig.refresh();
+        let entries = rig.tracker.entries();
+        assert_eq!(entries.len(), 2);
+        let turn = &entries[1].message;
+        assert_eq!(turn.id, root);
+        assert_eq!(turn.parts.len(), 3);
+        assert_eq!(turn.status, Some(MessageStatus::Streaming));
+        // The turn ends: the root says so.
+        rig.doc
+            .set_message_status("droid-msg:a3", MessageStatus::Complete)
+            .unwrap();
+        rig.doc
+            .set_message_status(root, MessageStatus::Complete)
+            .unwrap();
+        rig.refresh();
+        let entries = rig.tracker.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].message.status, Some(MessageStatus::Complete));
+    }
 }
