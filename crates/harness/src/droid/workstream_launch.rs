@@ -195,7 +195,7 @@ mod tests {
 
     fn config() -> ChatConfig {
         serde_json::from_value(json!({
-            "harness": "droid",
+            "harness": zeron_proto::DROID_SLUG,
             "model": "gpt-5",
             "reasoning": null,
             "sandbox": "workspace-write",

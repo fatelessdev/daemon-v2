@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 /// `devin`, …) and safe as a directory name on every platform.
 pub const REGISTRY_SLUG_PREFIX: &str = "acp.";
 
+/// [`HarnessId::Droid`]'s wire slug. Registry-shaped on purpose: stock Zeron
+/// clients, built without Droid, refuse an unknown built-in slug but decode
+/// any `acp.*` one as a registry agent, so they can still hold, send with
+/// and switch to a Droid chat. `daemon-droid`, not the registry's own
+/// `factory-droid`, so a stock desktop never takes it for its generic ACP
+/// Droid. [`HarnessId::from_slug`] claims it before the registry branch.
+pub const DROID_SLUG: &str = "acp.daemon-droid";
+
 /// An agent added from the ACP registry, by its interned slug
 /// (`acp.<registry id>`). Interned so [`HarnessId`] stays `Copy` and its
 /// slug `&'static`: the set is bounded by what a device has ever added or
@@ -18,9 +26,11 @@ pub struct RegistryAgent(&'static str);
 impl RegistryAgent {
     /// The agent for a registry id (`gemini`), or `None` for one that isn't
     /// a registry id (the registry's ids are lowercase letters, digits, `-`,
-    /// `_` and `.`, at most 64 long).
+    /// `_` and `.`, at most 64 long). Droid's id ([`DROID_SLUG`]) is never
+    /// one: that slug is [`HarnessId::Droid`].
     pub fn new(registry_id: &str) -> Option<Self> {
-        let valid = !registry_id.is_empty()
+        let valid = DROID_SLUG.strip_prefix(REGISTRY_SLUG_PREFIX) != Some(registry_id)
+            && !registry_id.is_empty()
             && registry_id.len() <= 64
             && registry_id
                 .bytes()
@@ -128,7 +138,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "antigravity",
                     "muse",
                     "mock",
-                    "droid",
+                    DROID_SLUG,
                     "acp.<registry id>",
                 ],
             )
@@ -170,13 +180,17 @@ impl HarnessId {
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
             HarnessId::Mock => "mock",
-            HarnessId::Droid => "droid",
+            HarnessId::Droid => DROID_SLUG,
             HarnessId::Registry(agent) => agent.slug(),
         }
     }
 
     /// Inverse of [`Self::as_str`]; `None` for a slug this build does not know.
     pub fn from_slug(slug: &str) -> Option<HarnessId> {
+        // Droid's slug is registry-shaped: claim it before the registry does.
+        if slug == DROID_SLUG {
+            return Some(HarnessId::Droid);
+        }
         if let Some(agent) = RegistryAgent::from_slug(slug) {
             return Some(HarnessId::Registry(agent));
         }
@@ -215,6 +229,28 @@ mod registry_slug_tests {
             assert_eq!(HarnessId::from_slug(bad), None, "{bad}");
         }
         assert!(serde_json::from_value::<HarnessId>(serde_json::json!("nope")).is_err());
+    }
+
+    #[test]
+    fn droid_wears_a_registry_shaped_slug_but_stays_droid() {
+        assert_eq!(HarnessId::Droid.as_str(), "acp.daemon-droid");
+        assert_eq!(HarnessId::from_slug("acp.daemon-droid"), Some(HarnessId::Droid));
+        assert_eq!(HarnessId::Droid.registry(), None);
+        assert_eq!(serde_json::to_value(HarnessId::Droid).unwrap(), serde_json::json!("acp.daemon-droid"));
+        let back: HarnessId = serde_json::from_value(serde_json::json!("acp.daemon-droid")).unwrap();
+        assert_eq!(back, HarnessId::Droid);
+        // No registry agent can carry Droid's slug.
+        assert_eq!(RegistryAgent::new("daemon-droid"), None);
+        assert_eq!(RegistryAgent::from_slug("acp.daemon-droid"), None);
+        // The old slug is gone, with no fallback.
+        assert_eq!(HarnessId::from_slug("droid"), None);
+        assert!(serde_json::from_value::<HarnessId>(serde_json::json!("droid")).is_err());
+        // Real registry agents, the registry's own Factory Droid among them,
+        // stay registry agents.
+        for slug in ["acp.gemini", "acp.factory-droid"] {
+            let id = HarnessId::from_slug(slug).expect(slug);
+            assert_eq!(id.registry().map(RegistryAgent::slug), Some(slug));
+        }
     }
 }
 

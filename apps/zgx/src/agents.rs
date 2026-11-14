@@ -772,7 +772,7 @@ impl Agents {
                     ("mark", mark(id).map_or(Value::Nil, Value::from)),
                     // An agent added from the ACP registry: its one-ink icon
                     // (it has no mark), and no accounts of Zeron's to show.
-                    ("registry", Value::Bool(id.starts_with("acp."))),
+                    ("registry", Value::Bool(id.starts_with("acp.") && id != zeron_proto::DROID_SLUG)),
                     ("icon", h["icon"].as_str().map_or(Value::Nil, Value::from)),
                     ("installed", Value::Bool(h["installed"].as_bool().unwrap_or(true))),
                     ("can_install", Value::Bool(h["canInstall"].as_bool().unwrap_or(false))),
@@ -975,7 +975,7 @@ impl Agents {
             .borrow()
             .iter()
             .filter(|h| h["enabled"].as_bool().unwrap_or(true) && h["installed"].as_bool().unwrap_or(true))
-            .filter_map(|h| h["id"].as_str().filter(|id| id.starts_with("acp.")).map(str::to_owned))
+            .filter_map(|h| h["id"].as_str().filter(|id| id.starts_with("acp.") && *id != zeron_proto::DROID_SLUG).map(str::to_owned))
             .collect();
         for id in registry {
             let agents = self.clone();
@@ -1360,7 +1360,7 @@ impl Agents {
             match poll["status"].as_str() {
                 Some("done") => {
                     self.load_accounts(false).await;
-                    if id.starts_with("acp.") {
+                    if id.starts_with("acp.") && id != zeron_proto::DROID_SLUG {
                         // (Before it settles: the row goes from the sign-in
                         // to signed in, not back to the sign-in first.)
                         self.clone().load_sign_in(id.clone(), true).await;

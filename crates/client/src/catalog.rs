@@ -174,7 +174,7 @@ pub fn harness_label(id: &str) -> String {
         "antigravity" => "Antigravity",
         "muse" => "Muse Code",
         "mock" => "Mock",
-        "droid" => "Droid",
+        zeron_proto::DROID_SLUG => "Droid",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -351,7 +351,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
         ],
         // Droid's models are the user's own settings: until its catalog
         // arrives, the session uses whatever model Droid is set to.
-        "droid" => vec![model(
+        zeron_proto::DROID_SLUG => vec![model(
             "default",
             "Droid default",
             "The model Droid's settings choose",
