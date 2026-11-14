@@ -567,7 +567,7 @@ The user, 2026-11-14, handed a five-step in-app checklist for the Droid mirror: 
 
 **Why:** manual test passes cost the user time they don't want to spend; they had just done one for session 3.
 
-**How to apply:** before listing anything "to try", do it: drive a real `droid daemon` (the `verify-droid-harness` skill), script the engine's RPC, read the doc, logs and process list, drive zgx (`--inspect`) where a window is needed. Tell the user only the steps nothing here can reach (their phone, a process I'm not permitted to stop), each with why. Whether my own run stands in for the in-app try before a commit ([[commit-after-in-app-test]]) was not said: ask once when it first comes up.
+**How to apply:** before listing anything "to try", do it: drive a real `droid daemon` (the `verify-droid-harness` skill), script the engine's RPC, read the doc, logs and process list, drive zgx (`--inspect`) where a window is needed. Tell the user only the steps nothing here can reach (their phone, a process I'm not permitted to stop), each with why. Whether my own run stands in for the in-app try before a commit ([[commit-after-in-app-test]]): 2026-11-14 (session 7), asked about the zgx mirror work (all targeted tests plus the full real-Droid run green), the user picked "Yes, tests are enough" and it was committed. My reading, not their words: this covers engine and driver work that a real-Droid run exercises; for something only visible in a window, look at it in zgx yourself before committing, and ask if neither covers it.
 
 ## research-in-parallel
 
