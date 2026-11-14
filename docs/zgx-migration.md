@@ -23,7 +23,7 @@ Living document. Each session appends what it found and ticks what it finished, 
 - 2026-11-14, session 1: upstream fetched (not merged). Sections 1 to 4 written from a first pass. Sections 5 to 7 have a first cut. R1 and R3 done. The user answered Q1 to Q4 (section 8); their Q1 answer changes section 4's recommendation from "a Daemon template" to "plugins plus a host module if R11 allows", so **do R10 and R11 next**, then R2.
 - 2026-11-14, session 1 (later): vehicle decided (4.1), R11's first half done, Q4 to Q6 answered. **Next: R11b, then R2, then R10.**
 - 2026-11-14, session 1 (last): R11b and R2 done (4.2, 4.3). **Next: R10, the consent grep in 4.2, R5 (shell and sidebar against Factory's), then R8 (fill the ledger file by file) and R13 (mockups).**
-- 2026-11-14, session 1 (while B0 runs): Workstreams group checked (5.2). B0 is running in its own worktree on branch `claude/zgx-upstream-merge-349f10`; it was told to batch its tests. **Research next: listeners/Ledger/PRs, then the transcript pieces (agent groups, lead cards) against `ds/transcript`.** Roster/agents done (5.3).
+- 2026-11-14, session 1 (while B0 runs): Workstreams group checked (5.2). B0 is running in its own worktree on branch `claude/zgx-upstream-merge-349f10`; it was told to batch its tests. **Research next: the three checks at the end of 5.4 (they shape B2), then shared folder, missions, automations.** Listeners/Ledger/PRs and the lead's transcript pieces done (5.5). Roster/agents done (5.3).
 - 2026-11-14, session 1 (close): ADR 0005 written and AGENTS.md updated (Q9); Q8 answered (one sidebar, no Droid filter); implementation briefs B0 to B2 added (6a). Planning files committed. **Two tracks from here: B0 then B1 (implementation), and R8 then R13 (research), in parallel if wanted.**
 - 2026-11-14, session 1 (final): R5 done (4.9), R8 worklist written (5.1), Q8 and Q9 added. **Next: R8, one group of 5.1 at a time, starting with Workstreams (the user's mockup already exists for it); then R13.**
 - 2026-11-14, session 1 (end): placement rule approved (4.4); built-in consent settled (4.5); R10 done (4.6); chat survey (4.7). **Next: the two to-dos in 4.8, then R8 using 4.4 and 4.7 as the starting table, then R13.** The user said to proceed without asking on placement; still ask before anything that departs from Factory's behaviour (AGENTS.md).
@@ -230,7 +230,7 @@ Expected sorting, to be confirmed piece by piece in section 5 (expectation, not 
 | Roster, shared files, Ledger, listeners, PRs | Plugin (panel tabs) | Same shape as GitHub's panel tabs |
 | Pinned message, workstream and composer banners, branch choice | Plugin | Additions around the composer or transcript |
 | Lead cards, an agent's report drawn as that agent's message | Hook + plugin | Changes how a message draws; needs per-message data plugins don't get |
-| Agent groups | Maybe nothing | zgx's transcript already has group and subagent kinds |
+| Agent groups | Hook in `src/chat.rs` (corrected, see 5.5) | zgx folds transcript entries in the Rust host; no agent-group fold exists |
 | Spec review | Check Zeron's first | zgx has review comments on files and the composer (`chat/comments.luau`, `files/comments.luau`, `zeron.compose_comment`) |
 | Autonomy picker, mode defaults | Hook | Inside Zeron's composer pickers, which already carry `access` and `plan` |
 | Queue and steer | Zeron's own | zgx has its own queue (`chat.queue`, `chat/held.luau`) |
@@ -381,6 +381,31 @@ Read on `upstream/main`: `ui/screens/chat/lanes.luau:134-172`, `src/sessions.rs:
 - **Panel details rows:** core offers the slot `zeron.panel.details` (`init.luau:89`), for a line under a session's branch in the panel home: a place for a workstream's PR count or mission state.
 - **Menu items limited to leads:** `zeron.menu { kind = "session", id, label, run }` shows no condition field in the SDK's call list or `plugin_menus.rs`'s header. Still open: read `zeron.luau`'s `menu` function for a `when`/`shown`; if there is none, the item's `run` checks and the label stays for all rows (bad), or a one-line hook adds a filter.
 - **Agent groups and lead cards in the transcript** (`agent_group.rs`, `lead_cards.rs`): not read against `ds/transcript` yet; zgx's transcript already has `group` and `subagent` kinds (4.4).
+
+### 5.4 A third of the harness-mode code is Factory's decisions with no GPUI in it: keep it in Rust (2026-11-14)
+
+Daemon's GPUI code was written in two layers: modules that decide, "as the Factory desktop app decides it", with Factory's renderer lines cited in their headers and "No drawing here"; and views that draw. Counting files under `crates/ui/src/{harness,automations,mission_control}` and Daemon's `shell/` additions:
+
+- **No mention of `gpui`: 45 files, 12,564 lines.** Largest: `automations/schedule.rs` (1,490), `harness/roster.rs` (1,129), `custom_model_form.rs` (1,050), `automations/model.rs` (644), `shared_upload.rs` (567), `photo_metadata.rs` (537), `listeners.rs` (520), `shared_files.rs` (514), `ledger.rs` (452), `worktree_rules.rs` (415), `listener_flow.rs` (398), `branch_choice.rs` (324), `workstreams.rs` (313), `loops.rs` (294), `spec_review.rs` (283), `lead_cards.rs` (196), `workstream_prs.rs` (153).
+- **Uses `gpui`: 25,373 lines** (the views).
+
+**Recommendation: don't port the decision layer to Luau. Move it to a UI-free Rust crate and call it from the zgx host proxy** (`apps/zgx/src/plugins/droid.rs`), which hands plugins data that is already decided: the roster already grouped and ordered, the PRs already in Open / Draft / Closed / Merged, the lead's attention card already chosen, a schedule already validated. Luau then only draws.
+
+- Why: these modules are where "Factory is the spec" lives, each line traced to Factory's code and (check) covered by Rust tests. Rewriting them in Luau would re-derive 12,500 lines of parity and lose the tests. It also shrinks the plugins to views, and shrinks the Luau to write from ~38,000 lines' worth of behaviour to ~25,000 lines' worth of drawing.
+- How: a new crate (say `crates/droid-view`, new files only), the modules moved with `git mv`, `crates/ui` re-exporting them so the frozen GPUI app still compiles. `apps/zgx` is its own workspace but can depend on root crates by path (check how it already depends on `zeron-proto` or the engine's types, if it does; if it depends on none, the proxy's logic can instead run **in the engine** behind new RPC methods, which also serves other devices).
+- To check before committing to it: (1) which of the 45 files lean on `crates/ui` internals (`crate::state`, theme types) and need untangling; `grep -n "use crate::" <file>`; (2) whether they have tests today; (3) whether `apps/zgx/Cargo.toml` can take a path dependency on a root crate without pulling GPUI.
+
+### 5.5 R8 checked: listeners, Ledger, PRs, and the lead's transcript pieces (first pass 2026-11-14)
+
+What each is, from Daemon's module headers (Factory's renderer lines are cited there):
+
+| Piece | What it is | Decision layer (Rust, keep, 5.4) | Drawing on zgx |
+|---|---|---|---|
+| Listeners | A workstream's listeners, each configured in the shared folder at `listeners/<slug>/listener.json`; a badge shown on the roster's filter chip, the PRs tab and the automation pane | `listeners.rs`, `listener_flow.rs` | Plugin: badge component reused in the roster tab, PRs tab, automations page; hover card; the line above an agent's composer saying what started it (a node before `#chat-composer`) |
+| Ledger | The lead publishes `ledger/progress.json` to the shared folder; a "Migration" tab draws it | `ledger.rs` | Plugin panel tab |
+| PRs tab | Every pull request the lead and its agents recorded, grouped Open, Draft, Closed, Merged, the last two folded, newest first; state from the provider once read (Zeron's change request), else from what the sessions last did | `workstream_prs.rs` | Plugin panel tab. **Overlap to resolve (AGENTS.md "Overlaps: best of both"):** upstream's GitHub plugin already has a pull-request board page, a viewer tab and badges, fed by `gh` and cached in its database. Read `plugins-builtin/github/{board,pulls,viewer}.luau` beside Factory's PRs tab before building: the workstream's tab may be the GitHub plugin's rows filtered to the workstream's sessions, added through a slot or menu the GitHub plugin offers, with Daemon's grouping |
+| Agent group | The lead's agent tool calls (SpawnAgent, SendMessage, InterruptAgent, RenameAgent, ArchiveAgent) folded into one transcript line with a count in Factory's words | `agent_group.rs` | **Not already in zgx** (4.4's "maybe nothing" was wrong: the `group` kinds found are the sidebar's and Git's, not the transcript's). zgx folds transcript entries in the host, in Rust (`src/chat.rs:277-386`, `Folding`, `fold_off`). So this is a **hook in `chat.rs`** where runs of tool calls are folded, calling Daemon's `agent_group` rule for a Droid lead's chat; the folded row then draws with Zeron's own fold component |
+| Lead cards | Above the lead's composer: the attention card (the agent that has waited on you longest, "{count} waiting", View Agent) and the activity line ("{count} agents working", View agents) | `lead_cards.rs` | Plugin: nodes before `#chat-composer`, reading the decided card from the proxy. Zeron's composer dock already shows a chat's tasks and asks (`ds/composer_dock`, `lanes.tasks`): compare in the mockup, since both sit above the composer |
 
 ## 6. Draft plan (phases)
 
