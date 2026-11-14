@@ -23,6 +23,7 @@ Living document. Each session appends what it found and ticks what it finished, 
 - 2026-11-14, session 1: upstream fetched (not merged). Sections 1 to 4 written from a first pass. Sections 5 to 7 have a first cut. R1 and R3 done. The user answered Q1 to Q4 (section 8); their Q1 answer changes section 4's recommendation from "a Daemon template" to "plugins plus a host module if R11 allows", so **do R10 and R11 next**, then R2.
 - 2026-11-14, session 1 (later): vehicle decided (4.1), R11's first half done, Q4 to Q6 answered. **Next: R11b, then R2, then R10.**
 - 2026-11-14, session 1 (last): R11b and R2 done (4.2, 4.3). **Next: R10, the consent grep in 4.2, R5 (shell and sidebar against Factory's), then R8 (fill the ledger file by file) and R13 (mockups).**
+- 2026-11-14, session 1 (B0 stopped): B0 is merged and resolved in its worktree but uncommitted and not fully tested; see "B0 state at handoff" in 6a for the exact state and the four steps to finish. Research since: 5.2 to 5.5 (Workstreams, roster, decision layer stays in Rust, listeners/Ledger/PRs/lead cards). **Next: finish B0 (6a); research continues with the three checks at the end of 5.4.**
 - 2026-11-14, session 1 (while B0 runs): Workstreams group checked (5.2). B0 is running in its own worktree on branch `claude/zgx-upstream-merge-349f10`; it was told to batch its tests. **Research next: the three checks at the end of 5.4 (they shape B2), then shared folder, missions, automations.** Listeners/Ledger/PRs and the lead's transcript pieces done (5.5). Roster/agents done (5.3).
 - 2026-11-14, session 1 (close): ADR 0005 written and AGENTS.md updated (Q9); Q8 answered (one sidebar, no Droid filter); implementation briefs B0 to B2 added (6a). Planning files committed. **Two tracks from here: B0 then B1 (implementation), and R8 then R13 (research), in parallel if wanted.**
 - 2026-11-14, session 1 (final): R5 done (4.9), R8 worklist written (5.1), Q8 and Q9 added. **Next: R8, one group of 5.1 at a time, starting with Workstreams (the user's mockup already exists for it); then R13.**
@@ -438,6 +439,21 @@ To start one, tell a fresh session: "Read `AGENTS.md`, `MEMORY.md`'s index and `
 - **Then:** make Daemon's Droid driver satisfy whatever `Harness` / `TurnControl` gained upstream (4.6). The frozen GPUI harness mode must still compile (ADR 0005).
 - **Build:** see memory `build-env-windows` and the `rust-build-cache` skill; long builds in the background.
 - **Done when:** the root workspace builds; `crates/harness` and `crates/engine` tests pass; the `verify-droid-harness` skill passes; the conflict resolutions are listed in the commit message. Don't push, don't open a PR; the user tries the GPUI app before the merge is called good (memory: `commit-after-in-app-test`, `install-new-builds`).
+
+### B0 state at handoff (2026-11-14, checked by the planning session from the worktree and the session's transcript)
+
+**Merged and resolved, not committed, not fully tested. The implementing session was stopped by the user mid-run.**
+
+- **Where:** worktree `C:\Users\dashi\Documents\daemon-v2\.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, HEAD still `d20d3aa1`. The merge of `upstream/main` (`ae99dcfc`) is **in progress** there (`MERGE_HEAD` exists): 0 unmerged paths, about 780 files staged, and **8 files with unstaged fixes on top**: `Cargo.lock`, `crates/engine/src/droid_transcript.rs`, `crates/harness/src/droid/{catalog,normalize,subagent,thread}.rs`, `crates/ui/src/harness/{roster,workstream_settings}.rs`. Don't `git merge --abort` or reset there: that throws the resolutions away.
+- **Reported by that session, not re-verified:** 4 conflicts resolved; upstream's new fields added at Droid's three construction sites (`normalize.rs`, `subagent.rs`, `catalog.rs`); `cargo check --workspace` clean except upstream's Unix-only `delete_ends_run` test; harness tests 674 passed, 3 failed (`codex_availability` npm shim, `pi_mcp` ESM URL). The three failing tests and the non-Droid code they exercise are byte-identical to `upstream/main`, so they are taken as Windows environment failures, not built on upstream to confirm.
+- **Not done:** engine tests (never ran to completion), `verify-droid-harness`, the commit, the "B0 result" write-up. A commit message was drafted inside that session's conversation only.
+- **Why it stopped:** C: filled up (0 bytes) and six engine test binaries failed to link. The user freed space (84 GB free afterwards). The next engine test run then failed at link: the linker could not find the `windows.0.5x.lib` import libraries. That session's reading: the disk cleanup removed files from the cargo registry. Unconfirmed.
+- **To finish B0** (in that worktree, by that session if it can be resumed, else a fresh one told to read this entry):
+  1. Repair the build inputs first: check the `windows_x86_64_msvc-0.5x.*` crate folders under `%USERPROFILE%\.cargo\registry\src\` for their `lib\windows.0.5x.0.lib`; if missing, delete those crate folders (cargo re-extracts them from its `.crate` cache) or run `cargo fetch`. If the `mbx` cache was also hit, see the `rust-build-cache` skill. `mbx gc` was **not** approved by the user.
+  2. `git add` the 8 unstaged files after reading their diffs.
+  3. Run the engine tests once in the background; re-run only failures. Then `verify-droid-harness` once.
+  4. Commit the merge with the resolutions listed file by file, replace this entry with the "B0 result", and report. The planning session then reviews the merge commit; the user tries the GPUI app on that branch before it is called good.
+- The user finds the test runs slow: batch them, never re-run a whole suite after a small fix.
 
 ### B1: zgx runs on Daemon's engine, and a Droid chat works in the stock chat
 
