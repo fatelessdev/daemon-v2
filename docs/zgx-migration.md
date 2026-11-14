@@ -1,0 +1,431 @@
+# Moving Daemon to zgx: findings and plan
+
+## Handoff prompt (paste this, or just point a new session at this file)
+
+> You are continuing the planning of Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then all of `docs/zgx-migration.md`; it holds everything earlier sessions found, so don't re-derive it.
+>
+> Goal: a complete plan to rebuild everything Daemon built on GPUI (harness mode and all in it) on zgx, Zeron's Luau interface in `apps/zgx`, keeping every non-harness Zeron feature, and using what zgx adds (templates, plugins, lanes, split, router) wherever it beats what Daemon did on GPUI. The deliverable is this document: the divergence ledger in section 5 filled for every feature (Daemon on GPUI, zgx, recommendation), and the phases in section 6 broken into checklists.
+>
+> This is planning only: build, merge and commit nothing unless the user says so. Upstream is already fetched; read it with `git show upstream/main:<path>` and `git grep <pattern> upstream/main -- <path>` without checking it out.
+>
+> Work in this order: (1) apply any answers in section 8 that changed the plan; (2) do the first unticked step in section 7; (3) write what you found into the section it belongs to and tick the step, **before** starting the next one. The user is on a small plan and sessions end without warning, so save after every step, keep tool output short (grep and `sed -n` ranges, never whole large files), and spawn no subagents. When a choice is the user's, add it to section 8 and ask.
+>
+> The user uses "plugin" and "template" interchangeably. They are different (section 2.1, 2.2): when the user says one, work out which they mean from context and say so, never take the word at face value.
+
+Living document. Each session appends what it found and ticks what it finished, so a fresh session can continue from this file alone. If a fact here looks stale, check it against `upstream/main` and correct it in place.
+
+## Status
+
+- 2026-11-14, session 1: upstream fetched (not merged). Sections 1 to 4 written from a first pass. Sections 5 to 7 have a first cut. R1 and R3 done. The user answered Q1 to Q4 (section 8); their Q1 answer changes section 4's recommendation from "a Daemon template" to "plugins plus a host module if R11 allows", so **do R10 and R11 next**, then R2.
+- 2026-11-14, session 1 (later): vehicle decided (4.1), R11's first half done, Q4 to Q6 answered. **Next: R11b, then R2, then R10.**
+- 2026-11-14, session 1 (last): R11b and R2 done (4.2, 4.3). **Next: R10, the consent grep in 4.2, R5 (shell and sidebar against Factory's), then R8 (fill the ledger file by file) and R13 (mockups).**
+- 2026-11-14, session 1 (close): ADR 0005 written and AGENTS.md updated (Q9); Q8 answered (one sidebar, no Droid filter); implementation briefs B0 to B2 added (6a). Planning files committed. **Two tracks from here: B0 then B1 (implementation), and R8 then R13 (research), in parallel if wanted.**
+- 2026-11-14, session 1 (final): R5 done (4.9), R8 worklist written (5.1), Q8 and Q9 added. **Next: R8, one group of 5.1 at a time, starting with Workstreams (the user's mockup already exists for it); then R13.**
+- 2026-11-14, session 1 (end): placement rule approved (4.4); built-in consent settled (4.5); R10 done (4.6); chat survey (4.7). **Next: the two to-dos in 4.8, then R8 using 4.4 and 4.7 as the starting table, then R13.** The user said to proceed without asking on placement; still ask before anything that departs from Factory's behaviour (AGENTS.md).
+- Nothing has been built or merged. `daemon/workstream-parity` is still at the merge base `3a6c7aa3` (Zeron 0.2.138) plus Daemon's commits.
+
+## 1. What changed upstream
+
+Checked on `upstream/main` at v0.3.4, 881 commits and 779 files (+124,588 / −6,552) past our merge base `3a6c7aa3`.
+
+- **v0.3.0 is "the zgx app's first stable release"** (`8f75cc28`). Stable releases now ship the zgx app (`6bf63430`); the beta channel carries every zgx release.
+- **zgx has shipped for Windows.** 0.3.4: "Windows terminal tabs work" (`82502ace`), plus a Windows template watcher, Windows installer and updater fixes, `apps/zgx/src/windows_install.rs`, `plugins/file_events_windows.rs`. This lifts the `zgx-wait-for-windows` memory entry (2026-11-10), whose condition was "until Zeron officially ships it for Windows".
+- **The GPUI app is frozen, not deleted.** `crates/ui` and `apps/zeron` still exist upstream. Of the files Daemon modified, upstream barely touched the GPUI ones since the merge base (`shell.rs`: 0 lines, `pickers.rs`: 41, `composer.rs`: 63, `transcript.rs`: 164, `state.rs`: 516). The churn is in the engine and docs crates (see 3.3).
+- **The engine, harness, proto and doc crates are shared by both apps** and keep moving: `crates/engine` and `crates/harness` are 12% of upstream's changed files.
+
+## 2. What zgx is
+
+Source: `apps/zgx/README.md`, `apps/zgx/Cargo.toml`, `apps/zgx/docs/plugins.md` on `upstream/main`.
+
+- **A different UI technology, not a GPUI upgrade.** zgx is Zeron's own framework (`github.com/zeronsh/zgx`, pinned by commit in `apps/zgx/Cargo.toml`). The interface is **Luau scripts** in `apps/zgx/ui/`, hot-reloaded on save with state kept. A Rust host (`apps/zgx/src/`) makes windows, registers fonts, answers the scripts' calls and talks to the engine over its local IPC (`src/engine/`).
+- **Its own cargo workspace**, not a member of the root one (patched winit, wgpu-hal, accesskit that must not reach GPUI's renderer).
+- **Layout of `apps/zgx/ui/`:**
+  - `ds/` (162 files): the design system. Tokens, themes as JSON (`ds/themes/zeron-dark.json`, `zeron-light.json`), Text, Button, Surface, Sidebar, ContextMenu and so on. "The only place values live."
+  - `screens/`: `shell/` (frame, router, sidebar, title bar, palette, split, session tabs, settings shell), `chat/` (composer, session, lanes, asks, turn state, store), `panel/` (terminal, browser, previews, home), `files/`, `settings/`, `onboarding/`, `plugins/`, `templates/`, `themes/`.
+  - `gallery.luau`: every component in both themes; `*_fixture.luau`: headless fixtures; `tests/` (176 files).
+- **Rust host modules** (`apps/zgx/src/`): `chat.rs`, `sessions.rs`, `projects.rs`, `agents.rs`, `settings.rs`, `files.rs`, `terminal.rs`, `themes.rs`, `updates.rs`, `engine/{manager,rpc,lists}.rs`, `plugins/` (32 files).
+- **New things zgx brings that GPUI Zeron did not have:**
+  - **Plugins** (section 2.1).
+  - **Templates** (`docs/templates.md`) and **themes as plugins/JSON** (`docs/themes.md`).
+  - **i18n** (`docs/i18n.md`, `ui/locales`).
+  - `ui.router`, `ui.terminal`, `ui.webview`, `ui.scene3d`, `ui.fetch`, an inspector (`--inspect`, with an MCP server), virtualized lists, layer shaders.
+  - Session tabs, split view and "lanes" in the shell; an Activity page; a command palette.
+- **`apps/zgx/zgx-asks/`**: about 60 folders of open requests to the zgx framework (focus, popups, Windows transparency, Windows caption buttons, plugin window size, …). Read as a list of known framework gaps before relying on a primitive.
+
+### 2.1 Plugins
+
+A plugin is a folder: `zeron-plugin.json` (manifest), `init.luau`, `zeron.luau` (the SDK, `apps/zgx/plugins-sdk/zeron.luau`). It runs sandboxed in Zeron's window with only the permissions its manifest asks for.
+
+What a plugin can do (from `docs/plugins.md`):
+
+| Capability | Permission | Notes |
+|---|---|---|
+| Add nodes before/after Zeron's elements by selector | `ui.add` | Stable selectors: `#sidebar`, `.session-row`, `#session-header`, `.message`, `#chat-composer`, `.panel-tab`, `.md-code`, … |
+| Replace listed elements | `ui.change` | |
+| Replace whole screens (`@app/screens/…`) | `ui.replace` | "Runs as Zeron's own code". Never the plugins screen or settings shell. |
+| Add pages to the sidebar | `pages.add` | |
+| Add tabs to a chat's side panel | `panel.tabs` | |
+| Menu items, slots other plugins fill | `ui.add` | `zeron.menu`, `zeron.slot` |
+| Read sessions, messages, files, models, usage, accounts | `sessions.read`, `messages.read`, `files.read`, `models.read`, `usage.read`, `accounts.read` | Open chat's messages are role + text only. |
+| Send messages, start chats, answer asks, set models | `messages.send`, `models.set` | Always asks the person. |
+| Run named programs as the user | `commands` | No shell; `zeron.run("gh", {...})`. |
+| Own SQLite database, small JSON store | none | `zeron.db`, `zeron.store` |
+| **Service**: a headless Luau half run by the engine on each device | `service` | `zeron.serve(name, fn)`; windows and agent tools call it. |
+| Tools agents can call | `tools` | |
+| Its own MCP server program | `native` | Named `plugin-<id>`. |
+| Settings page rows, translations, notifications, network | various | |
+
+Built-in plugins ship in `apps/zgx/plugins-builtin/` (`git`, `github`, `parallax-scenes`). They are ordinary sandboxed plugins: Git's manifest asks for `ui.add`, `sessions.read`, `files.read`, `panel.tabs`, `service`, `commands`, `clipboard`, `compose` and nothing special. Examples in `plugins-dev/`.
+
+### 2.2 Templates (the important one)
+
+Source: `apps/zgx/docs/templates.md`, `apps/zgx/src/plugins/official.rs`, `apps/zgx/ui/templates/zeron-v2/`.
+
+- **A template is a whole interface laid over Zeron's own**, "like a WordPress theme": a folder holding any part of `ui/` (`app.luau`, `screens/`, `ds/`, `assets/`). Any file left out is Zeron's own, so a small template stays current as Zeron updates. One template is in use at a time; colour themes are separate and worn over any template.
+- **It runs as Zeron's own code** with the app's powers (once kept), not in the plugin sandbox.
+- **Per-file fallback:** a file that fails to load or build is replaced by Zeron's copy of that file alone.
+- **Staleness guard:** `.base.json` records the hash of each default file the template replaces; `template_status` lists replaced files whose Zeron original has changed since. This is a built-in "upstream changed a file we forked" detector.
+- **Official templates** ship in `ui/templates/<id>/` and are registered in one constant, `OFFICIAL` in `src/plugins/official.rs`. Zeron ships two: **Zeron v3** (default: chats as rounded cards, up to 6 side by side) and **Zeron v2** (single page, 8 files laid over the default). An official one is installed and updated with the app and "run with the app's powers without asking".
+- Never a template's: `screens/plugins/`, `screens/templates/`, `account/`, `.luaurc`.
+- A template should keep Zeron's stable element names so plugins keep working on it.
+
+### 2.3 How the host exposes engine data to scripts (R1)
+
+Each host module has `pub fn install(host: &ScriptHost)` and registers named actions, e.g. `apps/zgx/src/projects.rs`:
+
+```rust
+host.async_action("projects.folders", |arg| async move {
+    let found = call("ListFolders", params, &arg).await?;   // engine RPC by method name, JSON in and out
+    Ok(value(&json!({ ... })))
+});
+```
+
+The engine client (`src/engine/rpc.rs`) is one WebSocket to `ws://127.0.0.1:{port}` with `{id, method, params}` requests and streamed watches, the same RPC `crates/rpc` defines, authenticated by `{data_dir}/ipc-token`. So Daemon's existing mission, workstream, automation and Droid-session RPC methods are reachable from a new host module with no engine change: one new file plus one `mod` line and one `install` call in `main.rs`.
+
+zgx's own references to `HarnessId` are few (`updates.rs` display names, `completion.rs`); harness lists come from the engine. The engine links Luau itself (`crates/engine/Cargo.toml`) to run plugin services (R9: what else, still open).
+
+## 3. What Daemon is today (on GPUI)
+
+Measured as `git diff 3a6c7aa3 HEAD` on `daemon/workstream-parity`.
+
+### 3.1 Shape of the fork
+
+3,705 files changed: **3,631 added, 74 modified**. 86% of the added files are `droid/` (Factory Droid rebuilt). The fork is thin where it touches upstream.
+
+### 3.2 Daemon's code by layer
+
+| Layer | Where | Size | Fate under zgx |
+|---|---|---|---|
+| Droid itself | `droid/` | ~3,200 files | **Unchanged.** UI-independent. |
+| Droid driver | `crates/harness/src/droid/` (26 files) | 12,925 lines | **Unchanged.** The engine is shared by zgx. |
+| Engine glue | `crates/engine/src/droid_{transcript,session,child,sync}.rs`, `opencode_go.rs`, hooks in `rpc.rs` (+483), `sessions.rs` (+400), `titles.rs`, `repos.rs`, `doc_host.rs` | ~1,800 new + hooks | **Kept, re-merged** against heavy upstream churn (3.3). |
+| Wire types | `crates/proto/src/{mission.rs,mission/,droid_session.rs,automation.rs}`, `crates/rpc` (+131), `crates/doc` (`mission.rs`, `schema.rs` +135, `parts.rs` +117) | ~4,000 lines | **Kept.** zgx's host reaches these through the same RPC. |
+| **Harness-mode UI** | `crates/ui/src/harness/` (49 files, 19,069), `shell/` additions (31 files, 8,685), `automations/` (15 files, 6,745), `mission_control/` (6 files, 4,794), `harness_mode.rs`, `pickers/autonomy.rs`, `transcript/pinned_message.rs` | **~40,000 lines of Rust/GPUI** | **Rebuilt in Luau** on zgx, plus a Rust host module. This is the migration. |
+| Hooks into Zeron's GPUI | `shell.rs` (+1018), `pickers.rs` (+470), `transcript.rs` (+335), `composer.rs` (+256), `pickers/compact.rs` (+190), `state.rs` (+172), `session_info.rs`, `command_palette.rs`, `settings.rs`, … | ~3,300 lines in 40 files | **Dropped with GPUI**; each needs its zgx equivalent found (section 5). |
+| Non-harness Daemon extras | `crates/scene` (lagoon), `ui/theme_scene.rs`, `ui/chat_wallpaper.rs`, `theme/builtins`, `browser/inline_page.rs`, Windows packaging (`dist/windows/daemon.iss`, `scripts/package-daemon-windows.ps1`, uncommitted) | ~2,000 lines | See question Q6. zgx has its own themes, wallpapers and parallax plugin. |
+
+### 3.3 Merge forecast for the shared crates
+
+Upstream churn since the merge base on files Daemon also modified (insertions, deletions):
+
+| File | Upstream | Daemon |
+|---|---|---|
+| `crates/engine/src/doc_host.rs` | +1370 −116 | +19 −2 |
+| `crates/doc/src/schema.rs` | +1077 −20 | +135 −8 |
+| `crates/engine/src/sessions.rs` | +810 −75 | +400 −11 |
+| `crates/engine/src/rpc.rs` | +730 −48 | +483 −26 |
+| `crates/doc/src/transcript_delta.rs` | +617 −14 | +1 |
+| `crates/mcp/src/tools.rs` | +430 −109 | +9 −2 |
+| `crates/engine/src/managed.rs` | +396 −11 | +4 |
+| `crates/rpc/src/lib.rs` | +150 −23 | +131 |
+| `crates/proto/src/agent.rs` | +35 | +85 −1 |
+
+None of the 74 files Daemon modified was deleted upstream. `sessions.rs`, `rpc.rs` and `schema.rs` are where the merge will need care.
+
+## 4. Can harness mode be a plugin instead of a second mode?
+
+First read, to be confirmed by the research steps below.
+
+**What a plugin could carry:** the pages (Missions, Mission Control, Automations, Software Factory, Worktrees, Custom models) through `pages.add`; panel tabs (shared files, Ledger, roster) through `panel.tabs`; composer and header additions through selectors; settings pages; the Droid-only slash commands; background work through a service.
+
+**What a sandboxed plugin cannot carry, as documented:**
+
+- Plugin context gives a chat's messages as `{ role, text }` only. Droid's transcript parts (spec review, agent groups, lead cards, pinned messages, branch choice) need the full part stream.
+- There is no documented plugin call to register a **harness** or to read mission/workstream state from the engine. A service runs Luau and named programs; it is not a Rust driver.
+- Replacing the chat screen needs `ui.replace`, which "runs as Zeron's own code" and replaces the screen for every harness.
+
+Built-in plugins get no extra reach (2.1), so a plugin alone cannot be harness mode.
+
+**Recommended shape (pending Q1): an official "Daemon" template plus a host module.**
+
+1. The Droid driver, engine glue and wire types stay in Rust in the shared crates, as now.
+2. A Rust host module, a new file `apps/zgx/src/droid.rs`, exposes missions, workstreams, automations and Droid session state to scripts (2.3). Upstream edits: two lines in `main.rs`.
+3. The UI is an **official template** in `apps/zgx/ui/templates/daemon/`: new screens for Droid's pages, and Daemon's versions of only the default files that must differ (shell frame, sidebar, chat session, composer). Upstream edits: one entry in `OFFICIAL`. Everything not overridden is Zeron's and updates with each merge; `.base.json` names the overridden files upstream has since changed.
+4. Small, self-contained extras that fit the sandbox (a usage ring, a status badge) can be plugins.
+
+Why this over patching `ui/screens/` in place: it is AGENTS.md's "new files over rewrites" taken to its end. Merges never conflict in the UI, because Daemon's files are never Zeron's files, and the staleness guard replaces hand-diffing. Why over a plugin: full transcript parts, a harness of its own and whole-screen layout are outside the sandbox.
+
+**On "no two modes":** with a template, the mode switch and `harness_mode.rs` go away. Daemon's template is the interface, and Zeron v3 and v2 remain as the stock templates a user can switch to from the View menu, at no cost to Daemon. Inside Daemon's template, every other harness (Claude Code, Codex, …) still works, since their chat code is inherited. Whether Daemon's template is Droid-first with its own layout, or Zeron's layout with Droid pages added, is Q1.
+
+### 4.1 Decided shape (user, 2026-11-14) and what R11 found
+
+**Order of preference for every Droid feature:**
+
+1. **A Daemon plugin**, with the plugin system extended where it falls short. Pages, panel tabs, sidebar additions, settings.
+2. **A template file** for what is layout or chat rendering and can't be a plugin (Droid's transcript parts, composer additions).
+3. **An in-place edit to Zeron's file**, only as a small hook when 1 and 2 can't do it.
+
+**R11: extending plugins is small hooks, and upstream already shows the pattern.**
+
+- `apps/zgx/src/plugins/github.rs` is the model: "A plugin's GitHub, lent by proxy". The host keeps the engine watch (`WatchCheckoutChangeRequest`), checks the plugin's permission on each ask (`may("github.write")`), and writes what it hears to shared state `plugin.<id>.github` that only that plugin reads. Agents' usage, accounts and models work the same way (`plugin.<id>.agents`, engine side in `crates/engine/src/plugins/agents.rs`).
+- A Droid API for plugins is the same thing again: a new file `apps/zgx/src/plugins/droid.rs` that watches Daemon's mission, workstream and automation RPC and writes `plugin.<id>.droid`, plus calls for the actions.
+- **Upstream lines to touch for one new permission** (say `"droid"`):
+  - `apps/zgx/src/plugins/grants.rs:248`: one name in a match arm.
+  - `crates/engine/src/plugins/manifest.rs:50` (`KNOWN_PERMISSIONS`) and `capability.rs:53` (`OUTSIDE_SANDBOX`): one line each.
+  - `apps/zgx/ui/screens/plugins/words.luau`: the consent sheet's sentence for it.
+  - `apps/zgx/plugins-sdk/zeron.luau` (1,383 lines): the `zeron.droid.*` helpers, or a separate `droid.luau` the plugin requires, to leave the SDK untouched.
+  - `apps/zgx/src/plugins/mod.rs`: `pub mod droid;` and its install call.
+- **Pages and tabs:** `zeron.page { id, title, icon?, build }` (`zeron.luau:92`). Zeron draws a placeholder for each page or tab that only its plugin may fill (`grants.rs:251-252`, `page_selector`, `tab_selector`), so a page is the plugin's whole area. The design system is "lent to plugins" (`grants.rs` SHARED_READ comments), so a plugin's components look like the app's.
+- **Sidebar additions** (a Workstreams section with lead rows): `ui.add` before or after `#sidebar` parts.
+- **Not plugin work:** how a Droid chat's own parts draw inside the transcript (spec review, agent groups, lead cards, pinned message, branch choice). That is R2, and lands in tier 2 or 3.
+- **Still unread:** how a plugin page gets a sidebar entry and where it sits; whether a built-in plugin can be allowed without the consent sheet (Daemon's own plugins should be on from first launch); whether a plugin can be heavy (Mission Control's views are 2,295 lines of GPUI) without cost, see `zeron.luau:359` (per-place build cost is measured).
+
+### 4.2 R11b: plugin pages, proven by upstream's GitHub plugin
+
+- `plugins-builtin/github` is a data-heavy built-in plugin with a full page: `zeron.page { id = "pulls", title, icon = "pull-request", build }` (`init.luau:99`) draws a pull-request board (`board.luau`, `pulls.luau`, `viewer.luau`, `card_row.luau`), "listed in the sidebar", with **the page's own side panel** where a pull request opens as a tab (`zeron.context("panel")`, `open_tab`). It also badges sidebar rows (`badge.luau`), adds panel rows (`panel_row.luau`) and fills Git's slots. This is the worked example for Mission Control, Automations and Workstreams pages: read it before designing them.
+- A plugin is many files (`init.luau` is 109 lines; the rest are modules it requires), so a large page is fine structurally.
+- The design system is granted to every plugin as a package: `host.package("ds", ds).grant_all_plugins(Capability::Package("ds"))` (`src/plugins/mod.rs:836`). Plugins use Zeron's real components.
+- Built-ins live in `apps/zgx/plugins-builtin/` (`builtin_dir`, `mod.rs:858`). Daemon's go there as new folders.
+- **Consent, still open:** `crates/engine/src/plugins/capability.rs:138` `inside_sandbox`: an install "of your own" is granted without asking only for in-sandbox permissions; anything in `OUTSIDE_SANDBOX` (commands, service, mcp, `ui.replace`, the account and send permissions) asks. Whether Zeron's built-ins skip the sheet was not found; grep `builtin` in `crates/engine/src/plugins/` (store, install). If they don't, Daemon adds a pre-grant for its own ids (one small engine hook).
+- **Dev loop for free:** `ZERON_ZGX_DEV_PLUGINS=<folders>` loads plugin folders into a fixture window with everything granted and no engine (`mod.rs` `dev_plugins`). Useful for building Daemon's pages against stub data.
+
+### 4.3 R2: how zgx draws a chat, and what that means for a Droid chat
+
+- `apps/zgx/src/chat.rs` (8,176 lines) watches the engine's `WatchDocMessages` (the same doc the GPUI app reads) and republishes it to scripts as `chat.messages` in `ds/transcript`'s message shape, plus `chat.session` (`harness`, `model`, `effort`, `access`, `plan`, `running`, `context`, `ask`, `queue`, `todos`, `tasks`) and `chat.draft`.
+- Part kinds the host emits: `text`, `reasoning`, `tool` (whose call kind is `exec`, `mcp`, `search`, `todo`, `visual`, `run`, `image`, or **`unknown`** with the tool's `name`), `interrupt`.
+- Daemon added almost no new part kinds to the doc (`crates/doc/src/parts.rs` diff is id bookkeeping and a `MissionWorker` no-op). So **a Droid chat's transcript is standard parts and should draw in zgx's stock chat as it is.** Droid's tools arrive as `unknown` calls drawn by name.
+- What is Droid-only therefore comes from elsewhere, not the transcript stream: the mission doc (`crates/doc/src/mission.rs`), the Droid session store (`crates/engine/src/droid_session.rs`, `proto/droid_session.rs`) and RPC watches. Those are exactly what the plugin proxy (4.1) carries. The GPUI cards built on them (spec review, lead cards, agent groups, branch choice, pinned message) need, per card, one of: a plugin node placed at `.message` or `#chat-composer`; a tool-name mapping in `chat.rs` (`:5433`-`:5591` is where `unknown` calls are titled); or a template file. Decide per card in the ledger.
+- Subagents and side chats already have a zgx home: `screens/chat/lanes.luau` ("production's session_lanes.rs"), with `chat.open_lane` watching a second chat beside the open one, and spawn chips opening subagent tabs. The details card is off for now upstream (`chat_lanes_enabled` false). ADR 0004 (a Droid child session is a Zeron child chat) means Droid children should appear there with no extra work; verify in phase 1.
+
+### 4.4 The placement rule (user-approved 2026-11-14: "go with this definition", no need to ask per piece)
+
+This replaces 4.1's order of preference. For each Droid piece:
+
+- **It adds something beside Zeron's UI → a Daemon plugin.** A card after a message, a banner over the composer, a chip in the header, a panel tab, a page.
+- **It changes how one of Zeron's own pieces behaves or draws → not a plugin.** A plugin sees a message only as id, role and text, places one node per match, and can be switched off by the user: the wrong home for something the chat depends on. Then, in this order:
+  1. **A small hook in Zeron's file**: add a named slot or element, or pass one more field through the host, and fill it from a Daemon plugin. A few lines in an upstream file.
+  2. **A template file** (Daemon's own copy of the whole file), only when most of the file would differ anyway. The chat files (`screens/chat/session.luau`, `composer.luau`, `ds/transcript`) are the ones upstream changes most, so a copy goes stale on nearly every merge.
+- Before either: **if Zeron v3 already does it, use Zeron's** (Q2).
+
+Expected sorting, to be confirmed piece by piece in section 5 (expectation, not yet checked against zgx's code):
+
+| Piece | Likely home | Why |
+|---|---|---|
+| Missions, Mission Control, Automations, Software Factory, Workstreams pages; worktrees, custom models, defaults settings | Plugin (pages, settings) | Same shape as the GitHub plugin's page |
+| Roster, shared files, Ledger, listeners, PRs | Plugin (panel tabs) | Same shape as GitHub's panel tabs |
+| Pinned message, workstream and composer banners, branch choice | Plugin | Additions around the composer or transcript |
+| Lead cards, an agent's report drawn as that agent's message | Hook + plugin | Changes how a message draws; needs per-message data plugins don't get |
+| Agent groups | Maybe nothing | zgx's transcript already has group and subagent kinds |
+| Spec review | Check Zeron's first | zgx has review comments on files and the composer (`chat/comments.luau`, `files/comments.luau`, `zeron.compose_comment`) |
+| Autonomy picker, mode defaults | Hook | Inside Zeron's composer pickers, which already carry `access` and `plan` |
+| Queue and steer | Zeron's own | zgx has its own queue (`chat.queue`, `chat/held.luau`) |
+| Rewind, compress, handoff note, create skill, loops, search | Unknown | Not looked at yet |
+
+### 4.5 Built-in plugin consent (answers 4.2's open item)
+
+Zeron's own plugins need no consent sheet. `crates/engine/src/plugins/scan.rs:312` `builtin_entry`: "allowed exactly what its manifest asks (a new version's asks come with it), on unless you turned it off, its author Zeron". The app tells the engine its folder with `SetBuiltinPlugins` (`crates/engine/src/plugins/mod.rs:1742`); a built-in's id is reserved (`lifecycle.rs:257`) and it updates only with the app. So **a folder in `apps/zgx/plugins-builtin/` is on from first launch with every permission it asks, out-of-sandbox ones included (service, commands, a new `droid` permission).** No engine hook needed. The user can still turn one off on the Plugins page; whether Daemon's should be un-turn-off-able is a later, small question.
+
+### 4.6 R10: upstream's ACP path against Daemon's Droid driver
+
+- Upstream's `crates/harness/src/acp/mod.rs` (8,317 lines) is a generic Agent Client Protocol client: `initialize`, `session/new` or `session/load`, `session/prompt` per turn, `session/update` mapped to `AgentEvent`s, permission requests, steering, `session/cancel`. Chat only: nothing for missions, workstreams, child sessions, automations or Droid's daemon.
+- Its own header says it is "KEPT ONLY for agents built ground-up on ACP" (Grok, Devin, Hermes, fx, Antigravity), and that Pi, Claude, Codex and Cursor moved to **native drivers** "after adapter-mediated ACP kept manufacturing done-status bugs the native wires don't have". Droid appears only as a registry agent with sign-in workarounds.
+- **Recommendation: keep Daemon's native driver whole; take nothing from the ACP path.** Upstream's own direction is native drivers, and Daemon's is the only one that speaks to `droid daemon`. "Best of both" reduces to one merge-time check: that Daemon's driver implements whatever the `Harness` and `TurnControl` traits gained upstream since `3a6c7aa3` (`stop_turn`, steering mailbox, background waits), so a Droid chat behaves like the other native harnesses in zgx's stock chat.
+
+### 4.7 What zgx's chat already has (keyword and host-action survey)
+
+Host calls scripts can make: `chat.{open, open_lane, send, interrupt, respond, configure, queue, queue_edit, queue_finish, retry, stop_task, stop_waiting, remove_held, question_back, refs, catalog}` and `sessions.{create, fork, rename, delete, link, seen, sleep, collapse, places, …}`.
+
+| Daemon piece (GPUI file) | In zgx | Consequence |
+|---|---|---|
+| Queue, steer (`harness/droid_queue.rs`, `queue.rs`) | Yes: `chat.queue*`, steer in `composer.luau` and `asks.luau`, held sends | Use Zeron's; check Droid's driver feeds it |
+| Fork (`shell/droid_rewind.rs` does rewind and fork) | Fork yes (`sessions.fork`, lanes); **rewind: nothing** | Rewind is Droid-only: plugin menu item + host call |
+| Compress (`shell/droid_compress.rs`) | Compaction is drawn in `session.luau` and `chat.rs` | Check whether a manual compact action exists; else a plugin command |
+| Children, subagents (`shell/droid_children.rs`, `droid_subagents.rs`) | Yes: lanes, side chats, subagent tabs | Use Zeron's |
+| Todos, background tasks (`harness/background_tasks.rs`, `progress_view.rs`) | Yes: `chat.session.todos`, `.tasks`, `chat.stop_task` | Use Zeron's |
+| Skills, slash commands (`harness/commands.rs`, `create_skill.rs`) | Yes: `completions.luau`, `invocations.luau`, `zeron_commands.luau` | Re-check each Droid command against deviation 33 |
+| Pin, rename, archive | Yes | Use Zeron's |
+| Context usage, cache row | Usage in composer and lane tab | Compare with Daemon's cache-% row |
+| Worktrees (`harness/worktrees_page.rs`, `worktree_rules.rs`, `shell/workstream_branch.rs`) | Worktree shown in composer and lanes; no worktrees page seen | Page is a plugin; branch choice per 4.4 |
+| Folder trust (`harness/folder_trust.rs`) | `trust` appears in `chat.rs`, `sessions.rs`, `chat/init.luau` | Read before porting |
+| Automations, schedules | **Nothing** | Plugin page, whole feature |
+| Custom models, OpenCode Go/Zen (`custom_models_page.rs`, `custom_model_form.rs`, `go_usage_ring.rs`) | **Nothing**; Providers settings page exists | Plugin settings page; ring is a plugin node at `#chat-composer` |
+| Handoff note, loops/goal, session search (`droid_handoff_note.rs`, `droid_loops.rs`, `droid_search.rs`) | **Nothing** by these names; chat has `find.luau` (in-chat find) | Plugin pieces; check search against the command palette |
+
+"Yes" means the name appears in zgx's chat code; behaviour has not been compared with Daemon's yet. That comparison is R8.
+
+### 4.8 R6: engine and sign-in (first pass)
+
+- `apps/zgx/src/engine/manager.rs` is "the one place that starts, restarts and refuses engines". Two modes:
+  - **`beta` feature** (how Zeron ships zgx as the app): manages the app's own engine as the GPUI app does (`crates/engine/src/managed.rs`, `crates/launch`), data in `ZERON_DATA_DIR` or `~/.zeron` (`%LOCALAPPDATA%\Zeron` on Windows), port `ZERON_IPC_PORT` or 27654 (27655 is "Zeron v3's on Windows"). Production sign-in only.
+  - **Development builds**: a staging engine on port 27871 with data in `~/.zeron-staging`, started from `target/debug/zeron-engine`; the production port and data dir are refused unless `ZERON_ZGX_ENGINE_PRODUCTION=1`.
+  - Overrides: `ZERON_ZGX_ENGINE_PORT`, `_DATA`, `_BIN`, `_HOME`, `_SPAWN=0`, `ZERON_ZGX_ENV=production`, `ZERON_ZGX_EDGE`.
+- **For Daemon:** build with `beta` (or a Daemon feature beside it) so the app manages Daemon's own engine and data dir. To do: find where Daemon's GPUI build names its data dir and port today (crates/cli paths, `crates/launch`) and where `manager.rs` hard-codes Zeron's, so the two agree. For a first run in phase 1, the env overrides are enough: point `ZERON_ZGX_ENGINE_BIN` at Daemon's engine and `_DATA`/`_PORT` at Daemon's.
+- **No account works upstream already.** `main.rs:612`: a launch "without an account opens the main window too: it works without one"; `main.rs:1411`: "Setup finished without an account opens the main window". ARCHITECTURE.md's `WorkspaceScope::Local` is the store for it. So Q6 (skip intro and sign-in, local profile) is choosing an existing path at launch, not building one. To do: read `main.rs:600-640` for what decides intro vs setup vs main, and make Daemon's launch go straight to main.
+- Debug-build caveat from memory entry `zgx-wait-for-windows`: zgx needed one line for `HarnessId::Droid` in `apps/zgx/src/updates.rs` (already in Daemon's tree); upstream changed that file by 5 lines since, so expect a trivial conflict.
+
+### 4.9 R5: zgx's shell against Daemon's harness-mode layout
+
+**zgx's shell** (`ui/screens/shell/init.luau`, 715 lines):
+
+- Sidebar to the window's top (`ds/sidebar.luau`, 5,283 lines): New chat and search, pinned sessions, each project's sessions under it, your own sections, drag and drop, two densities, the user at the foot. A row's leading slot says which agent; its corner says its state (working ring, question, approval, failure, unseen) or its age; under the pointer the corner is the archive button.
+- Page beside it by route (`route.luau`): only `home`, `session/:id`, `settings/:page`, plus plugin pages. One composer travels between a new chat and a session.
+- Top bar: session tabs (`session_tabs.luau`), one per chat or per split of up to 6 chats.
+- Right panel per session (`panel/init.luau`): tabs of files, terminals, browser, previews, and plugin tabs; an empty page offering what can open; "+".
+- **Declared plugin hooks:** `shell.sidebar`, `sidebar.actions`, `rail.actions`, `titlebar.actions`, `shell.page`, `shell.files`, `settings.nav`, `settings.page`, and the slots `shell.page` and `settings.nav`. Each shell part is its own module "so a trusted plugin can replace one whole".
+- Keys already taken: ⌘N, ⌘K, ⌘, , ⇧⌘P, ⌘B, ⌘R, ⌘1–9, ⌃Tab, ⌘⇧A, ⌘E, ⌘J, ⌘/, ⌘U, ⌘W, ⌘[ ⌘].
+
+**Daemon's harness mode** (`docs/design/harness-mode.md`, then ADR 0003):
+
+- A second mode with its own toggle. "The split is the harness": Droid chats show only in harness mode, every other harness only in Zeron mode; sidebar, archive, palette, model picker and MCP spawn targets are all filtered by mode.
+- Sidebar: Zeron's, plus footer/nav entries for Missions, Mission Control, Automations, Workstreams; a Workstreams section of lead rows.
+- Right pane: Zeron's, plus Mission, Agents (roster), PRs, Automations, shared files, Ledger tabs.
+
+**History worth knowing:** the 2026-11-01 design said "Zeron's design language first: where Zeron already has a pattern, it wins". ADR 0003 (2026-11-03) reversed it: Factory's app decides layout. The user's Q2 answer (2026-11-14) moves back toward the first: Zeron's where it already does the job, mockup and decide where it doesn't. **ADR 0003 and AGENTS.md's "Native, not a wrapper" section need a superseding ADR** when the plan is approved; draft it, don't edit them silently.
+
+**What follows for zgx:**
+
+| Harness-mode piece | zgx | Placement (4.4) |
+|---|---|---|
+| Mode toggle, per-mode selection memory, `Mode::admits` filters | No modes | Dropped. **Consequence: Droid chats sit in the same sidebar as other harnesses' chats.** This follows from the user's "Droid as an ordinary harness" (Q1); confirm once, since it reverses the old "full decoupling" principle. The sidebar's own filter (`zeron.sidebar.filter`, statuses and by) could offer "Droid only" if wanted. |
+| Sidebar nav entries (Missions, Mission Control, Automations) | `zeron.page` lists a page in the sidebar | Plugin |
+| Workstreams section with lead rows, flag mark, corner state, hover roster | Hook `shell.sidebar`; rows are `ds/session_row`; corner states already exist for question, approval, working | Plugin at `shell.sidebar`; reuse `ds/session_row`. Whether leads then leave the plain list needs a filter hook: check |
+| Right-pane tabs (Agents, PRs, Automations, Mission, shared files, Ledger) | `panel.tabs` | Plugin |
+| Lead's ··· menu items (Workstream settings…) | `zeron.menu`, `titlebar.actions` | Plugin |
+| New Workstream dialog, setting-up steps in the composer's place | Dialogs are ds components; composer replacement is a change to Zeron's piece | Dialog: plugin. Setting-up state: hook at `#chat-composer` |
+| Pages (Missions list, Mission Control, Automations, Software Factory) | `shell.page` slot, plugin page with its own panel | Plugin |
+| Droid-only model picker tab | `chat.catalog` gives harnesses and models from the engine | Zeron's; Droid is one more harness tab |
+| Split view of up to 6 chats | New in zgx, nothing like it in GPUI harness mode | Free gain: a lead beside its agents. Consider for workstreams in the mockups |
+
+## 5. Divergence ledger: GPUI way, zgx way, recommendation
+
+To be filled per feature. Columns: what Daemon does today on GPUI and why it left Zeron's way; what zgx offers now; recommendation. First rows from what is already known:
+
+| # | Area | Daemon today (GPUI) | zgx | Recommendation |
+|---|---|---|---|---|
+| 1 | Mode | Separate harness mode with a mode switch (`harness_mode.rs`, `shell/mode_switch.rs`), its own layout | Templates: whole interfaces laid over the default, switched from the View menu; official ones ship with the app | Pending Q1. Harness mode becomes an official "Daemon" template; the mode switch and its code are dropped. |
+| 1b | Hooks into Zeron's UI | ~3,300 lines patched into 40 upstream GPUI files (`shell.rs` +1018, …), conflict-prone | Template overlay: Daemon's files replace Zeron's per file, with a staleness record | Zero in-place edits to `ui/`; override whole files in the template. |
+| 2 | Themes | Custom theme families and scenes in Rust (`crates/scene`, `theme_scene.rs`, ADR 0001/0002) | Themes are JSON, shareable as plugins; wallpapers by plugin (`parallax-scenes`) | Pending Q6. Leaning: re-express Daemon's themes as zgx themes; drop the Rust scene code. |
+| 3 | Slash commands | Rule: a command only for an action with no click path (deviation 33) | `chat/zeron_commands.luau`, `chat/invocations.luau`, palette | Keep the rule; re-check each Droid command against zgx's palette and menus. |
+| 4 | Queue and steer | `harness/droid_queue.rs`, `queue.rs` over Zeron's queue | `chat/held.luau`, waiting toast | To research. |
+| 5 | Child sessions | A Droid child session is a Zeron child chat (ADR 0004), `shell/droid_children.rs` | `chat/lanes.luau`, `lane_tab.luau` | To research: lanes may be the native fit for subagents and workstream agents. |
+| 6 | Session store | Droid session state in a harness in-memory store fed only by `droid daemon` (seam 2) | `chat/store.luau`, host `chat.rs` | To research: where a second store attaches. |
+| 7 | Settings pages | Custom pages in Rust (custom models, defaults, worktrees, workstream defaults) | `settings.add` pages in Luau, settings search indexes rows | Rebuild as zgx settings pages. |
+| 8 | Pickers | Patched `pickers.rs`, `pickers/compact.rs`, new `pickers/autonomy.rs` | `chat/composer.luau`, `models.read`/`models.set` | To research. |
+| 9 | Windows packaging | `dist/windows/daemon.iss`, `scripts/package-daemon-windows.ps1` (uncommitted) | `windows_install.rs`, `scripts/package-windows.ps1`, beta scripts | To research: rename points for Daemon branding. |
+
+### 5.1 R8 worklist: every GPUI harness-mode file, grouped by where it is expected to land
+
+Rows 1 and 1b of the table above predate 4.4 (they say "template"); 4.4 and 4.9 win. This worklist is the checklist for R8: for each group, read the GPUI files and Factory's source for them (`references/re/factory-map.md`, `references/factory-deviations.md`), find zgx's equivalent, and replace "expected" with a checked row in the table above. Paths are under `crates/ui/src/`. Line counts are today's GPUI Rust, a rough size of the behaviour to carry, not of the Luau to write.
+
+| Group | GPUI files (lines) | Expected home | Checked |
+|---|---|---|---|
+| Workstreams: section, creation, lead | `harness/workstreams.rs` (313), `shell/workstreams_section.rs` (284), `shell/new_workstream.rs` (649), `shell/workstream_banners.rs` (171), `shell/workstream_progress.rs` (79), `harness/workstream_symbol.rs` + `shell/workstream_symbol.rs` (257), `shell/session_identity.rs` (140) | Plugin: `shell.sidebar` hook, dialog, banners at `#chat-composer` | [ ] |
+| Workstreams: roster and agents | `harness/roster.rs` (1129), `agent_group.rs` (302), `lead_cards.rs` (196), `children.rs` (232), `subagents.rs` (188), `shell/droid_children.rs`, `droid_subagents.rs` (435), `harness/tabs.rs` (144), `shell/harness_tab_launcher.rs` (100) | Roster: plugin panel tab. Children and subagents: Zeron's lanes. Lead cards and agent groups: hook + plugin, or nothing (4.4) | [ ] |
+| Workstreams: listeners, Ledger, PRs, settings | `harness/listeners.rs` (520), `listener_flow.rs` (398), `listener_mark.rs` (273), `shell/workstream_listeners.rs` (196), `harness/ledger.rs` (452), `harness/workstream_prs.rs` + `shell/workstream_prs.rs` (398), `harness/workstream_settings.rs` + `shell/workstream_settings.rs` (613), `workstream_defaults_page.rs` (233) | Plugin panel tabs and a settings page. PRs: compare with the GitHub plugin's pull-request tab first | [ ] |
+| Shared folder | `harness/shared_files.rs` (514), `shared_files_keys.rs` (255), `shared_files_view.rs` (1653), `shared_transfers.rs` (665), `shared_upload.rs` (567), `photo_metadata.rs` (537) | Plugin panel tab; compare with zgx's files pane (`screens/files`) and image preview | [ ] |
+| Missions and Mission Control | `mission_control/` (4,794), `harness/mission_sidebar.rs` (223), `progress_view.rs` (665), `shell/mission_view.rs` (898), `mission_v2_view.rs` (1080), `mission_header.rs` (60), `missions_page.rs` (209) | Plugin: pages and a panel tab | [ ] |
+| Automations and Software Factory | `automations/` (6,745), `harness/automation_run.rs` (182), `shell/automations_page.rs` (167) | Plugin: page with its own panel; the schedule editor (1,490) is the largest custom primitive | [ ] |
+| Models and defaults | `harness/custom_model_form.rs` (1050), `custom_models_page.rs` (1345), `go_usage_ring.rs` (223), `defaults_page.rs` (608), `mode_defaults.rs` (453), `subagent_defaults.rs` (159), `pickers/autonomy.rs` (138), patches to `pickers.rs` and `pickers/compact.rs` | Settings pages: plugin (`settings.nav`, `settings.page` hooks). Autonomy in the composer: hook. Ring: plugin node. Compare with zgx's Providers page and `settings/add_agent.luau` | [ ] |
+| Worktrees and branches | `harness/worktrees_page.rs` (1249), `worktree_rules.rs` (415), `branch_choice.rs` (324), `shell/workstream_branch.rs` (738) | Page: plugin. Branch choice: compare with zgx's composer worktree picker and the Git plugin's branch switch first | [ ] |
+| Spec review | `harness/spec_review.rs` (283), `spec_review_view.rs` (1288), `spec_comment_rail.rs` (90), `shell/spec_review.rs` (251) | Check zgx's comments (`chat/comments.luau`, `files/comments.luau`) first; else plugin panel tab + hook | [ ] |
+| Session actions | `shell/droid_rewind.rs` (302), `droid_compress.rs` + `harness/compress.rs` (107), `droid_handoff_note.rs` (48), `droid_loops.rs` + `harness/loops.rs` (563), `droid_search.rs` (144), `droid_stop.rs` (134), `droid_create_skill.rs` + `harness/create_skill*` (652), `harness/commands.rs` (145), `session_markdown.rs` (94), `status_line.rs` (62), `folder_trust.rs` (24), `harness_archive.rs`, `harness_refocus.rs` | Plugin menu items and commands where zgx has no equivalent (4.7); Zeron's where it has | [ ] |
+| Queue, tasks, pinned | `harness/droid_queue.rs` (344), `queue.rs` (62), `background_tasks.rs` (98), `transcript/pinned_message.rs` (216), `shell/composer_banners.rs` (30) | Zeron's queue and tasks; pinned message: plugin | [ ] |
+| Session store and driver glue in the UI | `shell/droid_session.rs` (817), `harness/mod.rs`, patches to `state.rs` (+172) | Becomes the host proxy `apps/zgx/src/plugins/droid.rs` (Rust), not Luau | [ ] |
+| Mode | `harness_mode.rs` (129), `shell/mode_switch.rs` (110) | Dropped (4.9) | [x] |
+| Extras | `crates/scene/` , `theme_scene.rs` (500): dropped (Q4). `chat_wallpaper.rs` (221): compare with zgx's wallpaper. `browser/inline_page.rs` (207), `markdown/marks.rs` (71), `theme/builtins`: R12 | — | [ ] |
+
+**Open design point for whoever starts R8:** one Daemon plugin or several. Upstream splits Git and GitHub and joins them with slots and menus (2.1). Leaning: a few, by feature (workstreams with missions, since they share the roster and session store; automations; models and settings), all asking the one `droid` permission. Each plugin carries its own copy of the SDK file, so shared helpers need a home: check whether a plugin may `require` a package the host grants (as `ds` is granted, 4.2), which would let Daemon grant a `droid` package of shared Luau modules.
+
+## 6. Draft plan (phases)
+
+Order chosen so each phase ends in something that runs.
+
+- **Phase 0: merge upstream.** Merge `upstream/main` (v0.3.4) into a new branch. Resolve the shared-crate conflicts (3.3). GPUI harness mode keeps compiling for now. Run `verify-droid-harness`.
+- **Phase 1: zgx runs Daemon's engine on Windows.** Build `apps/zgx` here, pointed at Daemon's engine and data instead of staging (`ZERON_ZGX_ENV`, `beta` feature, `src/engine/manager.rs`). A Droid chat opens and streams in zgx's stock chat screen.
+- **Phase 2: the host module.** Expose Droid session state, missions, workstreams and automations to scripts.
+- **Phase 3: Droid chat parity.** Transcript parts, composer additions, pickers, queue, rewind, spec review, children.
+- **Phase 4: pages.** Workstreams, Mission Control, Software Factory, Automations, shared files, Ledger, listeners, worktrees, custom models, defaults.
+- **Phase 5: retire.** Remove Daemon's GPUI harness-mode code and hooks; update AGENTS.md, ADR 0003, GLOSSARY, `factory-deviations.md`, packaging.
+
+Each phase gets its feature checklist from section 3.2's file list, one row per file, when its turn comes.
+
+## 6a. Implementation briefs (ready to hand to an implementing session)
+
+Research is **not** finished: R8 (5.1, group by group) and R13 (mockups) decide phases 3 and 4. Phases 0 and 1 depend on neither and can start now. The user's wish (2026-11-14): implementation by Opus 5.5 at high effort, with the planning model reviewing the result.
+
+To start one, tell a fresh session: "Read `AGENTS.md`, `MEMORY.md`'s index and `docs/zgx-migration.md`, then do brief B0" (or B1). Each brief ends by writing what happened into this file under "Status".
+
+### B0: merge upstream v0.3.4
+
+- **Do:** on a new branch from `daemon/workstream-parity` (e.g. `daemon/zgx`), merge `upstream/main`. Use the `resolving-merge-conflicts` skill. Expect real conflicts in `crates/engine/src/{sessions,rpc,doc_host}.rs`, `crates/doc/src/schema.rs`, `crates/rpc/src/lib.rs`, `crates/proto/src/agent.rs`, and a trivial one in `apps/zgx/src/updates.rs` (3.3, 4.8). Upstream wins on its own code; Daemon's additions are re-applied on top. Judge by diffs, never discard upstream behaviour (memory: `daemon-philosophy`).
+- **Then:** make Daemon's Droid driver satisfy whatever `Harness` / `TurnControl` gained upstream (4.6). The frozen GPUI harness mode must still compile (ADR 0005).
+- **Build:** see memory `build-env-windows` and the `rust-build-cache` skill; long builds in the background.
+- **Done when:** the root workspace builds; `crates/harness` and `crates/engine` tests pass; the `verify-droid-harness` skill passes; the conflict resolutions are listed in the commit message. Don't push, don't open a PR; the user tries the GPUI app before the merge is called good (memory: `commit-after-in-app-test`, `install-new-builds`).
+
+### B1: zgx runs on Daemon's engine, and a Droid chat works in the stock chat
+
+Needs B0.
+
+- **Do:** build `apps/zgx` (its own workspace) on Windows. Point it at Daemon's engine, data dir and port, first with the env overrides, then properly through the `beta` feature or a Daemon feature beside it (4.8; do the two to-dos there). Make launch go straight to the main window with no intro, sign-in or setup (`main.rs` `opening`, 4.8), on the local profile.
+- **Check, in the running app:** Droid appears in the model picker; a new Droid chat sends, streams, runs a tool, asks a permission, queues a message, interrupts, and survives an app restart; a subagent or child session shows where Zeron puts children (4.3). Other harnesses still work.
+- **Write down, don't fix yet:** every place the stock chat falls short for Droid (a tool drawn as "unknown" that deserves a card, missing usage numbers, a control Droid needs). These become ledger rows in section 5.
+- **No plugins yet, no Droid UI.** No edits to `ui/` beyond what launch needs.
+- **Done when:** the checks above are observed in the app (say which were and which weren't), and the shortfalls are listed in this file.
+
+### B2 (after R11b's shared-package check): the plugin plumbing
+
+The `droid` permission (the six touches in 4.1), `apps/zgx/src/plugins/droid.rs` as the proxy for Droid's session, mission, workstream and automation state, and one empty built-in plugin in `apps/zgx/plugins-builtin/` that shows a page listing workstreams from live data. Proves the path end to end before any real screen is built. Brief to be written in full once B1's findings are in.
+
+## 7. Next research steps
+
+- [x] R1. Host-to-script interface (2.3). Still to read: how `chat.rs` (8,176 lines) streams a transcript to scripts, under R2.
+- [x] R2 first pass done (4.3). Left: per-card decisions go in the ledger (R8). Original text:  How zgx's chat screen renders transcript parts and tool cards (`screens/chat/session.luau`, `turn_state.luau`, `src/tool_details.rs`), and where harness-specific rendering can attach.
+- [x] R3. Built-in plugins have no powers beyond the sandbox; `official.rs` is about official **templates** (2.1, 2.2).
+- [ ] R3b. Read `ui/templates/zeron-v2/` and `src/plugins/live.rs` (`compose`, `not_the_app`): how an overlay adds brand-new screens and routes, and whether a template can be the default on first launch.
+- [ ] R4. `ds/` inventory against the custom GPUI primitives Daemon built (roster, progress view, schedule editor, spec review rail, usage ring).
+- [x] R5 done (4.9). Original text:  Shell: router, sidebar sections, session tabs, split, lanes, against harness mode's layout and Factory's (`references/ui-map/`).
+- [x] R6 first pass (4.8); two to-dos named there. Original text:  Engine start and data paths in `src/engine/manager.rs`, `src/auth.rs`: what Daemon must change to run its own engine with no Zeron account.
+- [ ] R7. `apps/zgx/zgx-asks/`: which open framework gaps hit Windows or harness-mode needs.
+- [ ] R8. Fill section 5 for every file in section 3.2's harness-mode UI row, reading `references/factory-deviations.md` beside it.
+- [ ] R9. Does the engine now run Luau itself (`3adca332` "Release engines run Luau without its asserts")? What for, and does it matter to the Droid driver?
+
+- [x] R10 done (4.6). Original text:  Upstream's Droid path against Daemon's. Upstream has **no native Droid harness**: Factory Droid is reachable only as an ACP registry agent through the generic adapter (`crates/harness/src/acp/mod.rs`, comments at 1378, 2066, 2097, 2172 handle Droid's `/login` and `FACTORY_API_KEY`). Daemon has `HarnessId::Droid` (`crates/proto/src/agent.rs:99`) with its own driver, a client of `droid daemon`. Set the two side by side: what ACP carries (chat, tools, permissions, sign-in) and what only Daemon's driver carries (missions, workstreams, child sessions, automations, usage split, model-written titles). Recommend what to take from each.
+- [x] R11 (first half, see 4.1): yes, by a proxy module like `plugins/github.rs` and about six small upstream touches.
+- [x] R11b done (4.2) except built-in consent: grep `builtin` in `crates/engine/src/plugins/`. Original text:  The three "still unread" items at the end of 4.1; read `plugins-builtin/github/init.luau` as the worked example of a data-heavy built-in plugin. Original R11 text: Read `src/plugins/{surfaces,grants,elements,records}.rs` and `plugins-sdk/zeron.luau`: how the host hands data to a plugin, and what it takes to add a `droid.*` API with its own permission (so Missions, Workstreams, Automations can be plugin pages fed by Daemon's host module). Also `pages.add` and `panel.tabs`: what a plugin page can draw and how big it can be.
+- [ ] R12. Inventory Daemon's non-harness extras (`crates/scene/lagoon.rs`, `ui/theme_scene.rs`, `ui/chat_wallpaper.rs`, `theme/builtins`, `browser/inline_page.rs`, Windows packaging) each against zgx's equivalent, for the user to decide per item (Q4).
+- [ ] R13. Per-screen mockups (Q2). For each Droid screen, one artifact in the format of the user's existing ones (`https://claude.ai/artifact/R7acRKRgDCWM7eGtQqzscr`: a screen switcher over one 1440×900 Zeron Dark frame, each state with a note naming the Factory behaviour and the Zeron primitive used). The user wants these made by Sonnet 5.5 at high effort, one screen at a time, and decides from them. Order: workstreams, missions and Mission Control, automations, Software Factory, settings pages.
+
+## 8. Questions and answers
+
+### Answered 2026-11-14
+
+- **Q1 Vehicle.** Not settled; the user proposed a third shape instead of a template: **Droid as an ordinary harness in Zeron's own interface**, the way Claude Code and Codex are, taking the best of upstream's Factory client and Daemon's, with **missions, automations and workstreams as plugins if that is possible**. Facts bearing on it:
+  - Droid already *is* an ordinary harness at the engine level (`HarnessId::Droid`); "harness mode" is only the GPUI interface. In zgx a Droid chat should open in the stock chat screen with little work (phase 1 tests this).
+  - Upstream's "Factory client" is the generic ACP adapter, not a Droid driver (R10).
+  - Plugins as documented cannot read mission or workstream state or full transcript parts. Making them able needs a small host API for plugins (R11). If R11 says yes, the shape is: stock Zeron v3 + Droid harness + a host module + Daemon's built-in plugins, and a template only if some screen cannot be done otherwise.
+  - Correction recorded for the user: a template is not a plugin. A plugin is a sandboxed add-on; a template is Zeron's own interface files replaced one by one, with full powers.
+- **Q2 Layout.** AGENTS.md's "Factory layout" rule is treated as possibly stale. New rule from the user: **where Zeron v3 already does what Daemon/Factory does, use Zeron's. Where it doesn't but the feature can be expressed with Zeron's primitives, make a mockup artifact and the user decides.** Per screen, to save cost (R13). AGENTS.md is not yet edited for this; ask before changing it.
+- **Q3 GPUI code.** Freeze it now, keep it compiling as the reference and daily app, delete at parity.
+- **Q4 Extras.** List them first; the user decides per item (R12).
+
+### Answered 2026-11-14 (second round)
+
+- **Q5 Vehicle: decided.** Plugins first, extended where needed; template for layout and chat rendering; in-place edits last (4.1). This supersedes section 4's "official Daemon template" recommendation and ledger row 1.
+- **Q4 Extras: decided.** Drop the lagoon scene (`crates/scene/lagoon.rs`, `ui/theme_scene.rs`). Keep the chat wallpaper option: zgx has its own (`settings/wallpaper.luau`, `#new-chat-background`, the `wallpaper` plugin setting), so check whether zgx's already covers Daemon's before porting anything. Extra themes: the user isn't sure Daemon added any; R12 shrinks to checking `crates/theme/src/builtins` and `browser/inline_page.rs`.
+- **Q6 Sign-in: confirmed.** No Zeron account; Daemon goes straight to the local profile, no intro or sign-in screen.
+
+### Still open
+
+- Q8. Answered 2026-11-14: one sidebar for every harness, no Droid-only filter ("nah im cool").
+- Q9. Answered 2026-11-14: "due to lacking zeron primitives reverse that". Done: `docs/adr/0005-droid-lives-in-zerons-zgx-interface.md` supersedes ADR 0003; AGENTS.md's "Native, not a wrapper" section now states the zgx direction, the layout rule and the placement rule; the GPUI harness mode is marked frozen there. Uncommitted, for the user to read.
+- Q7. When to merge upstream (phase 0): before more planning, or after the plan is approved?

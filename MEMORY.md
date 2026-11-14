@@ -27,7 +27,7 @@ Rules for this file (the user, 2026-11-10):
 - [droid-airgap-local-web](#droid-airgap-local-web): User's 2026-11-02 decisions for Droid's airgap leftovers, local FetchUrl/WebSearch (TinyFish), cache-% row, Droid titles
 - [cache-hit-forensics](#cache-hit-forensics): Where per-call cache numbers live for a Daemon/Droid session, and what the 2026-11-01 Gemini investigation found
 - [droid-terms](#droid-terms): Mission (1.0) vs Workstream (Missions 2.0) vs Software Factory (and its 'Software Factory workstream') vs Daemon/Droid's daemon; GLOSSARY.md is the source
-- [droid-native-not-wrapper](#droid-native-not-wrapper): 2026-11-03 user rules: Factory desktop app beats Droid CLI as spec; switch Daemon to a droid daemon client; never cut features to avoid merge conflicts; custom components OK in Zeron's design language
+- [droid-native-not-wrapper](#droid-native-not-wrapper): 2026-11-03 user rules: Factory desktop app beats Droid CLI as spec; switch Daemon to a droid daemon client; never cut features to avoid merge conflicts; custom components OK in Zeron's design language (layout part superseded 2026-11-14 by ADR 0005: on zgx, Zeron's layout first, Droid as plugins and hooks, no separate mode)
 - [slash-commands-rule](#slash-commands-rule): Harness-mode slash commands only for actions with no click path, never aliases (user rule 2026-11-04, in AGENTS.md)
 - [check-before-building](#check-before-building): When a check turns up a difference from Factory, report it with the row and Factory's code and ask; never start building the fix in the same breath
 - [verify-real-ui-path](#verify-real-ui-path): Test a harness-mode feature through the path the user clicks (popup picks insert chips, forks need history), and check Factory's code before every answer
@@ -43,7 +43,7 @@ Rules for this file (the user, 2026-11-10):
 - [opencode-providers](#opencode-providers): 2026-11-07 decisions for DeepSeek via OpenCode in Daemon: Factory's Custom Models page + provider presets, OpenCode Go plan, {sessionId} header placeholder in Droid, Go 5h/week/month meters
 - [whole-app-sweep](#whole-app-sweep): Whole-app sweep (Factory gaps, bugs, frontend glitches, performance, sloppy code) started 2026-11-10; read and keep updating references/sweep/HANDOFF.md
 - [stop-at-95-percent](#stop-at-95-percent): On long autonomous work, stop at 90% of the 5-hour plan limit (was 95%); check with the ccd get_usage tool
-- [zgx-wait-for-windows](#zgx-wait-for-windows): Leave zgx alone until Zeron officially ships it for Windows (user, 2026-11-10)
+- [zgx-wait-for-windows](#zgx-wait-for-windows): LIFTED 2026-11-14: zgx shipped for Windows in Zeron 0.3.x and the user asked for a plan to move Daemon to it; plan lives in docs/zgx-migration.md
 
 ## pwsh7-audit-gate
 
@@ -535,6 +535,8 @@ On long autonomous work (the whole-app sweep), stop at 90% of the 5-hour usage l
 **How to apply:** check `mcp__ccd_session_mgmt__get_usage` now and then during long runs; before reaching 90%, bring the handoff document up to date and end the turn cleanly.
 
 ## zgx-wait-for-windows
+
+**Lifted 2026-11-14.** Upstream v0.3.0 is "the zgx app's first stable release" and 0.3.4 ships Windows terminal tabs; the user asked for a plan to move everything Daemon built on GPUI to zgx. The findings, plan, open questions and the handoff prompt are in `docs/zgx-migration.md`: read it before any zgx work, and write findings into it as you go (the user runs short sessions across several accounts and resumes from that file). What follows is history. The user says "plugin" and "template" interchangeably (their words, 2026-11-14: "make sure to correct me and not take it at face value"): in zgx a plugin is a sandboxed add-on and a template is Zeron's own interface files replaced one by one, so work out which is meant and say so.
 
 *project*
 

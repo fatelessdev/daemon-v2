@@ -30,18 +30,22 @@ Every place Daemon differs from Factory gets a row in `references/factory-deviat
 
 ## Native, not a wrapper
 
-Harness mode is the Factory desktop app rebuilt in Rust and GPUI (`docs/adr/0003-harness-mode-rebuilds-the-factory-app.md`). The goal is 1:1 parity: whatever Factory's app has, harness mode has. Zeron mode is not the priority.
+Daemon is moving from GPUI to zgx, Zeron's Luau interface (`apps/zgx`). On zgx, Droid is an ordinary harness in Zeron's own window and its features are added there as Daemon plugins and small hooks; there is no separate mode (`docs/adr/0005-droid-lives-in-zerons-zgx-interface.md`, which supersedes ADR 0003). Read `docs/zgx-migration.md` before any interface work: it holds the plan, the findings and where each piece goes. The goal is still 1:1 parity in behaviour: whatever Factory's app can do, Daemon can do.
+
+The GPUI harness mode (`crates/ui/src/harness/` and its hooks) is frozen: keep it compiling as the behaviour reference, add nothing to it, fix only a bug the user reports. The rules below that speak of "harness mode" apply to Droid's features wherever they are drawn.
+
+Layout: where Zeron v3 already does what Factory's app does, use Zeron's. Where it doesn't, build the feature from Zeron's primitives, show the user a mockup, and let them decide. Never cut, shrink or bend a feature to make it fit.
 
 Workstreams, missions, Software Factory and automations must feel like first-class parts of Daemon, the way Codex or Claude Code feel in their own apps, not like a pretty shell around Droid's daemon with features missing.
 
-- Harness mode may look and lay out differently from Zeron mode wherever a Factory feature needs it. Don't bend a feature to fit how Zeron mode looks.
+- Where a piece goes on zgx: something added beside Zeron's interface (a page, a panel tab, a sidebar section, a card, a banner) is a Daemon built-in plugin. Something that changes how one of Zeron's own pieces behaves or draws is a small hook in Zeron's file, filled from a plugin; a template file (Daemon's own copy of a whole Zeron file) only when most of the file would differ. A plugin and a template are different things: say which you mean.
 - Keep it modular, custom primitives included: deep modules with small interfaces, each in its own file under the harness-mode tree, reusable rather than one-off.
 - No backward compatibility, migrations or fallbacks: Daemon has one user and no data worth keeping. Replace old code paths; don't keep them beside the new ones.
 
 - Daemon talks to Droid the way the Factory desktop app does: as a client of `droid daemon`, not through file reads or patches to Droid that work around the client surface.
 - Never shrink a feature to keep the diff against Zeron small. Fewer merge conflicts is not a reason to cut behaviour, skip a screen, or bend a Factory feature into a Zeron shape that doesn't fit it.
 - Among ways that deliver the same feature, pick the one that edits the least upstream code, in Zeron (`crates/`) and in Factory's Droid (`droid/`) alike: new files and modules over rewrites, small hooks into upstream code over changing it in place.
-- The Factory desktop app is the reference for how a Droid-native desktop app works. Use Zeron's primitive or Zeron's way only where it fits the Factory feature as well or better. Where it doesn't fit, build a custom piece instead of patching around the misfit.
+- The Factory desktop app is the reference for what a Droid-native desktop app does. Use Zeron's primitive or Zeron's way wherever it carries the Factory feature whole. Where it doesn't, build a custom piece from Zeron's primitives instead of patching around the misfit or dropping part of the feature.
 - A slash command exists only for an action with no click path, and never as an alias. When Factory offers a command for something Daemon already does by hand (pin, rename, model, rewind, …) or under a second name (`/compact`, `/favorite`, `/clear`), leave it out and note it in deviation 33.
 - Everything you draw keeps Zeron's design language: its theme tokens, glass, typography, spacing, motion and component patterns. A custom component should look like Zeron built it.
 
