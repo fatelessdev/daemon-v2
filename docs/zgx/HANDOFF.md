@@ -5,8 +5,10 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 ## Handoff prompt (paste this, or just point a new session at this file)
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names; the index says where everything else is. Earlier sessions' findings are in those files, so don't re-derive them.
+>
+> **State as session 5 left it (2026-11-14 19:05 UTC):** nothing is running. The worktree `.claude\worktrees\zgx-upstream-merge-349f10` holds uncommitted, unreviewed work: mirror rounds 1 to 3 (an Opus subagent finished them and reported; the targeted tests pass) and an unbuilt fix for Droid's icon in zgx. Your first job is "Do next" step 1: review that diff, re-run the tests and the real-Droid journeys, copy four skill files out of the worktree, and ask the user the parked-run question, then whether the test run stands in for their in-app try so the worktree can be committed. Step 2 is building zgx to look at the icon. Implementation goes to an Opus 5.5 subagent at high effort and you review; stop at 90% of the 5-hour limit and bring this page up to date before you do.
 
-## Where it stands (2026-11-14, session 5, about 18:50 UTC)
+## Where it stands (2026-11-14 19:05 UTC: session 5 stopped at its usage limit; no session or subagent is running)
 
 - **Branches.** Upstream Zeron v0.3.4 is merged on branch `claude/zgx-upstream-merge-349f10`, in the worktree `.claude\worktrees\zgx-upstream-merge-349f10`. All implementation happens there. These notes live on `daemon/workstream-parity` in the main checkout and are edited there. Nothing is pushed.
 - **What works.** zgx builds and runs on Windows on Daemon's engine, signed in to the user's Zeron account; a Droid chat works in zgx's stock chat and from the phone. Brief B1 is done and committed (`962b2be3`, `126449b2`, `a38c73e3`, `5864c9ed`). Droid's wire id is `acp.daemon-droid` (`zeron_proto::DROID_SLUG`); a Droid chat's messages are mirrored into its synced doc (`crates/engine/src/droid_mirror.rs`, deviation 114).
