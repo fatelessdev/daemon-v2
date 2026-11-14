@@ -169,8 +169,8 @@ impl Sim {
 ///   is the id Droid got) isn't copied, so it never shows twice.
 /// - A part some entry of the doc already holds is left out: a run's
 ///   subagent chip, a question a run asked (matched by its questions, as the
-///   join's `answered_in_session` matches them). While a run is live on the
-///   chat (`run_live`), what a run's doc keeps (chips, questions, errors) in
+///   join's `answered_in_session` matches them). While a run writes the
+///   turn (`run_live`, [`Run::writes`]), what a run's doc keeps (chips, questions, errors) in
 ///   the turn now waits: the run writes it itself, and the copy losing that
 ///   race would show it twice.
 /// - A stand-in Droid opened for a streamed call keeps its entry when the
@@ -671,17 +671,61 @@ fn wakes(state: &str) -> bool {
     state != "idle"
 }
 
+/// The chat's run on this device, as the copy sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Run {
+    None,
+    /// Kept warm between turns (`ZERON_SESSION_IDLE_MS`), nothing in flight.
+    Parked,
+    /// In a turn: working, or asking the person (`SessionsEngine::turn_in_flight`).
+    InTurn,
+}
+
+impl Run {
+    fn of(sessions: &SessionsEngine, chat: &str) -> Self {
+        if sessions.turn_in_flight(chat) {
+            Self::InTurn
+        } else if sessions.has_run(chat) {
+            Self::Parked
+        } else {
+            Self::None
+        }
+    }
+
+    /// Whether the run writes what its doc keeps of the turn Droid is on
+    /// (`run_live` in [`plan`]): one in a turn does, and so does a parked one
+    /// while Droid works in the session, since a parked Droid run takes any
+    /// turn Droid starts there as a wake (`droid_working_state_changed` in the
+    /// Droid runner) and writes it once its output resumes the run.
+    pub(crate) fn writes(self, view: &ThreadView) -> bool {
+        match self {
+            Self::InTurn => true,
+            Self::Parked => view.working,
+            Self::None => false,
+        }
+    }
+
+    /// Whether the run holds the copy open ([`caught_up`]): only one in a
+    /// turn. A run parked between turns doesn't, though Zeron keeps it up to
+    /// 30 minutes: its next turn makes Droid's daemon broadcast that the
+    /// session works, which starts a keeper again (decided by the user,
+    /// 2026-11-15).
+    pub(crate) fn in_turn(self) -> bool {
+        self == Self::InTurn
+    }
+}
+
 /// Whether a keeper's copy is caught up with nothing coming that only a held
 /// watch would see: the doc lacks nothing and nothing waits for a run, Droid
-/// isn't working, no run on this device drives the chat, and the session
-/// keeps nothing for the person (a question waiting, messages a stop
-/// paused).
-pub(crate) fn caught_up(view: &ThreadView, plan: &Plan, run: bool, kept_for_person: bool) -> bool {
+/// isn't working, no run on this device is in a turn on the chat
+/// ([`Run::in_turn`]), and the session keeps nothing for the person (a
+/// question waiting, messages a stop paused).
+pub(crate) fn caught_up(view: &ThreadView, plan: &Plan, in_turn: bool, kept_for_person: bool) -> bool {
     view.loaded
         && plan.ops.is_empty()
         && !plan.waiting
         && !view.working
-        && !run
+        && !in_turn
         && view.asked.is_empty()
         && !kept_for_person
 }
@@ -712,9 +756,10 @@ fn read_stamps(path: &std::path::Path, now: i64) -> HashMap<String, i64> {
 }
 
 /// The stamp for a copy found caught up at `at` (Unix seconds): a second
-/// earlier, so that anything Droid wrote in the second the quiet began, or
-/// on a clock a little behind, still reads as having moved since (a load
-/// too many rather than a change missed).
+/// earlier, so that anything Droid wrote in the second of that last look
+/// (its watch may not have shown it yet), or on a clock a little behind,
+/// still reads as having moved since (a load too many rather than a change
+/// missed).
 fn stamp_for(at: i64) -> i64 {
     at - 1
 }
@@ -855,8 +900,8 @@ struct Ended {
     keeper: u64,
     /// The broadcasts it had seen when it looked last.
     pokes_seen: u64,
-    /// When the quiet it ended on began (Unix seconds), if the copy was
-    /// caught up.
+    /// Its last look, which found the copy caught up (Unix seconds), if it
+    /// ended so.
     caught_up_at: Option<i64>,
 }
 
@@ -1133,13 +1178,13 @@ impl Keeper {
             last = Some(now);
             quiet_since = look.caught_up.then(|| quiet_since.unwrap_or(now));
             let settle_left = quiet_since.map(|since| SETTLE.saturating_sub(now - since));
-            if let Some(since) = quiet_since
-                && settle_left == Some(Duration::ZERO)
-                && !self.pokes.has_changed().unwrap_or(false)
-            {
-                // The wall-clock second the quiet began.
-                let quiet_for = i64::try_from(now.saturating_duration_since(since).as_secs()).unwrap_or(i64::MAX);
-                break Some(now_secs().saturating_sub(quiet_for));
+            if settle_left == Some(Duration::ZERO) && !self.pokes.has_changed().unwrap_or(false) {
+                // This look found the copy caught up, and every change the
+                // watch showed during the quiet was looked at too. Not the
+                // second the quiet began: that is the second the turn
+                // ended, which Droid's listing stamps the session with, so
+                // every chat would read as moved at the next start.
+                break Some(now_secs());
             }
             match self.wait(&look, settle_left).await {
                 None => return,
@@ -1197,13 +1242,13 @@ impl Keeper {
                 return Look::default();
             }
         };
-        let run = self.sessions.has_run(&self.chat_id);
-        let plan = plan(&view, &entries, run, &self.device);
+        let run = Run::of(&self.sessions, &self.chat_id);
+        let plan = plan(&view, &entries, run.writes(&view), &self.device);
         if plan.ops.is_empty() {
             return Look {
                 waiting: plan.waiting,
                 wrote: false,
-                caught_up: caught_up(&view, &plan, run, watch.keeps_for_person()),
+                caught_up: caught_up(&view, &plan, run.in_turn(), watch.keeps_for_person()),
             };
         }
         // The copy is for other devices: the doc goes out as a run's does.
@@ -1516,6 +1561,42 @@ mod tests {
         assert!(!caught_up(&quiet, &Plan { ops: Vec::new(), waiting: true }, false, false), "something waits for the run");
         let lacking = Plan { ops: vec![Op::Status { id: "droid-msg:a1".into(), status: MessageStatus::Complete }], waiting: false };
         assert!(!caught_up(&quiet, &lacking, false, false), "the doc lacks something");
+    }
+
+    /// A run parked between turns doesn't hold the copy open: once its turn
+    /// has ended the keeper is caught up as with no run at all, while a run
+    /// in a turn still holds it. A parked run still writes a turn Droid works
+    /// on (a wake it takes), so what its doc keeps waits for it then.
+    #[test]
+    fn a_parked_run_lets_the_keeper_go_and_one_in_a_turn_does_not() {
+        // The turn the run drove: its chip in the run's entry, the reply copied.
+        let doc = doc_with(&[
+            entry("u1", MessageRole::User, 5, vec![text("t0", "go")]),
+            entry("seg", MessageRole::Assistant, 7, vec![spawn("task")]),
+        ]);
+        let ended = vec![
+            piece("u1", true, 5, vec![text("t0@u1", "go")]),
+            piece("a1", false, 6, vec![text("t0@a1", "spawning"), spawn("task")]),
+        ];
+        let quiet = view(ended.clone(), false);
+        for run in [Run::None, Run::Parked, Run::InTurn] {
+            step(&doc, &quiet, run.writes(&quiet));
+        }
+        let look = |run: Run, view: &ThreadView| {
+            let plan = plan(view, &doc.read_entries_shared().unwrap(), run.writes(view), "host");
+            (plan.waiting, caught_up(view, &plan, run.in_turn(), false))
+        };
+        assert_eq!(look(Run::None, &quiet), (false, true));
+        assert_eq!(look(Run::Parked, &quiet), (false, true), "a parked run doesn't hold the copy");
+        assert_eq!(look(Run::InTurn, &quiet), (false, false), "a run in a turn does");
+        // Droid works in the session again (a wake): the parked run takes the
+        // turn and writes its chip, so the copy leaves it to the run.
+        let mut woke = ended;
+        woke.push(piece("a2", false, 9, vec![spawn("task2")]));
+        let working = view(woke, true);
+        assert_eq!(look(Run::Parked, &working), (true, false));
+        assert_eq!(look(Run::InTurn, &working), (true, false));
+        assert!(!Run::None.writes(&working));
     }
 
     #[test]
