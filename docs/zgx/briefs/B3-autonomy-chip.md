@@ -45,3 +45,14 @@ The level is the chat's model option `droidAutonomy` (`zeron_proto::droid_sessio
 ### Report
 
 What you built (files, lines), what each check showed, the deviations rows, anything Factory's code said that this brief didn't, and anything left.
+
+## Result (session 11): committed `5823e68d`
+
+Built by an Opus 5.5 subagent, reviewed, committed on its in-app check (the user's earlier rule: a look in zgx stands in for things only a window shows).
+
+- **New:** `apps/zgx/src/droid_autonomy.rs` (248: the levels for `acp.daemon-droid` only, the chip's value from `Autonomy::of`, `merge` writing `droidAutonomy` and `access` together, 6 tests), `ui/ds/composer_levels.luau` (47), `ui/screens/chat/access_levels.luau` (98: levels for a chat or a draft, a draft's value kept in the chip's own words).
+- **Hooks in Zeron's files:** `chat.rs` +48 (the catalog's `access_levels`, `droidAutonomy` left out of the model picker's options, `merged_config` ends in `droid_autonomy::merge`, `session_value`, one test); `ds/composer.luau` an optional `access_levels` prop (nil: Zeron's three, as before); `ds/dropdown.luau` an optional `heading`; one line each in `main.rs`, `ds/init.luau`, `screens/chat/store.luau`; `screens/chat/composer.luau` +12, `lane_tab.luau` +16; locale keys `ds.composer.access.autonomy.*` in `en.json` and (English for now) `zh-Hans.json`.
+- **Checks:** `autonomy` 7 passed, `i18n_tests` 4, two existing chat tests; build clean. In zgx on a `serve.ts` Droid: the menu reads "Autonomy level" over the four levels with Factory's descriptions, then the Plan row; Medium, then High, reached Droid's session settings (`autonomyLevel` "medium" / "high", `autonomyMode` "auto-medium" / "auto-high", seen in the session's `.settings.json`); a Claude Code draft shows Zeron's three with no heading. Luau tests not run (the `zgx` CLI isn't on this machine); the live app's `errors` showed none.
+- **Deviations:** 117 the chip's icon is the nearest Zeron mode's, not Factory's bar meter (**waiting on the user**); 118 no key cycles the level (**user**: Zeron keeps Ctrl+L); 119 no "Learn more" link (airgap); 120 Shift+Tab doesn't toggle Spec, zgx's composer has no Plan key (**open, waiting on the user**).
+- **Factory had more than the brief said** (renderer `_pa`, R:335480-335720): a level cap by org policy and a hidden Off (`maxAutonomyLevel`, `offAutonomyLevelAvailable`: Factory-account policy, out under the airgap rule); in a mission the chip is locked at High with its own tooltip (`missionRequiresHighAutonomy`: to build with Droid missions); a "Loading session settings" shimmer; an optimistic change that only logs a failure.
+- **Left:** translate zh-Hans's nine keys; the mission lock at High; a draft at Medium moved to another agent and back returns at Low (Zeron's three can't say Medium).
