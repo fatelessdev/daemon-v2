@@ -19,8 +19,13 @@
 //! failed }`; one automation's history and run page on ask; the actions; and
 //! the rules a form asks as it types, answered with no engine call.
 //!
-//! Next, not wired yet: `missions` (`ListMissions`), a session's live state
-//! (`WatchDroidSession`), and the session actions (`DroidSessionAction`,
+//! And a chat's live session state (session_watch.rs, `WatchDroidSession`),
+//! one watch a chat while any plugin shows it, published as `sessions = {
+//! [chat] = { status? } }`: Droid's status line, which the plugin words and
+//! says in the chat's turn's working word's place (deviation 43).
+//!
+//! Next, not wired yet: `missions` (`ListMissions`), the session state's
+//! loops and returned draft, and the session actions (`DroidSessionAction`,
 //! `LaunchDroidWorkstream`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,6 +40,8 @@ mod automations_bridge;
 mod bridge;
 #[cfg(test)]
 mod page_tests;
+mod session_watch;
+mod session_watch_bridge;
 
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
@@ -239,6 +246,8 @@ pub struct Proxy<S, W, E> {
     pub following: Vec<E>,
     /// The automations, and the plugins that show them (automations.rs).
     pub automations: automations::Automations<E>,
+    /// The chats plugins show, each one's session watched (session_watch.rs).
+    pub sessions: session_watch::Sessions<W, E>,
 }
 
 /// The engine's calls behind it.
@@ -267,6 +276,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             refreshing: false,
             following: Vec::new(),
             automations: Default::default(),
+            sessions: Default::default(),
         }
     }
 }
@@ -364,16 +374,17 @@ impl<S, W, E> Proxy<S, W, E> {
     /// What each plugin's `plugin.<id>.droid` holds: `workstreams` null
     /// until a read has answered; after one that failed with nothing ever
     /// listed, the rows the chats alone give. `automations` null until read
-    /// (automations.rs `published`).
+    /// (automations.rs `published`). `sessions` the shown Droid chats'
+    /// (session_watch.rs `published`).
     pub fn published(&self) -> Json {
         let rows = self.answered.then(|| self.rows_of(self.listing.as_ref().unwrap_or(&Json::Null)));
-        json!({ "workstreams": rows, "automations": self.automations.published() })
+        json!({ "workstreams": rows, "automations": self.automations.published(), "sessions": self.sessions.published() })
     }
 
-    /// Every plugin to publish to: those showing the workstreams or the
-    /// automations.
+    /// Every plugin to publish to: those showing the workstreams, the
+    /// automations or a chat.
     pub fn showing(&self) -> BTreeSet<&String> {
-        self.watching.iter().chain(&self.automations.watching).collect()
+        self.watching.iter().chain(&self.automations.watching).chain(self.sessions.showing()).collect()
     }
 
     /// The rows `listing` gives with the chats and live statuses known now.
@@ -656,7 +667,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

@@ -571,3 +571,76 @@ fn the_automations_page_walks_every_screen() {
     assert!(said(&told, "send").is_empty());
     ok(&app, &told, "end");
 }
+
+/// Droid's status line (plugins-builtin/droid/status_line.luau): the plugin
+/// watches each chat shown beside a transcript (`droid_watch_session`), words
+/// what the proxy publishes for it from its `locales/` (Factory's text,
+/// pinned here to `StatusLine::text()`), and the window's `chat.turn_word`
+/// says it in that chat's turn's working word's place, not another's (the
+/// user's placement, deviation 43). The host's side is played as
+/// session_watch_bridge.rs does it: each word checked (`word_of`) and the
+/// window's `chat.turn_word` set.
+#[test]
+fn the_status_line_stands_in_its_own_chats_working_word() {
+    use std::collections::BTreeMap;
+    use zeron_proto::droid_status_line::StatusLine;
+
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_status_line_fixture.luau", move |host| {
+        for name in ["droid_watch_session", "droid_turn_word"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+    });
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+    let watched: Vec<serde_json::Value> = said(&window, "droid_watch_session").iter().map(|v| serde_json::from_str(v).unwrap()).collect();
+    assert!(watched.contains(&json!({ "chat": "chat-a", "on": true })), "{watched:?}");
+    assert!(watched.contains(&json!({ "chat": "chat-b", "on": true })), "{watched:?}");
+    assert!(said(&window, "droid_turn_word").is_empty(), "nothing said before anything's heard");
+    assert!(app.tree().contains("\"chat-a: working\""), "{}", app.tree());
+
+    // The host taking what the plugin said since `from`, as the bridge does.
+    let mut words: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut from = 0;
+    let mut apply = |app: &TestApp, words: &mut BTreeMap<String, serde_json::Value>| -> Vec<serde_json::Value> {
+        let all = said(&window, "droid_turn_word");
+        let new: Vec<serde_json::Value> = all[from..].iter().map(|v| serde_json::from_str(v).unwrap()).collect();
+        from = all.len();
+        for asked in &new {
+            let chat = asked["chat"].as_str().unwrap().to_string();
+            match super::session_watch::word_of(asked) {
+                Some(word) => words.insert(chat, word),
+                None => words.remove(&chat),
+            };
+        }
+        app.host.shared("chat.turn_word", Value::Nil).set(json_value(&json!(words)));
+        app.frames(5);
+        new
+    };
+
+    // Compacting, on chat-a alone.
+    publish(&app, json!({ "sessions": { "chat-a": { "status": { "key": "compacting", "spins": true } }, "chat-b": {} } }));
+    let new = apply(&app, &mut words);
+    let compacting = StatusLine::Compacting.text();
+    assert_eq!(new, vec![json!({ "chat": "chat-a", "text": compacting, "spinner": true })]);
+    let tree = app.tree();
+    // (The tree cuts a long text short: its start, and the whole of it as told.)
+    assert!(tree.contains("\"chat-a: (spins) Compressing session history."), "{tree}");
+    assert!(tree.contains("\"chat-b: working\""), "another chat keeps its working word: {tree}");
+
+    // A model retry: Factory's words, no spinner.
+    publish(&app, json!({ "sessions": { "chat-a": { "status": { "key": "retrying", "attempt": 2, "spins": false } } } }));
+    let new = apply(&app, &mut words);
+    let retrying = StatusLine::Retrying { attempt: 2 }.text();
+    assert_eq!(new, vec![json!({ "chat": "chat-a", "text": retrying, "spinner": false })]);
+    assert!(app.tree().contains(&format!("\"chat-a: {retrying}\"")), "{}", app.tree());
+
+    // Over: the working word again.
+    publish(&app, json!({ "sessions": { "chat-a": {} } }));
+    let new = apply(&app, &mut words);
+    assert_eq!(new, vec![json!({ "chat": "chat-a", "text": null, "spinner": false })]);
+    assert!(app.tree().contains("\"chat-a: working\""), "{}", app.tree());
+    assert_eq!(app.error(), None);
+}

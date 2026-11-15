@@ -8,6 +8,11 @@
 --     cloud = session?, host_unreachable = false, host = "Build box" }
 --     → nil (its working word) | { text = "Interrupted", spinner? }
 --
+-- Daemon: `instead`, what a plugin says in the working word's place while it
+-- applies (Droid's status line, plugins-builtin/droid/status_line.luau;
+-- deviation 43), stands wherever the working word would, never over a
+-- reason the turn is cut off.
+--
 -- Pure: a test requires it alone, in a VM with no `ui`, and reads the English.
 
 local M = {}
@@ -50,6 +55,8 @@ export type Turn = {
 	-- The reply is its machine's own setup steps (`<message>.cloud-setup`):
 	-- they say how its machine is coming up themselves.
 	setup: boolean?,
+	-- Daemon: a plugin's words in the working word's place (above).
+	instead: State?,
 }
 
 -- A stage the edge names, in words (as screens/chat/cloud_machine's line).
@@ -113,7 +120,7 @@ local function interrupted(why: string?): State
 	return { text = say("interrupted", "Interrupted") }
 end
 
-function M.of(t: Turn): State?
+local function judged(t: Turn): State?
 	if not t.streaming then
 		return nil
 	end
@@ -168,6 +175,15 @@ function M.of(t: Turn): State?
 		return nil
 	end
 	return interrupted()
+end
+
+-- Daemon: a plugin's `instead` in the working word's place only.
+function M.of(t: Turn): State?
+	local said = judged(t)
+	if said == nil and t.streaming and t.instead then
+		return t.instead
+	end
+	return said
 end
 
 return M

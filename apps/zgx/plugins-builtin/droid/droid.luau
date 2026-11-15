@@ -17,6 +17,23 @@
 --                         Droid session, the lead's first: what its
 --                         Automations tab filters by), or nil until first read
 --
+--   droid.session(chat)   in a build function: keeps chat `chat`'s Droid
+--                         session watched while the node shows (one watch a
+--                         chat, however many nodes read it; tried again
+--                         every 2 s while it fails) and returns a function
+--                         reading what it says: nil for a chat that isn't
+--                         Droid's, has no session yet or hasn't been heard,
+--                         else `{ status? }`, `status` Droid's status line
+--                         (Factory's active-session status): `{ key
+--                         ("compacting" | "retrying"), attempt? (the
+--                         retry's), spins }`, worded from `locales/`
+--                         (`status_line.<key>`)
+--
+--   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
+--                         nothing now) in the chat's turn's working word's
+--                         place, for as long as this plugin shows the chat
+--                         (status_line.luau; deviation 43)
+--
 --   droid.workstream.open(id)  a row pressed: a promise of { chat }, the
 --                         chat to open: the one that holds its lead, else a
 --                         new chat resumed on the lead (the proxy decides
@@ -182,6 +199,50 @@ return function(id: string): any
 		return function(): any
 			return (heard:get() or {}).workstreams
 		end
+	end
+
+	-- How many nodes show each chat; the host told (`droid_watch_session`)
+	-- only as a chat goes from none to some and back, as `shown` does.
+	local per_chat: { [string]: number } = {}
+	local told_chat: { [string]: boolean } = {}
+	local asking_chat: { [string]: boolean } = {}
+	local function tell_chat(chat: string)
+		asking_chat[chat] = nil
+		local now = (per_chat[chat] or 0) > 0
+		if now ~= (told_chat[chat] == true) then
+			told_chat[chat] = if now then true else nil
+			ui.invoke(`{prefix}.droid_watch_session`, { chat = chat, on = now })
+		end
+		if not now then
+			per_chat[chat] = nil
+		end
+	end
+	local function soon_chat(chat: string)
+		if not asking_chat[chat] then
+			asking_chat[chat] = true
+			ui.after(0, function()
+				tell_chat(chat)
+			end)
+		end
+	end
+	function M.session(chat: string): () -> any
+		per_chat[chat] = (per_chat[chat] or 0) + 1
+		soon_chat(chat)
+		pcall(ui.on_cleanup, function()
+			per_chat[chat] = (per_chat[chat] or 1) - 1
+			soon_chat(chat)
+		end)
+		return function(): any
+			return ((heard:get() or {}).sessions or {})[chat]
+		end
+	end
+
+	function M.turn_word(chat: string, line: { text: string, spinner: boolean? }?)
+		ui.invoke(`{prefix}.droid_turn_word`, {
+			chat = chat,
+			text = if line then line.text else ui.null,
+			spinner = line ~= nil and line.spinner == true,
+		})
 	end
 
 	local automations = shown("droid_watch_automations")

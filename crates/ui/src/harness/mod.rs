@@ -37,7 +37,6 @@ pub mod spec_review_view;
 pub mod roster;
 pub mod subagents;
 pub mod tabs;
-pub mod status_line;
 pub use zeron_harness::droid::system_blocks;
 pub mod workstream_prs;
 pub mod workstream_settings;

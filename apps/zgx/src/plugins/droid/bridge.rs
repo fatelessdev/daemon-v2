@@ -19,7 +19,9 @@ impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
     /// (`droid_call`; a rule a form asks as it types, now: `droid_rule`), and
     /// whether it wants the workstreams or the automations kept up to date
-    /// (`droid_watch`, `droid_watch_automations`, true while its page shows).
+    /// (`droid_watch`, `droid_watch_automations`, true while its page shows),
+    /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs)
+    /// and what it says in a chat's working word's place (`droid_turn_word`).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
@@ -46,6 +48,22 @@ impl Bridge {
             move |on: Value| {
                 if let Some(b) = me.upgrade() {
                     b.droid_watch_automations(&plugin, on.truthy());
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch_session"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_session(&plugin, &asked);
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_turn_word"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_turn_word(&plugin, &asked);
                 }
             }
         });

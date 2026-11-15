@@ -1,0 +1,501 @@
+//! A Droid chat's live session state, for the plugins showing that chat
+//! (`droid.session(chat)` in the Droid plugin's droid.luau), as the GPUI app
+//! watches the selected chat's session (crates/ui/src/shell/droid_session.rs
+//! 47-180): the chat's Droid session found among the window's chats (its
+//! harness Droid's, its `harnessSessionId` set; `targetDeviceId` only for a
+//! chat another device hosts), one `WatchDroidSession` a chat however many
+//! plugins and nodes show it, a watch that fails or ends tried again every
+//! `AGAIN` while the chat is still shown, and the state it last sent kept
+//! through an end, as the GPUI watch keeps it.
+//!
+//! Published beside the workstreams as `sessions = { [chat] = { status? } }`
+//! for a Droid chat whose session has said something: `status` its line
+//! (`StatusLine`, Factory's active-session status, R:878660-878705) as
+//! `{ key, attempt?, spins }`, worded by the plugin from its `locales/`.
+//! Room is left for the queue's loops and the returned draft (findings 5.16).
+//!
+//! And what the plugin says of a chat in its turn's working word's place
+//! (`Words`): the status line worded, which the window's `chat.turn_word`
+//! holds for Zeron's turn foot (ui/screens/chat/turn_glue.luau), the user's
+//! placement (deviation 43). Pure: the bridge spawns and publishes
+//! (session_watch_bridge.rs).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use serde_json::{Map, Value as Json, json};
+use zeron_proto::DROID_SLUG;
+use zeron_proto::droid_session::DroidSessionState;
+use zeron_proto::droid_status_line::StatusLine;
+
+/// The engine's call behind it.
+pub const WATCH: &str = "WatchDroidSession";
+
+/// How long a failed or ended watch waits before it's tried again, as the
+/// GPUI watch's `RETRY_DELAY`.
+pub const AGAIN: Duration = Duration::from_secs(2);
+
+/// Where a chat's session is watched: its Droid session, and the device
+/// that hosts it when that isn't this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub session: String,
+    pub device: Option<String>,
+}
+
+impl Target {
+    /// `WatchDroidSession`'s params (`{ sessionId, targetDeviceId? }`).
+    pub fn params(&self) -> Json {
+        let mut params = json!({ "sessionId": self.session });
+        if let Some(device) = &self.device {
+            params["targetDeviceId"] = json!(device);
+        }
+        params
+    }
+}
+
+/// Chat `chat`'s target among the window's chats (sessions.rs `with_chats`)
+/// with this device `here`: none for a chat that isn't Droid's or has no
+/// session yet (GPUI's `droid_session_target`). A chat on another device
+/// names it; one on this device, or with no device, names none; with this
+/// device not known yet, every device is another's, as GPUI's
+/// `local_device_id != Some(device)`.
+pub fn target_of(chats: &Json, here: Option<&str>, chat: &str) -> Option<Target> {
+    let c = chats.as_array()?.iter().find(|c| c["id"].as_str() == Some(chat))?;
+    if c["config"]["harness"].as_str() != Some(DROID_SLUG) {
+        return None;
+    }
+    let session = c["harnessSessionId"].as_str().filter(|s| !s.is_empty())?;
+    let device = c["deviceId"].as_str().filter(|d| !d.is_empty() && Some(*d) != here);
+    Some(Target { session: session.to_string(), device: device.map(str::to_string) })
+}
+
+/// One watch to start: chat `chat`'s, try `ticket`, at `target`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Try {
+    pub chat: String,
+    pub ticket: u64,
+    pub target: Target,
+}
+
+/// What a change asks of the bridge: the watches to start, those to let go
+/// (dropped with no borrow held), whether what's published moved, and
+/// whether the window's chats are to be followed (`follow`, the first chat
+/// shown) or no longer (`unfollow`, the last one gone).
+#[derive(Debug)]
+pub struct Moved<W> {
+    pub tries: Vec<Try>,
+    pub let_go: Vec<W>,
+    pub publish: bool,
+    pub follow: bool,
+    pub unfollow: bool,
+}
+
+impl<W> Default for Moved<W> {
+    fn default() -> Self {
+        Self { tries: Vec::new(), let_go: Vec::new(), publish: false, follow: false, unfollow: false }
+    }
+}
+
+/// One chat shown: who shows it, where it's watched, the watch (`W`) and
+/// the try it is (`ticket`, none between a target's going and the next),
+/// and what its session last said.
+struct Watched<W> {
+    plugins: BTreeSet<String>,
+    target: Option<Target>,
+    watch: Option<W>,
+    ticket: Option<u64>,
+    state: Option<DroidSessionState>,
+}
+
+/// The chats plugins show, each watched once (`W`, the watch; `E`, what the
+/// window follows while any is shown: its chats).
+pub struct Sessions<W, E> {
+    chats: BTreeMap<String, Watched<W>>,
+    tickets: u64,
+    words: Words,
+    pub following: Vec<E>,
+}
+
+impl<W, E> Default for Sessions<W, E> {
+    fn default() -> Self {
+        Self { chats: BTreeMap::new(), tickets: 0, words: Words::default(), following: Vec::new() }
+    }
+}
+
+impl<W, E> Sessions<W, E> {
+    fn try_for(&mut self, chat: &str) -> Option<Try> {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let w = self.chats.get_mut(chat)?;
+        let target = w.target.clone()?;
+        w.ticket = Some(ticket);
+        Some(Try { chat: chat.to_string(), ticket, target })
+    }
+
+    /// Plugin `plugin` showing chat `chat` (`on`), or no longer, with the
+    /// window's chats as they are now. The first plugin to show a chat
+    /// finds its target and starts its watch; the last to go lets it go,
+    /// and with it what the chat published and what it was said to be.
+    pub fn show(&mut self, plugin: &str, chat: &str, on: bool, here: Option<&str>, chats: &Json) -> Moved<W> {
+        let mut out = Moved::default();
+        if on {
+            out.follow = self.chats.is_empty();
+            let new = !self.chats.contains_key(chat);
+            let w = self.chats.entry(chat.to_string()).or_insert_with(|| Watched {
+                plugins: BTreeSet::new(),
+                target: None,
+                watch: None,
+                ticket: None,
+                state: None,
+            });
+            w.plugins.insert(plugin.to_string());
+            if new {
+                w.target = target_of(chats, here, chat);
+                out.tries.extend(self.try_for(chat));
+            }
+            return out;
+        }
+        let Some(w) = self.chats.get_mut(chat) else { return out };
+        w.plugins.remove(plugin);
+        out.publish = self.words.forget(plugin, chat);
+        if w.plugins.is_empty() {
+            let w = self.chats.remove(chat).expect("held");
+            out.publish |= w.target.is_some() && w.state.is_some();
+            out.let_go.extend(w.watch);
+            out.unfollow = self.chats.is_empty();
+        }
+        out
+    }
+
+    /// The window's chats read again: a shown chat whose target moved (it
+    /// became Droid's, got its session, or moved devices) lets its watch
+    /// go, forgets what it said, and watches the new one, as GPUI starts a
+    /// new watch when the session id changes.
+    pub fn chats_read(&mut self, here: Option<&str>, chats: &Json) -> Moved<W> {
+        let mut out = Moved::default();
+        let moved: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|(chat, w)| w.target != target_of(chats, here, chat))
+            .map(|(chat, _)| chat.clone())
+            .collect();
+        for chat in moved {
+            let w = self.chats.get_mut(&chat).expect("listed");
+            out.publish |= w.target.is_some() && w.state.is_some();
+            w.target = target_of(chats, here, &chat);
+            w.state = None;
+            w.ticket = None;
+            out.let_go.extend(w.watch.take());
+            out.tries.extend(self.try_for(&chat));
+        }
+        out
+    }
+
+    /// Try `ticket`'s watch started: held, or handed back to be dropped
+    /// when it's no longer wanted (its chat let go, or watched elsewhere).
+    pub fn started(&mut self, chat: &str, ticket: u64, watch: W) -> Option<W> {
+        match self.chats.get_mut(chat) {
+            Some(w) if w.ticket == Some(ticket) => {
+                w.watch = Some(watch);
+                None
+            }
+            _ => Some(watch),
+        }
+    }
+
+    /// A frame of try `ticket`'s watch (a whole `DroidSessionState`; one
+    /// that doesn't parse is skipped, as GPUI skips it): whether what's
+    /// published moved.
+    pub fn heard(&mut self, chat: &str, ticket: u64, frame: &Json) -> bool {
+        let Some(w) = self.chats.get_mut(chat).filter(|w| w.ticket == Some(ticket)) else { return false };
+        let Ok(state) = serde_json::from_value::<DroidSessionState>(frame.clone()) else { return false };
+        let was = entry(w);
+        w.state = Some(state);
+        entry(w) != was
+    }
+
+    /// Try `ticket` failed or ended: whether it's tried again after
+    /// `AGAIN` (its chat still shown, its target the same). What it last
+    /// said stays, as GPUI keeps the state through an end. The ended watch
+    /// is handed back to be dropped.
+    pub fn ended(&mut self, chat: &str, ticket: u64) -> (bool, Option<W>) {
+        match self.chats.get_mut(chat) {
+            Some(w) if w.ticket == Some(ticket) => (true, w.watch.take()),
+            _ => (false, None),
+        }
+    }
+
+    /// `AGAIN` passed after try `ticket` ended: the next try, unless the
+    /// chat went or a newer try is on its way.
+    pub fn again(&mut self, chat: &str, ticket: u64) -> Option<Try> {
+        let w = self.chats.get(chat)?;
+        if w.ticket != Some(ticket) || w.watch.is_some() {
+            return None;
+        }
+        self.try_for(chat)
+    }
+
+    /// `sessions`: each shown Droid chat whose session has said something.
+    pub fn published(&self) -> Json {
+        let mut out = Map::new();
+        for (chat, w) in &self.chats {
+            if let Some(e) = entry(w) {
+                out.insert(chat.clone(), e);
+            }
+        }
+        Json::Object(out)
+    }
+
+    /// Every plugin showing a chat.
+    pub fn showing(&self) -> impl Iterator<Item = &String> {
+        self.chats.values().flat_map(|w| &w.plugins)
+    }
+
+    /// Whether plugin `plugin` shows chat `chat`.
+    pub fn shows(&self, plugin: &str, chat: &str) -> bool {
+        self.chats.get(chat).is_some_and(|w| w.plugins.contains(plugin))
+    }
+
+    /// Plugin `plugin` says `word` (`{ text, spinner }`, or none) in chat
+    /// `chat`'s working word's place: taken only while it shows the chat.
+    /// Whether the window's `chat.turn_word` moved.
+    pub fn say(&mut self, plugin: &str, chat: &str, word: Option<Json>) -> bool {
+        if word.is_some() && !self.shows(plugin, chat) {
+            return false;
+        }
+        self.words.say(plugin, chat, word)
+    }
+
+    /// The window's `chat.turn_word`: `{ [chat] = { text, spinner } }`,
+    /// from plugins that `may` say it.
+    pub fn words(&self, may: impl Fn(&str) -> bool) -> Json {
+        self.words.published(may)
+    }
+}
+
+/// What a shown chat publishes: nothing for a chat that isn't Droid's or
+/// whose session hasn't said anything; else `{ status? }`.
+fn entry<W>(w: &Watched<W>) -> Option<Json> {
+    w.target.as_ref()?;
+    let state = w.state.as_ref()?;
+    let mut e = Map::new();
+    if let Some(line) = StatusLine::of(state) {
+        e.insert("status".into(), status(&line));
+    }
+    Some(Json::Object(e))
+}
+
+/// The status line as the plugin words it: `key` ("compacting" |
+/// "retrying"), the retry's `attempt`, and `spins` (Factory's spinner,
+/// beside compacting only).
+pub fn status(line: &StatusLine) -> Json {
+    let mut s = json!({ "key": line.key(), "spins": line.spins() });
+    if let Some(attempt) = line.attempt() {
+        s["attempt"] = json!(attempt);
+    }
+    s
+}
+
+/// What plugins say in a chat's turn's working word's place, by chat and
+/// plugin.
+#[derive(Default)]
+struct Words(BTreeMap<String, BTreeMap<String, Json>>);
+
+impl Words {
+    fn say(&mut self, plugin: &str, chat: &str, word: Option<Json>) -> bool {
+        match word {
+            Some(word) => {
+                let said = self.0.entry(chat.to_string()).or_default();
+                said.insert(plugin.to_string(), word.clone()) != Some(word)
+            }
+            None => self.forget(plugin, chat),
+        }
+    }
+
+    fn forget(&mut self, plugin: &str, chat: &str) -> bool {
+        let Some(said) = self.0.get_mut(chat) else { return false };
+        let had = said.remove(plugin).is_some();
+        if said.is_empty() {
+            self.0.remove(chat);
+        }
+        had
+    }
+
+    /// Each chat's word: the first plugin's, by id, of those that may.
+    fn published(&self, may: impl Fn(&str) -> bool) -> Json {
+        let mut out = Map::new();
+        for (chat, said) in &self.0 {
+            if let Some((_, word)) = said.iter().find(|(p, _)| may(p)) {
+                out.insert(chat.clone(), word.clone());
+            }
+        }
+        Json::Object(out)
+    }
+}
+
+/// A word a plugin says (`droid_turn_word`'s `{ text, spinner }`), checked:
+/// none for a null or empty `text` (it says nothing now), else its text,
+/// bounded, and whether it spins.
+pub fn word_of(asked: &Json) -> Option<Json> {
+    let text = asked["text"].as_str().map(str::trim).filter(|t| !t.is_empty())?;
+    let text: String = text.chars().take(MAX_WORD).collect();
+    Some(json!({ "text": text, "spinner": asked["spinner"].as_bool() == Some(true) }))
+}
+
+/// At most this many characters said in a working word's place.
+const MAX_WORD: usize = 300;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type S = Sessions<&'static str, ()>;
+
+    fn chats(here_device: &str) -> Json {
+        json!([
+            { "id": "droid", "deviceId": here_device, "harnessSessionId": "s-1", "config": { "harness": DROID_SLUG } },
+            { "id": "away", "deviceId": "other", "harnessSessionId": "s-2", "config": { "harness": DROID_SLUG } },
+            { "id": "claude", "deviceId": here_device, "harnessSessionId": "c-1", "config": { "harness": "claude" } },
+            { "id": "fresh", "deviceId": here_device, "config": { "harness": DROID_SLUG } },
+        ])
+    }
+
+    fn frame(working: &str, retry: Option<u32>) -> Json {
+        let mut f = json!({ "sessionId": "s-1", "workingState": working });
+        if let Some(attempt) = retry {
+            f["retry"] = json!({ "attempt": attempt, "reason": "overloaded" });
+        }
+        f
+    }
+
+    #[test]
+    fn targets_follow_the_gpui_rule() {
+        let c = chats("here");
+        assert_eq!(target_of(&c, Some("here"), "droid"), Some(Target { session: "s-1".into(), device: None }));
+        assert_eq!(target_of(&c, Some("here"), "away").and_then(|t| t.device), Some("other".into()));
+        assert_eq!(target_of(&c, None, "droid").and_then(|t| t.device), Some("here".into()), "this device unknown: another's");
+        assert_eq!(target_of(&c, Some("here"), "claude"), None, "not Droid's");
+        assert_eq!(target_of(&c, Some("here"), "fresh"), None, "no session yet");
+        assert_eq!(target_of(&c, Some("here"), "away").unwrap().params(), json!({ "sessionId": "s-2", "targetDeviceId": "other" }));
+        assert_eq!(target_of(&c, Some("here"), "droid").unwrap().params(), json!({ "sessionId": "s-1" }));
+    }
+
+    #[test]
+    fn a_chat_that_isnt_droids_publishes_nothing_and_watches_nothing() {
+        let mut s = S::default();
+        let c = chats("here");
+        let m = s.show("droid", "claude", true, Some("here"), &c);
+        assert!(m.tries.is_empty() && m.follow);
+        let m = s.show("droid", "fresh", true, Some("here"), &c);
+        assert!(m.tries.is_empty(), "no session yet: nothing to watch");
+        assert_eq!(s.published(), json!({}));
+        // (Its session started: the chat's row changing watches it.)
+        let started = json!([{ "id": "fresh", "deviceId": "here", "harnessSessionId": "s-9", "config": { "harness": DROID_SLUG } }]);
+        let m = s.chats_read(Some("here"), &started);
+        assert_eq!(m.tries.len(), 1);
+        assert_eq!(m.tries[0].target.session, "s-9");
+    }
+
+    #[test]
+    fn a_compacting_frame_publishes_factorys_line_with_its_spinner() {
+        let mut s = S::default();
+        let c = chats("here");
+        let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
+        assert_eq!(s.started("droid", t.ticket, "w"), None);
+        assert!(s.heard("droid", t.ticket, &frame("thinking", None)), "its first frame publishes the chat");
+        assert_eq!(s.published(), json!({ "droid": {} }));
+        assert!(s.heard("droid", t.ticket, &frame("compacting_conversation", None)));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compacting", "spins": true } } }));
+        assert!(!s.heard("droid", t.ticket, &frame("compacting_conversation", None)), "the same line: nothing moved");
+        assert!(!s.heard("droid", t.ticket, &json!({ "garbled": true, "workingState": 3 })), "a bad frame is skipped");
+        assert!(!s.heard("droid", t.ticket + 7, &frame("idle", None)), "another try's frame is stale");
+        assert_eq!(StatusLine::Compacting.text(), "Compressing session history. The session will continue automatically when done.");
+    }
+
+    #[test]
+    fn a_retry_shows_only_while_the_session_works() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        s.heard("droid", t.ticket, &frame("thinking", Some(3)));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "retrying", "attempt": 3, "spins": false } } }));
+        assert!(s.heard("droid", t.ticket, &frame("idle", Some(3))), "idle: the retry is over");
+        assert_eq!(s.published(), json!({ "droid": {} }));
+    }
+
+    #[test]
+    fn the_last_reader_going_lets_the_watch_go() {
+        let mut s = S::default();
+        let c = chats("here");
+        let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
+        s.started("droid", t.ticket, "w");
+        assert!(s.show("other", "droid", true, Some("here"), &c).tries.is_empty(), "one watch a chat");
+        s.heard("droid", t.ticket, &frame("compacting_conversation", None));
+        assert!(s.say("droid", "droid", Some(json!({ "text": "Compressing…", "spinner": true }))));
+        let m = s.show("other", "droid", false, Some("here"), &c);
+        assert!(m.let_go.is_empty() && !m.unfollow, "still shown by one");
+        let m = s.show("droid", "droid", false, Some("here"), &c);
+        assert_eq!(m.let_go, vec!["w"]);
+        assert!(m.publish && m.unfollow);
+        assert_eq!(s.published(), json!({}));
+        assert_eq!(s.words(|_| true), json!({}), "what it said went with it");
+        assert_eq!(s.started("droid", t.ticket, "late"), Some("late"), "a watch landing after is dropped");
+    }
+
+    #[test]
+    fn a_watch_that_ends_is_tried_again_while_shown() {
+        let mut s = S::default();
+        let c = chats("here");
+        let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
+        s.started("droid", t.ticket, "w");
+        s.heard("droid", t.ticket, &frame("compacting_conversation", None));
+        assert_eq!(s.ended("droid", t.ticket), (true, Some("w")));
+        assert_eq!(
+            s.published(),
+            json!({ "droid": { "status": { "key": "compacting", "spins": true } } }),
+            "kept through the end, as GPUI keeps it"
+        );
+        let again = s.again("droid", t.ticket).expect("tried again");
+        assert_eq!(again.target, t.target);
+        assert!(again.ticket > t.ticket);
+        assert_eq!(s.again("droid", t.ticket), None, "the old try's wait finds a newer one");
+        // Gone before its wait ran out: not tried again.
+        s.show("droid", "droid", false, Some("here"), &c);
+        assert_eq!(s.ended("droid", again.ticket), (false, None));
+        assert_eq!(s.again("droid", again.ticket), None);
+    }
+
+    #[test]
+    fn a_moved_target_watches_anew() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        s.started("droid", t.ticket, "w");
+        s.heard("droid", t.ticket, &frame("compacting_conversation", None));
+        assert!(s.chats_read(Some("here"), &chats("here")).tries.is_empty(), "nothing moved");
+        let moved = json!([{ "id": "droid", "deviceId": "here", "harnessSessionId": "s-new", "config": { "harness": DROID_SLUG } }]);
+        let m = s.chats_read(Some("here"), &moved);
+        assert_eq!(m.let_go, vec!["w"]);
+        assert!(m.publish);
+        assert_eq!(m.tries[0].target.session, "s-new");
+        assert_eq!(s.published(), json!({}), "the old session's line went");
+        assert!(!s.heard("droid", t.ticket, &frame("compacting_conversation", None)), "the old watch's frames are stale");
+    }
+
+    #[test]
+    fn words_are_taken_only_from_a_plugin_showing_the_chat() {
+        let mut s = S::default();
+        let c = chats("here");
+        let word = json!({ "text": "Retrying the model request (attempt 2)...", "spinner": false });
+        assert!(!s.say("droid", "droid", Some(word.clone())), "not shown");
+        s.show("droid", "droid", true, Some("here"), &c);
+        assert!(s.say("droid", "droid", Some(word.clone())));
+        assert!(!s.say("droid", "droid", Some(word.clone())), "the same again");
+        assert_eq!(s.words(|_| true), json!({ "droid": word }));
+        assert_eq!(s.words(|_| false), json!({}), "a plugin that may not");
+        assert!(s.say("droid", "droid", None));
+        assert_eq!(s.words(|_| true), json!({}));
+        assert_eq!(word_of(&json!({ "text": "  ", "spinner": true })), None);
+        assert_eq!(word_of(&json!({ "text": null })), None);
+        assert_eq!(word_of(&json!({ "text": "Hi", "spinner": true })), Some(json!({ "text": "Hi", "spinner": true })));
+    }
+}

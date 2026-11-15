@@ -1,8 +1,13 @@
-//! The line above a Droid chat's composer while the session is busy with
-//! something other than its reply, worded and ordered as the Factory desktop
-//! app's active-session status (renderer `renderer-index.js:878660-878705`):
+//! The line a Droid chat shows while the session is busy with something other
+//! than its reply, worded and ordered as the Factory desktop app's
+//! active-session status (renderer `renderer-index.js:878660-878705`):
 //! compacting the conversation first, then a model retry while it works.
-use zeron_proto::droid_session::DroidSessionState;
+//!
+//! Shared by the frozen GPUI harness (`crates/ui/src/shell/droid_session.rs`)
+//! and zgx's Droid proxy (`apps/zgx/src/plugins/droid/session_watch.rs`), which
+//! publishes `key`, `attempt` and `spins` for the plugin to word from its
+//! `locales/` (the English there pinned to `text()` by a zgx test).
+use crate::droid_session::DroidSessionState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusLine {
@@ -20,6 +25,22 @@ impl StatusLine {
         match &state.retry {
             Some(retry) if state.working() => Some(Self::Retrying { attempt: retry.attempt }),
             _ => None,
+        }
+    }
+
+    /// A stable name for the line, for a client that words it itself.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Compacting => "compacting",
+            Self::Retrying { .. } => "retrying",
+        }
+    }
+
+    /// The retry's attempt number, the one value the words take.
+    pub fn attempt(&self) -> Option<u32> {
+        match self {
+            Self::Compacting => None,
+            Self::Retrying { attempt } => Some(*attempt),
         }
     }
 
@@ -44,7 +65,7 @@ impl StatusLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeron_proto::droid_session::LlmRetry;
+    use crate::droid_session::LlmRetry;
 
     #[test]
     fn compacting_wins_and_a_retry_shows_only_while_working() {
@@ -56,7 +77,9 @@ mod tests {
             StatusLine::of(&state).map(|l| l.text()),
             Some("Retrying the model request (attempt 3)...".into())
         );
+        assert_eq!(StatusLine::of(&state).and_then(|l| l.attempt()), Some(3));
         state.working_state = "compacting_conversation".into();
         assert_eq!(StatusLine::of(&state), Some(StatusLine::Compacting));
+        assert_eq!(StatusLine::Compacting.key(), "compacting");
     }
 }

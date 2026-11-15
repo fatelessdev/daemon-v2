@@ -5,12 +5,15 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Task, div, prelude::FluentBuilder, px,
 };
-use zeron_proto::droid_session::{DroidSessionAction, DroidSessionState};
+use zeron_proto::{
+    droid_session::{DroidSessionAction, DroidSessionState},
+    droid_status_line::StatusLine,
+};
 use zeron_rpc::methods;
 
 use super::Shell;
 use crate::{
-    harness::{background_tasks, commands::DroidCommand, status_line::StatusLine},
+    harness::{background_tasks, commands::DroidCommand},
     popover,
     theme::Theme,
 };
@@ -185,7 +188,7 @@ impl Shell {
     }
 
     /// The status strip's line for the selected Droid chat
-    /// ([`crate::harness::status_line`]), in the strip's own type.
+    /// ([`zeron_proto::droid_status_line`]), in the strip's own type.
     pub(super) fn droid_status_line(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let line = StatusLine::of(self.droid_session_state()?)?;
         Some(

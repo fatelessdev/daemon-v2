@@ -10,6 +10,11 @@ local TurnState = require("@app/screens/chat/turn_state")
 
 local M = {}
 
+-- Daemon: what a plugin says in a chat's working word's place, by chat (the
+-- window's, from the Droid plugin's status line: apps/zgx/src/plugins/droid/
+-- session_watch_bridge.rs).
+local INSTEAD = ui.shared("chat.turn_word", {} :: { [string]: TurnState.State })
+
 -- Moved once a just-begun reply's grace is over, so it's judged again then;
 -- nothing ticks otherwise.
 local TICK = ui.state("chat_turn_tick", 0)
@@ -89,6 +94,7 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			setup = type(m.id) == "string" and string.sub(m.id, -12) == ".cloud-setup",
 			host_unreachable = unreachable,
 			host = host,
+			instead = INSTEAD:get()[s.id],
 		}
 	end
 end

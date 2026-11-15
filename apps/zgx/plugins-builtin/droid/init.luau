@@ -16,6 +16,9 @@
 -- workstream's Automations tab in its lead's chat panel ("panel.tabs"),
 -- opened from the panel's empty page (its letter, A) while the chat is a
 -- lead's.
+--
+-- And Droid's status line (status_line.luau): compacting, or a model retry,
+-- said in a Droid chat's turn's working word's place.
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
@@ -28,6 +31,10 @@ type Row = { id: string, chat: string?, title: string?, agents: number, state: s
 
 local automations = require("./auto_page")(zeron, droid)
 local parts = automations.parts
+
+-- Droid's status line in a Droid chat's turn's working word's place
+-- (status_line.luau; deviation 43).
+require("./status_line")(zeron, droid)
 
 -- A row pressed opens its lead's chat, as the GPUI section's row does
 -- (crates/ui/src/shell/workstreams_section.rs `render_workstream_row`): the

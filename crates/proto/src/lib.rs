@@ -11,6 +11,7 @@ pub mod change_request_assessment;
 pub mod cloud;
 pub mod device_paths;
 pub mod droid_session;
+pub mod droid_status_line;
 pub mod entities;
 pub mod annotation;
 pub mod automation;

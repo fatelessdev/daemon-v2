@@ -3,6 +3,10 @@
     "workstreams": "Workstreams",
     "automations": "Automations"
   },
+  "status_line": {
+    "compacting": "Compressing session history. The session will continue automatically when done.",
+    "retrying": "Retrying the model request (attempt {attempt})..."
+  },
   "workstreams": {
     "empty": "No workstreams yet",
     "agents": "{n, plural, one {# agent} other {# agents}}",
