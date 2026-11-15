@@ -1,7 +1,7 @@
 ---
 title: Test zgx launch and Droid's daemon keeper
 kind: builder's notes (not a finding)
-checked: fe2d70342dd52535a315a7d8c381f1ddf348c13a (worktree branch claude/zgx-upstream-merge-349f10, plus B8's uncommitted change)
+checked: 67aee8d7d505e2a97361a01a69921d27c906f18e
 sources:
   - crates/harness/src/droid/daemon.rs
   - crates/harness/src/droid/daemon_client.rs
@@ -16,7 +16,7 @@ sources:
 
 # Launching a test zgx without touching Droid's port 37643
 
-Why: `docs/zgx/findings/5.21-test-engine-droid-port.md`.
+Why: `docs/zgx/findings/5.21-test-engine-droid-port.md (deleted 2026-11-15; in git history)`.
 
 ## The engine side
 

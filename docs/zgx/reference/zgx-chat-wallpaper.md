@@ -1,7 +1,7 @@
 ---
 title: zgx wallpaper in chats (B10) reference
 kind: builder's notes (not a finding)
-checked: fe2d70342dd52535a315a7d8c381f1ddf348c13a
+checked: d87a3508a07168df69aaf1205f0c20175709182d
 sources:
   - apps/zgx/ui/screens/shell/chat_wallpaper.luau
   - apps/zgx/ui/screens/shell/page.luau

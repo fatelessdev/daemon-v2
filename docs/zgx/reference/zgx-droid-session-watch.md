@@ -1,7 +1,7 @@
 ---
 title: Droid session watch and status line on zgx (B7 keep-file)
 kind: builder's notes (not a finding)
-checked: fe2d70342dd52535a315a7d8c381f1ddf348c13a
+checked: 70d36d8ee30532fb9879319df84735e66132066d
 sources:
   - crates/proto/src/droid_status_line.rs
   - crates/ui/src/shell/droid_session.rs

@@ -1,7 +1,7 @@
 ---
 title: Droid background processes in Zeron's task list (driver map)
 kind: builder's notes (not a finding)
-checked: fe2d70342dd52535a315a7d8c381f1ddf348c13a
+checked: f6ea2c1059cf160fca38682b92e029358012e95d
 sources:
   - crates/harness/src/lib.rs
   - crates/harness/src/background.rs
