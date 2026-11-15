@@ -17,12 +17,16 @@
 //!   else, or that can't be identified, is stopped too. Only a program known
 //!   not to be Factory's, that doesn't answer HTTP, is left alone, and then
 //!   the error says so in the desktop's words.
+//! - After that first check the desktop app trusts any daemon answering on
+//!   the port. Zeron's engine still asks whether it is the one it spawned,
+//!   and stops a stray as it would at the first check ([`stray`]; the user's
+//!   decision, deviation 133).
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -121,8 +125,31 @@ fn must_stop(health: Health, identity: Identity) -> bool {
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// This process has cleared the port: a daemon answering now is the one it
-/// started, not one to replace. The app's `state === Running` guard.
+/// started, not one to replace, unless it is a [`stray`]. The app's
+/// `state === Running` guard.
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
+
+/// The pid of the daemon this process last spawned ([`start`]); 0 before it
+/// spawned one. The spawned `droid daemon` holds the port itself, not a child
+/// of it (seen on Windows, 2026-11-15, B13: the listener Windows named was
+/// the spawned pid every time it named one).
+static OWN: AtomicU32 = AtomicU32::new(0);
+
+fn own_pid() -> Option<u32> {
+    Some(OWN.load(Ordering::Relaxed)).filter(|pid| *pid > 0)
+}
+
+/// The pid of a stray holding the port: a listener that isn't the daemon
+/// this process spawned. Only when both are known: Windows often names no
+/// listener, or pid 0, while a daemon listens (`reference/zgx-test-launch.md`),
+/// and an unknown holder is left alone, so the engine never stops its own
+/// daemon on a missed lookup. Daemon's rule, not Factory's (deviation 133).
+fn stray(own: Option<u32>, listener: Option<u32>) -> Option<u32> {
+    match (own, listener) {
+        (Some(own), Some(pid)) if own > 0 && pid > 0 && pid != own => Some(pid),
+        _ => None,
+    }
+}
 
 /// Why the port can't host our daemon, in the desktop app's words
 /// (`startInternal`'s `not_factory` / `zombie_socket` / `privilege_barrier`).
@@ -166,15 +193,28 @@ fn check_port() -> Result<Port, HarnessError> {
 /// answers on its own port is a test's daemon, only connected. Past that
 /// guard `port` is [`PORT`]; the checks below use `port` all the same, so a
 /// test reaching them with a port of its own never probes Factory's.
+///
+/// Once the port was cleared, a daemon answering on it is ours unless
+/// Windows names another pid on it ([`stray`]); a stray goes as anything did
+/// at the first check.
 fn check_port_on(port: u16) -> Result<Port, HarnessError> {
     if !keeps_factory_port(port) {
         return Ok(Port::Ready);
     }
     let health = health(port);
-    if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
-        return Ok(Port::Ready);
-    }
-    let Some(pid) = daemon_process::listener(port) else {
+    let listener = if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
+        let own = own_pid();
+        // Without a pid of our own there's nothing to compare: no lookup.
+        let listener = own.and_then(|_| daemon_process::listener(port));
+        let Some(pid) = stray(own, listener) else {
+            return Ok(Port::Ready);
+        };
+        tracing::warn!(target: "zeron_harness::droid", pid, own = own.unwrap_or_default(), "a stray droid daemon holds the droid daemon's port, not the one this engine started");
+        Some(pid)
+    } else {
+        daemon_process::listener(port)
+    };
+    let Some(pid) = listener else {
         return match health {
             Health::NoResponse => {
                 LAUNCHED.store(true, Ordering::Relaxed);
@@ -267,10 +307,18 @@ fn start(exe: &Path) -> std::io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     detach(&mut cmd);
-    cmd.spawn()?;
+    let own = cmd.spawn()?.id();
+    OWN.store(own, Ordering::Relaxed);
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if listening() {
+            // Something took the port before our daemon could: not ours. The
+            // next check stops it and starts again ([`check_port_on`]).
+            if let Some(pid) = stray(Some(own), daemon_process::listener(PORT)) {
+                return Err(std::io::Error::other(format!(
+                    "a stray droid daemon (pid {pid}) holds port {PORT}, not the one started (pid {own})"
+                )));
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -374,6 +422,37 @@ mod tests {
         assert!(must_stop(NoResponse, Unverifiable));
         // `not_factory`: the only case left alone.
         assert!(!must_stop(NoResponse, NotFactory));
+    }
+
+    /// The spawned pid is the listener itself (B13 saw no launcher in
+    /// between), so only that pid is ours.
+    #[test]
+    fn the_daemon_this_engine_spawned_is_not_a_stray() {
+        assert_eq!(stray(Some(23896), Some(23896)), None);
+    }
+
+    #[test]
+    fn another_pid_on_the_port_is_a_stray() {
+        assert_eq!(stray(Some(23896), Some(17128)), Some(17128));
+        // A child of ours is not ours: the spawned daemon holds the port.
+        assert_eq!(stray(Some(23896), Some(23897)), Some(23897));
+    }
+
+    /// Windows often names no listener, or pid 0, while a daemon listens:
+    /// unknown is left alone, never stopped.
+    #[test]
+    fn an_unknown_listener_is_not_a_stray() {
+        assert_eq!(stray(Some(23896), None), None);
+        assert_eq!(stray(Some(23896), Some(0)), None);
+    }
+
+    /// Before this engine spawned a daemon (one it found at its first check
+    /// answered, but no pid could be read) there's nothing to compare.
+    #[test]
+    fn without_a_daemon_of_its_own_nothing_is_a_stray() {
+        assert_eq!(stray(None, Some(17128)), None);
+        assert_eq!(stray(Some(0), Some(17128)), None);
+        assert_eq!(stray(None, None), None);
     }
 
     #[test]
