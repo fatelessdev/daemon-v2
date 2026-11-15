@@ -53,7 +53,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The subagent (rewritten each time it reports)
 
-**As of 2026-11-15 about 16:30 UTC (session 17): B7 to B10 are DONE and committed (see the prompt above); no builder is running.** The user, session 17: build only on Opus with ticked research, no research on Fable this session. Next builder: B11.
+**As of 2026-11-15 about 16:30 UTC (session 17): B7 to B10 are DONE and committed (see the prompt above); B11 is RUNNING (Opus 5.5 at high effort, started about 16:35 UTC, brief `briefs/B11-listeners-card-and-flow.md`, keep-file to `handover/B11/B11-keep.md`, told not to commit).** If you arrive and this still says RUNNING, it died with session 17: look for `handover/B11/state.md` and `git status` in the worktree. The user, session 17: build only on Opus with ticked research, no research on Fable this session.
 
 **As of 2026-11-15 about 16:10 UTC (session 16): NO subagent is running.** The user stopped the four builders (B7, B8, B9, B10) to save usage; each wrote its state to `handover/<brief>/state.md` first, and `handover/README.md` sums them up in one table (state, code, tests, what blocks each). Uncommitted in the worktree: B8's `daemon.rs` (10 tests pass) and B9's `session.rs`/`store.rs` (never compiled). **B8's skill changes (`scripts/zgx-test.ps1`, `features/zgx-app.md`, `SKILL.md`) sit in the worktree's copy of `.claude/skills/verify-droid-harness/`, which git ignores (`.gitignore:16`): copy them to the main checkout's skill when B8 lands.** B7 and B10 wrote no code; each is blocked on a question in "Waiting on the user". B8's engine rebuild was cut short by the stop; no cargo process is left running.
 
