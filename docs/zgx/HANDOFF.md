@@ -24,6 +24,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Waiting on the user
 
+- **The user's try (about 09:05 UTC):** the Automations screens look right ("automations look good"); the Workstreams page's look is not (to redo, with a mockup). **A Workstreams row can't be pressed** (B2's rows in `plugins-builtin/droid/init.luau` have no `on_click`), so a lead's chat, and the Automations tab on it, can't be reached from the page; a lead started straight on Droid also doesn't appear in zgx's Activity list. Needs a brief (opening a lead's chat from its row; find Factory's row action first) before the tab can be tried. Edit's folder button not yet tried. A test zgx (18816) on a throwaway Droid (`serve.ts` 17371, background task of session 11) may still be running: stop them (zgx, its `zeron-engine`, the `serve.ts` bun and its `droid.exe`), never anything on 37643.
 - **B5, the user's own try in zgx** (the in-app check costs over 10% of a window, so the user does the rest by hand, `decisions.md`): the workstream tab on a lead's chat (panel home, "Automations", key A), Edit's folder button, and the look of the screens against the mockup. Then commit B4 and B5 separately (staging by file) and move `b5-keep.md` and `b5-check-keep.md` into `docs/zgx/reference/`. Open deviation rows for the user: 125, 126, 127, 67.
 - An empty Design-canvas artifact (https://claude.ai/artifact/6x7TUKw73y1NpbcENSR19u) was made before the user asked for plain HTML; delete it only on the user's word.
 
