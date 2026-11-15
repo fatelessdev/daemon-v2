@@ -12,6 +12,7 @@ sources:
   - apps/zgx/ui/screens/settings/devices.luau
   - apps/zgx/ui/screens/shell/sidebar.luau
   - apps/zgx/ui/screens/panel/home.luau
+  - apps/zgx/ui/screens/panel/browser.luau
   - apps/zgx/ui/screens/plugins/init.luau
   - apps/zgx/src/plugins/examples_tests.rs
   - crates/engine/src/plugins/agents.rs
@@ -21,7 +22,7 @@ sources:
 
 Where things are when a built-in plugin draws a page, a panel tab, a menu or a dialog on zgx in Zeron's own design language, and how to test it headless. Read this before reading `apps/zgx/ui/ds/` again. Line numbers as checked.
 
-Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c.
+Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c; B6 part c's keep-file merged by session 15.
 
 **Not in `sources` yet, because they are uncommitted in the worktree (add them when B4 and B5 are committed):** `apps/zgx/plugins-builtin/droid/auto_*.luau`, `apps/zgx/ui/droid_automations_fixture.luau`, `apps/zgx/src/plugins/droid/page_tests.rs`. Also described here and outside the repository: zgx-script in `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/` (`node.rs`, `testing.rs`, `driver.rs`) and `crates/zgx/src/inspect.rs` beside it.
 
@@ -62,6 +63,18 @@ Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 par
 - `heading` (155-157) draws `Menu.Heading` over the items only with `search = false` (1461-1480).
 - `.dropdown-fold` (`folding` 338-354) exists only for a Dropdown given `expanded` (1203-1208): of Zeron's own, only `ds/model_picker.luau` 885 (the composer's model chip). Folded, it is 0 tall with its head and search clipped inside; zgx's inspector lint (`inspect.rs` ~1057-1100) reports that as "content overflows its clip vertically". The line is Zeron's, not a plugin's.
 - Icon names checked in `ui/ds/icon_svgs.luau`: `list` 108, `calendar` 49, `action-play` 27, `moon` 118, `tuning` (the filter chips').
+- Running an action closes the panel first (`run`, 623-629). Zeron's own uses of `actions`: `screens/shell/sidebar.luau` 609, `plugins-builtin/git/view.luau` 129. `keep_open` (148, 649) stops a pick from closing the panel; it was written for the folding model picker.
+- The chip trigger's look (`TRIGGER.chip`, 303-322) is private to the file: no ds component draws it apart from a Dropdown.
+
+## Several ticked rows: `@ds/context_menu` hung from a trigger (from B6 part c)
+
+- Zeron's own way: `ds/panel_home.luau` 906-1031. A trigger inside `ContextMenu { open, hook, items }`; `hook` hands over `at(x, y)`, and the trigger's `on_click` calls `at(x + w - menu_w, y + h + 4)` (window points from a `ui.ref()`), which hangs the menu from the trigger's end. A secondary click on the trigger opens the same menu.
+- Entries (type 41-54): `{ label, icon, checked = fn, keep_open = true, on_select }`. `keep_open` runs `on_select` and leaves the menu open (369-373). Checked rows are `role = "menuitem"` with `checked` and a check at the end (684-689). The menu has its own arrow keys and type-ahead. Zeron's toggle that stays open: `screens/panel/home.luau` 942-951 (`lanes_options`).
+- With `open` set by the caller (no hook), the menu opens under the box from its start, first item lit (860-868); `screens/panel/browser.luau` 802-862 does this.
+- **Why not `ui.menu(Menu.panel{...})` with `Menu.Row { checked }`:** zgx's native menu moves the arrow keys over `Role::MenuItem` nodes only (zgx's `crates/zgx/src/compose_menu.rs` 83-103, 219-310; the roles `menuitem`, `menuitemcheckbox`, `menuitemradio` map to it, zgx-script `node.rs` 3528). `Menu.Row { checked }` sets `role = "checkbox"` unless given one (`menu.luau` 214), so the keys skip it; no Zeron screen passes `menuitemcheckbox` today.
+- Small pieces: Zeron's "clear" glyph is `close` (`ds/text_field.luau` 232-240, `ds/file_tree.luau` 2849-2860). A count in a pill: `Badge.Count { n = fn }` (`badge.luau` 276-291). `Button { tone = "ghost", size = "xs" }` is 24 tall with `$zeron.space.tight` sides, the size of the panel's controls (`button.luau` 59); its colours differ from the Dropdown chip (`$text.secondary` against `$text.tertiary`, a `$zeron.secondary.bg` hover against `$hover`). A ds `Button`'s `label` may be a function.
+- Plugin locales fall back from the shown language to its parents, then to English (`plugins-builtin/droid/zeron.luau` around 800-815); the droid plugin's `zh-Hans.json` holds few keys.
+- Used in: `plugins-builtin/droid/auto_list.luau` `filters()` (Dropdown `actions` "Clear filters", `automations.clear`, shown off All) and `auto_pane.luau` `Pane.View` (`wanted` a list of statuses, `toggle`, `status_filter()`: ContextMenu + hook + Button xs + Badge.Count). Factory's lines: `references/re/factory-map.md`, row "Automations filters".
 
 ## Page layout
 

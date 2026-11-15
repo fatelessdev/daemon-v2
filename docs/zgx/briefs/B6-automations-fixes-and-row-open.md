@@ -65,13 +65,29 @@ The user (2026-11-15) left rows 67, 126 and 127 to the session's judgement and g
 1. **Row 127, the Title sort (the Automations page only, not the pane).** Factory: `uLi` R:169449-169472, the Title header cycles None → ascending → descending → None (`rCr`, R:169884), comparing names with `localeCompare`; None is the list's own order; the sort is applied before paging; the pane's compact table has a plain header (R:169506-169512). Zeron's `ui/ds/data_table.luau` has no sorting header. First look for a sortable column header anywhere in zgx's own screens and use that shape; if there is none, add the smallest hook to `data_table.luau` (a column's `sort` state and `on_sort`, drawn with Zeron's own header text and a small arrow from Zeron's icon set) and say so in the report, since it is upstream's file. Sorting itself in `droid.automation.filter`'s caller or `auto_list.luau`, wherever paging is done now. No Esc key: Factory has none.
 2. **Row 125, Create with Droid's chat (`auto_dialogs.luau` `continue_in_chat`, 157-183).** It must always be a Droid chat. (a) Pick Droid's own default model when the list from `zeron.models(P.HARNESS)` says which it is (read the list's shape and how zgx's model picker marks Droid's default; if nothing marks one, keep the first and say so). (b) When Droid lists no model, or setting the model fails, do not open the draft in a chat on another harness, as lines 166-168 and 171-173 do now: keep the dialog open and say why, with the wording Daemon already uses for "Droid has no model" if there is one (grep the plugin's locales and the GPUI harness); if there is none, stop and report the place, and the session asks the user for the words.
 
+**Added by session 15 (2026-11-15) before handing part d out:**
+
+- The wording for row 125 (b) was looked for and Daemon has none: the plugin's locales, the GPUI harness and zgx's own screens hold only the model picker's empty notes ("No models", "No models found"). Factory's app has "No models available." (`factory-re/extracted/pretty/i18n-en.js`; find its key and where the renderer shows it, and cite both). Use that string for "Droid lists no model", shown in the dialog, which stays open. When setting the model fails, show the failure the way the plugin's other dialogs show theirs (`P.fail` / `P.reason` in `auto_parts.luau`), the dialog open. No new wording of our own.
+- Tests are run now, not only compiled (the user, session 14): after the build, `cargo test --locked --bin zeron-zgx plugins::droid` in `apps/zgx` (35 passed before part d). Add a headless page test for the sort (the header cycles the three states; the rows' order in each) and one for Create with Droid with no model listed (the dialog stays, the string shows, no chat is opened), if `page_tests.rs`'s fixture can carry them; say so if it can't.
+- `apps/zgx/ui/ds/data_table.luau` already carries one Daemon hook (`on_row` / `row_label`, uncommitted, B5's). A sort hook goes beside it in the same small shape.
+- Notes `b6d-notes.md`, keep-file `b6d-keep.md`, in session 15's scratchpad `C:\Users\dashi\AppData\Local\Temp\claude\feafe1a0f609692e\6059b6e9-2f93-4724-a077-97c6e07c5181\scratchpad\`. Read `docs/zgx/reference/zgx-plugin-ui.md` first (FRESH as of session 15).
+
 **Not in part d, waits:** row 126, the Listener card on the pane's detail (`Ncc` R:566276, shown from R:883554). It needs a workstream's listeners in the proxy (Rust, part b's files) and the R8 worklist's listener row ticked first.
 
 ## Result
 
-### Part c
+### Part c (session 14's builder, Opus 5.5; reported about 14:00 UTC; written up by session 15 from `status-log.md`)
 
-(To be filled from the builder's report.)
+**Built, uncommitted, Luau only:**
+
+- **The page's filter:** `auto_list.luau` 95-111, the Dropdown's `actions` with one action "Clear filters" (`automations.clear`, icon `close`, Zeron's own clear glyph), shown only while the trigger isn't All; it sets All and page 0.
+- **The pane's status filter:** `auto_pane.luau` 29-33 and 420-525. `wanted` is a list of statuses; `toggle` as Factory's (out if in, otherwise added, kept in Active, Paused order); no "All" row. Drawn as a `ContextMenu` with two ticked rows that stay open on a toggle, hung from the trigger's end, after Zeron's own `ds/panel_home.luau` 906-1031 and `ui/screens/panel/home.luau` 942-951. `ui.menu` with `Menu.Row { checked }` was not used: zgx's menu keys skip a `checkbox` row (`reference/zgx-plugin-ui.md`, "Several ticked rows").
+- **The trigger** is a ghost xs `Button` with a count badge, not the page's Dropdown chip. Decided by session 14 on the user's leave (`HANDOFF.md`, "The subagent"): it is what Zeron's own panel controls are; the chip would need an edit to Zeron's `dropdown.luau`.
+- Locales en and zh-Hans; a `factory-map.md` row ("Automations filters"); nothing under `ui/ds/` edited.
+
+**Tests:** `page_tests.rs`'s walk test covers the clear. `cargo test --locked --bin zeron-zgx plugins::droid`: 35 passed, 0 failed (the first run of part a's tests too). **Not checked:** no test builds the pane's tab and there is no Luau checker on this machine, so the pane's filter is checked by reading only; nothing seen in the app.
+
+Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 
 ### Part a (session 12's builder, Opus 5.5; reported 09:15 UTC as session 12 hit its limit; taken from its transcript by session 13)
 
