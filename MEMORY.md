@@ -50,6 +50,7 @@ Rules for this file (the user, 2026-11-10):
 - [test-zgx-apart-from-installed-daemon](#test-zgx-apart-from-installed-daemon): Never launch the test zgx without its own data folder and a serve.ts Droid port; without the port it takes over the user's Droid daemon on 37643
 - [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): On the zgx move, research is done by Fable sessions and building by Opus sessions; an Opus session does no research
 - [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
+- [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
 
 ## pwsh7-audit-gate
 
@@ -609,3 +610,13 @@ The user, 2026-11-15 (session 11), after asking whether the pieces being built h
 **Why:** a build started on research that isn't finished builds on guesses; the user wants the research done (and ticked) first so builds follow Factory's code, not a half-read finding.
 
 **How to apply:** before writing or handing out any zgx brief, find the piece's row in the R8 worklist (`docs/zgx/findings/5-ledger-and-worklist.md`) or its step in `docs/zgx/research.md`. Ticked: build it. Not ticked: don't brief it; it goes to a Fable session as research first ([[research-on-fable-build-on-opus]]). A piece covered by a decided finding inside an unticked group (as B3's autonomy chip in 5.8) is not enough on its own: say so and ask before building it. The one exception the user allowed: 5.14 (Opus-written, ticked) stands without a Fable check, since B4 was already built on it.
+
+## reading-survives-compaction
+
+*feedback*
+
+The user, 2026-11-15 (session 11), after B5 (the Automations page) made 264 read steps to 24 writes and re-read the same sources after each of its two compactions: "i dont want it to read any less ... if it started writing the findings to a file or called subagents to save up on context so it'll survive the compaction and dont have to reread the files thats good thats what we need to tackle". Then: at the end, keep what must outlive the session (consolidated if it's spread over partial files) and delete the rest; then yes to six improvements, and "a particular caveat with many MDs is to keep them fresh, so handle that too".
+
+**Why:** thorough reading is wanted; the waste is losing it at a compaction and paying for it again (B5: about 62M cached tokens in 40 minutes, about 230k per step, the cost coming from context size times steps). Kept Markdown goes stale as Zeron and Droid change, and a stale note misleads.
+
+**How to apply:** never tell a subagent to read less or build sooner. The rules are written once, in `docs/zgx/briefs/README.md` ("Every brief"), and every brief points at them: notes as it reads; big surveys through an Explore subagent; check a summary's fact in the source before building on it; near the context limit, hand over to a fresh subagent from the notes rather than compact again; at the end one consolidated keep-file, the rest deleted. The planning session decides what's kept and merges it into `docs/zgx/reference/` (builder's notes, not findings, so it doesn't collide with the Fable sessions; maps not copies; one file per topic; front matter `checked` + `sources`). It cuts a big page into several small briefs (same reading, smaller context per step). Freshness: `bun docs/zgx/reference/fresh.ts --rev <code branch>` lists notes whose sources changed since `checked`; run it before a brief that points at a reference, after each upstream merge, and at each session's end; correct, move `checked` forward, delete references nobody uses. The planning session sorts its own scratchpad the same way. Related: [[research-on-fable-build-on-opus]].
