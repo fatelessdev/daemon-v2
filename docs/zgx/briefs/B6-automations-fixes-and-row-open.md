@@ -39,7 +39,30 @@ No deviation row: this is the GPUI app's behaviour carried over. If the builder 
 - The workstreams' own read (`droid.rs` `Reading`, `bridge.rs` `droid_list`) gets the bound part a gave the automations' read: part a's builder found it has the same flaw (a call that never answers holds every later read back). Retry and kept data as Factory's app and the GPUI section do for that list.
 - Deviation rows: part a's `READ_BOUND` (60 s where Factory has only each request's 30 s), and the same for the workstreams' read if it differs the same way.
 
+## Part c: the filters as Factory has them (added by session 14, 2026-11-15; the user's yes: "yes do build it but again remember that you need to stick to design zeron langauge")
+
+Luau only (`apps/zgx/plugins-builtin/droid/auto_list.luau`, `auto_pane.luau`, `locales/en.json`, `locales/zh-Hans.json`, and `page_tests.rs` if a walk test covers it), so it doesn't meet part b's Rust files. Notes `b6c-notes.md`, keep-file `b6c-keep.md`. Compile only, nothing launched, nothing committed.
+
+**What Factory does (read by session 14 in `factory-re/extracted/pretty/renderer-index.js`):**
+
+1. **The Automations page's trigger filter, `Fec` R:547245-547414.** A filter button with a count (`aY`, count 1 unless the value is All); its popover (`Sh`, align start, min width 200) holds the label "Trigger type", a single-choice list (All, then each trigger with its glyph), and, **only while the count is over 0**, a rule (`as`) and a text button "Clear filters" that sets All (R:547368-547381). Ours (`auto_list.luau` 73-94) has the list and no clear.
+2. **The workstream tab's status filter, `Zac` R:562869-563126.** `statusFilters` is a list, empty by default. The menu (`lh`, align end, R:563094) has two checkable rows, Active and Paused, in that order (`d3t`, R:562797), **no "All" row**. Pressing a row toggles it (R:562923-562931: taken out if in; otherwise added, kept in `d3t`'s order). The count on the button is the number checked (`C = l.length`, R:562894), said as "Filter by status" or "Filter by status, {n} applied" (R:563078-563080). A row is shown when nothing is checked or its status is checked (R:562897). There is no "Clear filters" inside this menu; it is the no-match state's action, clearing the search and the statuses (R:562939-562941, 563002-563011), which ours already has (`auto_pane.luau` 430-433, 536). Ours (`auto_pane.luau` 414-457) is one choice of All, Active, Paused.
+
+**Build, in Zeron's design language (Zeron's own components, nothing drawn to look like Factory):**
+
+1. **Clear filters on the page's filter:** `ds/dropdown.luau`'s `actions` (below a rule, each with `shown`, lines 92, 1564-1580) is Zeron's shape for exactly this: one action "Clear filters", `shown` while the trigger isn't All, setting All and page 0. Its icon from Zeron's set, the one Zeron's own screens use to clear something (find one in use; don't invent). The string: Factory's "Clear filters" (`automations.pane.clear` holds it for the pane; add or share a key as the locale files are laid out, both languages).
+2. **The pane's filter, multi-select:** state becomes a list of statuses (`droid.automation.filter` already takes `statuses` as a list, `droid.luau` 117). No "All" row. Zeron's Dropdown is one-choice, so use Zeron's checkable menu rows: `ds/menu.luau` `Menu.Row { checked = … }` (lines 12-18, 44) the way Zeron's own menus hold several ticked rows (`ui/screens/shell/sidebar.luau` 1086, `ui/screens/panel/home.luau` 633 and 944: read how each hangs its panel from its trigger and do the same; if Dropdown's `trigger`/`head`/`extra` props carry it, that is fine too). The trigger stays the chip it is now (icon `tuning`, tone chip, hanging from its end), its label Factory's two strings with the real count. The menu stays open on a toggle if Zeron's ticked menus do, and closes if they do: follow Zeron. `clear()` empties the list.
+3. Where a `ds` component needs a change to carry this, stop and report instead of editing `apps/zgx/ui/ds/` (upstream's file).
+
+**Not in part c:** the detail's Events filter (ours offers Runs alone, B5's choice; Factory's `Vec` R:547441 has All, Runs, Alerts and a clear). Leave it as it is.
+
+Add the rows you decode to `references/re/factory-map.md`. No new deviation row is expected; if you end up differing from the above, say so in the report and add nothing.
+
 ## Result
+
+### Part c
+
+(To be filled from the builder's report.)
 
 ### Part a (session 12's builder, Opus 5.5; reported 09:15 UTC as session 12 hit its limit; taken from its transcript by session 13)
 
