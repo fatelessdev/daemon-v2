@@ -593,7 +593,7 @@ The user, 2026-11-15, while a test zgx ran beside their installed Daemon: "is th
 
 **How to apply:** use the recipe in `.claude/skills/verify-droid-harness/features/zgx-app.md`; never 37643; stop only processes the session started itself, and tell the user which test processes are left running. Related: [[test-it-yourself]], [[zgx-wait-for-windows]].
 
-**2026-11-15 (session 16): the rule did not hold.** A test zgx launched with `ZERON_DROID_DAEMON_PORT`, its own data folder and `FACTORY_HOME_OVERRIDE` still had its engine stop the user's Droid daemon on 37643 (`zeron_harness::droid: stopping what holds the droid daemon's port ... identity=Factory`; the installed Daemon restarted it). Some engine path ignores the override. Until that is found and fixed (`docs/zgx/briefs/B6-in-app-check.md`, "Run 1"), launch no test zgx or engine.
+**2026-11-15 (session 16): the rule did not hold.** A test zgx launched with `ZERON_DROID_DAEMON_PORT`, its own data folder and `FACTORY_HOME_OVERRIDE` still had its engine stop the user's Droid daemon on 37643 (`zeron_harness::droid: stopping what holds the droid daemon's port ... identity=Factory`; the installed Daemon restarted it). Some engine path ignores the override. Until that is found and fixed (`docs/zgx/briefs/B6-in-app-check.md`, "Run 1"), launch no test zgx or engine. Found the same day (`docs/zgx/findings/5.21-test-engine-droid-port.md`): every managed engine runs the daemon keeper (`daemon.rs` `keep_running`), which knows only 37643; the override can't help until 5.21's fix and launch guard are built.
 
 ## research-on-fable-build-on-opus
 
