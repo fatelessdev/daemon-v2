@@ -1,4 +1,4 @@
-# B2: the plugin plumbing (not started)
+# B2: the plugin plumbing (done, `ee377ecb`)
 
 Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/HANDOFF.md`. Section numbers (4.4, 5.6, 6a, R8, Q11) are kept from when this was one file, and `HANDOFF.md` says which file holds each.
 
@@ -86,3 +86,21 @@ The planning model read `droid.rs` and `droid/bridge.rs` whole, beside the GPUI 
 > **Tests and building** (Windows; memory entry `build-env-windows` in `C:\Users\dashi\Documents\daemon-v2\MEMORY.md`): run cargo from PowerShell with `C:\Program\VC\Auxiliary\Build\vcvars64.bat` loaded into the environment and `RUST_MIN_STACK=8388608`. One build at a time; long ones in the background; never a whole test suite. Unit tests first, test-first where practical: `cargo test --locked --bin zeron-zgx plugins::droid` (always with `--bin zeron-zgx`). Do not stop, kill or rename any running process (`zeron-zgx`, `zeron-engine`, `droid`, `bun`); if a build fails because an exe is locked, stop and report. Keep `sdk_copies_match_canonical` and the neighbouring plugin tests passing; if you touch `crates/engine/src/plugins`, run `cargo test --locked -p zeron-engine --lib plugins::manifest` and `plugins::capability`. Do not commit, push or stash.
 >
 > **Report** (plain words, short): files changed, each upstream line touched (file:line), how the chats reach the proxy, the answer on the window-refocus signal, each defect found and fixed, test commands with pass counts, and anything you could not do or want decided, with the Factory or GPUI code beside it.
+
+### Session 10 (2026-11-15, about 03:40 to 04:10 UTC): the gaps closed, seen in zgx, committed (`ee377ecb`)
+
+An Opus 5.5 subagent built the "Session 9" brief as written; the planning model read `droid.rs` and `droid/bridge.rs` whole against the GPUI `rows`, `corner` and `name`.
+
+- **How the chats reach the proxy:** `apps/zgx/src/sessions.rs` keeps every chat the engine sends, archived ones too, as wire JSON, with this device's id. What `sessions.read` gives plugins lacks `harnessSessionId`, `parentChatId` and `modelOptions`, so the bridge reads the store through one hook, `sessions::with_chats` (`sessions.rs:951`). It re-reads when the window's `sessions` value moves and (the planning model's fix) each time a listing lands, so a lead that just got its session is not listed twice.
+- **Refocus:** zgx has the signal (`Ui::observe_window_active()`); the bridge reads again when the window comes to the front. No upstream line.
+- **Upstream lines in all:** `plugins/mod.rs` (the module, the `droid` field and its init, `droid_expose`), `grants.rs` (two actions, one shared value, the arm), `sessions.rs` (`with_chats`), engine `manifest.rs` and `capability.rs`, `words.luau`, `ui/locales/en.json` and `zh-Hans.json`.
+- **Defects fixed:** the three of "Session 9" (a listed agent keeps its live status past `MAX_LIVE`; one read in flight and at most one queued; only that read writes the listing), the comments, the unused `droid.ask`, and one more: a plugin turned off while its page showed never let go of the watch.
+- **Tests:** `cargo test --locked --bin zeron-zgx plugins::droid` 11 pass (rerun by the planning model after its fix); the subagent's run: `sdk_copies_match_canonical` 1, `plugins::grants` 8, `plugins::examples_tests` 73.
+- **Seen in zgx (inspector, `zi.py`), on a real Droid:** on session 8's Droid (port 31800) the page listed its 8 workstreams, "1 agent" each. On a fresh `serve.ts` Droid: "No workstreams yet"; then a workstream started straight on Droid's daemon (`daemon.initialize_session` with the `mission-v2` tag, then `WS_SPAWN_RUNNER`) showed within 5 seconds as "Session ten live check", "1 agent · Working", with no reload, and went to "1 agent" when the agent finished. `contributions` says the page's placement matches once. **Not seen:** a row from a chat alone (zgx has no way to make a workstream chat yet), the question and approval states, an archived lead leaving, the 30-second re-read by itself; the unit tests cover the rules for these.
+- **To run it again:** from `apps/zgx`, with `ZERON_ZGX_ENV=production`, `ZERON_ZGX_ENGINE_BIN=<worktree>\target\debug\zeron-engine.exe`, `ZERON_ZGX_ENGINE_DATA=%USERPROFILE%\.daemon-zgx-test`, `ZERON_DROID_DAEMON_PORT=<serve.ts's port>` and `FACTORY_HOME_OVERRIDE=<serve.ts's home>`, run `target\debug\zeron-zgx.exe --inspect`.
+- **Left as the subagent built it, each a choice someone may want to change (none asked of the user yet):**
+  - A Missions 2.0 lead chat on another device shows by its chat with no agents, because B2 reads this device only (the GPUI section reads every device).
+  - Rows sort on parsed times; the GPUI section compares the time strings, which can mis-order a chat-only row ("+00:00") against a listed one ("Z"). Same intent, sounder.
+  - A chat-only row's `id` is its chat's id when it has no session (the GPUI row has an empty id there).
+  - The agent count and the state words ("Has a question", "Waiting for approval", "Working") are scaffolding of B2's own: the GPUI section shows no count and draws Zeron's status mark. The Chinese strings are the subagent's translation.
+- **Not done:** no journey for the page in the `verify-droid-harness` skill; "Worked for" was not looked at.
