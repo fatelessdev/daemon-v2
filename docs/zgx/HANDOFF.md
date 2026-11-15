@@ -24,8 +24,10 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Waiting on the user
 
-- **Commit B4 on its unit tests?** Nothing draws automations yet, so there's no in-app check until a page exists.
+- **The Automations mockup** (R13, made by this session at the user's word): https://claude.ai/artifact/SdZHYbqrPGmUbAcNikY8LY, nine screens (list, empty, Overview, Dashboard, Edit, templates, wizard, Create with Droid, a workstream's Automations tab). Its "For you to decide" notes: where the page opens from (a sidebar row under Workstreams, as drawn), Fullscreen for the run page, the Create with Droid draft's "with Factory". Once the user picks, brief the Automations page on B4's `droid.automations()`.
+- **Commit B4 on its unit tests?** Nothing draws automations yet.
 - **Deviation 120:** Spec mode itself is there (the Plan row at the foot of the access chip's menu); only Factory's Shift+Tab shortcut for it is missing. Asked whether to add the key.
+- An empty Design-canvas artifact (https://claude.ai/artifact/6x7TUKw73y1NpbcENSR19u) was made before the user asked for plain HTML; delete it only on the user's word.
 
 ## The subagent (rewritten each time it reports)
 
