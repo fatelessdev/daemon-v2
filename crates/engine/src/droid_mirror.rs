@@ -84,6 +84,9 @@ pub(crate) enum Op {
     /// An entry's parts, from what the doc holds (`written`) to `parts`.
     Sync { id: String, written: Vec<MessagePart>, parts: Vec<MessagePart> },
     Status { id: String, status: MessageStatus },
+    /// How long the entry's turn took (`durationMs`), on an entry already
+    /// written; a new entry carries it in itself.
+    Duration { id: String, ms: i64 },
 }
 
 /// What [`plan`] found.
@@ -191,6 +194,7 @@ impl Sim {
 ///   sets the doc's entries among the session's messages, but after a live
 ///   writer's entry; while a run is live, always at the end, since the run's
 ///   writer holds its entry by index.
+/// - A finished turn's last copy says how long the turn took ([`durations`]).
 ///
 /// Planning the doc this plan writes gives no ops.
 pub(crate) fn plan(view: &ThreadView, doc: &[Arc<SessionMessageEntry>], run_live: bool, device: &str) -> Plan {
@@ -226,13 +230,17 @@ pub(crate) fn plan(view: &ThreadView, doc: &[Arc<SessionMessageEntry>], run_live
     // Which piece each entry stands for.
     let mut owner: HashMap<String, usize> = HashMap::new();
     let mut anchor: Option<String> = None;
+    // The entry of the person's message that began each turn.
+    let mut began: HashMap<usize, String> = HashMap::new();
     for (i, piece) in pieces.iter().enumerate() {
         if piece.user {
             if sim.at.contains_key(&piece.id) {
                 anchor = Some(piece.id.clone());
+                began.insert(turns[i], piece.id.clone());
                 continue;
             }
             if let Some(typed) = typed_as_another(&sim, pieces, i, &piece_ids) {
+                began.insert(turns[i], typed.clone());
                 anchor = Some(typed);
                 continue;
             }
@@ -263,6 +271,9 @@ pub(crate) fn plan(view: &ThreadView, doc: &[Arc<SessionMessageEntry>], run_live
                     sim.set_parts(&id, target);
                 }
                 owner.insert(id.clone(), i);
+                if piece.user {
+                    began.insert(turns[i], id.clone());
+                }
                 anchor = Some(id);
             }
             None if desired.is_empty() => {}
@@ -295,6 +306,9 @@ pub(crate) fn plan(view: &ThreadView, doc: &[Arc<SessionMessageEntry>], run_live
                 plan.ops.push(Op::Insert { before, entry: entry.clone() });
                 sim.insert(at, entry);
                 owner.insert(id.clone(), i);
+                if piece.user {
+                    began.insert(turns[i], id.clone());
+                }
                 anchor = Some(id);
             }
         }
@@ -316,7 +330,85 @@ pub(crate) fn plan(view: &ThreadView, doc: &[Arc<SessionMessageEntry>], run_live
         }
     }
     statuses(&mut plan, &mut sim, view, &owner, live);
+    // The turn Droid is on is still going while it works or a run here
+    // writes it.
+    let open = (run_live || view.working).then(|| turns.last().copied()).flatten();
+    durations(&mut plan, &sim, pieces, &turns, &owner, &began, open);
     plan
+}
+
+/// A finished turn's duration (`durationMs`) on its last copy, where a stock
+/// reader takes it when it joins the turn's entries (`join_continuation_*`:
+/// the last one with a duration wins). Measured as a run measures its turn
+/// (`SegmentWriter::finish`, counted from when the turn began) but by Droid's
+/// own times, so a history fill hours later still says how long the turn
+/// took: from the person's message that began it (else its first message) to
+/// its last activity, the latest `updatedAt` of its messages, as the join's
+/// `fold_turns` takes it. A stopped turn gets one too, as there.
+///
+/// Written once, never changed: a turn later carried on (a wake with no
+/// message of the person's) gets it again on its new last copy. Not on the
+/// turn still going (`open`), and not on a turn a run here stamps itself: an
+/// entry of the run's in the turn has a duration, or is still being written.
+fn durations(
+    plan: &mut Plan,
+    sim: &Sim,
+    pieces: &[zeron_harness::droid::thread::Piece],
+    turns: &[usize],
+    owner: &HashMap<String, usize>,
+    began: &HashMap<usize, String>,
+    open: Option<usize>,
+) {
+    use std::collections::BTreeMap;
+    // Each turn's start and last activity.
+    let mut times: BTreeMap<usize, (i64, Option<i64>)> = BTreeMap::new();
+    for (piece, &turn) in pieces.iter().zip(turns) {
+        let (_, end) = times.entry(turn).or_insert((piece.created_at, None));
+        if !piece.user {
+            *end = Some(end.map_or(piece.updated_at, |end| end.max(piece.updated_at)));
+        }
+    }
+    // Where each turn's entries begin in the doc, and its last copy.
+    let mut starts: BTreeMap<usize, usize> =
+        began.iter().filter_map(|(&turn, id)| sim.at.get(id).map(|&at| (turn, at))).collect();
+    let mut last: BTreeMap<usize, usize> = BTreeMap::new();
+    for (at, entry) in sim.entries.iter().enumerate() {
+        let Some(turn) = owner.get(&entry.id).map(|&piece| turns[piece]) else { continue };
+        let start = starts.entry(turn).or_insert(at);
+        *start = (*start).min(at);
+        if is_mirrored(&entry.id) && entry.role == MessageRole::Assistant {
+            last.insert(turn, at);
+        }
+    }
+    for (turn, at) in last {
+        let entry = &sim.entries[at];
+        if Some(turn) == open || entry.duration_ms.is_some() {
+            continue;
+        }
+        let Some(&(start, Some(end))) = times.get(&turn) else { continue };
+        let from = starts.get(&turn).copied().unwrap_or(at);
+        let to = starts.range(turn + 1..).map(|(_, &at)| at).min().unwrap_or(sim.entries.len());
+        let run_stamps = sim.entries.get(from..to).is_some_and(|span| {
+            span.iter().any(|e| {
+                !is_mirrored(&e.id)
+                    && e.role == MessageRole::Assistant
+                    && (e.duration_ms.is_some() || e.status == Some(MessageStatus::Streaming))
+            })
+        });
+        if run_stamps {
+            continue;
+        }
+        let ms = (end - start).max(0);
+        let id = entry.id.clone();
+        let inserted = plan.ops.iter_mut().find_map(|op| match op {
+            Op::Insert { entry, .. } if entry.id == id => Some(entry),
+            _ => None,
+        });
+        match inserted {
+            Some(entry) => entry.duration_ms = Some(ms),
+            None => plan.ops.push(Op::Duration { id, ms }),
+        }
+    }
 }
 
 /// Each mirrored entry's status: a root shows its turn's, a continuation is
@@ -557,6 +649,18 @@ pub(crate) fn apply(doc: &SessionDoc, op: &Op) -> Result<(), DocError> {
             None => Ok(()),
         },
         Op::Status { id, status } => doc.set_message_status(id, *status).map(|_| ()),
+        // The doc has no call to stamp a duration after the entry is
+        // written, so it's set on the entry's map as `SegmentWriter::finish`
+        // sets it.
+        Op::Duration { id, ms } => {
+            use loro::{Container, ValueOrContainer};
+            let Some(at) = raw_index(doc, id) else { return Ok(()) };
+            if let Some(ValueOrContainer::Container(Container::Map(map))) = doc.doc().get_list("messages").get(at) {
+                map.insert("durationMs", *ms)?;
+                doc.commit();
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1808,5 +1912,78 @@ mod tests {
         let later = view(vec![piece("u1", true, 5, vec![text("t0@u1", "hi")]), piece("a1", false, 6, later)], false);
         assert!(plan(&later, &doc.read_entries_shared().unwrap(), false, "host").ops.is_empty());
         assert_eq!(part_ids(&get(&doc, "droid-msg:a1")), ["r0@a1", "t0@a1", "hook-1", "c2", "t3"]);
+    }
+
+    fn timed(id: &str, user: bool, at: i64, updated_at: i64, parts: Vec<MessagePart>) -> Piece {
+        Piece { id: id.into(), user, created_at: at, updated_at, parts }
+    }
+
+    /// A finished turn filled from history says how long it took, on its last
+    /// copy, by Droid's times: from the person's message to the turn's last
+    /// activity. A later look with other times changes nothing.
+    #[test]
+    fn a_history_fill_stamps_a_finished_turn_with_its_duration() {
+        let doc = doc_with(&[entry("u1", MessageRole::User, 1_000, vec![text("t0", "go")])]);
+        let pieces = vec![
+            timed("u1", true, 1_000, 1_000, vec![text("t0@u1", "go")]),
+            timed("a1", false, 2_000, 30_000, vec![read("c1", true)]),
+            timed("a2", false, 31_000, 66_000, vec![text("t0@a2", "done")]),
+        ];
+        let filled = step(&doc, &view(pieces.clone(), false), false);
+        assert!(!filled.ops.iter().any(|op| matches!(op, Op::Duration { .. })), "a new entry carries it in itself");
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, None);
+        assert_eq!(get(&doc, "droid-msg:a2").duration_ms, Some(65_000));
+        let joined = zeron_doc::join_continuation_entries(doc.read_entries().unwrap());
+        assert_eq!(joined.iter().map(|e| (e.id.as_str(), e.duration_ms)).collect::<Vec<_>>(), [("u1", None), ("droid-msg:a1", Some(65_000))]);
+        let mut later = pieces;
+        later[2].updated_at = 99_000;
+        assert!(plan(&view(later, false), &doc.read_entries_shared().unwrap(), false, "host").ops.is_empty(), "a stamp stays");
+    }
+
+    /// A turn followed live has no duration while Droid works on it or a run
+    /// here writes it; once it ends, its last copy gets one. A turn before a
+    /// live one is finished, so it has its own.
+    #[test]
+    fn a_turn_followed_live_gets_its_duration_when_it_ends() {
+        let doc = doc_with(&[entry("u1", MessageRole::User, 1_000, vec![text("t0", "one")])]);
+        let first = vec![
+            timed("u1", true, 1_000, 1_000, vec![text("t0@u1", "one")]),
+            timed("a1", false, 2_000, 5_000, vec![text("t0@a1", "first")]),
+        ];
+        step(&doc, &view(first.clone(), true), false);
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, None, "Droid works on it");
+        step(&doc, &view(first.clone(), false), true);
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, None, "a run here writes it");
+        let ended = step(&doc, &view(first.clone(), false), false);
+        assert_eq!(ended.ops, [Op::Duration { id: "droid-msg:a1".into(), ms: 4_000 }]);
+        // A second turn, sent from Factory's app, live.
+        let mut second = first;
+        second.push(timed("u2", true, 10_000, 10_000, vec![text("t0@u2", "two")]));
+        second.push(timed("a2", false, 11_000, 12_000, vec![text("t0@a2", "second")]));
+        step(&doc, &view(second.clone(), true), false);
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, Some(4_000));
+        assert_eq!(get(&doc, "droid-msg:a2").duration_ms, None, "the live turn has none");
+        step(&doc, &view(second, false), false);
+        assert_eq!(get(&doc, "droid-msg:a2").duration_ms, Some(2_000));
+    }
+
+    /// A turn whose run here wrote an entry of its own is left to the run,
+    /// which stamps that entry as it ends it (`SegmentWriter::finish`).
+    #[test]
+    fn a_turn_the_run_stamps_is_left_to_it() {
+        let mut seg = entry("seg", MessageRole::Assistant, 1_500, vec![spawn("task")]);
+        seg.status = Some(MessageStatus::Streaming);
+        let doc = doc_with(&[entry("u1", MessageRole::User, 1_000, vec![text("t0", "go")]), seg]);
+        let pieces = vec![
+            timed("u1", true, 1_000, 1_000, vec![text("t0@u1", "go")]),
+            timed("a1", false, 2_000, 9_000, vec![text("t0@a1", "spawning"), spawn("task")]),
+        ];
+        step(&doc, &view(pieces.clone(), false), false);
+        assert_eq!(ids(&doc), ["u1", "seg", "droid-msg:a1"]);
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, None, "the run still writes its entry");
+        SegmentWriter::resume(&doc, 1, vec![spawn("task")]).finish(&[spawn("task")], MessageStatus::Complete).unwrap();
+        assert!(get(&doc, "seg").duration_ms.is_some());
+        assert!(plan(&view(pieces, false), &doc.read_entries_shared().unwrap(), false, "host").ops.is_empty());
+        assert_eq!(get(&doc, "droid-msg:a1").duration_ms, None);
     }
 }
