@@ -121,6 +121,8 @@ Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 2. `locale_compare` approximates JS `localeCompare`: accents are not folded.
 3. Pressing the header loses keyboard focus (the table redraws), and there is no spoken sort state (zgx nodes have no `aria-sort`).
 4. The builder's own choices beyond the brief: a failed model-list read is treated as a failed set; an empty cached list is read again before deciding; the confirm shows the Dialog's `busy` spinner.
+5. **Chosen by session 15, not asked of the user:** the string "No models available." (it is from Factory's evaluations panel, another screen), and accepting item 4's choices.
+6. **How far the review went:** session 15 read `ui/ds/data_table.luau`'s diff and `continue_in_chat`. Not read: the sort in `automations/model.rs` and `automations.rs`, `auto_list.luau`, the new tests in `page_tests.rs`, the zh-Hans string. Part c's diff was not reviewed by session 15 at all (its Result above is from the log).
 
 Keep-file merged into `reference/zgx-plugin-ui.md`. Row 126 now names the data flow too (session 15).
 

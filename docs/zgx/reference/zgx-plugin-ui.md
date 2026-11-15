@@ -22,7 +22,7 @@ sources:
 
 Where things are when a built-in plugin draws a page, a panel tab, a menu or a dialog on zgx in Zeron's own design language, and how to test it headless. Read this before reading `apps/zgx/ui/ds/` again. Line numbers as checked.
 
-Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c; B6 part c's keep-file merged by session 15.
+Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c; B6 part c's keep-file merged by session 15; part d's was appended nearly as its builder wrote it ("From B6 part d", at the end) and still wants merging into the sections above.
 
 **Not in `sources` yet, because they are uncommitted in the worktree (add them when B4 and B5 are committed):** `apps/zgx/plugins-builtin/droid/auto_*.luau`, `apps/zgx/ui/droid_automations_fixture.luau`, `apps/zgx/src/plugins/droid/page_tests.rs`. Also described here and outside the repository: zgx-script in `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/` (`node.rs`, `testing.rs`, `driver.rs`) and `crates/zgx/src/inspect.rs` beside it.
 
