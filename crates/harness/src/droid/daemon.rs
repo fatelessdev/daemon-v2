@@ -72,8 +72,8 @@ fn read_health(reply: &str) -> Health {
     }
 }
 
-fn health() -> Health {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
+fn health(port: u16) -> Health {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
         return Health::NoResponse;
     };
@@ -91,7 +91,22 @@ fn health() -> Health {
 }
 
 fn listening() -> bool {
-    health() == Health::Daemon
+    health(PORT) == Health::Daemon
+}
+
+/// Whether this process looks after Factory's port, as the desktop app looks
+/// after its daemon's: only when its Droid port is Factory's. A test's own
+/// daemon (`ZERON_DROID_DAEMON_PORT`, [`super::daemon_client::port`]) is only
+/// connected, as a chat's `daemon_host` treats it (`mod.rs`, `if port ==
+/// daemon::PORT`), so such an engine never checks, stops or starts anything
+/// on Factory's port. Daemon's test plumbing, not a Factory behaviour.
+fn keeps_factory_port(port: u16) -> bool {
+    port == PORT
+}
+
+/// The Droid port this process's runs use (its env, not a run's).
+fn droid_port() -> u16 {
+    super::daemon_client::port(&Default::default())
 }
 
 /// `XH`: whether what holds the port goes. Only a program known not to be
@@ -143,11 +158,23 @@ enum Port {
 /// Clear the port before a start, as the desktop app does (`XH`). A daemon
 /// this launch already started stays.
 fn check_port() -> Result<Port, HarnessError> {
-    let health = health();
+    check_port_on(droid_port())
+}
+
+/// [`check_port`] for a process whose Droid port is `port`. One that isn't
+/// Factory's ([`keeps_factory_port`]) leaves Factory's port alone: what
+/// answers on its own port is a test's daemon, only connected. Past that
+/// guard `port` is [`PORT`]; the checks below use `port` all the same, so a
+/// test reaching them with a port of its own never probes Factory's.
+fn check_port_on(port: u16) -> Result<Port, HarnessError> {
+    if !keeps_factory_port(port) {
+        return Ok(Port::Ready);
+    }
+    let health = health(port);
     if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
         return Ok(Port::Ready);
     }
-    let Some(pid) = daemon_process::listener(PORT) else {
+    let Some(pid) = daemon_process::listener(port) else {
         return match health {
             Health::NoResponse => {
                 LAUNCHED.store(true, Ordering::Relaxed);
@@ -165,7 +192,7 @@ fn check_port() -> Result<Port, HarnessError> {
     }
     tracing::warn!(target: "zeron_harness::droid", pid, ?health, ?identity, "stopping what holds the droid daemon's port");
     let tree = health == Health::Daemon || identity == Identity::Factory;
-    match daemon_process::stop(pid, PORT, tree) {
+    match daemon_process::stop(pid, port, tree) {
         daemon_process::Stopped::Gone => {
             LAUNCHED.store(true, Ordering::Relaxed);
             Ok(Port::Free)
@@ -257,7 +284,20 @@ fn start(exe: &Path) -> std::io::Result<()> {
 /// installed. Only the app's background engine may call this: its first check
 /// replaces whatever daemon is on the port, so a test or a second process that
 /// did would take down the daemon in use.
+///
+/// An engine whose Droid port is overridden (a test engine on a `serve.ts`
+/// Droid) keeps nothing: its daemon is only connected, as `daemon_host`
+/// treats it. Without this a test engine stopped the user's daemon on
+/// Factory's port and started one with the test's Droid home
+/// (`docs/zgx/findings/5.21-test-engine-droid-port.md`). The launch script
+/// in the `verify-droid-harness` skill finds this message in the engine's
+/// exe before it launches one, so keep its words.
 pub fn keep_running() {
+    let port = droid_port();
+    if !keeps_factory_port(port) {
+        tracing::info!(target: "zeron_harness::droid", port, "droid daemon keeper off: the droid port is overridden");
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("zeron-droid-daemon".into())
         .spawn(|| {
@@ -334,5 +374,25 @@ mod tests {
         assert!(must_stop(NoResponse, Unverifiable));
         // `not_factory`: the only case left alone.
         assert!(!must_stop(NoResponse, NotFactory));
+    }
+
+    #[test]
+    fn only_an_engine_on_factorys_port_keeps_it() {
+        assert!(keeps_factory_port(37643));
+        assert!(keeps_factory_port(PORT));
+        for port in [0, 1, 37642, 37644, 40123, u16::MAX] {
+            assert!(!keeps_factory_port(port), "{port}");
+        }
+    }
+
+    /// The overridden branch answers before any probe: no connection, no
+    /// listener lookup, no stop. Port 0 can't be listened on, so even with
+    /// the guard broken this test would find nothing to stop, and it never
+    /// probes Factory's port.
+    #[test]
+    fn an_overridden_port_leaves_factorys_port_alone() {
+        let launched = LAUNCHED.load(Ordering::Relaxed);
+        assert!(matches!(check_port_on(0), Ok(Port::Ready)));
+        assert_eq!(LAUNCHED.load(Ordering::Relaxed), launched, "nothing was cleared");
     }
 }
