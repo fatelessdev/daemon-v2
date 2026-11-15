@@ -29,6 +29,24 @@
 --                         retry's), spins }`, worded from `locales/`
 --                         (`status_line.<key>`)
 --
+--   droid.listeners(workstream)  in a build function: `workstream` a
+--                         workstream row's `id` (its lead's session), or a
+--                         function giving it (followed as it changes; nil:
+--                         none). Keeps its listeners read while the node
+--                         shows (their configs from its shared folder, every
+--                         60 s while an agent names a listener, Factory's
+--                         background pace) and returns a function reading
+--                         them: `{ [listener session] = Listener }`, empty
+--                         while it has none or isn't listed yet. A
+--                         Listener: { name, description?, sources = { {
+--                         key, label ("GitHub"), glyph ("github" | "bell"),
+--                         detail? (the config's own label) } } (each source
+--                         and label once), folder?, title? (the listener
+--                         agent's own), flow } (`flow` the data-flow
+--                         diagram laid out, auto_flow.luau draws it). An
+--                         automation row aimed at one carries `listener`,
+--                         its session.
+--
 --   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
 --                         nothing now) in the chat's turn's working word's
 --                         place, for as long as this plugin shows the chat
@@ -234,6 +252,60 @@ return function(id: string): any
 		end)
 		return function(): any
 			return ((heard:get() or {}).sessions or {})[chat]
+		end
+	end
+
+	-- How many nodes show each workstream's listeners; the host told
+	-- (`droid_watch_listeners`) only as one goes from none to some and back,
+	-- as `session(chat)` is.
+	local per_team: { [string]: number } = {}
+	local told_team: { [string]: boolean } = {}
+	local asking_team: { [string]: boolean } = {}
+	local function tell_team(team: string)
+		asking_team[team] = nil
+		local now = (per_team[team] or 0) > 0
+		if now ~= (told_team[team] == true) then
+			told_team[team] = if now then true else nil
+			ui.invoke(`{prefix}.droid_watch_listeners`, { workstream = team, on = now })
+		end
+		if not now then
+			per_team[team] = nil
+		end
+	end
+	local function team_shown(team: string?, by: number)
+		if team == nil or team == "" then
+			return
+		end
+		per_team[team] = (per_team[team] or 0) + by
+		if not asking_team[team] then
+			asking_team[team] = true
+			ui.after(0, function()
+				tell_team(team)
+			end)
+		end
+	end
+	function M.listeners(workstream: string | () -> string?): () -> any
+		local current: string? = nil
+		if type(workstream) == "function" then
+			ui.effect(function()
+				local now = (workstream :: () -> string?)()
+				if now ~= current then
+					team_shown(current, -1)
+					current = now
+					team_shown(current, 1)
+				end
+			end)
+		else
+			current = workstream :: string
+			team_shown(current, 1)
+		end
+		pcall(ui.on_cleanup, function()
+			team_shown(current, -1)
+			current = nil
+		end)
+		return function(): any
+			local team = if type(workstream) == "function" then (workstream :: () -> string?)() else workstream
+			return ((heard:get() or {}).listeners or {})[team or ""] or {}
 		end
 	end
 

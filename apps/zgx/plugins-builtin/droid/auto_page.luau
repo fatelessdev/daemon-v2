@@ -13,6 +13,7 @@
 --   auto_dialogs  Delete, Attention, Review & Improve, Create with Droid,
 --                 How automations work
 --   auto_pane     the workstream tab
+--   auto_flow     a listener's data flow, on the tab's Dashboard
 --
 -- The page is laid out as Zeron's plugin pages are (the GitHub board): a
 -- scrolling column centred at 960 at most, its gutters tightening under a
@@ -31,7 +32,8 @@ return function(zeron: any, droid: any): any
 	local list = require("./auto_list")(zeron, droid, P, N)
 	local detail = require("./auto_detail")(zeron, droid, P, N, V, E)
 	local G = require("./auto_gallery")(zeron, droid, P, N)
-	local Pane = require("./auto_pane")(zeron, droid, P, N, D)
+	local F = require("./auto_flow")(zeron, droid, P)
+	local Pane = require("./auto_pane")(zeron, droid, P, N, D, F)
 
 	local Page = ui.component(function(_props: any): Node
 		local read = droid.automations()

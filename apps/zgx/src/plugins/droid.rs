@@ -24,6 +24,12 @@
 //! [chat] = { status? } }`: Droid's status line, which the plugin words and
 //! says in the chat's turn's working word's place (deviation 43).
 //!
+//! And a workstream's listeners while a plugin shows it (listeners.rs, read
+//! from its shared folder by shared_folder.rs), published as `listeners = {
+//! [workstream] = { [listener session] = { name, description?, sources,
+//! folder?, title?, flow } } }`, and on each automation row aimed at one,
+//! `listener`: the automation pane's Listener card and data flow.
+//!
 //! Next, not wired yet: `missions` (`ListMissions`), the session state's
 //! loops and returned draft, and the session actions (`DroidSessionAction`,
 //! `LaunchDroidWorkstream`).
@@ -38,10 +44,14 @@ use super::github::Retry;
 mod automations;
 mod automations_bridge;
 mod bridge;
+mod listener_flow;
+mod listeners;
+mod listeners_bridge;
 #[cfg(test)]
 mod page_tests;
 mod session_watch;
 mod session_watch_bridge;
+mod shared_folder;
 
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
@@ -248,6 +258,11 @@ pub struct Proxy<S, W, E> {
     pub automations: automations::Automations<E>,
     /// The chats plugins show, each one's session watched (session_watch.rs).
     pub sessions: session_watch::Sessions<W, E>,
+    /// The workstreams whose listeners plugins show (by the workstream's
+    /// lead session), and which plugins show each.
+    pub listening: HashMap<String, BTreeSet<String>>,
+    /// The shared folders read for them (shared_folder.rs).
+    pub folders: shared_folder::Folders,
 }
 
 /// The engine's calls behind it.
@@ -277,6 +292,8 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             following: Vec::new(),
             automations: Default::default(),
             sessions: Default::default(),
+            listening: HashMap::new(),
+            folders: Default::default(),
         }
     }
 }
@@ -376,21 +393,136 @@ impl<S, W, E> Proxy<S, W, E> {
     /// listed, the rows the chats alone give. `automations` null until read
     /// (automations.rs `published`). `sessions` the shown Droid chats'
     /// (session_watch.rs `published`).
+    /// `listeners` the shown workstreams' (`listeners`), and each
+    /// automation row aimed at one of their listeners says which.
     pub fn published(&self) -> Json {
         let rows = self.answered.then(|| self.rows_of(self.listing.as_ref().unwrap_or(&Json::Null)));
-        json!({ "workstreams": rows, "automations": self.automations.published(), "sessions": self.sessions.published() })
+        let listeners = self.listeners(chrono::Utc::now());
+        let mut automations = self.automations.published();
+        for row in automations.get_mut("rows").and_then(Json::as_array_mut).into_iter().flatten() {
+            let target = row["target_session_id"].as_str().map(str::to_string);
+            if let Some(target) = target.filter(|t| listeners.values().any(|l| l.get(t).is_some())) {
+                row["listener"] = json!(target);
+            }
+        }
+        json!({ "workstreams": rows, "automations": automations, "sessions": self.sessions.published(), "listeners": listeners })
     }
 
     /// Every plugin to publish to: those showing the workstreams, the
-    /// automations or a chat.
+    /// automations, a chat or a workstream's listeners.
     pub fn showing(&self) -> BTreeSet<&String> {
-        self.watching.iter().chain(&self.automations.watching).chain(self.sessions.showing()).collect()
+        self.watching
+            .iter()
+            .chain(&self.automations.watching)
+            .chain(self.sessions.showing())
+            .chain(self.listening.values().flatten())
+            .collect()
+    }
+
+    /// Plugin `plugin` showing workstream `workstream`'s listeners, or no
+    /// longer; then the folders to read, as `read_listeners` leaves them.
+    pub fn listen(&mut self, plugin: &str, workstream: &str, on: bool) -> Vec<shared_folder::Start> {
+        if on {
+            self.listening.entry(workstream.to_string()).or_default().insert(plugin.to_string());
+        } else if let Some(plugins) = self.listening.get_mut(workstream) {
+            plugins.remove(plugin);
+            if plugins.is_empty() {
+                self.listening.remove(workstream);
+            }
+        }
+        self.read_listeners()
+    }
+
+    /// The shared folders the listeners are read from, as the listing and
+    /// what's shown now leave them: a shown workstream's folder (its
+    /// listing's `spaceId`) while one of its agents names a listener, in the
+    /// background (Factory's `pcu`, R:901965-901990: `fk.Background` while
+    /// `agents.some(gcu)`, else off). What each folder newly read asks.
+    pub fn read_listeners(&mut self) -> Vec<shared_folder::Start> {
+        let mut wanted = HashMap::new();
+        for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {
+            let (Some(lead), Some(space)) = (w["sessionId"].as_str(), w["spaceId"].as_str().filter(|s| !s.is_empty())) else { continue };
+            let named = w["agents"].as_array().into_iter().flatten().any(|a| a["listenerId"].as_str().is_some());
+            if named && self.listening.contains_key(lead) {
+                wanted.insert(space.to_string(), shared_folder::Pace::Background);
+            }
+        }
+        self.folders.read_only(LISTENERS, &wanted, listener_config)
+    }
+
+    /// Each shown workstream's listeners, by the workstream's lead session:
+    /// every listener an agent names, with its badge (`Nru`, listeners.rs
+    /// `badges`) from the configs read from the workstream's shared folder
+    /// (none without a `spaceId`: names alone), the automations aimed at
+    /// each session and the agents' titles. Factory computes them only while
+    /// the workstream's Agents, PRs or Automations tab shows (`pcu`'s
+    /// `enabled`, R:904545-904561), so a workstream no plugin shows has none.
+    /// Each: `{ name, description?, sources = [{ key, label, glyph, detail?
+    /// }] (made distinct, `oOt`; `detail` the config's own label), folder?,
+    /// title? (the listener agent's own, for a chat opened on it), flow
+    /// (listener_flow.rs `shapes`) }`.
+    pub fn listeners(&self, now: chrono::DateTime<chrono::Utc>) -> serde_json::Map<String, Json> {
+        let mut out = serde_json::Map::new();
+        if self.listening.is_empty() {
+            return out;
+        }
+        let by_session = listeners::automations_by_session(&self.automations.rows(), now);
+        for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {
+            let Some(lead) = w["sessionId"].as_str().filter(|l| self.listening.contains_key(*l)) else { continue };
+            let agents: Vec<zeron_proto::mission::MissionV2Agent> =
+                w["agents"].as_array().into_iter().flatten().filter_map(|a| serde_json::from_value(a.clone()).ok()).collect();
+            let configs = w["spaceId"].as_str().map(|space| self.configs(space)).unwrap_or_default();
+            let mut shown = serde_json::Map::new();
+            for (session, badge) in listeners::badges(&agents, &configs, &by_session) {
+                let sources: Vec<Json> = listeners::distinct_sources(&badge.sources)
+                    .iter()
+                    .map(|s| {
+                        let source = listeners::Source::of(&s.kind);
+                        json!({ "key": source.key, "label": source.label, "glyph": source.glyph(), "detail": s.label })
+                    })
+                    .collect();
+                let title = agents.iter().find(|a| a.session_id == session).and_then(|a| a.title.as_deref()).map(str::trim).filter(|t| !t.is_empty());
+                shown.insert(
+                    session,
+                    json!({
+                        "name": badge.name,
+                        "description": badge.description,
+                        "sources": sources,
+                        "folder": badge.folder_path,
+                        "title": title,
+                        "flow": listener_flow::shapes(&badge.sources),
+                    }),
+                );
+            }
+            out.insert(lead.to_string(), Json::Object(shown));
+        }
+        out
+    }
+
+    /// The listeners' configs read from shared folder `space`, with their
+    /// slugs, in the listing's order (the GPUI view's `publish_configs`).
+    fn configs(&self, space: &str) -> Vec<(String, listeners::Config)> {
+        self.folders
+            .documents(space)
+            .iter()
+            .filter(|d| listener_config(d))
+            .filter_map(|d| Some((listeners::config_slug(&d.path)?.to_string(), listeners::parse_config(self.folders.text(space, d)?)?)))
+            .collect()
     }
 
     /// The rows `listing` gives with the chats and live statuses known now.
     pub fn rows_of(&self, listing: &Json) -> Json {
         workstreams(listing, &self.chats, self.here.as_deref(), &self.live)
     }
+}
+
+/// The listeners' reader of a shared folder (shared_folder.rs).
+const LISTENERS: &str = "listeners";
+
+/// What the listeners read of a folder: each config file (`Pru`, `$7r`),
+/// not a binary upload (the GPUI view's `read_configs`).
+fn listener_config(d: &shared_folder::Document) -> bool {
+    !d.file && listeners::config_slug(&d.path).is_some()
 }
 
 /// Every session a listing has, leads and agents.
@@ -667,7 +799,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.
@@ -773,6 +905,86 @@ mod tests {
         assert!(proxy.stale());
         assert_eq!(proxy.published()["workstreams"][0]["state"], "idle");
         assert!(!proxy.stale(), "nothing left to drop");
+    }
+
+    #[test]
+    fn a_shown_workstream_publishes_its_listeners_and_marks_their_automations() {
+        let mut proxy = Plain::default();
+        list(
+            &mut proxy,
+            Some(json!([
+                { "sessionId": "lead", "spaceId": "sp", "agents": [
+                    { "sessionId": "l1", "title": "Sentry watch", "status": "idle", "listenerId": "l1" },
+                    { "sessionId": "w1", "status": "working", "listenerId": "l1" },
+                    { "sessionId": "l2", "title": "Linear watch", "status": "idle", "listenerId": "l2" },
+                ] },
+                { "sessionId": "bare", "agents": [{ "sessionId": "l3", "title": "No folder", "status": "idle", "listenerId": "l3" }] },
+                { "sessionId": "quiet", "spaceId": "sp-q", "agents": [{ "sessionId": "q1", "status": "idle" }] },
+            ])),
+        );
+        let ticket = proxy.automations.read_wanted().unwrap();
+        proxy.automations.read_answered(
+            ticket,
+            Ok(json!({ "automations": [
+                { "id": "nightly", "name": "Nightly triage", "path": "/a/n", "schedule": "daily", "targetSessionId": "l2" },
+                { "id": "other", "name": "Other", "path": "/a/o", "targetSessionId": "lead" },
+            ], "pendingSetups": [] })),
+        );
+        // Nothing shown: nothing read, nothing published, no row marked.
+        assert_eq!(proxy.published()["listeners"], json!({}));
+        assert!(proxy.published()["automations"]["rows"][0].get("listener").is_none());
+        // The workstream shown: its folder read in the background, while an
+        // agent names a listener (a shown "quiet" one isn't read at all).
+        let starts = proxy.listen("droid", "lead", true);
+        assert_eq!(starts, [shared_folder::Start { space: "sp".into(), list_now: true, start_loop: true }]);
+        assert_eq!(proxy.listen("droid", "quiet", true), []);
+        assert_eq!(proxy.folders.tick("sp"), Some(Duration::from_secs(60)));
+        // Before the configs are read: names from the automation, else the agent's title.
+        let shown = &proxy.published()["listeners"]["lead"];
+        assert_eq!(shown["l2"]["name"], "Nightly triage");
+        assert_eq!(shown["l1"]["name"], "Sentry watch");
+        assert_eq!(shown["l1"]["title"], "Sentry watch");
+        assert_eq!(proxy.published()["listeners"]["quiet"], json!({}));
+        // The config read: its name, description, sources made distinct, folder.
+        let t = proxy.folders.list_wanted("sp").unwrap();
+        let shared_folder::Listed::Done { reads, .. } = proxy.folders.listed(
+            "sp",
+            t,
+            Some(&json!({ "documents": [
+                { "id": "d1", "path": "listeners/sentry/listener.json", "version": "1" },
+                { "id": "d2", "path": "listeners/sentry/SKILL.md", "version": "1" },
+            ] })),
+        ) else {
+            panic!()
+        };
+        assert_eq!(reads.len(), 1, "the config alone");
+        let config = r#"{"listenerId":"l1","name":"Sentry triage","description":"Watches errors","sources":[{"kind":"sentry"},{"kind":"Sentry"},{"kind":"github","label":"web"}]}"#;
+        assert!(proxy.folders.read_landed("sp", "d1", "1", reads[0].ticket, Some(&json!({ "text": config }))));
+        let published = proxy.published();
+        let l1 = &published["listeners"]["lead"]["l1"];
+        assert_eq!((&l1["name"], &l1["description"], &l1["folder"]), (&json!("Sentry triage"), &json!("Watches errors"), &json!("listeners/sentry")));
+        assert_eq!(
+            l1["sources"],
+            json!([
+                { "key": "sentry", "label": "Sentry", "glyph": "bell", "detail": null },
+                { "key": "github", "label": "GitHub", "glyph": "github", "detail": "web" },
+            ])
+        );
+        assert_eq!(l1["flow"]["nodes"].as_array().unwrap().len(), 5);
+        // The automation aimed at a listener says which; the other doesn't.
+        let rows = published["automations"]["rows"].as_array().unwrap();
+        let by = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!(by("nightly")["listener"], "l2");
+        assert!(by("other").get("listener").is_none());
+        // A workstream with no shared folder: badges from its agents alone.
+        assert_eq!(proxy.listen("droid", "bare", true), []);
+        let bare = &proxy.published()["listeners"]["bare"]["l3"];
+        assert_eq!((&bare["name"], &bare["sources"], &bare["folder"]), (&json!("No folder"), &json!([]), &Json::Null));
+        // No longer shown: its folder let go, its listeners gone.
+        proxy.listen("droid", "lead", false);
+        assert_eq!(proxy.folders.list_wanted("sp"), None);
+        assert!(proxy.published()["listeners"].get("lead").is_none());
+        assert!(proxy.showing().contains(&"droid".to_string()), "still shows bare");
     }
 
     #[test]

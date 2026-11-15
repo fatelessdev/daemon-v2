@@ -1415,9 +1415,102 @@ pub fn preview(input: &str) -> Option<String> {
     Some(format!("Runs {schedule}"))
 }
 
+/// `bmt`, `Cmt`, `iyr` (R:161169-161171): the time `daily`, `weekly` and
+/// `monthly` run at, UTC, and how many days ahead a cron's next run is
+/// looked for.
+const NEXT_HOUR: u32 = 9;
+const NEXT_MINUTE: u32 = 0;
+const NEXT_DAYS: u32 = 4 * 365 + 2;
+
+/// `oyr` / `PPi` (R:161172-161241): how long from `now` until `schedule`
+/// runs next, in milliseconds; none when it never does or can't be read.
+/// `daily` is 9:00 UTC, `weekly` Monday's, `monthly` the 1st's; a cron is
+/// walked a minute after `now` onwards, day by day, a day matching when its
+/// month does and its day of the month and day of the week both do (either,
+/// when both are restricted, as cron reads them).
+pub fn until_next(schedule: &str, now: chrono::DateTime<Utc>) -> Option<i64> {
+    use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike};
+    let at = |day: NaiveDate, h: u32, m: u32| Utc.from_utc_datetime(&day.and_time(NaiveTime::from_hms_opt(h, m, 0).expect("a time")));
+    let ahead = |next: chrono::DateTime<Utc>| Some((next - now).num_milliseconds()).filter(|ms| *ms > 0);
+    let today = now.date_naive();
+    match schedule {
+        "daily" | "weekly" => {
+            let mut next = at(today, NEXT_HOUR, NEXT_MINUTE);
+            if next <= now {
+                next += Duration::days(1);
+            }
+            let weekday = next.weekday().num_days_from_sunday() as i64;
+            if schedule == "weekly" && weekday != 1 {
+                next += Duration::days(match (8 - weekday) % 7 {
+                    0 => 7,
+                    n => n,
+                });
+            }
+            return ahead(next);
+        }
+        "monthly" => {
+            let first = today.with_day(1)?;
+            let mut next = at(first, NEXT_HOUR, NEXT_MINUTE);
+            if next <= now {
+                let (y, m) = if first.month() == 12 { (first.year() + 1, 1) } else { (first.year(), first.month() + 1) };
+                next = at(NaiveDate::from_ymd_opt(y, m, 1)?, NEXT_HOUR, NEXT_MINUTE);
+            }
+            return ahead(next);
+        }
+        _ => {}
+    }
+    let f = fields(schedule)?;
+    let minutes = expand(f.minute, 0, 59, &[]);
+    let hours = expand(f.hour, 0, 23, &[]);
+    let months = (f.month != "*").then(|| expand(f.month, 1, 12, &CRON_MONTHS));
+    let days = (f.day_of_month != "*").then(|| expand(f.day_of_month, 1, 31, &[]));
+    let weekdays: Option<Vec<i64>> = (f.day_of_week != "*").then(|| expand(f.day_of_week, 0, 7, &CRON_DAYS).into_iter().map(|d| d % 7).collect());
+    // (A minute past `now`, its seconds dropped.)
+    let start = now.with_second(0)?.with_nanosecond(0)? + Duration::minutes(1);
+    let mut day = start.date_naive();
+    for n in 0..NEXT_DAYS {
+        let month = months.as_ref().is_none_or(|m| m.contains(&(day.month() as i64)));
+        let date = days.as_ref().is_none_or(|d| d.contains(&(day.day() as i64)));
+        let weekday = weekdays.as_ref().is_none_or(|w| w.contains(&(day.weekday().num_days_from_sunday() as i64)));
+        let matched = if days.is_some() && weekdays.is_some() { date || weekday } else { date && weekday };
+        if month && matched {
+            let from_hour = if n == 0 { start.hour() as i64 } else { 0 };
+            for &h in hours.iter().filter(|h| **h >= from_hour) {
+                let from_minute = if n == 0 && h == from_hour { start.minute() as i64 } else { 0 };
+                if let Some(&m) = minutes.iter().find(|m| **m >= from_minute) {
+                    return ahead(at(day, h as u32, m as u32));
+                }
+            }
+        }
+        day = day.succ_opt()?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_run_is_worked_out_as_factorys_ppi_does() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-05T10:00:30Z").unwrap().with_timezone(&Utc);
+        let next = |s: &str| until_next(s, now).map(|ms| (now + chrono::Duration::milliseconds(ms)).to_rfc3339());
+        // (2026-11-05 is a Thursday.)
+        assert_eq!(next("daily").as_deref(), Some("2026-11-06T09:00:00+00:00"));
+        assert_eq!(next("weekly").as_deref(), Some("2026-11-09T09:00:00+00:00"));
+        assert_eq!(next("monthly").as_deref(), Some("2026-12-01T09:00:00+00:00"));
+        assert_eq!(next("*/15 * * * *").as_deref(), Some("2026-11-05T10:15:00+00:00"));
+        assert_eq!(next("0 9 * * 1-5").as_deref(), Some("2026-11-06T09:00:00+00:00"));
+        assert_eq!(next("30 10 * * *").as_deref(), Some("2026-11-05T10:30:00+00:00"));
+        assert_eq!(next("0 6 * * SUN").as_deref(), Some("2026-11-08T06:00:00+00:00"));
+        // Both day fields restricted: either matches (the 1st, or a Friday).
+        assert_eq!(next("0 0 1 * 5").as_deref(), Some("2026-11-06T00:00:00+00:00"));
+        assert_eq!(next("0 0 1 JAN *").as_deref(), Some("2027-01-01T00:00:00+00:00"));
+        // Never, or unreadable: none.
+        assert_eq!(next("0 0 31 2 *"), None);
+        assert_eq!(next("not a schedule"), None);
+        assert_eq!(next("Daily"), None, "only the exact words");
+    }
 
     #[test]
     fn cron_passes_through_normalized() {

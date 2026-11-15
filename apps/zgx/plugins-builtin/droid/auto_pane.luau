@@ -10,6 +10,13 @@
 -- then Overview (Schedule; Run now, Pause / Resume, Edit, Delete; Edit's
 -- Name, Description and Schedule) or Dashboard (the last 14 days: runs,
 -- success rate, failed runs, average duration, runs per day).
+--
+-- An automation aimed at a listener agent (its row's `listener`, with a
+-- badge in `droid.listeners`; Factory's lookup by `targetSessionId`,
+-- R:883881-883885) opens its Overview with the Listener card (`Ncc`,
+-- R:566276; first, R:883650) and its Dashboard with the listener's data
+-- flow above the stats (`Occ`, R:883700-883716; auto_flow.luau). The card's
+-- "Open skills" waits for zgx's shared folder tab (deviation 126).
 
 local Text = require("@ds/text")
 local Button = require("@ds/button")
@@ -32,7 +39,7 @@ local status = require("@ds/status")
 local STATUSES = { "active", "paused" }
 local STATUS_ICON: { [string]: any } = { active = "action-play", paused = "moon" }
 
-return function(zeron: any, droid: any, P: any, N: any, D: any)
+return function(zeron: any, droid: any, P: any, N: any, D: any, F: any)
 	-- The sessions the workstream led from `chat` holds (nil: not a lead's).
 	local function sessions_of(rows: any, chat: string?): { string }?
 		for _, w in rows or {} do
@@ -147,7 +154,108 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 		return Form {}
 	end
 
-	local function overview(row: any, editing: any): Node
+	-- What the Listener card and the flow show, as a key ("" with no badge):
+	-- `listener` gives the badge and its session, or nothing.
+	local function listener_key(listener: () -> (any, string?)): string
+		local badge, session = listener()
+		if badge == nil then
+			return ""
+		end
+		local parts = { session or "", badge.name or "", badge.description or "", badge.folder or "", badge.title or "" }
+		for _, s in badge.sources or {} do
+			table.insert(parts, `{s.key}|{s.label}|{s.detail or ""}`)
+		end
+		return table.concat(parts, "\n")
+	end
+
+	-- Shown while `listener` has a badge, drawn again as it changes.
+	local function with_listener(listener: () -> (any, string?), build: (badge: any, session: string) -> Node): Node
+		return ui.show(
+			function(): boolean
+				return listener_key(listener) ~= ""
+			end,
+			ui.presence(function(): string
+				return listener_key(listener)
+			end, function(_key: string): Node
+				local badge, session = listener()
+				if badge == nil or session == nil then
+					return ui.div {}
+				end
+				return build(badge, session)
+			end, { w_full = true })
+		)
+	end
+
+	-- The Listener card (Factory's `Ncc`, R:566276; GPUI pane.rs): "Listener"
+	-- and the listener's name, its description, its data sources (each
+	-- source's mark and label, then the config's own label) or "No data
+	-- sources configured", and "Open listener agent". (Factory's buttons are
+	-- Secondary; Zeron's ghost buttons here, as the brief asks. No "Open
+	-- skills" until zgx has the shared folder tab: deviation 126.)
+	local function listener_card(badge: any, session: string): Node
+		local sources: { Node } = {}
+		for _, s in badge.sources or {} do
+			local line: { Node } = {
+				ui.div { color = "$text.secondary", shrink = 0, F.glyph(s.glyph, 14) },
+				Text { s.label, style = "caption", shrink = 0 },
+			}
+			if s.detail then
+				table.insert(line, Text { s.detail, style = "caption", tone = "tertiary", truncate = true, min_w = 0 })
+			end
+			table.insert(sources, ui.row {
+				class = "droid-pane-listener-source",
+				w_full = true,
+				items = "center",
+				gap = "$space.2",
+				table.unpack(line),
+			})
+		end
+		if #sources == 0 then
+			table.insert(sources, Text { zeron.t("listener.no_data_sources"), style = "caption", tone = "tertiary" })
+		end
+		local parts: { Node } = {
+			ui.row {
+				w_full = true,
+				items = "center",
+				gap = "$space.2",
+				Text { zeron.t("listener.title"), style = "label", shrink = 0 },
+				Text { badge.name or "", style = "caption", tone = "tertiary", truncate = true, grow = 1, min_w = 0 },
+			},
+		}
+		if badge.description and badge.description ~= "" then
+			table.insert(parts, Text { badge.description, style = "body", tone = "secondary", wrap = true })
+		end
+		table.insert(parts, ui.column {
+			w_full = true,
+			gap = "$space.1",
+			Text { zeron.t("listener.data_sources"), style = "label", tone = "tertiary" },
+			table.unpack(sources),
+		})
+		table.insert(parts, ui.row {
+			Button {
+				id = "droid-pane-open-listener-agent",
+				tone = "ghost",
+				size = "sm",
+				on_click = function()
+					P.go_to_session(session, badge.title or badge.name)
+				end,
+				Icon { name = "bot", size = 14 },
+				zeron.t("listener.open_agent"),
+			},
+		})
+		return settings.Group {
+			ui.column {
+				id = "droid-pane-listener",
+				w_full = true,
+				px = "$space.3",
+				py = "$space.3",
+				gap = "$space.3",
+				table.unpack(parts),
+			},
+		}
+	end
+
+	local function overview(row: any, editing: any, listener: () -> (any, string?)): Node
 		return ui.presence(function(): string
 			return if editing:get() then "edit" else "shown"
 		end, function(key: string): Node
@@ -160,6 +268,7 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 			return ui.column {
 				w_full = true,
 				gap = "$space.4",
+				with_listener(listener, listener_card),
 				settings.Group {
 					ui.column {
 						w_full = true,
@@ -227,7 +336,9 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 		end, { w_full = true })
 	end
 
-	local function dashboard(row: any): Node
+	-- The stats, under the listener's data flow while the automation is
+	-- aimed at one (a column, gap 16: R:883700-883716).
+	local function dashboard(row: any, listener: () -> (any, string?)): Node
 		local Dash = ui.component(function(): Node
 			local history = ui.use_state(nil :: any)
 			droid.automation.history(row.id):after(function(h: any)
@@ -320,10 +431,15 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 				}
 			end, { w_full = true })
 		end)
-		return Dash {}
+		return ui.column {
+			w_full = true,
+			gap = "$space.4",
+			with_listener(listener, F.View),
+			Dash {},
+		}
 	end
 
-	local function detail(row: any, back: () -> ()): Node
+	local function detail(row: any, back: () -> (), listener: () -> (any, string?)): Node
 		local Detail = ui.component(function(): Node
 			local tab = ui.use_state("overview")
 			local editing = ui.use_state(false)
@@ -378,7 +494,7 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 				ui.presence(function(): string
 					return tab:get()
 				end, function(which: string): Node
-					return if which == "dashboard" then dashboard(row) else overview(row, editing)
+					return if which == "dashboard" then dashboard(row, listener) else overview(row, editing, listener)
 				end, { w_full = true }),
 			}
 		end)
@@ -418,6 +534,31 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 	Pane.View = ui.component(function(props: { chat: string? }): Node
 		local read = droid.automations()
 		local teams = droid.workstreams()
+		-- The workstream's listeners (keyed by their sessions), read while
+		-- the tab shows: its row is the one led from this chat.
+		local listeners = droid.listeners(function(): string?
+			for _, w in teams() or {} do
+				if w.chat ~= nil and w.chat == props.chat then
+					return w.id
+				end
+			end
+			return nil
+		end)
+		-- Automation `id`'s listener: its badge and session, or nothing.
+		local function listener_of(id: string): () -> (any, string?)
+			return function(): (any, string?)
+				local r = N.row(read(), id)
+				local session = r and r.listener
+				if type(session) ~= "string" then
+					return nil, nil
+				end
+				local badge = listeners()[session]
+				if badge == nil then
+					return nil, nil
+				end
+				return badge, session
+			end
+		end
 		local query = ui.use_state("")
 		-- The statuses checked, in `STATUSES`' order; none checked, all
 		-- shown (Factory's `statusFilters`, empty by default, R:562897).
@@ -589,9 +730,10 @@ return function(zeron: any, droid: any, P: any, N: any, D: any)
 					end, function(key: string): Node
 						local list = read()
 						if string.sub(key, 1, 7) == "detail:" then
-							return detail(N.row(list, chosen:peek()), function()
+							local id = chosen:peek()
+							return detail(N.row(list, id), function()
 								chosen:set(nil)
-							end)
+							end, listener_of(id))
 						end
 						if key == "loading" then
 							return empty(zeron.t("automations.pane.loading"))

@@ -28,7 +28,7 @@ fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Tol
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "store_set", "cost"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_listeners", "store_set", "cost"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -570,6 +570,135 @@ fn the_automations_page_walks_every_screen() {
     assert!(draft.contains("Summarize my open pull requests every morning") && !draft.contains("with Factory"), "{draft}");
     assert!(said(&told, "send").is_empty());
     ok(&app, &told, "end");
+}
+
+/// A workstream's Automations tab (auto_pane.luau) in a lead's chat: an
+/// automation aimed at a listener agent with a badge opens with the Listener
+/// card (Factory's `Ncc`), whose "Open listener agent" asks to open that
+/// session and opens the chat answered, and its Dashboard draws the data
+/// flow (`Occ`, auto_flow.luau) whose Triage does the same; Agents and PRs
+/// take no click (deviation 126). Without a badge, neither draws.
+#[test]
+fn the_automations_tab_draws_a_listeners_card_and_flow() {
+    use super::{listener_flow, listeners::DataSource};
+    type List = super::automations::Automations<()>;
+    let list: Rc<RefCell<List>> = Rc::default();
+    let rules = list.clone();
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_automations_pane_fixture.luau", move |host| {
+        let rules = rules.clone();
+        host.function("plugin.droid.droid_rule", move |asked: Value| match super::call(&value_json(&asked), |p| p == "droid" || p == "files") {
+            Ok(super::Asked::Local(answer)) => json_value(&answer),
+            Ok(super::Asked::Listed(asked)) => json_value(&rules.borrow().filtered(&asked)),
+            other => json_value(&json!({ "error": format!("{other:?}") })),
+        });
+        let (open, asked) = (heard.clone(), heard.clone());
+        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match super::call(&v, |p| p == "droid" || p == "files") {
+                Ok(super::Asked::Session { .. }) => Ok(json!({ "chat": "c-9" })),
+                Ok(super::Asked::Engine { answer: super::Answer::History(_), .. }) => {
+                    super::automations::history(json!({ "runs": [], "totalCount": 0 }), None, chrono::Utc::now())
+                }
+                Ok(_) => Ok(serde_json::Value::Null),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+    });
+    let ok = |app: &TestApp, told: &Told, at: &str| {
+        assert_eq!(app.error(), None, "{at}");
+        assert!(said(told, "problem").is_empty(), "{at}: {:?}", told.borrow());
+    };
+    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
+    ok(&app, &told, "mounted");
+    assert!(!app.tree().contains("\"placeholder\""), "the plugin fills its tab: {}", app.tree());
+    {
+        let mut l = list.borrow_mut();
+        let ticket = l.read_wanted().unwrap();
+        l.read_answered(
+            ticket,
+            Ok(json!({ "automations": [
+                { "id": "sweep", "name": "Sentry sweep", "path": "/a/s", "schedule": "daily", "targetSessionId": "l1" },
+            ], "pendingSetups": [] })),
+        );
+    }
+    // As the proxy publishes it (droid.rs `published`): the row aimed at the
+    // listener says so, and the workstream's listeners carry its badge.
+    let sources = [DataSource { kind: "sentry".into(), label: None }, DataSource { kind: "github".into(), label: Some("web".into()) }];
+    let badge = json!({
+        "name": "Sentry triage",
+        "description": "Watches errors",
+        "sources": [
+            { "key": "sentry", "label": "Sentry", "glyph": "bell", "detail": null },
+            { "key": "github", "label": "GitHub", "glyph": "github", "detail": "web" },
+        ],
+        "folder": "listeners/sentry",
+        "title": "Sentry watch",
+        "flow": listener_flow::shapes(&sources),
+    });
+    let workstreams = json!([{ "id": "lead", "chat": "c-lead", "title": "Lead", "agents": 1, "state": "idle", "sessions": ["lead", "l1"] }]);
+    let published = |listener: bool| {
+        let mut automations = list.borrow().published();
+        let listeners = if listener {
+            for row in automations["rows"].as_array_mut().unwrap() {
+                if row["id"] == "sweep" {
+                    row["listener"] = json!("l1");
+                }
+            }
+            json!({ "lead": { "l1": badge.clone() } })
+        } else {
+            json!({ "lead": {} })
+        };
+        json!({ "workstreams": workstreams.clone(), "automations": automations, "listeners": listeners })
+    };
+    publish(&app, published(true));
+    ok(&app, &told, "published");
+    // The workstream led from this chat: its listeners wanted while the tab shows.
+    assert!(parsed(&told, "droid_watch_listeners").contains(&json!({ "workstream": "lead", "on": true })), "{:?}", told.borrow());
+    // The row: its Overview starts with the Listener card.
+    app.click("role:button \"Sentry sweep\"");
+    assert!(app.wait_until(|a| a.find("droid-pane-listener").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Listener", "Sentry triage", "Watches errors", "Data sources", "Sentry", "GitHub", "web", "Open listener agent"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    assert!(!tree.contains("Open skills"), "no Files tab to open yet (deviation 126): {tree}");
+    ok(&app, &told, "card");
+    // Open listener agent: the listener's session asked for, the chat answered opened.
+    app.frames(20);
+    app.click("droid-pane-open-listener-agent");
+    assert!(app.wait_until(|_| !said(&window, "zeron.open").is_empty()), "{:?}", window.borrow());
+    let asked: Vec<serde_json::Value> = parsed(&window, "droid_call").into_iter().filter(|a| a["op"] == "automation_open_session").collect();
+    assert_eq!(asked.len(), 1, "{:?}", window.borrow());
+    assert_eq!((&asked[0]["session"], &asked[0]["title"]), (&json!("l1"), &json!("Sentry watch")));
+    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-9" })]);
+    ok(&app, &told, "open listener agent");
+    // Its Dashboard: the flow above the stats; Triage opens the listener
+    // agent too, Agents and PRs take no click.
+    app.click("role:tab \"Dashboard\"");
+    assert!(app.wait_until(|a| a.find("droid-pane-flow").is_some() && a.find("droid-pane-dashboard").is_some()), "{}", app.tree());
+    assert!(app.find("droid-pane-flow >> \"TRIAGE\"").is_some(), "{}", app.tree());
+    for stage in ["Agents", "PRs", "Integrations", "Signals"] {
+        assert!(app.find(&format!("role:button \"{stage}\"")).is_none(), "{stage} takes no click: {}", app.tree());
+    }
+    app.frames(20);
+    app.click("role:button \"Triage\"");
+    assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 2), "{:?}", window.borrow());
+    ok(&app, &told, "flow");
+    // No badge for the target any more: neither the flow nor the card.
+    publish(&app, published(false));
+    app.frames(10);
+    assert!(app.find("droid-pane-flow").is_none(), "{}", app.tree());
+    assert!(app.find("droid-pane-dashboard").is_some(), "the stats stay: {}", app.tree());
+    app.click("role:tab \"Overview\"");
+    app.frames(20);
+    assert!(app.find("droid-pane-run-now").is_some(), "{}", app.tree());
+    assert!(app.find("droid-pane-listener").is_none(), "{}", app.tree());
+    ok(&app, &told, "no badge");
 }
 
 /// Droid's status line (plugins-builtin/droid/status_line.luau): the plugin

@@ -20,8 +20,10 @@ impl Bridge {
     /// (`droid_call`; a rule a form asks as it types, now: `droid_rule`), and
     /// whether it wants the workstreams or the automations kept up to date
     /// (`droid_watch`, `droid_watch_automations`, true while its page shows),
-    /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs)
-    /// and what it says in a chat's working word's place (`droid_turn_word`).
+    /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs),
+    /// what it says in a chat's working word's place (`droid_turn_word`) and a
+    /// workstream's listeners read (`droid_watch_listeners`,
+    /// listeners_bridge.rs).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
@@ -56,6 +58,14 @@ impl Bridge {
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
                     b.droid_watch_session(&plugin, &asked);
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch_listeners"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_listeners(&plugin, &asked);
                 }
             }
         });
@@ -250,6 +260,8 @@ impl Bridge {
         // row would be listed twice, by session and by chat.)
         crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
         self.droid_publish();
+        // (The listeners' folders, as the listing leaves them.)
+        self.droid_listeners_listed();
         if again {
             self.droid_list();
         }

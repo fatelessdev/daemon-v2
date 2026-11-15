@@ -304,6 +304,12 @@ impl<E> Automations<E> {
         };
     }
 
+    /// The rows as last listed, as the rules read them (`model::rows`): the
+    /// listeners' badges and their automations by session (listeners.rs).
+    pub fn rows(&self) -> Vec<Row> {
+        self.listed.as_ref().map(model_rows).unwrap_or_default()
+    }
+
     /// An automation as last listed.
     pub fn listing(&self, id: &str) -> Option<&AutomationListing> {
         self.listed.as_ref()?.automations.iter().find(|l| l.id == id)
