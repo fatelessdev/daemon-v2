@@ -1,7 +1,7 @@
 ---
 title: Test zgx launch and Droid's daemon keeper
 kind: builder's notes (not a finding)
-checked: d87a3508a07168df69aaf1205f0c20175709182d
+checked: 39ad63fcf573f295848e36b5d81105df53d442c7
 sources:
   - crates/harness/src/droid/daemon.rs
   - crates/harness/src/droid/daemon_client.rs
@@ -10,9 +10,9 @@ sources:
   - crates/cli/src/logging.rs
   - apps/zgx/src/engine/manager.rs
   - apps/zeron/Cargo.toml
-  - .claude/skills/verify-droid-harness/scripts/zgx-test.ps1
-  - .claude/skills/verify-droid-harness/features/zgx-app.md
 ---
+
+Not in `sources`, because git ignores `.claude` and `fresh.ts` would always list them as gone: the launch script `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1` and the recipe `.claude/skills/verify-droid-harness/features/zgx-app.md`. They exist only on disk (in the main checkout and in the worktree); check them by hand when this note is checked.
 
 # Launching a test zgx without touching Droid's port 37643
 
