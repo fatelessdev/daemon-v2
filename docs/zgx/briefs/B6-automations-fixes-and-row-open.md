@@ -127,7 +127,7 @@ Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 2. `locale_compare` approximates JS `localeCompare`: accents are not folded.
 3. Pressing the header loses keyboard focus (the table redraws), and there is no spoken sort state (zgx nodes have no `aria-sort`).
 4. The builder's own choices beyond the brief: a failed model-list read is treated as a failed set; an empty cached list is read again before deciding; the confirm shows the Dialog's `busy` spinner.
-5. **Chosen by session 15, not asked of the user:** the string "No models available." (it is from Factory's evaluations panel, another screen), and accepting item 4's choices. Session 16 put both to the user (`HANDOFF.md`, "Waiting on the user"); not settled by a session.
+5. **Chosen by session 15, not asked of the user:** the string "No models available." (it is from Factory's evaluations panel, another screen), and accepting item 4's choices. Session 16 put both to the user: **answered 2026-11-15, both kept as built** ("No models available." stays; all three of item 4's choices stay; `decisions.md`).
 
 **Session 16's review of the rest (2026-11-15), nothing found, nothing changed:**
 
