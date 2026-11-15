@@ -23,7 +23,7 @@ It runs after B6 part b is built and reviewed, and after the planning session ha
 
 ## Start
 
-1. `bun .claude/skills/verify-droid-harness/wider/serve.ts` in the background; record its pid. It prints the port and work folder; the first line of its evidence folder's `wire.jsonl` names Droid's home.
+1. `DROID_EXECUTABLE=C:\Users\dashi\Documents\daemon-v2\droid\dist\droid.exe bun .claude/skills/verify-droid-harness/wider/serve.ts` in the background (the worktree has no Droid build of its own; the main checkout's is the one used, `HANDOFF.md` "The real-Droid run"); record its pid. It prints the port and work folder; the first line of its evidence folder's `wire.jsonl` names Droid's home.
 2. `bun S/b5_seed.ts <port> <work>`; record the lead id. `bun S/b5_wake_lead.ts <port> <lead>`.
 3. `S/zgx-test.ps1 -Port <port> -DroidHome <home>`; record the zgx pid; set `ZGX_INSPECT_PID` to it. Wait for `zi frames` to answer, `front.ps1` it, screenshot it.
 4. zgx may show first-run screens (sign-in or welcome). Don't sign in to anything: if it asks for an account, stop and ask (rule 4).
