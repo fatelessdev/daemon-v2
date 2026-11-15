@@ -51,6 +51,7 @@ Rules for this file (the user, 2026-11-10):
 - [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): On the zgx move, research is done by Fable sessions and building by Opus sessions; an Opus session does no research
 - [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
 - [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
+- [in-app-check-by-haiku](#in-app-check-by-haiku): The live in-app check (driving a test zgx's UI) is done by a Haiku 5.5 subagent at high effort, at the end of a round; the planning session checks every claim against its evidence
 
 ## pwsh7-audit-gate
 
@@ -450,6 +451,8 @@ The repo must stay private: `references/re/factory-re.zip` holds Factory's app c
 **Why:** the user tests every change in the real Daemon app before it goes into history.
 **How to apply:** when built work waits on the user's in-app check, leave it uncommitted and ask; never treat a /goal stop-hook loop as permission to commit. A draft commit message can be kept in the scratchpad for later. Related: [[separate-commit-from-build]], [[install-new-builds]].
 
+**2026-11-15 (session 16), for the zgx move's build rounds:** the user said "just run every build thing that the research is done for and finish it and test it too and commit it for the driving the app manually use haiku 5.5 at the very end". So in those rounds a brief's work is committed on the worktree branch once it is reviewed and its tests pass (nothing pushed); the in-app try is the Haiku check at the round's end ([[in-app-check-by-haiku]]), not the user's own. Outside those rounds the rule above stands.
+
 ## factory-re-folder
 
 *reference*
@@ -626,3 +629,20 @@ The user, 2026-11-15 (session 11), after B5 (the Automations page) made 264 read
 **How to apply:** never tell a subagent to read less or build sooner. The rules are written once, in `docs/zgx/briefs/README.md` ("Every brief"), and every brief points at them: notes as it reads; big surveys through an Explore subagent; check a summary's fact in the source before building on it; near the context limit, hand over to a fresh subagent from the notes rather than compact again; at the end one consolidated keep-file, the rest deleted. The planning session decides what's kept and merges it into `docs/zgx/reference/` (builder's notes, not findings, so it doesn't collide with the Fable sessions; maps not copies; one file per topic; front matter `checked` + `sources`). It cuts a big page into several small briefs (same reading, smaller context per step). Freshness: `bun docs/zgx/reference/fresh.ts --rev <code branch>` lists notes whose sources changed since `checked`; run it before a brief that points at a reference, after each upstream merge, and at each session's end; correct, move `checked` forward, delete references nobody uses. The planning session sorts its own scratchpad the same way. Related: [[research-on-fable-build-on-opus]].
 
 Raw notes that an agent or session has already consolidated into a keep-file are left alone (the user, 2026-11-15): merge the keep-file into `docs/zgx/reference/`, and don't re-read or re-merge the raw notes behind it.
+
+## in-app-check-by-haiku
+
+*feedback*
+
+The user, 2026-11-15 (session 16): "use haiku 5.5 high to do the tests by driving the UI", "tell it to ask you if it gets stuck somewhere and since its haiku do make sure it did it work and diligently at that", later "for the driving the app manually use haiku 5.5 at the very end", and "save the running live tests on the app ... as a note".
+
+What it is: an Agent subagent on Haiku 5.5 at high effort launches a test zgx beside the user's Daemon and drives its UI through the zgx inspector (`zi.ts` commands `click`, `fill`, `tree`, `find`, `frames`, `key`), with screenshots, item by item from a check brief. The first one and the template for later ones: `docs/zgx/briefs/B6-in-app-check.md` (rules, paths, start steps, items, "Run 1" with results and the incident). Evidence goes to `.claude/skills/verify-droid-harness/evidence/<UTC stamp>-<name>/` in the worktree (`NN-<item>.png` and `checks.md`). The launch recipe is the `verify-droid-harness` skill's `features/zgx-app.md` (its own `serve.ts` Droid, its own data folder, never port 37643).
+
+**Why:** the user wants as little in-app work as possible ([[test-it-yourself]]), but Haiku is the cheapest model and can be sloppy, so its word alone is not proof.
+
+**How to apply:**
+- Run it once, at the end of a build round, covering everything built since the last run; the checker builds nothing (the planning session rebuilds the engine and zgx from the worktree first) and changes no code.
+- Its brief tells it: never touch the user's Daemon or the Droid daemon on 37643; no PASS without the inspector lines and a screenshot; when stuck, stop and message the planning session (SendMessage), don't guess.
+- The planning session reads every screenshot and the quoted inspector lines itself before believing a PASS, and writes the result into the check brief's "Run N".
+- After the run, stop only the checker's own `serve.ts`, test zgx and test engine, matched by their exe paths in the worktree.
+- **Until B8 (`docs/zgx/briefs/B8-test-engine-port-guard.md`) is committed and its launch script's dry check passes, no test zgx is launched** ([[test-zgx-apart-from-installed-daemon]], finding 5.21): a test engine's Droid keeper still stops the user's Droid daemon. After B8, launch only through the skill's `scripts/zgx-test.ps1`, which refuses an engine without the fix.
