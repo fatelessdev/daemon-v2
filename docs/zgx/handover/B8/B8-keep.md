@@ -41,10 +41,12 @@ Why: `docs/zgx/findings/5.21-test-engine-droid-port.md`.
 `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1` (pwsh or 5.1), this checkout's builds, data `%USERPROFILE%\.daemon-zgx-test`, launch record `zgx-test-launch.json` there, zgx output `zgx-stdout.log`/`zgx-stderr.log` there.
 
 - `-Port -DroidHome [-DryRun]`: refuses (exit 2, one line) on a missing/non-numeric/37643 port, a missing home folder, a missing engine or zgx exe, an engine exe without `droid daemon keeper off`, an engine listening on 27871 (names pid and path). Records the pid on 37643, sets the env (incl. `ZERON_ZGX_ENGINE_PORT=27871`), starts `zeron-zgx.exe --inspect`. `-DryRun` stops before setting env or launching.
-- `-Check`: scans the engine log lines stamped since the launch until launch + 2 min, failing (exit 1) on `zeron_harness::droid: stopping` or `droid daemon started on 37643`; then compares the pid on 37643 with the record. A failure stops only `zeron-zgx`/`zeron-engine` processes whose exe path is this checkout's (links under `target` followed). Warns if no `keeper off` line appeared.
-- Listener lookup: `Get-NetTCPConnection`, then `netstat -ano` if that is empty.
+- `-Check`: scans the engine log lines stamped since the launch until launch + 2 min, failing (exit 1) on `zeron_harness::droid: stopping` or `droid daemon started on 37643`; then compares the pid on 37643 with the record: fails if another pid listens there, or the recorded pid has died (a listener that doesn't show while its pid lives is not a change). A failure stops only `zeron-zgx`/`zeron-engine` processes whose exe path is this checkout's (`Get-RealPath` follows only `SymbolicLink`/`Junction`, e.g. `target` → `%LOCALAPPDATA%\mbx\targets\v1\<hash>`; the exes themselves are hard links and must not be followed). Warns if no `keeper off` line appeared.
+- Listener lookup `Get-Listener`: `Get-NetTCPConnection` (owner > 0), then `netstat -ano`, sampled up to 10 times 300 ms apart until a real pid shows. Windows reports the listener on 37643 as owned by pid 0, or not at all, much of the time while the user's daemon (pid 17128) runs (2026-11-15: 37 of 40 samples absent), in netstat too; so "none" on 37643 is common and not proof nothing listens.
 
 ## Still open
+
+- `start()` adopting only its own child (5.21's optional change): waits for the user.
 
 - `features/app-drive.md` (GPUI recipe, step 3 and the line after it) still says the override alone keeps the user's daemon untouched; it launches the installed `zeron.exe`, whose engine has no keeper guard. Not changed by B8.
 - `wider/zgx-workstreams.ts` and `wider/zgx-automations.ts` refusal text ("Without it a test zgx takes over your own Droid daemon") is true but no longer the whole story; not changed.
