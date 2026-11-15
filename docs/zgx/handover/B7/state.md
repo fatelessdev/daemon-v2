@@ -1,45 +1,37 @@
-# B7 handover (2026-11-15, the B7 builder, stopped by the coordinator before writing code)
+# B7 state (2026-11-15, the B7 builder, second session: built, uncommitted)
 
-Brief: `docs/zgx/briefs/B7-session-watch-and-status-line.md`. Worktree: `.claude\worktrees\zgx-upstream-merge-349f10`. Notes copied beside this file: `B7-notes.md` (facts with file:line), `cargo.ps1` (build helper: `-Dir <dir> -Log <file> <cargo args>`, loads vcvars64 and `RUST_MIN_STACK`).
+Brief: `docs/zgx/briefs/B7-session-watch-and-status-line.md`. Worktree: `.claude\worktrees\zgx-upstream-merge-349f10`. The consolidated notes for later builders: `B7-keep.md` beside this file (the whole chain, file by file). The reading notes (`B7-notes.md`) and the build helper (`cargo.ps1`) were deleted at the end: what mattered is in the keep-file and this file.
 
-## Done / left, item by item
+## Done
 
-- Reading: done (AGENTS.md, MEMORY.md entries, HANDOFF.md, briefs/README.md, the brief, 5.16, 5.8's status-line lines; `fresh.ts --rev claude/zgx-upstream-merge-349f10`: both references FRESH; `zgx-droid-proxy.md` and `zgx-plugin-ui.md` read).
-- Item 1 (the session watch in the proxy): **not started**. Design below.
-- Item 2 (move `StatusLine`): **not started**. `StatusLine` is still only in `crates/ui/src/harness/status_line.rs`.
-- Item 3 (the plugin node): **not started; blocked on a layout question** (below).
-- Tests: none written.
+- Placement as the user decided (2026-11-15): Droid's status line replaces the turn's working word, through a hook in Zeron's turn foot filled from the Droid plugin. Nothing placed at `#chat-composer`.
+- Item 2: `StatusLine` moved to `crates/proto/src/droid_status_line.rs` (plus `key()`, `attempt()`); GPUI file and its `mod` line deleted; `crates/ui/src/shell/droid_session.rs` imports it from proto.
+- Item 1: the session watch in the proxy (`apps/zgx/src/plugins/droid/session_watch.rs` pure, `session_watch_bridge.rs` bridge), published as `plugin.<id>.droid.sessions[chat] = { status = { key, attempt?, spins }? }`.
+- The plugin's piece and the hook: `plugins-builtin/droid/status_line.luau` (node of nothing at `hook:chat.transcript`), `droid.session(chat)` and `droid.turn_word(...)` in `droid.luau`, locale words in `locales/en.json`; host action `droid_turn_word` sets the window's `chat.turn_word`; `ui/screens/chat/turn_glue.luau` passes it as `instead`, `turn_state.luau` puts it where the working word would be.
+- Deviation row 43 extended (zgx, the retry line, the user's 2026-11-15 decision).
 
-## Files changed in the worktree
+## Files changed (worktree, uncommitted)
 
-None. Nothing edited, nothing staged.
+New: `crates/proto/src/droid_status_line.rs`, `apps/zgx/src/plugins/droid/session_watch.rs`, `apps/zgx/src/plugins/droid/session_watch_bridge.rs`, `apps/zgx/plugins-builtin/droid/status_line.luau`, `apps/zgx/ui/droid_status_line_fixture.luau`.
+Deleted: `crates/ui/src/harness/status_line.rs`.
+Edited (Daemon's): `crates/proto/src/lib.rs`, `crates/ui/src/harness/mod.rs`, `crates/ui/src/shell/droid_session.rs`, `apps/zgx/src/plugins/droid.rs`, `apps/zgx/src/plugins/droid/bridge.rs`, `apps/zgx/src/plugins/droid/page_tests.rs`, `apps/zgx/src/plugins/grants.rs` (`OWN_ACTIONS`), `apps/zgx/plugins-builtin/droid/{droid.luau,init.luau,locales/en.json}`, `references/factory-deviations.md` (row 43 only).
+Edited (Zeron's files, a hook each): `apps/zgx/ui/screens/chat/turn_state.luau` (`Turn.instead`; `M.of` wraps the old body, renamed `judged`), `apps/zgx/ui/screens/chat/turn_glue.luau` (reads `chat.turn_word`, one field passed).
 
-## Test status
+## Tests
 
-`cargo test --locked --bin zeron-zgx plugins::droid` in `apps/zgx`, baseline before any change: **42 passed, 0 failed**. `cargo check --locked -p zeron-ui`: not run.
+- `cargo check --locked -p zeron-ui`: clean.
+- `cargo test --locked --bin zeron-zgx plugins::droid` (apps/zgx): 51 passed, 0 failed (42 before; 8 new unit tests in `session_watch.rs`, 1 new page test `the_status_line_stands_in_its_own_chats_working_word`; one existing assertion in `droid.rs` tests gained `"sessions": {}`).
+- `cargo test --locked -p zeron-proto droid_status_line`: 1 passed.
+- Luau `ui/tests` can't run here (`zgx test ui` isn't installed); none written for the hook. The page test drives the real `TurnGlue`/`TurnState` instead.
 
-## Findings (file:line, worktree)
+## For the in-app check (not done: no zgx launched)
 
-- **zgx's working line says nothing of compaction or a retry: no STOP.** `apps/zgx/ui/screens/chat/turn_state.luau` speaks only of Cloud machine steps and "Interrupted" (its `say(...)` calls, 58-161); `session.luau` 299-302 "compact" is the compact-transcript setting, 245/317-320 "retry" is a failed message's Retry button. The composer deck's alerts (`ui/ds/composer_dock.luau` 85-121) are fed only by `screens/chat/cloud_tray.luau` 146, and its `notice` only by offline / failed send / draft restored. No engine or harness path reports compaction to zgx (`crates/harness/src/droid` has only `compact_session` and the store's `session_compacted` cutoff).
-- **`StatusLine`** (`crates/ui/src/harness/status_line.rs`, 62 lines, one test) reads only `zeron_proto::droid_session::DroidSessionState` (`working_state`, `retry: Option<LlmRetry { attempt, reason }>`, `working()` = not "idle", `crates/proto/src/droid_session.rs` 119-144). Its users: `crates/ui/src/harness/mod.rs:40` (`pub mod status_line;`), `crates/ui/src/shell/droid_session.rs:13` (import) and `:189-213` (draws it: 12 px `text_muted`, gradient spinner when `spins`). Proto modules: `crates/proto/src/lib.rs:13` `pub mod droid_session;`. Plan: new `crates/proto/src/droid_status_line.rs` (the type, `of`, `text`, `spins`, its test, plus a `key()` for locales), `pub mod droid_status_line;` in `lib.rs`; delete the GPUI file and its `mod` line, change the one import in `shell/droid_session.rs` (no re-export shim: AGENTS.md "no backward compatibility").
-- **GPUI's watch** (`crates/ui/src/shell/droid_session.rs` 47-180): target only when `config.harness == Droid` and `harness_session_id` non-empty; `targetDeviceId` when the chat's `device_id` isn't the local device (also when the local device is unknown); params `{ sessionId, targetDeviceId? }`; each frame is a whole `DroidSessionState`, unparsable frames skipped; a failed subscribe or an ended stream retries after 2 s while still wanted; a new watch when the session id changes; state kept through an end.
-- **Engine:** `crates/engine/src/rpc.rs` 4156 `WATCH_DROID_SESSION` -> `droid_session::watch` (stream; forwardable 2539, stream 2699). Method name `zeron_rpc::methods::WATCH_DROID_SESSION` = "WatchDroidSession" (`crates/rpc/src/lib.rs:551`).
-- **zgx side to build on:** `apps/zgx/src/engine/rpc.rs` 453-476 `watch_ending(method, params, on_item, on_end(why)) -> Watch` (drop cancels, 629-640); `bridge.rs` 162-196 `droid_start` shows the use with `crate::engine::get().connection(Duration::from_secs(5))`. `droid.rs` `Proxy` 214-242, `published()` 368-371 (`{ workstreams, automations }`), `showing()` 375-377; `bridge.rs` `droid_expose` 23-57 registers the actions, `droid_publish` 278-293 sets one value for every showing plugin that may "droid". Pattern for counting watchers and the deferred first publish: `automations_bridge.rs` 122-153. Chat JSON from `crate::sessions::with_chats(|here, chats| ..)` (`apps/zgx/src/sessions.rs:952`): `id`, `deviceId`, `harnessSessionId`, `config.harness` (Droid is `zeron_proto::DROID_SLUG` = "acp.daemon-droid"; `apps/zgx/src/droid_autonomy.rs:20-22` has a private `droid(config)` doing that check).
-- **Luau:** `plugins-builtin/droid/droid.luau` `shown(action)` 152-177 counts nodes globally; a per-chat variant is needed (count per chat id, `ui.invoke("plugin.droid.droid_watch_session", { chat, on })` as each goes 0 <-> some). Locale words take ICU args (`locales/en.json` 8: `{n, plural, ...}`).
-- **How a node is placed at `#chat-composer` (the blocker).** `zeron.place { before|after }` becomes `ui.contribute { target, before = Guard }` (`plugins-builtin/droid/zeron.luau` 387-480; the Guard wraps the node in `ui.div { ref, w_full = p.fill, h_full = p.fill, node }`). zgx-script lowers what is added beside a target as **siblings in the target's parent** (zgx-script `lower.rs` 2577-2590 `in_place`, a `display = "contents"` holder that provides what the target provides; checkout `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/`). `#chat-composer`'s parent is the dock's horizontal `ui.row` `#chat-composer-dock` (`apps/zgx/ui/screens/chat/composer.luau` 1645-1676, `justify = "center"`). So a node "before `#chat-composer`" lands **to the left of the composer**, not above it. Only `Before | After | Replace` exist (`node.rs` 1998-2002). Read from code, not seen in a test. No built-in plugin places at `#chat-composer` today. Zeron's own things above the composer float absolutely (`ui/ds/composer.luau` tray pill at `top = -(PILL_H 30 + PILL_GAP 6)`, ~2420), and the transcript reserves only the composer's height (`screens/chat/dock.luau` `room`: height - FOOTER), so a floating line would cover the transcript's last line and the working row. Findings 5.7, 5.11, 5.16, 5.17, 5.18 all assume "before `#chat-composer`" stacks above; 5.18 notes the ordering was not read.
-- The `ui.add` permission is already in the droid manifest (`plugins-builtin/droid/zeron-plugin.json`).
-- Luau properties: none checked yet (no node written).
+- Open a Droid chat on the main chat page; start a long turn that makes Droid compact on its own (auto-compaction near the context limit). While compacting, the reply's foot (where "Working…" and its clock sit, or the waiting line under a prompt whose reply hasn't begun) reads, in the working word's muted small type with the working ring: "Compressing session history. The session will continue automatically when done." It goes back to the working word when compaction ends.
+- A model retry (rate limit or overload while the turn runs) reads "Retrying the model request (attempt N)..." without the ring, back to the working word once the session moves on.
+- A non-Droid chat, and a second chat beside it, show no such line. An Interrupted or Cloud machine line still wins over it.
+- A manual `/compress` shows nothing new: Droid's daemon reports `compacting_conversation` only for automatic compactions (row 43).
+- Lane tabs (side chats, subagent lanes) don't get the line: the plugin's node sits at `hook:chat.transcript`, which only the main chat page has. GPUI showed it for the selected chat only.
 
-## Open questions (for the user / planning session)
+## Open
 
-1. **Where the status line goes on zgx**, since "before `#chat-composer`" puts it beside the composer. Options seen: (a) a node positioned absolutely above the composer (a hack in a zero-width wrapper, overlaps the transcript's end and Zeron's floating pills); (b) a small hook in Zeron's composer so a plugin can add a line the composer measures (e.g. above the deck, or a deck alert: `composer_dock.luau` `Alert` has `spinner` for "still being worked on" and `quiet`, Zeron's own shape for "something to know about the chat"); (c) as GPUI did (`crates/ui/src/shell.rs` 13237-13245: the line *replaces the strip's own working word*), a hook in zgx's turn foot (`turn_state.luau`) so Droid's line replaces the working word. Each of (b) and (c) edits a Zeron file and wants a mockup and the user's pick (AGENTS.md "Layout"). The same question applies to every later "before `#chat-composer`" piece (loops pill, lead cards, origin line).
-2. Published shape: the brief says `status = { text, spins }` and also "words through `locales/`". Plan was `status = { key ("compacting" | "retrying"), attempt?, spins }`, the plugin wording it from `locales/en.json` with Factory's text, and a test asserting the locale's English equals `StatusLine::text()`. Confirm, or keep `text` from Rust.
-
-## Exact next steps
-
-1. Item 2: create `crates/proto/src/droid_status_line.rs` (move the type and test, add `key()`), add the `mod` line, delete `crates/ui/src/harness/status_line.rs` and `harness/mod.rs:40`, change `shell/droid_session.rs:13` to `zeron_proto::droid_status_line::StatusLine`; `cargo check --locked -p zeron-ui` at the root.
-2. Item 1, pure state: new `apps/zgx/src/plugins/droid/sessions.rs` (`mod sessions;` in `droid.rs` beside `mod automations;`): `Sessions<W, E>` keyed by chat: the plugins showing it, its target `{ session, device? }` (rule above, from the chats JSON), the watch and a ticket per try, the last `DroidSessionState`; `show(plugin, chat, on)`, `chats_read(here, chats)` (target changed -> old watch let go, state cleared, new try), `heard(chat, ticket, frame)` (publish only when the status moved), `ended(chat, ticket)` -> retry after 2 s while shown, `published()` -> `{ [chat] = { status? } }` only for Droid chats with a state. Add `sessions` to `Proxy::published()` and its plugins to `showing()`. Unit tests per the brief.
-3. Item 1, bridge: new `sessions_bridge.rs` like `automations_bridge.rs`: action `plugin.<id>.droid_watch_session` (registered in `droid_expose`), follow the window's `sessions` shared while any chat is shown (as `bridge.rs` `droid_follow`), spawn the watch with `watch_ending`, retry with `zgx::timer::sleep(2 s)`, publish deferred.
-4. Luau: `droid.session(chat)` in `droid.luau` (per-chat count), header comment; a new `status_line.luau` node (ds `Text` muted small, `@ds/status` Spinner when `spins`), every property checked against `apps/zgx/ui` / ds; locale keys with Factory's words ("Compressing session history. The session will continue automatically when done.", "Retrying the model request (attempt {attempt})..."). Its placement waits on question 1.
-5. Page test in `page_tests.rs` with a fixture providing `session`, playing `plugin.droid.droid.sessions[chat].status`.
-6. Run `cargo test --locked --bin zeron-zgx plugins::droid` (42 before) and the `zeron-ui` check; write the keep-file.
+- zh-Hans words for the two lines aren't in `locales/zh-Hans.json` (English shows); Factory's Chinese, if any, wasn't looked up.
