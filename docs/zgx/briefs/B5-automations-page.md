@@ -1,0 +1,45 @@
+# B5: the Automations page and the workstream's Automations tab
+
+Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/HANDOFF.md`.
+
+## The brief (session 11, 2026-11-15)
+
+Phase 4 of `plan.md`: Daemon's Automations area as screens in zgx, drawn by the built-in Droid plugin (`apps/zgx/plugins-builtin/droid`) on the data B4 put in the proxy. Research: `findings/5.14-automations-and-software-factory.md` (ticked). Layout: **the user approved the mockup** https://claude.ai/artifact/SdZHYbqrPGmUbAcNikY8LY ("the automations on zgx pages look good"; the local file is `C:\Users\dashi\AppData\Local\Temp\claude\f749b0e42f62f65d\91c5b8db-6828-4fdc-aa45-a96bcdafa2f3\scratchpad\mockups\automations-zgx.html`; read it for each screen's content and its notes).
+
+**Work in** the worktree `.claude\worktrees\zgx-upstream-merge-349f10`. B4 (the proxy) is built there and **uncommitted on purpose**: build on it, change it where the page needs, and don't commit anything. The planning session commits B4 and B5 after seeing the page in zgx.
+
+### The look: Zeron v3's, through zgx's own primitives (the user's emphasis)
+
+The user: "make sure they're heavily inspired / use the same design language as the overall zeron v3 app on zgx and use the same primitives where possible". So:
+
+- **Use `ui/ds/` components, never look-alikes.** Before drawing anything, read the `ds` files for what you need (`data_table`, `search_field`, `dropdown`, `select`, `menu`, `context_menu`, `button`, `icon_button`, `badge`, `status`, `tabs`, `tab_strip`, `tile`, `surface`, `card_actions`, `dialog`, `empty_state`, `steps`/`stepper`, `text_field`, `text_area`, `field`, `section_title`, `stat`, `chart`, `skeleton`, `toast`, `tooltip`, `list_row`, `model_picker`, `hint`, `kbd`). If a plugin can't reach a `ds` component, find how the shipped plugins do it (next point) before writing your own; write your own only for what `ds` lacks, from `ds`'s tokens, and list each one in the report.
+- **Copy the shape of Zeron's own screens.** Read how zgx draws its pages and lists: `plugins-builtin/github/{init,board,card_row}.luau` (a plugin page with its own panel, a list of cards, its `···` menus), the Droid plugin's own Workstreams page (`plugins-builtin/droid/init.luau`), and one of zgx's own screens of the same kind (`ui/screens/settings/` for forms and sections, `ui/screens/shell/sidebar.luau` for rows and menus, `ui/screens/panel/` for a panel tab). Match their spacing, headings, row heights, empty and loading states, menus, dialogs and motion. Theme tokens only (`$zeron.*`, `$space.*`, `$font.*`): no raw colours or sizes.
+- **Words through zgx's locale system** (the plugin's `locales/` folder, as the GitHub plugin keeps its own), in Factory's English.
+- The mockup fixes **what** each screen holds and where things sit; where the mockup and a `ds` component disagree on a detail of look (a radius, a row height, a chip's shape), **the `ds` component wins**.
+
+### What to build (each screen as in the mockup)
+
+1. **Where it opens:** a sidebar row "Automations" under Workstreams in the sidebar's actions block, opening a plugin page (`zeron.page`), exactly as the Workstreams page opens (deviation 116 says how that row was added; reuse it).
+2. **The list:** heading with refresh and **+ New automation** (to Templates); search (Factory's fields: name, description, stage, id, uuid, setup session); the trigger filter (All, Scheduled: deviation 62); the table Title · Trigger type · Runs on · `···`, the status dot or spinner with its tooltip, pending setups first with their progress line; the row menu (Run now, Edit with session, Pause / Resume, Delete; disabled with Factory's tooltip while a setup is pending); a pending row opens its setup chat; the Attention dialog for a setup that needs you; "{visible} of {total}". B4 left search and the trigger filter unexposed: add them to the proxy as rules (copy `model::matches_search` and `TriggerFilter`, already copied in B4).
+3. **Empty:** Factory's empty state; the welcome cards on first visit (seen-mark in `zeron.store`) and from "How automations work".
+4. **An automation:** breadcrumb, Edit, `···`, title, chip; **Overview** (Triggers, Configuration, Prompt, Events with Factory's paging and the Runs filter); **Dashboard** (the run page in a zgx web view: `ui.web` with the HTML, permission `web`, theme by `factory:set-theme` through the handle's `:run(js)`, **with Factory's Fullscreen** (the user's decision 2026-11-15), its empty and invalid-HTML texts; Recent runs).
+5. **Edit:** Factory's form and order, Save off with "No changes have been made" until a field changes (add the "changed" rule to the proxy if it belongs in Rust), model and reasoning from `zeron.models("acp.daemon-droid")`, the schedule's preview line from `droid.automation.schedule()` as you type, Working directory with zgx's folder dialog (permission `files`), Delete with Factory's confirm.
+6. **Templates and the wizard:** the hero, search, Popular use cases, Start from scratch; the five steps with Factory's step errors; Create with session opens the setup chat (`zeron.open` on the answer's chat).
+7. **Create with Droid** and **Review & Improve:** Factory's dialogs. Create with Droid opens a new Droid chat with the composer filled, not sent (find the SDK path: `zeron.compose`, or a new chat with a draft); **its draft drops "with Factory"**: 'Create an automation named "<name>".' / "Create an automation." (the user's decision 2026-11-15, airgap).
+8. **A workstream's Automations tab:** a plugin panel tab (`zeron.tab`, permission `panel.tabs`) on a workstream lead's chat, as `crates/ui/src/automations/pane.rs` and Factory's `automationsPane*` (list with search and the Active / Paused filter, the pane's detail with Back to automations, Overview with Run now / Pause / Resume / Delete and its edit form, the 14-day Dashboard with `ds/chart`). The filter needs the lead's agents' session ids: publish them from the proxy (`droid.workstreams()` rows, or a field the tab reads).
+
+Factory's wording and rules for every screen: `references/ui-map/automations-factory.md`; GPUI's drawing for reference: `crates/ui/src/automations/{list,detail,gallery,dialogs,pane,visual,welcome}.rs` (frozen, read only). Dialog, form, empty and loading words are in those GPUI files (B4's report, `briefs/B4-proxy-automations.md`, "For the page builder").
+
+### Deviations
+
+Add rows to `references/factory-deviations.md` (the worktree's copy, next free number) in this change: Software Factory left out (it needs Factory's servers; 5.14); row 66 now a `zeron.store` key; row 68 now on every platform, Fullscreen built; Create with Droid's draft without "with Factory" (**user** 2026-11-15); the page's entry as a sidebar row (if not already covered by 116); anything else that differs.
+
+### Checks
+
+- `cargo test --locked --bin zeron-zgx plugins::droid` and any new tests; `cargo build --locked` in `apps/zgx` (from PowerShell with vcvars64 loaded). The engine needs no rebuild unless you touch `crates/`.
+- **In zgx, on a test Droid, following `.claude/skills/verify-droid-harness/features/zgx-app.md` exactly** (serve.ts first; zgx with `ZERON_DROID_DAEMON_PORT` = its port, `ZERON_ZGX_ENGINE_DATA` = `%USERPROFILE%\.daemon-zgx-test`, `FACTORY_HOME_OVERRIDE` = its home; never 37643; stop only what you start). Seed automations straight on Droid's daemon (`daemon.create_automation`, the way `wider/zgx-workstreams.ts` drives the daemon client), then through the inspector: open the page from the sidebar row; see the rows and dots; open one; Overview and Dashboard; Pause and Resume from the row menu and see the dot follow; Edit a schedule and see the preview line, Save, see the change; Run now opens its chat; Delete with its confirm; the empty state; Create with Droid fills a new chat's composer without sending; the workstream tab on a lead (start a workstream as `zgx-workstreams.ts` does). Screenshot each screen with the inspector's `snapshot` and keep the PNGs in the evidence folder.
+- **Leave a repeatable check** in the skill, `.claude/skills/verify-droid-harness/wider/zgx-automations.ts`, shaped like `zgx-workstreams.ts` (refuses without a test port, PASS/FAIL per check, evidence folder), and a section for it in `features/zgx-app.md` (memory `verification-skills-broad`). Copy the two files to the main checkout's `.claude/skills/verify-droid-harness/` as well (the folder is ignored by git).
+
+### Report
+
+Files and lines; the `ds` components used and any piece you had to draw yourself (with why); each check's result and the snapshot paths; the deviations rows; where you differed from the mockup or this brief and why; what's left.

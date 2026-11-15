@@ -33,6 +33,11 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - **Deviation 117 (the autonomy chip's icon is the nearest Zeron mode's):** "all good".
 - **Droid's features on the phone:** "record it as backlog/future work" (`references/backlog.md`, last item). The server would carry them unchanged; the phone apps need native screens.
 - **The mockups (R13): this session makes them** ("for the mockups you make them"), in place of the Sonnet 5.5 subagent R13 named. Automations first (its research is ticked, 5.14).
+- **Deviation 120 (Shift+Tab for Spec):** "leave it out for now but keep as a known deviation".
+- **B4's commit waits for the Automations page** (asked "Commit B4 now on its tests?", answered "Wait for the page"); B4 and B5 are committed after the page is seen in zgx.
+- **The Automations mockup is approved** ("the automations on zgx pages look good"), with: "make sure they're heavily inspired / use the same design language as the overall zeron v3 app on zgx and use the same primitives where possible". The page opens from a sidebar row under Workstreams, as drawn.
+- **Fullscreen on the run page: build it** (deviation 68's gap closes on zgx).
+- **Create with Droid's draft drops "with Factory"** ('Create an automation named "…"'), airgap.
 - **Build in parallel where pieces are isolated** ("can you work on isolated build/implemetation items parallelly to speed up??"): subagents on files that don't overlap, in the one worktree; cargo's lock queues their builds; only one of them runs a test zgx at a time.
 
 ### Still open
