@@ -6,17 +6,17 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-15 about 16:45 UTC (session 17, an Opus 5.5 session; 49% of the 5-hour window at 16:30, which resets 20:40 UTC; weekly 45%).**
+> **State as of 2026-11-15, end of session 17 (an Opus 5.5 session; stopped by the user).**
 >
 > - **Code: the worktree `.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, nothing pushed.** Upstream Zeron v0.3.4 is merged there; all implementation happens there. These notes live on `daemon/workstream-parity` in the main checkout.
 > - **Built and committed on zgx:** B1 zgx on Daemon's engine, B2 plugin plumbing, the mirror (deviation 114), B3 autonomy chip (`5823e68d`), B4 to B6 the Automations page, proxy and Workstreams row (`fe2d7034`), B9 background processes in Zeron's task list (`f6ea2c10`, row 132), B8 test engine's keeper off 37643 (`67aee8d7`), B7 Droid's status line in the turn's working word's place (`70d36d8e`, row 43), B10 wallpaper in chats (`d87a3508`). Tests at session 17: harness `droid::` 117, zgx `plugins::droid` 51, `chat_wallpaper` 5, `wallpaper` 6 (+1 ignored), `i18n_tests` 4. B7 to B10 not seen in the app yet.
-> - **B13 committed** (`39ad63fc`): after its first check the engine accepts only the Droid daemon it spawned, closing a stray only when Windows names a different pid (row 133). **B11 is building** (see "The builder").
+> - **B13 committed** (`39ad63fc`): after its first check the engine accepts only the Droid daemon it spawned, closing a stray only when Windows names a different pid (row 133). **B11 stopped mid-build on the user's word, handover in `reference/B11-state.md`, code uncommitted in the worktree** (see "The builder").
 > - **The user's rules for this round (`decisions.md`):** build every brief whose research is ticked, test it, commit it on the worktree branch without waiting for the user's own try; drive the app only at the very end, with one Haiku 5.5 in-app check at high effort (memory `in-app-check-by-haiku`); stop and ask the user only when you cannot go on without them. Session 17: an Opus session only builds, from ticked research; no research on Fable in a building session.
 > - **Progress (session 16's estimate):** research about half done (7 of 14 worklist rows ticked); built on zgx about 25%. The unticked rows (roster, missions, shared folder, models, worktrees, spec review, session actions, PRs and settings) need research, on a Fable session, before any brief (`findings/5-ledger-and-worklist.md` 5.1).
 
 ## Do next, in this order
 
-1. **B11** (`briefs/B11-listeners-card-and-flow.md`): when its builder reports, review the diff, run `plugins::droid`, commit by file. Then fix deviation row 43's pointer to the deleted `docs/zgx/handover/B7/state.md` (in the worktree's `references/factory-deviations.md`; say the reason inline instead).
+1. **Resume B11** from `reference/B11-state.md` (stopped by the user, session 17; see "The builder"), then review the diff, run `plugins::droid`, commit by file. Then fix deviation row 43's pointer to the deleted `docs/zgx/handover/B7/state.md` (in the worktree's `references/factory-deviations.md`; say the reason inline instead).
 2. B13 is done (`39ad63fc`). **B12** (`briefs/B12-ledger-migration-tab.md`) after B11's commit, the same way.
 3. Run `bun docs/zgx/reference/fresh.ts --rev claude/zgx-upstream-merge-349f10`; correct what it lists. Merge `reference/B11-keep.md` (and B12's) into a topic file.
 4. **Last, the in-app check** by a Haiku 5.5 subagent at high effort: bugs A and E (fixed in `fe2d7034`), B7's status line, B9's tasks, B10's wallpaper and its default look choices, B11/B12 if built. The method and evidence rules are in `briefs/B6-in-app-check.md`; write a new check brief from it. Launch the test zgx only with `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1` and run its `-Check` right after (`reference/zgx-test-launch.md`). Check every claim against its screenshots.
@@ -36,7 +36,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-15 (session 17): B13 is DONE and committed (`39ad63fc`, `droid::daemon` 14 passed, engine exe rebuilt by its builder, row 133). B11 is RUNNING** (Opus 5.5 at high effort, `briefs/B11-listeners-card-and-flow.md`; keep-file to `reference/B11-keep.md`, a handover if any to `reference/B11-state.md`; told not to commit). Both builders were cut twice by network errors (API unreachable) and resumed with their context. If you arrive and this still says RUNNING, it died with session 17: B11's partial code is in the worktree (`shared_folder.rs`, `listeners.rs`, `listener_flow.rs`, edits to `droid.rs` and `automations*.rs`); read `reference/B11-state.md` if there and resume with a new Opus builder.
+**As of 2026-11-15 (session 17, end): NO builder is running.** B13 is done and committed (`39ad63fc`). **B11 was stopped mid-build on the user's word** and wrote its handover to `reference/B11-state.md` (what's done, what's left, files, test status, next steps; notes in `reference/B11-notes.md` if present). Its code is uncommitted in the worktree: new `apps/zgx/src/plugins/droid/shared_folder.rs`, `listeners.rs`, `listener_flow.rs`; edits to `droid.rs`, `automations.rs`, `automations/schedule.rs` (and whatever `B11-state.md` lists since). Resume it with a fresh Opus 5.5 subagent at high effort on `briefs/B11-listeners-card-and-flow.md` and `reference/B11-state.md`; then review, run `plugins::droid` (51 before B11), commit by file, and delete `B11-state.md`/`B11-notes.md` once its keep-file is merged.
 
 ## How the user wants the work done
 
@@ -87,6 +87,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/droid-background-tasks.md` | B9: Zeron's task-list surface and Droid's driver pieces | From B9's keep-file |
 | `reference/zgx-chat-wallpaper.md` | B10: wallpaper in chats, headless test recipes | From B10's keep-file |
 | `reference/zgx-test-launch.md` | B8: the engine's keeper guard and the test zgx launch script | From B8's keep-file |
+| `reference/B11-state.md` (and `B11-notes.md`) | B11's handover from the stopped builder: done, left, files, tests, next steps. Deleted once B11 is committed and its keep-file merged | B11's builder |
 | `reference/fresh.ts` | Lists notes under `docs/zgx` whose sources changed since `checked` | — |
 
 New findings go in a new file under `findings/` (next number 5.22) with a row here. If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
