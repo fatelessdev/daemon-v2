@@ -47,6 +47,7 @@ Rules for this file (the user, 2026-11-10):
 - [daemon-only-droid-client](#daemon-only-droid-client): 2026-11-14 the user uses Droid only through Daemon; don't design for Factory's desktop app or the droid CLI touching the same sessions
 - [test-it-yourself](#test-it-yourself): Do the checking yourself (scripts, a real droid daemon, driving the app); hand the user a manual test only when there is no other way
 - [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
+- [test-zgx-apart-from-installed-daemon](#test-zgx-apart-from-installed-daemon): Never launch the test zgx without its own data folder and a serve.ts Droid port; without the port it takes over the user's Droid daemon on 37643
 
 ## pwsh7-audit-gate
 
@@ -576,3 +577,13 @@ The user, 2026-11-14, handed a five-step in-app checklist for the Droid mirror: 
 The user, 2026-11-14: "can you not proceed with the other research stuff that is left from the doc and keep updating it cause checks and tests and builds or even subagents implementing take too much time so to parallize the work".
 
 **How to apply:** on the zgx move (`docs/zgx/HANDOFF.md`), never idle on a background build, test run or implementing subagent: take the next unticked research item (R8 groups in 5.1, then the rest of section 7), write it into the plan file and commit that file as each batch lands. Related: [[zgx-wait-for-windows]].
+
+## test-zgx-apart-from-installed-daemon
+
+*feedback*
+
+The user, 2026-11-15, while a test zgx ran beside their installed Daemon: "is there a way to not ufck the existing daemon that is running???". A test zgx (or any test engine) is launched only with `ZERON_ZGX_ENGINE_DATA` set to the test folder (`%USERPROFILE%\.daemon-zgx-test`), `ZERON_DROID_DAEMON_PORT` set to a `serve.ts` Droid's port, and `FACTORY_HOME_OVERRIDE` set to that Droid's home.
+
+**Why:** without the port the test engine stops whatever holds Droid's daemon port 37643 and starts its own, which is the user's working Droid daemon; it happened several times on 2026-11-14.
+
+**How to apply:** use the recipe in `.claude/skills/verify-droid-harness/features/zgx-app.md`; never 37643; stop only processes the session started itself, and tell the user which test processes are left running. Related: [[test-it-yourself]], [[zgx-wait-for-windows]].
