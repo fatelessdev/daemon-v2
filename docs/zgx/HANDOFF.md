@@ -105,6 +105,7 @@ Before session 12: B5 is built and its Sonnet check is done in part (`briefs/B5-
 | `findings/5.14-automations-and-software-factory.md` | 5.14 (Opus-written; let stand by the user): the automations area piece by piece (rules to the proxy, drawing to a plugin page and a panel tab), `VISUAL.html` in a plugin web view on every platform, Software Factory left out (it needs Factory's servers) | Research |
 | `findings/5.16-session-state-and-the-proxy.md` | 5.16: a Droid session's live state field by field (what zgx already has, what the proxy must carry), the proxy's shape for `WatchDroidSession` and the actions; Droid's background processes overlap Zeron's tasks and merge in the driver | Research |
 | `findings/5.17-listeners-on-zgx.md` | 5.17: a workstream's listeners: the badges and their three inputs, the five places they show, what the engine already serves (everything), how the pane's Listener card and data flow land, and which of their four actions wait for the roster, PRs and shared-folder tabs | Research |
+| `findings/5.18-queue-tasks-pinned.md` | 5.18: the row "Queue, tasks, pinned" closed: none of its five GPUI files is carried (the user's decisions); a steered message and a Stop need no reader of `returned_draft` on zgx; deviation row 128 | Research |
 | `briefs/README.md` | 6a's opening: how a brief is handed over; **"Every brief": the notes and context rules every subagent follows** | The planning session |
 | `reference/README.md`, `reference/*.md` | Builder's references (maps of zgx's `ds`, plugin SDK, web view, page layouts) with `checked` + `sources` front matter; the rules for keeping them | The planning session, from subagents' keep-files |
 | `reference/fresh.ts` | Lists notes under `docs/zgx` whose sources changed since `checked` | — |
@@ -119,6 +120,6 @@ Before session 12: B5 is built and its Sonnet check is done in part (`briefs/B5-
 | `briefs/B7-session-watch-and-status-line.md` | B7 (written, not handed out): the proxy's watch of a Droid session and the status line above the composer | The planning session |
 | `briefs/B2-plugin-plumbing.md` | B2 in full; "Session 8" what was built; "Session 9" the review of `droid.rs` and the brief for closing its gaps (not built) | The planning session |
 
-New findings go in a new file under `findings/` (next number 5.18) with a row here, not into a growing old one. Two sessions should never be appending to the same file at once, except `status-log.md`, where each adds one dated line at the end.
+New findings go in a new file under `findings/` (next number 5.19) with a row here, not into a growing old one. Two sessions should never be appending to the same file at once, except `status-log.md`, where each adds one dated line at the end.
 
 If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
