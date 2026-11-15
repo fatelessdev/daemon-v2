@@ -31,3 +31,14 @@ Phase 2 of `plan.md`: the app's Droid proxy lends a plugin Droid's automations, 
 ### Report
 
 Files and lines; what each check showed; where the code differed from 5.14 or the brief; what an Automations page builder needs to know that the `droid.luau` header doesn't say; anything left.
+
+## Result (session 11, the subagent's report, reviewed)
+
+Built, uncommitted, in the worktree. `cargo test --locked --bin zeron-zgx plugins::droid` 30 of 30 (11 workstreams, 10 copied rule tests unchanged, 8 new in `automations.rs`, 1 new page test that runs `droid.luau` without a window); `plugins::grants` 8; `cargo build --locked` clean for these files.
+
+- **New:** `src/plugins/droid/automations/{model,schedule,templates,welcome}.rs` (byte-for-byte copies of GPUI's, plus a header line naming the source); `automations.rs` (910: ops, the list state, shaping, guards, form rules, the run-now chat as `automation_run.rs` opens it, Create with Droid's draft); `automations_bridge.rs` (200: `droid_answer`, the sync `droid_rule`, `droid_watch_automations`, opening a prepared run).
+- **Edited:** `droid.rs` (`call` returns `Asked`: `Engine`, `Open` or `Local`; `published()` is `{ workstreams, automations }`), `droid/bridge.rs`, `page_tests.rs`, `droid.luau` (`droid.automations()`, `droid.automation.*`, documented), `grants.rs:80` (two action names).
+- **Outside the file list, needed by `schedule.rs`:** `apps/zgx/Cargo.toml` gains `regex = "1"` and `chrono-tz = "=0.10.4"` (GPUI's versions); `Cargo.lock` +9 packages, nothing upgraded (resolved online).
+- **Choices, reviewed:** Create with Droid only fills a composer (GPUI's `create_with_droid_draft`), and `PREPARE_AUTOMATION_SETUP` is the wizard's Create with session; form rules answer synchronously through `plugin.<id>.droid_rule`; a failed read empties the list as GPUI's store does; this device only (row 69); guards also enforced in the proxy; one edit check for every form (safe: the workstream tab sends the listing's own prompt, `automations.rs:429`); a refresh after every action, Run now and Review included (GPUI's page skips those two: harmless).
+- **For the page builder:** dialog, form, empty and loading wording stays in GPUI's `dialogs.rs`, `detail.rs`, `page.rs`, `list.rs`; open a returned `{ chat }` with `zeron.open`; Create with Droid needs a "new chat with this draft" path (unchecked); the run page's HTML goes in a `ui.web` view (`web` permission); model names from `zeron.models`.
+- **Left:** search, the trigger filter and the edit form's "changed" check aren't exposed; the workstream tab's filter needs the agents' session ids, which `droid.workstreams()` doesn't publish; an in-app check on a `serve.ts` Droid (after B3's); the deviations rows owed when the page is built (Software Factory left out, row 66 to `zeron.store`, row 68 on every platform).
