@@ -89,6 +89,12 @@ The user (2026-11-15) left rows 67, 126 and 127 to the session's judgement and g
 
 Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 
+**Reviewed by session 16 (an Opus session, 2026-11-15), the diff read whole; nothing found, nothing changed:**
+
+- Behaviour against Factory: the clear shows only off All and sets All and page 0 (R:547368-547381); `toggle` takes a status out if in, else adds it, the list kept in Active, Paused order (R:562923-562931); no "All" row; the button's label is "Filter by status" / "Filter by status, {n} applied" with `n` the number checked (R:562894, 563078-563080); none checked shows every row (the proxy's `filtered`: `statuses.is_empty()`); the no-match state's "Clear filters" empties the search and the statuses (`clear()`, R:562939-562941).
+- Every property checked against zgx's own code: Dropdown `actions` (`ui/ds/dropdown.luau` type 80, `label` may be a function, drawn 1564-1580; Zeron's own use `plugins-builtin/git/view.luau` 129); `ContextMenu` `open`, `label`, `hook`, `items` (a function) and the entries' `label`, `icon`, `checked`, `keep_open`, `on_select` (`ui/ds/context_menu.luau` 41-74); `shrink` passes to the box (883-887, every prop but its own seven); Button `ref`, `id`, `tone`, `size`, `label` (function), `tooltip` (string) through to `ui.button` (`button.luau` 92-97); `Badge.Count { n = fn }` (`badge.luau` 276); `zeron.s(key, { n })` (`zeron.luau` 800); `trigger_ref:peek()` and `ui.theme.get("zeron.menu.width")` as `ds/panel_home.luau` 920-928 use them.
+- Still unchecked: the pane's tab is built by no test, so it has not run; nothing seen in the app.
+
 ### Part a (session 12's builder, Opus 5.5; reported 09:15 UTC as session 12 hit its limit; taken from its transcript by session 13)
 
 **The stuck skeleton had three causes:**
@@ -107,9 +113,9 @@ Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 
 **Left open by the builder:** no deviation row for the 60 s bound (now with part b's builder); the workstreams' read has the same flaw (now with part b's builder); "Clear filters" and the multi-select status filter (the user's call, in `HANDOFF.md` "Waiting on the user").
 
-### Part d (session 15's builder, Opus 5.5; reviewed by session 15 on the diff of `data_table.luau` and `continue_in_chat`, the rest on its report)
+### Part d (session 15's builder, Opus 5.5; reviewed by session 15 on the diff of `data_table.luau` and `continue_in_chat`, and by session 16 on the rest)
 
-**Built, uncommitted. `cargo test --locked --bin zeron-zgx plugins::droid`: 37 passed, 0 failed (the builder's run; not run again by the session). Not seen in the app.**
+**Built, uncommitted. `cargo test --locked --bin zeron-zgx plugins::droid`: 37 passed, 0 failed (the builder's run, and again by session 16 on 2026-11-15). Not seen in the app.**
 
 - **The Title sort (row 127, now closed).** Rust: `automations/model.rs` ~293-350 `TitleSort { None, Asc, Desc }` and `locale_compare`; `automations.rs` `filtered` sorts before paging. `ui/ds/data_table.luau`: Daemon's second small hook, a Column's `sort` and `on_sort` (the header a button, an `alt-arrow-up`/`-down` in a 12 pt slot that keeps its room). `auto_list.luau`: `NEXT` (Factory's `rCr`), the state in a `Body` component. As Factory (`uLi` R:169424-169512, `ZD` R:168677-168702, `Co` R:154157-154212): None is the list's own order; a sort doesn't move the page; the sort is None again after a detail was opened; the pane's table stays plain.
 - **Create with Droid (row 125, in place).** `auto_dialogs.luau` 155-300: the marked default model else the first; no model listed keeps the dialog open with "No models available." (Factory's `evaluations.evaluationRunPanel.noModelsAvailable`, R:190716), in secondary ink; a failed set or a failed list read toasts through `P.fail` and keeps the dialog; no chat on another harness. Locales en and zh-Hans.
@@ -121,8 +127,14 @@ Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 2. `locale_compare` approximates JS `localeCompare`: accents are not folded.
 3. Pressing the header loses keyboard focus (the table redraws), and there is no spoken sort state (zgx nodes have no `aria-sort`).
 4. The builder's own choices beyond the brief: a failed model-list read is treated as a failed set; an empty cached list is read again before deciding; the confirm shows the Dialog's `busy` spinner.
-5. **Chosen by session 15, not asked of the user:** the string "No models available." (it is from Factory's evaluations panel, another screen), and accepting item 4's choices.
-6. **How far the review went:** session 15 read `ui/ds/data_table.luau`'s diff and `continue_in_chat`. Not read: the sort in `automations/model.rs` and `automations.rs`, `auto_list.luau`, the new tests in `page_tests.rs`, the zh-Hans string. Part c's diff was not reviewed by session 15 at all (its Result above is from the log).
+5. **Chosen by session 15, not asked of the user:** the string "No models available." (it is from Factory's evaluations panel, another screen), and accepting item 4's choices. Session 16 put both to the user (`HANDOFF.md`, "Waiting on the user"); not settled by a session.
+
+**Session 16's review of the rest (2026-11-15), nothing found, nothing changed:**
+
+- The sort: `model.rs` `TitleSort` (`named`, a stable `apply` by `locale_compare`, reversed for descending) and `automations.rs` `filtered`, which sorts what matched before it pages (`uLi` R:169449-169462). `locale_compare` gives case-blind order first, a small letter before its capital on a tie, punctuation < digits < letters, digits one by one; a character whose lowercase is two characters (`İ`) can misplace the tie-break, harmless for titles. The list's own order (none) is setups first, then by name (`model_rows`).
+- `auto_list.luau`: `NEXT` cycles none, asc, desc, none (`rCr`); the state is `ui.use_state("none")` in the `Body` component, so it is none again whenever the list screen is built anew and kept across search, filter and paging; the presence key carries it; the page isn't reset by a sort. Props checked: the Column's `sort`/`on_sort` against `data_table.luau`'s hook; `ui.use_state`, `ui.component`, `:peek()` as Zeron's `plugins-builtin/git/changes.luau` 63-102 use them; Dialog `confirm.busy`/`disabled` as functions (`dialog.luau` 45); `Text` with a function child.
+- The two tests in `page_tests.rs`: the sort test presses `role:button "Title"` three times and reads the three rows' order in the tree each time (setup row named "Setting up…", so it sorts last ascending); the no-model test fills the draft, presses Continue in chat, and checks the string shows, the dialog stays, no `zeron.open`/`compose` and no `set_default_model`.
+- Locales: `automations.droid.no_models` and `automations.clear`/`automations.pane.clear` in en and zh-Hans; both files parse.
 
 Keep-file merged into `reference/zgx-plugin-ui.md`. Row 126 now names the data flow too (session 15).
 
