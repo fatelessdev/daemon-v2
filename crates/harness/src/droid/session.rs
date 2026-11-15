@@ -20,6 +20,11 @@
 //!   a chat still in plan mode returns to it.
 //! - REQUESTS. Permission prompts, questions and pickers are answered from
 //!   the run's access mode or asked of the person ([`super::permission`]).
+//! - BACKGROUND PROCESSES. Droid's whole set (the load's, then each
+//!   `background_processes_changed`) goes to Zeron's task list, each with
+//!   its output file; a stop there is Droid's `kill_background_process`, as
+//!   the TUI's background tasks panel stops one. The list changes only when
+//!   Droid reports it again.
 use super::{
     catalog,
     host::{DaemonHost, failed},
@@ -30,7 +35,7 @@ use super::{
     rpc::{Client, Failure, Inbound},
 };
 use super::stale_prompts::{Open, Prompt, Surface, concurrent_surfaces, surfaces_of};
-use crate::{HarnessError, SteerMessage, TurnControl};
+use crate::{HarnessError, OutputSource, SteerMessage, TurnControl};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -43,7 +48,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use zeron_proto::{
-    AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
+    AgentEvent, BackgroundTask, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
     UserInputQuestion,
     droid_session::Autonomy,
     mission::{AgentAttention, MissionCommand, MissionUpdate},
@@ -451,6 +456,9 @@ impl Runner {
                         self.mission.enter();
                     }
                     self.loaded_mission = self.mission.loaded(&loaded);
+                    // What it already runs in the background, before the
+                    // first change frame, as the session store reads it.
+                    self.report_processes(&loaded["backgroundProcesses"]);
                     // What the session already waits on: Droid doesn't send
                     // it again on a connection it asked, so the load is
                     // where it's read, as the desktop app replays it
@@ -614,8 +622,51 @@ impl Runner {
                 },
                 _ = self.turn.stop_requested() => self.stop(),
                 command = self.turn.mission_command_requested() => self.mission_command(command)?,
+                process = self.turn.background_stop_requested() => self.kill_process(&process)?,
             }
         }
+    }
+
+    /// Droid's background processes to Zeron's task list: `snapshot` is its
+    /// whole set (`background_processes_changed`, or a load's
+    /// `backgroundProcesses`), oldest first, each with the file its output
+    /// goes to, as Claude's driver reports its shells. Droid's pid has no
+    /// place in the row (`references/factory-deviations.md`, row 132).
+    fn report_processes(&self, snapshot: &Value) {
+        let processes = super::store::processes(snapshot);
+        let mut tasks: Vec<BackgroundTask> = processes
+            .iter()
+            .map(|process| BackgroundTask {
+                id: process.id.clone(),
+                command: process.command.clone(),
+                description: None,
+                started_at: chrono::DateTime::from_timestamp_millis(process.started_at_ms)
+                    .unwrap_or_default(),
+            })
+            .collect();
+        tasks.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+        self.turn.set_background_processes(tasks);
+        for process in &processes {
+            if let Some(file) = &process.output_file {
+                self.turn
+                    .set_background_output(&process.id, OutputSource::File(file.into()));
+            }
+        }
+    }
+
+    /// The person stopped one of the session's background processes: Droid
+    /// kills it and reports the set without it. A refusal is logged
+    /// ([`Pending::Other`]) and the list stays as Droid reports it, as the
+    /// TUI only logs a failed kill (`BackgroundTasksPanel.tsx:428`). Sent on
+    /// this run's own connection, so it reaches the daemon the session lives
+    /// on.
+    fn kill_process(&mut self, process: &str) -> Result<(), HarnessError> {
+        let id = self.client.request(
+            super::store::KILL_BACKGROUND_PROCESS,
+            super::store::kill_params(&self.session, process),
+        )?;
+        self.pending.insert(id, Pending::Other("kill_background_process"));
+        Ok(())
     }
 
     /// Ask for the session's custom commands and skills (the `/` popup).
@@ -1235,6 +1286,7 @@ impl Runner {
                     self.started().await?;
                 }
             }
+            "background_processes_changed" => self.report_processes(n),
             "agent_turn_completed" if self.active => self.completed(n).await?,
             "error" => {
                 let message = string(n, "message").trim().to_owned();
@@ -1722,4 +1774,157 @@ fn cache_usage(usage: &Value) -> Option<CacheUsage> {
             cache_write_tokens: count("cacheCreationTokens"),
             output_tokens: count("outputTokens"),
         })
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use super::super::daemon_client::tests::fake_daemon;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn request(resume: Option<&str>) -> RunRequest {
+        RunRequest {
+            mcp: None,
+            prompt: "hi".into(),
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: ".".into(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            access: Default::default(),
+            plan: false,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: resume.map(str::to_owned),
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+        }
+    }
+
+    /// A run on the fake daemon on `port`, and the stream of what it emits.
+    async fn runner(port: u16, resume: Option<&str>) -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>) {
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        (Runner::new(host, tx, request(resume)), rx)
+    }
+
+    /// Droid's snapshot of two processes, the newer one first and writing
+    /// to `output` (the shape `background_processes_changed` and a load's
+    /// `backgroundProcesses` share).
+    fn snapshot(output: &Path) -> Value {
+        json!({"capturedAtMs": 5_000, "processes": [
+            {"id": "tool-2", "pid": 42, "command": "npm run dev", "startedAtMs": 2_000,
+             "toolUseId": "tool-2", "outputFile": output.to_string_lossy()},
+            {"id": "tool-1", "pid": 41, "command": "cargo watch", "startedAtMs": 1_000},
+        ]})
+    }
+
+    fn task(id: &str, command: &str, started_ms: i64) -> BackgroundTask {
+        BackgroundTask {
+            id: id.into(),
+            command: command.into(),
+            description: None,
+            started_at: chrono::DateTime::from_timestamp_millis(started_ms).unwrap(),
+        }
+    }
+
+    fn output_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("dev.log");
+        std::fs::write(&output, "ready on :3000\n").unwrap();
+        (dir, output)
+    }
+
+    #[tokio::test]
+    async fn a_change_frame_lists_the_processes_and_an_empty_one_clears_them() {
+        let port = fake_daemon(|_| vec![]).await;
+        let (mut runner, _events) = runner(port, None).await;
+        let (_dir, output) = output_file();
+        let mut frame = snapshot(&output);
+        frame["type"] = json!("background_processes_changed");
+        runner.notification(&frame).await.unwrap();
+
+        let listed = runner.turn.watch_background_processes().borrow().clone();
+        assert_eq!(listed, vec![task("tool-1", "cargo watch", 1_000), task("tool-2", "npm run dev", 2_000)]);
+        let tail = runner.turn.background_output("tool-2").unwrap();
+        assert!(tail.text.contains("ready on :3000"), "{tail:?}");
+        assert!(runner.turn.background_output("tool-1").unwrap().text.is_empty());
+
+        let empty = json!({"type": "background_processes_changed", "capturedAtMs": 6_000, "processes": []});
+        runner.notification(&empty).await.unwrap();
+        assert!(runner.turn.watch_background_processes().borrow().is_empty());
+        assert!(runner.turn.background_output("tool-2").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_loaded_session_seeds_the_list_from_its_load() {
+        let (_dir, output) = output_file();
+        let loaded = json!({"settings": {}, "backgroundProcesses": snapshot(&output)});
+        let port = fake_daemon(move |frame| match frame["method"].as_str().unwrap() {
+            "daemon.load_session" => vec![json!({"type": "response", "id": frame["id"], "result": loaded})],
+            "daemon.update_session_settings" => vec![json!({"type": "response", "id": frame["id"], "result": {}})],
+            _ => vec![],
+        })
+        .await;
+        let (mut runner, _events) = runner(port, Some("s-1")).await;
+        runner.open(&mut Vec::new()).await.unwrap();
+
+        let listed = runner.turn.watch_background_processes().borrow().clone();
+        assert_eq!(listed, vec![task("tool-1", "cargo watch", 1_000), task("tool-2", "npm run dev", 2_000)]);
+        assert!(runner.turn.background_output("tool-2").unwrap().text.contains("ready on :3000"));
+    }
+
+    #[tokio::test]
+    async fn a_stop_from_the_task_list_kills_the_process_on_droids_daemon() {
+        let (calls_tx, mut calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.initialize_session" => vec![
+                    json!({"type": "notification", "method": super::super::daemon_client::SESSION_NOTIFICATION,
+                        "params": {"sessionId": session, "notification": {"type": "background_processes_changed",
+                            "capturedAtMs": 1_000, "processes": [{"id": "tool-1", "pid": 41, "command": "npm run dev", "startedAtMs": 1_000}]}}}),
+                    json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}}),
+                ],
+                "daemon.kill_background_process" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"killed": true}})]
+                }
+                _ => vec![],
+            }
+        })
+        .await;
+        let (mut runner, _events) = runner(port, None).await;
+        let turn = runner.turn.clone();
+        let (_steer, mut steering) = mpsc::channel(1);
+        let run = tokio::spawn(async move { runner.run(&mut steering).await });
+
+        let mut listed = turn.watch_background_processes();
+        tokio::time::timeout(WAIT, listed.wait_for(|tasks| !tasks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(turn.stop_background_process("tool-1"));
+
+        let mut session = None;
+        let killed = tokio::time::timeout(WAIT, async {
+            loop {
+                let (method, params) = calls.recv().await.unwrap();
+                match method.as_str() {
+                    "daemon.initialize_session" => session = Some(params["sessionId"].clone()),
+                    "daemon.kill_background_process" => return params,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(killed["processId"], "tool-1");
+        assert_eq!(Some(&killed["sessionId"]), session.as_ref());
+        run.abort();
+    }
 }

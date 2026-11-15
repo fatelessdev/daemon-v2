@@ -648,7 +648,10 @@ fn tail(output: &str) -> String {
     output[start..].to_owned()
 }
 
-fn processes(snapshot: &Value) -> Vec<BackgroundProcess> {
+/// A background processes snapshot's processes (`background_processes_changed`,
+/// or a load's `backgroundProcesses`). The session's driver reads it too
+/// ([`super::session`]), for Zeron's task list.
+pub(super) fn processes(snapshot: &Value) -> Vec<BackgroundProcess> {
     snapshot["processes"]
         .as_array()
         .into_iter()
@@ -1072,13 +1075,18 @@ pub async fn refresh_loops(port: u16, session: &str) {
 
 /// End one of `session`'s background processes on the daemon on `port`.
 pub async fn kill(port: u16, session: &str, process: &str) -> Result<(), HarnessError> {
-    call(
-        port,
-        "daemon.kill_background_process",
-        serde_json::json!({"sessionId": session, "processId": process}),
-    )
-    .await
-    .map(drop)
+    call(port, KILL_BACKGROUND_PROCESS, kill_params(session, process))
+        .await
+        .map(drop)
+}
+
+/// The daemon call that ends one background process, as the TUI's
+/// background tasks panel makes it (`killBackgroundProcess`).
+pub(super) const KILL_BACKGROUND_PROCESS: &str = "daemon.kill_background_process";
+
+/// [`KILL_BACKGROUND_PROCESS`]'s parameters.
+pub(super) fn kill_params(session: &str, process: &str) -> Value {
+    serde_json::json!({"sessionId": session, "processId": process})
 }
 
 /// A watched session's tags, as the daemon last reported them.
