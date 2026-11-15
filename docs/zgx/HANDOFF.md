@@ -47,6 +47,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 - **Reading survives compaction; notes are kept fresh.** Never tell a subagent to read less or build sooner. At the end a builder writes one keep-file; the planning session merges it into `reference/` (maps not copies, one file per topic, front matter `checked` + `sources`). Run `fresh.ts` before a brief that points at a reference, after each upstream merge, and at the end of each session.
 - **Tests are run; the app is not driven by hand** (2026-11-15): run the ordinary tests after a build (targeted cargo tests, the headless page tests in `plugins::droid`, check scripts), output kept short. Driving zgx's UI and screenshots only when asked, or in the round's Haiku in-app check.
 - **Update these notes after every finished step**, before starting the next; sessions end without warning and the user moves between accounts. This page is rewritten, not appended to; `status-log.md` gets one dated line per step. Commit the notes freely.
+- **Stop at 93% of the weekly Fable limit** (the user, 2026-11-15, session 18; it was at 88% when 5.22 was written, resetting 2026-11-17 11:00 UTC). A Fable session checks it with `get_usage` before each research step.
 - **Stop at 90% of the 5-hour usage limit** (`mcp__ccd_session_mgmt__get_usage`), and watch the weekly limit. At 90%, start nothing new: bring this page and `status-log.md` up to date, commit, tell the user.
 - Factory is the spec for Droid's behaviour; anything that departs from it or from a recorded decision is asked first (AGENTS.md).
 - **The user's Droid daemon on 37643 is never touched.** A test zgx runs only through `scripts/zgx-test.ps1` (its own data folder `%USERPROFILE%\.daemon-zgx-test`, engine port 27871, a `serve.ts` Droid port). While both apps exist, run only one of the test zgx and the installed Daemon: their engines share 37643's daemon and each restarts the one it didn't start (memory `test-zgx-apart-from-installed-daemon`).
@@ -75,6 +76,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `findings/5.15-missions-and-mission-control.md` | A first look at Mission Control, the Missions page, onboarding, the mission header (row unticked) | Research |
 | `findings/5.16-session-state-and-the-proxy.md` | A Droid session's live state field by field, the proxy's watch and actions; the loops pill | Research |
 | `findings/5.17-listeners-on-zgx.md` | A workstream's listeners on zgx (B11's source) | Research |
+| `findings/5.22-roster-on-zgx.md` | A first pass on the roster (the Agents tab): its inputs, which the proxy has, what it lacks (`WatchMission`, the lead's spawns, last-opened times); row unticked | Research |
 | `findings/5.20-ledger-progress-on-zgx.md` | The Ledger's progress report as a Migration tab (B12's source) | Research |
 | `briefs/README.md` | How a brief is handed over; **"Every brief": the rules every subagent follows** | The planning session |
 | `briefs/B11-listeners-card-and-flow.md` | B11: the proxy's shared-folder reader and listeners; the pane's Listener card and data flow | The planning session |
@@ -91,4 +93,4 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/B11-state.md` (and `B11-notes.md`) | B11's handover from the stopped builder: done, left, files, tests, next steps. Deleted once B11 is committed and its keep-file merged | B11's builder |
 | `reference/fresh.ts` | Lists notes under `docs/zgx` whose sources changed since `checked` | — |
 
-New findings go in a new file under `findings/` (next number 5.22) with a row here. If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
+New findings go in a new file under `findings/` (next number 5.23) with a row here. If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
