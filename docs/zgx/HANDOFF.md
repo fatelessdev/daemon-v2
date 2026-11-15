@@ -70,12 +70,13 @@ Nothing. The "Worked for" question is answered (2026-11-15: "Yes, from the send"
 | `findings/5.11-agent-groups-and-lead-cards.md` | 5.11: the lead's agent tool folds (hooks in `chat.rs`) and lead cards (plugin at `#chat-composer`); the dock overlap to decide | Research |
 | `findings/5.12-menu-items-have-no-condition.md` | 5.12: `zeron.menu` has no `when`; the three-line hook that gives it one | Research |
 | `findings/5.13-mission-sidebar-and-progress-view.md` | 5.13: a first look (headers only) at the mission sidebar's rules and the Ledger progress view | Research |
+| `findings/5.14-automations-and-software-factory.md` | 5.14: the automations area piece by piece (rules to the proxy, drawing to a plugin page and a panel tab), `VISUAL.html` in a plugin web view on every platform, Software Factory left out (it needs Factory's servers) | Research |
 | `briefs/README.md` | 6a's opening: how a brief is handed over | — |
 | `briefs/B0-merge.md` | B0, its state and result (done) | — |
 | `briefs/B1-zgx-on-daemons-engine.md` | B1, its progress, shortfalls, session 3 (done) | — |
 | `briefs/mirror.md` | The mirror's design (shortfall 1), session 4's follow-ups, rounds 2 and 3 | The planning session, after each subagent report |
 | `briefs/B2-plugin-plumbing.md` | B2 in full; "Session 8" what was built; "Session 9" the review of `droid.rs` and the brief for closing its gaps (not built) | The planning session |
 
-New findings go in a new file under `findings/` (next number 5.14) with a row here, not into a growing old one. Two sessions should never be appending to the same file at once, except `status-log.md`, where each adds one dated line at the end.
+New findings go in a new file under `findings/` (next number 5.15) with a row here, not into a growing old one. Two sessions should never be appending to the same file at once, except `status-log.md`, where each adds one dated line at the end.
 
 If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
