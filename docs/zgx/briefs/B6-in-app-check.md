@@ -43,7 +43,7 @@ For each: PASS / FAIL / BLOCKED, with evidence as in rule 3.
 
 **Workstreams (B6 part b).**
 
-7. *(Filled in after part b is reviewed: the row's target, the held-chat case and the resume case.)*
+7. **A row opens its lead's chat.** The Workstreams page (sidebar → Workstreams, `#droid-workstreams`) lists "Release train" (the seeded lead; it shows once `b5_wake_lead.ts` has sent its first message, within about 30 s; the rows are `ListRow`s with class `droid-workstream-row`, each a button named by its title, so `role:button "Release train"`). (a) **The resume:** this lead was started on Droid, so no chat holds it: pressing the row makes a new Droid chat and opens it (the window shows a chat, `#chat-session` or the chat's title "Release train"; the composer's chip names Droid). Check Droid's wire log (`wire.jsonl` in `serve.ts`'s evidence folder) for `resume`/`ResumeMission`-shaped traffic on the lead's session id after the press, and quote it. No error toast ("Couldn't resume the mission: …"); if one shows, quote it exactly. (b) **The held chat:** go back to Workstreams and press the row again: the same chat opens (same chat id or title in the tree), and no second chat appears in the sidebar's chat list (quote the list before and after).
 
 **The workstream's Automations tab** (reached from the lead's chat that item 7 opens).
 
