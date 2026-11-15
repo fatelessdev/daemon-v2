@@ -55,3 +55,5 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 
 - **Q15 (2026-11-15, session 10): what "Worked for" measures on a Droid turn.** Asked because the chat's own device timed a turn from Droid's first message (1s for a 21-second turn) and the mirror from the person's message. The user: "Yes, from the send". Built as `62f47c39`; `briefs/mirror.md`, "Session 10".
 - **2026-11-15, session 10: the installed Daemon must not be disturbed by test runs** (the user: "is there a way to not ufck the existing daemon that is running???"). The test zgx is never launched without a `serve.ts` Droid's port, its own data folder and Droid home; the rule is in `HANDOFF.md`, "Where it stands", and the skill's check refuses without the port.
+
+- **Droid's background processes (asked by session 15, 2026-11-15).** Feed them into Zeron's own task list through the driver and lose the pid in the row, or keep the pid? The user picked "Drop the pid". The deviation row is added with the build (`findings/5.16`, "Background processes").
