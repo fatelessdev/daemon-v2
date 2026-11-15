@@ -58,6 +58,7 @@ local TextMetrics = require("@self/composer_metrics")
 local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
+local Levels = require("@self/composer_levels")
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -68,6 +69,8 @@ type ViewGeometry = {
 -- What the model's context holds, as its agent reports it: the tokens in
 -- it and the window's size (either may be missing).
 export type Usage = context_usage.Usage
+-- (Daemon: an agent's own access level, ds/composer_levels.)
+export type Level = Levels.Level
 
 -- A device it can run on: its name; Cloud (a machine of its own), this
 -- device ("You"), or one out of reach.
@@ -127,6 +130,10 @@ export type Props = {
 	-- plan mode (explore and propose before changing anything).
 	access: State<string?>?,
 	plan: State<boolean>?,
+	-- Daemon: the agent's own levels in place of those three (Droid's
+	-- autonomy, ds/composer_levels), `access` holding one of them; nil,
+	-- Zeron's three.
+	access_levels: (() -> { Levels.Level }?)?,
 	-- The model (a ModelPicker: its agents' tabs, its models, its reasoning,
 	-- Fast mode and its other options' picks).
 	model: State<string?>,
@@ -1418,7 +1425,18 @@ return ui.component(function(props: Props): Node
 				end
 				else nil,
 			value = props.access,
-			items = ACCESS,
+			items = if props.access_levels
+				then function(): { Dropdown.Item }
+					local levels = (props.access_levels :: () -> { Levels.Level }?)()
+					return if levels then Levels.items(levels) else ACCESS()
+				end
+				else ACCESS,
+			-- (Daemon: "Autonomy level" over Droid's.)
+			heading = if props.access_levels
+				then function(): string?
+					return if (props.access_levels :: () -> { Levels.Level }?)() then Levels.heading() else nil
+				end
+				else nil,
 			tone = "chip",
 			label = locale.t("ds.composer.access.label") :: any,
 			search = false,

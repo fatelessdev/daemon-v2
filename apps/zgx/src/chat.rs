@@ -1687,6 +1687,9 @@ fn catalog_of(listed: &[Json], by: &HashMap<String, Vec<Json>>, done: bool, devi
             ("mark", Value::from(mark(id).as_str())),
             // An agent added from the ACP registry draws its own icon.
             ("icon", h["icon"].as_str().map_or(Value::Nil, Value::from)),
+            // Daemon: the access chip's own choices (Droid's autonomy
+            // levels), for a new chat's draft; nil, Zeron's three.
+            ("access_levels", crate::droid_autonomy::levels_of_harness(id)),
         ]));
         for m in list {
             models.push(model_value(id, m));
@@ -1836,6 +1839,9 @@ fn options_value(options: &Json) -> Value {
         .as_object()
         .into_iter()
         .flatten()
+        // (Daemon: a Droid chat's autonomy level is the access chip's, not
+        // the model picker's: droid_autonomy.rs.)
+        .filter(|(k, _)| !crate::droid_autonomy::is_level_option(k))
         .filter_map(|(k, v)| v.as_str().map(|s| (k.as_str(), Value::from(s))))
         .collect();
     Value::record(fields)
@@ -3367,6 +3373,9 @@ fn merged_config(config: &Json, args: &Value) -> Json {
     {
         c["modelOptions"][key] = json!(if fast.truthy() { on } else { off });
     }
+    // Daemon: a Droid chat's autonomy level, picked on the access chip
+    // (droid_autonomy.rs).
+    crate::droid_autonomy::merge(&mut c, config, field("access").as_deref());
     c
 }
 
@@ -5748,6 +5757,10 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         Some("auto-accept-edits") => "edits",
         _ => "full",
     };
+    // Daemon: a Droid chat's chip is its autonomy level, from Droid's four
+    // (droid_autonomy.rs).
+    let levels = crate::droid_autonomy::chip(config);
+    let access = levels.as_ref().map_or(access, |(level, _)| *level);
     let fast = fast_in(&config["modelOptions"]);
     let options = options_value(&config["modelOptions"]);
     let answered = if open.answering.is_some() { open.answers.len() } else { 0 };
@@ -5813,6 +5826,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     ];
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
+    }
+    if let Some((_, levels)) = levels {
+        fields.push(("access_levels", levels));
     }
     Value::record(fields)
 }
@@ -7270,6 +7286,38 @@ mod tests {
         assert_eq!(picked["modelOptions"], json!({ "lead": "b" }));
         let none = merged_config(&chat, &Value::record([("options", Value::record::<&str>([]))]));
         assert_eq!(none["modelOptions"], json!({}));
+    }
+
+    /// Daemon: a Droid chat's access chip is its autonomy level
+    /// (droid_autonomy.rs), in and out; every other agent's is Zeron's.
+    #[test]
+    fn autonomy_chip_through_a_chats_config() {
+        let droid = json!({ "harness": zeron_proto::DROID_SLUG, "model": "scripted", "modelOptions": {}, "access": "supervised" });
+        // Medium picked: the level and its nearest mode, together.
+        let medium = merged_config(&droid, &Value::record([("access", Value::from("medium"))]));
+        assert_eq!(medium["modelOptions"]["droidAutonomy"], json!("medium"));
+        assert_eq!(medium["access"], json!("auto-accept-edits"));
+        // The picker's options say nothing of it, and picked whole keep it.
+        assert_eq!(options_value(&medium["modelOptions"]), Value::record::<&str>([]));
+        let sent = merged_config(&medium, &Value::record([("options", Value::record::<&str>([])), ("text", Value::from("hi"))]));
+        assert_eq!(sent["modelOptions"], json!({ "droidAutonomy": "medium" }));
+        assert!(!runs_otherwise(&medium, &sent));
+        // A new Droid chat's draft at High: full access, the level High.
+        let fresh = merged_config(&Json::Null, &Value::record([("model", Value::from("acp.daemon-droid/scripted")), ("access", Value::from("high"))]));
+        assert_eq!(fresh["modelOptions"]["droidAutonomy"], json!("high"));
+        assert!(fresh.get("access").is_none());
+        // Claude Code and Codex: Zeron's three, as before.
+        for harness in ["claude-code", "codex"] {
+            let chat = json!({ "harness": harness, "model": "m", "modelOptions": {} });
+            let edits = merged_config(&chat, &Value::record([("access", Value::from("edits"))]));
+            assert_eq!(edits["access"], json!("auto-accept-edits"), "{harness}");
+            assert_eq!(edits["modelOptions"], json!({}), "{harness}");
+            let supervised = merged_config(&chat, &Value::record([("access", Value::from("supervised"))]));
+            assert_eq!(supervised["access"], json!("supervised"), "{harness}");
+            let full = merged_config(&edits, &Value::record([("access", Value::from("full"))]));
+            assert!(full.get("access").is_none(), "{harness}");
+            assert!(crate::droid_autonomy::chip(&edits).is_none(), "{harness}");
+        }
     }
 
     #[test]

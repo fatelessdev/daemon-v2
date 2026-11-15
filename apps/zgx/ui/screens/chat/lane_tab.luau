@@ -19,6 +19,7 @@ local locale = require("@ds/locale")
 local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 local Where = require("@app/screens/chat/where")
+local AccessLevels = require("@app/screens/chat/access_levels")
 local Dock = require("@app/screens/chat/dock")
 local CloudTray = require("@app/screens/chat/cloud_tray")
 local LinkNotice = require("@app/screens/chat/link_notice")
@@ -366,6 +367,20 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 	local options = ui.state(`chat_lane_options_{chat}`, nil :: { [string]: any }?)
 	local plan = ui.state(`chat_lane_plan_{chat}`, false)
 	local branch = ui.state(`chat_lane_branch_{chat}`, nil :: string?)
+	-- Daemon: the access chip's own levels (Droid's autonomy): its model's
+	-- agent's (its access goes with a message, a pick in the chip's terms),
+	-- else the chat's.
+	local function access_levels(): { ds.ComposerLevel }?
+		local harness = AccessLevels.harness_of(model:get())
+		if harness then
+			return AccessLevels.of_harness(harness)
+		end
+		local s = session:get()
+		return if s then s.access_levels else nil
+	end
+	AccessLevels.follow(access, access_levels, function(): boolean
+		return AccessLevels.harness_of(model:get()) ~= nil
+	end)
 	-- Where it was seeded from (its parent's place), so a send can tell
 	-- whether the person moved it.
 	local seed = ui.state(`chat_lane_place_{chat}`, nil :: { [string]: any }?)
@@ -697,6 +712,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		placeholder = locale.s(if split then "chat.composer.placeholder" else "chat.lane_tab.placeholder"),
 		running = running,
 		access = access,
+		access_levels = access_levels,
 		plan = plan,
 		model = model,
 		effort = effort,

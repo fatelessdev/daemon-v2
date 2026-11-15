@@ -37,6 +37,7 @@ local DropOverlay = require("@ds/drop_overlay")
 local Asks = require("@app/screens/chat/asks")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
+local AccessLevels = require("@app/screens/chat/access_levels")
 -- (Loaded with the chat page: captures land on its composer.)
 local Appshots = require("@app/screens/chat/appshots")
 local Carried = require("@app/screens/chat/carried")
@@ -191,6 +192,16 @@ local function Composer(): Node
 	local project = ui.state("chat_project", nil :: string?)
 	local locals: { [string]: State<any> } =
 		{ model = model, effort = effort, fast = fast, options = options, access = access, plan = plan }
+	-- Daemon: the access chip's own levels (Droid's autonomy): the chat's,
+	-- else a new chat's model's agent's; a new chat's access said in them.
+	local function access_levels(): { ds.ComposerLevel }?
+		if new_chat() then
+			return AccessLevels.of_harness(AccessLevels.harness_of(model:get()))
+		end
+		local s = open()
+		return if s then s.access_levels else nil
+	end
+	AccessLevels.follow(access, access_levels, new_chat)
 
 	-- In: what the session says (or the defaults, arriving on a new chat).
 	-- `applied`: what the choices were set to from the session, so only a
@@ -1214,6 +1225,7 @@ local function Composer(): Node
 			menus_below = shown_new,
 			running = running,
 			access = access,
+			access_levels = access_levels,
 			plan = plan,
 			model = model,
 			effort = effort,

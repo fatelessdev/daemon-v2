@@ -39,6 +39,7 @@ mod chat;
 mod cloud;
 mod dev;
 mod dictation;
+mod droid_autonomy;
 mod completion;
 mod desktop_blur;
 mod engine;

@@ -152,6 +152,9 @@ export type Props = {
 	-- caller's own rows.
 	head: Node?,
 	extra: Node?,
+	-- A title over the items (a group's, Menu.Heading), while it says one:
+	-- a panel without a search's.
+	heading: (() -> (string | Message)?)?,
 	-- The panel's width (232 by default).
 	width: number?,
 	-- The caller's own trigger in place of the chip (a row of another
@@ -1456,7 +1459,25 @@ return ui.component(function(props: Props): Node
 				if listless then
 					-- (Nothing to list.)
 				elseif props.search == false then
-					table.insert(rows, gated(ui.column { w_full = true, p = "$space.1", gap = "$zeron.list.gap", table.unpack(items) }))
+					local list: { [any]: any } = { w_full = true, p = "$space.1", gap = "$zeron.list.gap" }
+					local heading = props.heading
+					if heading then
+						table.insert(
+							list,
+							ui.show(function(): boolean
+								return heading() ~= nil
+							end, Menu.Heading {
+								function(): string
+									return control.text(heading()) or ""
+								end,
+								first = true,
+							})
+						)
+					end
+					for _, node in items do
+						table.insert(list, node)
+					end
+					table.insert(rows, gated(ui.column(list)))
 				else
 					local list = ui.scroll {
 						w_full = true,

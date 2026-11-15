@@ -591,7 +591,18 @@
         "edits": "Auto-accept edits",
         "edits_hint": "Apply edits, ask before other actions.",
         "full": "Full access",
-        "full_hint": "Run commands and edits without asking."
+        "full_hint": "Run commands and edits without asking.",
+        "autonomy": {
+          "heading": "Autonomy level",
+          "off": "Autonomy off",
+          "off_hint": "Always ask before editing files or running commands",
+          "low": "Low Autonomy",
+          "low_hint": "Edit files freely, ask before running commands",
+          "medium": "Medium Autonomy",
+          "medium_hint": "Only ask for commands that can't be undone",
+          "high": "High Autonomy",
+          "high_hint": "Run most commands without asking"
+        }
       },
       "plan": {
         "mode": "Plan mode",

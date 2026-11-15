@@ -29,6 +29,7 @@ export type Model = model_picker.Model
 export type ComposerSizes = composer.Sizes
 export type ComposerDevice = composer.Device
 export type ComposerUsage = composer.Usage
+export type ComposerLevel = composer.Level
 export type ComposerFixed = composer.Fixed
 export type CardLayer = member_card.Layer
 export type CardBadge = member_card.Badge

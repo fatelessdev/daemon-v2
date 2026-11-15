@@ -68,6 +68,9 @@ export type Session = {
 	-- The choices made of the model's options (option id to choice id).
 	options: { [string]: string }?,
 	access: string?,
+	-- Daemon: its agent's own access levels, `access` one of them (a Droid
+	-- chat's autonomy: screens/chat/access_levels); nil, Zeron's three.
+	access_levels: { ds.ComposerLevel }?,
 	plan: boolean?,
 	-- A turn is running.
 	running: boolean?,

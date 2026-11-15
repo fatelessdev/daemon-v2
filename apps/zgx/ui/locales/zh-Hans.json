@@ -591,7 +591,18 @@
         "edits": "自动接受编辑",
         "edits_hint": "应用编辑，执行其他操作前先询问。",
         "full": "完全访问",
-        "full_hint": "运行命令和编辑时不询问。"
+        "full_hint": "运行命令和编辑时不询问。",
+        "autonomy": {
+          "heading": "Autonomy level",
+          "off": "Autonomy off",
+          "off_hint": "Always ask before editing files or running commands",
+          "low": "Low Autonomy",
+          "low_hint": "Edit files freely, ask before running commands",
+          "medium": "Medium Autonomy",
+          "medium_hint": "Only ask for commands that can't be undone",
+          "high": "High Autonomy",
+          "high_hint": "Run most commands without asking"
+        }
       },
       "plan": {
         "mode": "计划模式",
