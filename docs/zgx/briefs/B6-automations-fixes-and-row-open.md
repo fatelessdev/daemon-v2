@@ -34,6 +34,31 @@ Factory's own sidebar row is a session row for the lead (R:1000438, `utf`'s `mis
 
 No deviation row: this is the GPUI app's behaviour carried over. If the builder finds it differs from Factory in a way not already in `references/factory-deviations.md`, it reports that as a question instead of building around it.
 
+## Added by session 13 (handed to part b's builder with it)
+
+- The workstreams' own read (`droid.rs` `Reading`, `bridge.rs` `droid_list`) gets the bound part a gave the automations' read: part a's builder found it has the same flaw (a call that never answers holds every later read back). Retry and kept data as Factory's app and the GPUI section do for that list.
+- Deviation rows: part a's `READ_BOUND` (60 s where Factory has only each request's 30 s), and the same for the workstreams' read if it differs the same way.
+
 ## Result
 
-(To be filled from the builder's reports.)
+### Part a (session 12's builder, Opus 5.5; reported 09:15 UTC as session 12 hit its limit; taken from its transcript by session 13)
+
+**The stuck skeleton had three causes:**
+
+1. Showing the page again didn't hand it what the window already held: `bridge.rs` `droid_publish` writes only to plugins that are showing, and a first listing that landed after the page had gone was never published to it again.
+2. A read that never answers held every later read back: the engine call has no timeout on zgx's side, and the read stayed busy.
+3. A failed read threw the last good listing away, where Factory's query keeps its data.
+
+**Built:** `automations.rs` keeps the last good listing (`listed`) beside why the last read failed (`failed`); `Read { last, on_way, again, failures }` gives each try a ticket, so a late answer can't land over a newer one; `READ_BOUND` 60 s; three retries on Factory's backoff (`min(1 s * 2^n, 30 s)`, R:116366, R:116430), only while a page shows the list. `automations_bridge.rs`: a page showing is published what the window holds, then a read starts; `droid_automations_try(ticket)` races the call against the bound. Sources: the GPUI `store.rs`, Factory's `kun` query (R:729148), the pane's messages (R:562963-562995), the 30 s request timeout (R:97422). Two rows added to `references/re/factory-map.md`.
+
+**The filter:** the overflow line is not our filter's. It comes from ds's fold (`dropdown.luau` 338-354), which exists only for a Dropdown given `expanded`: the composer's model chip (`ds/model_picker.luau` 885), folded to 0 tall with its content clipped, which the inspector reports. The green was most likely ds's letter tile: an item with no icon draws its first letter in the accent. So every item got an icon, as Zeron's own chips have (`list`, `calendar`, `action-play` and others in `auto_list.luau`, `auto_pane.luau`, `auto_detail.luau`); `dropdown.luau` untouched. Not seen in the app.
+
+**Tests (written, unrun):** in `automations.rs`, the end of `the_list_publishes_rows_ready_to_draw` and `a_read_on_its_way_never_holds_the_list_back_for_good`; `page_tests.rs`'s walk test opens the filter. **Compile:** the builder reported `cargo build --locked` and `cargo test --locked --bin zeron-zgx --no-run` both exit 0 (the summary saw one exit 0 directly).
+
+**Session 13's review (reading only):** the read logic is sound. Worth knowing: with nothing listed yet and an engine that never answers, the skeleton stays for four tries of 60 s plus the waits (about four minutes) before "Couldn't load automations" shows.
+
+**Left open by the builder:** no deviation row for the 60 s bound (now with part b's builder); the workstreams' read has the same flaw (now with part b's builder); "Clear filters" and the multi-select status filter (the user's call, in `HANDOFF.md` "Waiting on the user").
+
+### Part b
+
+(To be filled from the builder's report.)
