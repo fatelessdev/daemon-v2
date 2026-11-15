@@ -48,6 +48,7 @@ Rules for this file (the user, 2026-11-10):
 - [test-it-yourself](#test-it-yourself): Do the checking yourself (scripts, a real droid daemon, driving the app); hand the user a manual test only when there is no other way
 - [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
 - [test-zgx-apart-from-installed-daemon](#test-zgx-apart-from-installed-daemon): Never launch the test zgx without its own data folder and a serve.ts Droid port; without the port it takes over the user's Droid daemon on 37643
+- [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): On the zgx move, research is done by Fable sessions and building by Opus sessions; an Opus session does no research
 
 ## pwsh7-audit-gate
 
@@ -587,3 +588,13 @@ The user, 2026-11-15, while a test zgx ran beside their installed Daemon: "is th
 **Why:** without the port the test engine stops whatever holds Droid's daemon port 37643 and starts its own, which is the user's working Droid daemon; it happened several times on 2026-11-14.
 
 **How to apply:** use the recipe in `.claude/skills/verify-droid-harness/features/zgx-app.md`; never 37643; stop only processes the session started itself, and tell the user which test processes are left running. Related: [[test-it-yourself]], [[zgx-wait-for-windows]].
+
+## research-on-fable-build-on-opus
+
+*feedback*
+
+The user, 2026-11-15 (session 11, an Opus 5.5 session that had done R8 research while a build ran): "im running multiple acounts multiple sessions and doing research only with fable and implementing with opus ... cease all research (complete the ongoain one) and only focus on building and implementing".
+
+**Why:** the user splits the zgx move across accounts and sessions by model: Fable sessions read and write the findings, Opus sessions build. An Opus session doing research duplicates or collides with a Fable session's.
+
+**How to apply:** check which model this session is. On Opus, do no research on the zgx move: no new `findings/` files, no R-steps, no R8 rows; build and implement from what the findings and briefs already say, and when a build needs a fact no finding holds, read just enough code to build it and leave the rest to a Fable session. This supersedes [[research-in-parallel]] for Opus sessions: while a build or subagent runs, review, test or prepare the next brief instead. On Fable, research as before.
