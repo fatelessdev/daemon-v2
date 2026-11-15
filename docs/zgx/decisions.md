@@ -35,3 +35,6 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - Q7. Moot: upstream was merged first (`eca9a70f`, session 2).
 - Q13. Answered 2026-11-14 (session 7): **a run parked between turns does not hold the mirror; only a run in a turn does** (the user chose the lean). Built by session 7's subagent.
 - Q14. Answered 2026-11-14 (session 7): **yes, the real-Droid test run stands in for the user's in-app try** for the mirror work, so it was committed (`81f3f812`). Memory `test-it-yourself` updated.
+
+- **Q15 (2026-11-15, session 10): what "Worked for" measures on a Droid turn.** Asked because the chat's own device timed a turn from Droid's first message (1s for a 21-second turn) and the mirror from the person's message. The user: "Yes, from the send". Built as `62f47c39`; `briefs/mirror.md`, "Session 10".
+- **2026-11-15, session 10: the installed Daemon must not be disturbed by test runs** (the user: "is there a way to not ufck the existing daemon that is running???"). The test zgx is never launched without a `serve.ts` Droid's port, its own data folder and Droid home; the rule is in `HANDOFF.md`, "Where it stands", and the skill's check refuses without the port.
