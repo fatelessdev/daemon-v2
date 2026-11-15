@@ -58,6 +58,15 @@ Luau only (`apps/zgx/plugins-builtin/droid/auto_list.luau`, `auto_pane.luau`, `l
 
 Add the rows you decode to `references/re/factory-map.md`. No new deviation row is expected; if you end up differing from the above, say so in the report and add nothing.
 
+## Part d: what the user's answers on rows 125 and 127 need (added by session 14; after part c's builder reports, since it edits `auto_list.luau`)
+
+The user (2026-11-15) left rows 67, 126 and 127 to the session's judgement and gave the reason for 125. The rows are rewritten in the worktree's `references/factory-deviations.md`. 67 is closed (zgx already matches Factory). To build:
+
+1. **Row 127, the Title sort (the Automations page only, not the pane).** Factory: `uLi` R:169449-169472, the Title header cycles None → ascending → descending → None (`rCr`, R:169884), comparing names with `localeCompare`; None is the list's own order; the sort is applied before paging; the pane's compact table has a plain header (R:169506-169512). Zeron's `ui/ds/data_table.luau` has no sorting header. First look for a sortable column header anywhere in zgx's own screens and use that shape; if there is none, add the smallest hook to `data_table.luau` (a column's `sort` state and `on_sort`, drawn with Zeron's own header text and a small arrow from Zeron's icon set) and say so in the report, since it is upstream's file. Sorting itself in `droid.automation.filter`'s caller or `auto_list.luau`, wherever paging is done now. No Esc key: Factory has none.
+2. **Row 125, Create with Droid's chat (`auto_dialogs.luau` `continue_in_chat`, 157-183).** It must always be a Droid chat. (a) Pick Droid's own default model when the list from `zeron.models(P.HARNESS)` says which it is (read the list's shape and how zgx's model picker marks Droid's default; if nothing marks one, keep the first and say so). (b) When Droid lists no model, or setting the model fails, do not open the draft in a chat on another harness, as lines 166-168 and 171-173 do now: keep the dialog open and say why, with the wording Daemon already uses for "Droid has no model" if there is one (grep the plugin's locales and the GPUI harness); if there is none, stop and report the place, and the session asks the user for the words.
+
+**Not in part d, waits:** row 126, the Listener card on the pane's detail (`Ncc` R:566276, shown from R:883554). It needs a workstream's listeners in the proxy (Rust, part b's files) and the R8 worklist's listener row ticked first.
+
 ## Result
 
 ### Part c
