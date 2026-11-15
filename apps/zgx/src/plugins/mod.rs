@@ -40,6 +40,7 @@ pub mod live;
 pub mod records;
 pub mod surfaces;
 pub mod github;
+pub mod droid;
 pub mod store;
 pub mod commands;
 pub mod db;
@@ -273,6 +274,8 @@ pub struct Bridge {
     /// Each plugin's GitHub ("github", lent by proxy): what it hears of the
     /// sessions it shows, and the engine's watches of them (`github`).
     gh: RefCell<HashMap<String, Gh>>,
+    /// Each plugin's Droid ("droid", lent by proxy; droid.rs).
+    droid: RefCell<droid::Window>,
     /// Each plugin's storage (`zeron.store`): its `plugin.<id>.store` and
     /// what it holds, kept in `<data>/plugins/.storage/<id>.json`.
     stores: RefCell<HashMap<String, Store>>,
@@ -503,6 +506,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         pages_shared: host.shared("plugins.pages", vlist(Vec::new())),
         view: RefCell::default(),
         gh: RefCell::default(),
+        droid: RefCell::default(),
         stores: RefCell::default(),
         settings: RefCell::new(settings::Book::new(settings::storage_dir())),
         settings_list: host.shared("plugins.settings", vlist(Vec::new())),
@@ -2213,6 +2217,7 @@ impl Bridge {
             let shared = host.shared(&format!("plugin.{id}.github"), Value::record(Vec::<(&str, Value)>::new()));
             self.gh.borrow_mut().entry(id.to_string()).or_default().shared = Some(shared);
         }
+        self.droid_expose(id);
         {
             let held = store::load(id);
             let shared = host.shared(&format!("plugin.{id}.store"), json_value(&Json::Object(held.clone())));

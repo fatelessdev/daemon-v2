@@ -1,0 +1,273 @@
+//! The window's side of a plugin's Droid (droid.rs): each plugin's
+//! `plugin.<id>.droid` and its two actions, and what they share while any
+//! page shows the workstreams: the one broadcast watch, the read every
+//! `REFRESH` and as the window comes to the front, and the window's chats
+//! (sessions.rs `with_chats`) as they change. Bridge methods of Daemon's
+//! own, kept out of mod.rs (which calls `droid_expose` once per plugin,
+//! beside its GitHub).
+
+use std::{rc::Rc, time::Duration};
+
+use serde_json::{Value as Json, json};
+use zgx_script::{Shared, Value};
+
+use super::super::{Bridge, call, json_value, value_json};
+use super::{Heard, REFRESH, WORKING_STATES, WORKSTREAMS};
+
+impl Bridge {
+    /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
+    /// (`droid_call`), and whether it wants the workstreams kept up to date
+    /// (`droid_watch`, true while its page shows).
+    pub(in crate::plugins) fn droid_expose(&self, id: &str) {
+        let host = &self.host;
+        let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
+        self.droid.borrow_mut().shared.insert(id.to_string(), shared);
+        let me = Rc::downgrade(&self.me());
+        let plugin = id.to_string();
+        host.async_action(format!("plugin.{id}.droid_call"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                let (me, plugin) = (me.clone(), plugin.clone());
+                async move {
+                    let item = me.upgrade().and_then(|b| b.item(&plugin));
+                    let asked = value_json(&asked);
+                    let (method, params) = super::call(&asked, |p| item.as_ref().is_some_and(|i| i.may(p)))?;
+                    let reply = call(method, params).await?;
+                    // (Only the workstreams are wired: answered as rows of
+                    // this reply, which isn't kept. What the pages show is
+                    // the window's one read's (`droid_list`), so an answer
+                    // landing late never overwrites a newer listing.)
+                    let b = me.upgrade().ok_or("This plugin isn't on")?;
+                    let rows = b.droid.borrow().rows_of(&reply);
+                    Ok(json_value(&rows))
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch"), move |on: Value| {
+            if let Some(b) = me.upgrade() {
+                b.droid_watch(&plugin, on.truthy());
+            }
+        });
+    }
+
+    /// A plugin's page showing the workstreams, or gone: the window's watch
+    /// and what it follows held while any shows them, let go when none
+    /// does. Each showing reads the listing again.
+    fn droid_watch(self: &Rc<Self>, plugin: &str, on: bool) {
+        // (Let go of whatever the plugin: one turned off or removed as its
+        // page goes still lets go.)
+        if on && !self.item(plugin).is_some_and(|i| i.may("droid")) {
+            return eprintln!("zeron-zgx: plugins: {plugin}: droid_watch without \"droid\"");
+        }
+        let (first, let_go) = {
+            let mut d = self.droid.borrow_mut();
+            let was = d.watching.is_empty();
+            if on {
+                d.watching.insert(plugin.to_string());
+            } else {
+                d.watching.remove(plugin);
+            }
+            if d.watching.is_empty() {
+                d.watch = None;
+                d.stale();
+                d.retry.heard();
+                (false, std::mem::take(&mut d.following))
+            } else {
+                (was, Vec::new())
+            }
+        };
+        // (Dropped with no borrow held.)
+        drop(let_go);
+        if first {
+            self.droid_follow();
+            self.droid_refresh();
+        }
+        if on {
+            self.droid_start();
+            self.droid_list();
+        }
+    }
+
+    /// While a page shows the workstreams: the window's chats as they change
+    /// (the window's `sessions` moving, sessions.rs publishing what it
+    /// heard), and the window coming back to the front, which reads them
+    /// again, as the GPUI app's `harness_refocus` does.
+    fn droid_follow(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let sessions = self.host.shared("sessions", Value::Nil).signal();
+        let runtime = ui.runtime.clone();
+        let me = Rc::downgrade(self);
+        // (Runs at once: the chats read before the first listing lands.)
+        let chats = ui.runtime.effect(move || {
+            sessions.with(|_| ());
+            if let Some(b) = me.upgrade() {
+                runtime.untracked(|| b.droid_chats());
+            }
+        });
+        let active = ui.observe_window_active();
+        let mut was = active.with_untracked(|a| *a);
+        let me = Rc::downgrade(self);
+        let front = ui.runtime.effect(move || {
+            let now = active.get();
+            if now && !was && let Some(b) = me.upgrade() {
+                b.droid_list();
+            }
+            was = now;
+        });
+        let mut d = self.droid.borrow_mut();
+        if d.watching.is_empty() {
+            return;
+        }
+        d.following = vec![chats, front];
+    }
+
+    /// The window's chats read again: published when a row may have moved.
+    fn droid_chats(&self) {
+        let moved = crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
+        if moved {
+            self.droid_publish();
+        }
+    }
+
+    /// The workstreams read every `REFRESH` while a page shows them (one
+    /// loop a window, ending once none does).
+    fn droid_refresh(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.droid.borrow_mut().refreshing, true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            loop {
+                zgx::timer::sleep(REFRESH).await;
+                let Some(b) = me.upgrade() else { return };
+                {
+                    let mut d = b.droid.borrow_mut();
+                    if d.watching.is_empty() {
+                        d.refreshing = false;
+                        return;
+                    }
+                }
+                b.droid_list();
+            }
+        });
+    }
+
+    /// The broadcast watch started, unless it's held or on its way.
+    fn droid_start(self: &Rc<Self>) {
+        {
+            let mut d = self.droid.borrow_mut();
+            if d.watch.is_some() || d.starting || d.watching.is_empty() {
+                return;
+            }
+            d.starting = true;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            let rpc = crate::engine::get().connection(Duration::from_secs(5)).await;
+            let Some(b) = me.upgrade() else { return };
+            b.droid.borrow_mut().starting = false;
+            let Some(rpc) = rpc else { return b.droid_ended("no engine") };
+            if b.droid.borrow().watching.is_empty() {
+                return;
+            }
+            let (heard, ended) = (me.clone(), me.clone());
+            let watch = rpc.watch_ending(
+                WORKING_STATES,
+                json!({}),
+                move |broadcast| {
+                    if let Some(b) = heard.upgrade() {
+                        b.droid_heard(&broadcast);
+                    }
+                },
+                move |why| {
+                    if let Some(b) = ended.upgrade() {
+                        b.droid_ended(&why);
+                    }
+                },
+            );
+            b.droid.borrow_mut().watch = Some(watch);
+        });
+    }
+
+    /// The workstreams read again, then published: one read on its way at
+    /// a time, and at most one more wanted after it. A read that failed
+    /// keeps what was last listed (with nothing listed, the page shows what
+    /// the chats alone give); the next is the next `REFRESH`'s.
+    fn droid_list(self: &Rc<Self>) {
+        if !self.droid.borrow_mut().read_wanted() {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            let answer = call(WORKSTREAMS, json!({})).await;
+            let Some(b) = me.upgrade() else { return };
+            if let Err(why) = &answer {
+                eprintln!("zeron-zgx: plugins: the workstreams weren't read: {why}");
+            }
+            // (The chats as they are now, with the listing: a lead's chat
+            // can get its session without the window's `sessions` moving,
+            // and its row would be listed twice, by session and by chat.)
+            crate::sessions::with_chats(|here, chats| b.droid.borrow_mut().chats_read(here, chats));
+            let again = b.droid.borrow_mut().read_answered(answer.ok());
+            b.droid_publish();
+            if again {
+                b.droid_list();
+            }
+        });
+    }
+
+    fn droid_heard(self: &Rc<Self>, broadcast: &Json) {
+        let heard = {
+            let mut d = self.droid.borrow_mut();
+            d.retry.heard();
+            d.heard(broadcast)
+        };
+        match heard {
+            Heard::Same => {}
+            Heard::Moved => self.droid_publish(),
+            Heard::Unlisted => self.droid_list(),
+        }
+    }
+
+    /// The watch ended of itself (Droid's daemon or the engine gone): what it
+    /// said is stale, and it's started again after its wait.
+    fn droid_ended(self: &Rc<Self>, why: &str) {
+        let wait = {
+            let mut d = self.droid.borrow_mut();
+            d.watch = None;
+            if d.watching.is_empty() {
+                return;
+            }
+            d.stale();
+            d.retry.ended()
+        };
+        self.droid_publish();
+        eprintln!("zeron-zgx: plugins: Droid's working states ended ({why}); again in {}s", wait.as_secs());
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(wait).await;
+            if let Some(b) = me.upgrade() {
+                b.droid_start();
+                b.droid_list();
+            }
+        });
+    }
+
+    /// What the window holds, to each plugin that shows it and may.
+    fn droid_publish(&self) {
+        let (value, to): (Value, Vec<Shared>) = {
+            let d = self.droid.borrow();
+            let to = d
+                .watching
+                .iter()
+                .filter(|p| self.item(p).is_some_and(|i| i.may("droid")))
+                .filter_map(|p| d.shared.get(p).cloned())
+                .collect();
+            (json_value(&d.published()), to)
+        };
+        // (Set with no borrow held: the plugins' effects run at once.)
+        for shared in to {
+            shared.set(value.clone());
+        }
+    }
+}

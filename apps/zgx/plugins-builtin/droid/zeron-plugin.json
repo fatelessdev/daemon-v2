@@ -1,0 +1,12 @@
+{
+  "id": "droid",
+  "name": "Droid",
+  "version": "1.0.0",
+  "description": "Your workstreams in Droid: each lead, how many agents it has and what its team needs from you.",
+  "entry": "init.luau",
+  "permissions": [
+    "pages.add",
+    "sessions.read",
+    "droid"
+  ]
+}

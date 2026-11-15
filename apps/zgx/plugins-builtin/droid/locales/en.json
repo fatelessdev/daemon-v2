@@ -1,0 +1,15 @@
+{
+  "page": {
+    "workstreams": "Workstreams"
+  },
+  "workstreams": {
+    "empty": "No workstreams yet",
+    "agents": "{n, plural, one {# agent} other {# agents}}",
+    "untitled": "New session",
+    "state": {
+      "question": "Has a question",
+      "approval": "Waiting for approval",
+      "working": "Working"
+    }
+  }
+}

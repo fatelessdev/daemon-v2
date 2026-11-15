@@ -54,6 +54,9 @@ pub const OUTSIDE_SANDBOX: &[&str] = &[
     "models.set",
     // Sending messages as you, to your agents: what they then do is theirs.
     "messages.send",
+    // Daemon: your work in Droid (sessions, workstreams, automations), so
+    // a plugin not built in asks for it.
+    "droid",
 ];
 
 /// The hosts of a plugin with "network" that names none: any public one.

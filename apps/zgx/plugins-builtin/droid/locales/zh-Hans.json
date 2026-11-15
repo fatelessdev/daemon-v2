@@ -1,0 +1,15 @@
+{
+  "page": {
+    "workstreams": "工作流"
+  },
+  "workstreams": {
+    "empty": "还没有工作流",
+    "agents": "{n, plural, other {# 个智能体}}",
+    "untitled": "新会话",
+    "state": {
+      "question": "有问题待答",
+      "approval": "等待批准",
+      "working": "工作中"
+    }
+  }
+}

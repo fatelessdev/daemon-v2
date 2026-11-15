@@ -3443,6 +3443,10 @@
         "github_write": {
           "title": "Comment on pull requests as you"
         },
+        "droid": {
+          "title": "See your workstreams, missions and automations in Droid",
+          "detail": "What each one is called, its agents and whether they're working. Through Daemon, on this device."
+        },
         "notifications": {
           "title": "Send you notifications",
           "detail": "Like any other notification, set in Settings → Notifications."

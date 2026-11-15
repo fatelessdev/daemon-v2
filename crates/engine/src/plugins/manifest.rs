@@ -24,6 +24,9 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "pages.add",
     "github",
     "github.write",
+    // Daemon: the workstreams, missions and automations in Droid, lent by
+    // the app's proxy (apps/zgx/src/plugins/droid.rs).
+    "droid",
     "links.open",
     "notifications",
     "navigate",

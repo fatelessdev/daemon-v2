@@ -948,6 +948,9 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.action("sessions.places", move |wanted| a.want(places_of_value(&wanted)));
 }
 
+/// Daemon's: this device and every chat known, archived ones too, as the engine sent them (plugins/droid/bridge.rs).
+pub(crate) fn with_chats<R>(f: impl FnOnce(Option<&str>, &Json) -> R) -> R { SESSIONS.with(|s| f(s.here.borrow().as_deref(), &s.chats.borrow())) }
+
 /// The other devices online now, as the sidebar judges it (a Cloud one's no
 /// place to look at ahead of time).
 pub(crate) fn other_devices_online() -> Vec<String> {

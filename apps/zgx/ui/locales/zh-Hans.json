@@ -3443,6 +3443,10 @@
         "github_write": {
           "title": "以你的身份评论拉取请求"
         },
+        "droid": {
+          "title": "查看你在 Droid 中的工作流、任务和自动化",
+          "detail": "每项的名称、其中的智能体以及它们是否正在工作。通过 Daemon，在此设备上。"
+        },
         "notifications": {
           "title": "向你发送通知",
           "detail": "与其他通知一样，可在“设置”→“通知”中管理。"
