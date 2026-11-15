@@ -49,6 +49,7 @@ Rules for this file (the user, 2026-11-10):
 - [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
 - [test-zgx-apart-from-installed-daemon](#test-zgx-apart-from-installed-daemon): Never launch the test zgx without its own data folder and a serve.ts Droid port; without the port it takes over the user's Droid daemon on 37643
 - [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): On the zgx move, research is done by Fable sessions and building by Opus sessions; an Opus session does no research
+- [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
 
 ## pwsh7-audit-gate
 
@@ -598,3 +599,13 @@ The user, 2026-11-15 (session 11, an Opus 5.5 session that had done R8 research 
 **Why:** the user splits the zgx move across accounts and sessions by model: Fable sessions read and write the findings, Opus sessions build. An Opus session doing research duplicates or collides with a Fable session's.
 
 **How to apply:** check which model this session is. On Opus, do no research on the zgx move: no new `findings/` files, no R-steps, no R8 rows; build and implement from what the findings and briefs already say, and when a build needs a fact no finding holds, read just enough code to build it and leave the rest to a Fable session. This supersedes [[research-in-parallel]] for Opus sessions: while a build or subagent runs, review, test or prepare the next brief instead. On Fable, research as before.
+
+## build-only-on-ticked-research
+
+*feedback*
+
+The user, 2026-11-15 (session 11), after asking whether the pieces being built had their research ticked off: "write somewhere that work shall be only started on the ticked off research ... or first do research then build it".
+
+**Why:** a build started on research that isn't finished builds on guesses; the user wants the research done (and ticked) first so builds follow Factory's code, not a half-read finding.
+
+**How to apply:** before writing or handing out any zgx brief, find the piece's row in the R8 worklist (`docs/zgx/findings/5-ledger-and-worklist.md`) or its step in `docs/zgx/research.md`. Ticked: build it. Not ticked: don't brief it; it goes to a Fable session as research first ([[research-on-fable-build-on-opus]]). A piece covered by a decided finding inside an unticked group (as B3's autonomy chip in 5.8) is not enough on its own: say so and ask before building it. The one exception the user allowed: 5.14 (Opus-written, ticked) stands without a Fable check, since B4 was already built on it.

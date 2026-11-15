@@ -28,7 +28,8 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 ### Answered 2026-11-15 (session 11)
 
 - **Ctrl+L stays Zeron's.** Asked: Factory cycles Droid's autonomy level with Ctrl+L, zgx binds Ctrl+L on Windows to "Open Location" (`apps/zgx/ui/screens/shell/keys.luau:50`). The user picked "Zeron keeps Ctrl+L": the level is picked from the access chip only, and the missing key is a deviation row (B3).
-- **Research on Fable, building on Opus.** "im running multiple acounts multiple sessions and doing research only with fable and implementing with opus ... cease all research (complete the ongoain one) and only focus on building and implementing"; findings an Opus session wrote are marked so and get a quick once-over from a Fable session. Memory `research-on-fable-build-on-opus`.
+- **Research on Fable, building on Opus.** "im running multiple acounts multiple sessions and doing research only with fable and implementing with opus ... cease all research (complete the ongoain one) and only focus on building and implementing". Findings an Opus session wrote are marked so; the user let 5.14 stand without a Fable check, since B4 was already built on it. Memory `research-on-fable-build-on-opus`.
+- **Build only on ticked-off research.** The user: "work shall be only started on the ticked off research ... or first do research then build it". A piece is briefed and built only when its R8 row (or research step) is ticked; otherwise it is researched first (on a Fable session). Memory `build-only-on-ticked-research`.
 - **Build in parallel where pieces are isolated** ("can you work on isolated build/implemetation items parallelly to speed up??"): subagents on files that don't overlap, in the one worktree; cargo's lock queues their builds; only one of them runs a test zgx at a time.
 
 ### Still open
