@@ -43,3 +43,13 @@ Add rows to `references/factory-deviations.md` (the worktree's copy, next free n
 ### Report
 
 Files and lines; the `ds` components used and any piece you had to draw yourself (with why); each check's result and the snapshot paths; the deviations rows; where you differed from the mockup or this brief and why; what's left.
+
+## The in-app check (to a Sonnet subagent, after the builder reports)
+
+The user's decision (2026-11-15): the builder (Opus) stops after its code, its tests and a clean build; a Sonnet subagent runs the in-app check. **It takes over where the builder stopped; it does not start again.** So the checker:
+
+- **Starts from the builder's notes, not the sources:** `scratchpad\b5-api-notes.md` (what each screen shows and does, how to reach it, how to seed automations, what's shaky) and `b5-keep.md`, both in the planning session's scratchpad (`C:\Users\dashi\AppData\Local\Temp\claude\f749b0e42f62f65d\91c5b8db-6828-4fdc-aa45-a96bcdafa2f3\scratchpad\`). It reads a source file only for something the notes don't answer.
+- **Doesn't redo what's done:** no re-reading the brief's reference list, no re-surveying `ds`, no rewriting screens, no re-running the builder's unit and page tests. It uses the zgx the builder already built (`apps/zgx/target/...` in the worktree) and rebuilds only if the binary is missing or older than the worktree's last change.
+- **Does only what's left:** the brief's "Checks" in zgx, step by step (serve.ts first, the test port, data folder and Droid home, never 37643), a snapshot of each screen in the evidence folder, and the repeatable check `.claude/skills/verify-droid-harness/wider/zgx-automations.ts` with its section in `features/zgx-app.md` (copied to the main checkout too).
+- **Doesn't fix the page.** It reports each failure with the step, what it saw, the snapshot and the inspector output; the builder is resumed to fix, and the checker re-runs only the failed steps.
+- Follows `briefs/README.md`, "Every brief", for its own notes (`b5-check-notes.md`).
