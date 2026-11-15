@@ -54,10 +54,13 @@
 --       a tool agents can call; `run(args, call)` returns the answer, or
 --       runs as a task and returns it later; error() fails the call
 --       (the tool is listed in the manifest's "tools") ("tools")
---   zeron.menu { kind, id, label, run }
+--   zeron.menu { kind, id, label, run, only }
 --       an item in Zeron's menus: kind "session" (a session's row; run
 --       gets { id }), "file" (a file's row; { path, session }), or a menu
---       another plugin offers ("git.commit": a History row's) ("ui.add")
+--       another plugin offers ("git.commit": a History row's) ("ui.add");
+--       `only`, a list of session ids, shows a "session" item on those
+--       rows alone (left out, on every row); call again with the same id
+--       to change it
 --   zeron.menu_entries(name, context)
 --       the items others added to a menu this plugin offers ("<id>.<name>"),
 --       as ContextMenu entries, run in their plugin with `context`
@@ -120,7 +123,7 @@
 type Call = { id: string, kind: string, tool: string?, item: string?, args: any, chat: string? }
 type Message = { seq: number, from: { id: string, name: string }, data: any, at: number }
 type Tool = { name: string, run: (args: any, call: { chat: string? }) -> any }
-type Item = { kind: string, id: string, label: string, run: (context: any) -> () }
+type Item = { kind: string, id: string, label: string, run: (context: any) -> (), only: { string }? }
 
 local made: { [string]: any } = {}
 
@@ -987,7 +990,7 @@ return function(id: string): any
 	local function publish_items()
 		local list = {}
 		for _, item in items do
-			table.insert(list, { kind = item.kind, id = item.id, label = item.label })
+			table.insert(list, { kind = item.kind, id = item.id, label = item.label, only = item.only })
 		end
 		table.sort(list, function(a, b)
 			return a.id < b.id

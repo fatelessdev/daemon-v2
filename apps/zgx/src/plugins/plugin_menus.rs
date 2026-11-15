@@ -27,6 +27,14 @@ pub fn valid_kind(kind: &str) -> bool {
     id_ok && name_ok
 }
 
+/// The sessions an item is for (`zeron.menu { only = { ids } }`), its ids
+/// kept as given; none when it leaves `only` out, so it shows on every row
+/// (ui/screens/plugins/menus.luau). An empty list shows it on none.
+pub fn only(item: &Value) -> Option<Value> {
+    let ids = item.field("only")?.list().iter().filter(|id| matches!(id, Value::Str(_))).cloned();
+    Some(Value::List(ids.collect::<Vec<_>>().into()))
+}
+
 /// Whether `kind` is a menu `plugin` offers.
 fn offered_by(plugin: &str, kind: &str) -> bool {
     kind.strip_prefix(plugin).is_some_and(|rest| rest.starts_with('.'))
@@ -82,5 +90,19 @@ mod tests {
         assert_eq!(route("git", &ask("gitx.commit", "other", "x"), &all), None);
         assert_eq!(route("git", &ask("git.commit", "github", "nope"), &all), None);
         assert_eq!(route("git", &ask("session", "github", "pr"), &all), None);
+    }
+
+    #[test]
+    fn an_item_names_the_sessions_it_is_for_or_none() {
+        let with = |only: Value| Value::record([("kind", Value::from("session")), ("id", Value::from("lead")), ("only", only)]);
+        let ids = |v: Option<Value>| v.map(|v| v.list().iter().map(text).collect::<Vec<_>>());
+        // Left out: every row (no field to carry).
+        assert_eq!(ids(only(&item("droid", "session", "lead"))), None);
+        // Its ids as given, only the strings among them.
+        let given = Value::List(vec![Value::from("s1"), Value::Num(7.), Value::from("s2")].into());
+        assert_eq!(ids(only(&with(given))), Some(vec!["s1".to_string(), "s2".to_string()]));
+        // Set but empty (or not a list): no row.
+        assert_eq!(ids(only(&with(Value::List(Vec::new().into())))), Some(vec![]));
+        assert_eq!(ids(only(&with(Value::from("s1")))), Some(vec![]));
     }
 }

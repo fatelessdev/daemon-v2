@@ -11,10 +11,11 @@
 -- A plugin adds an item with its SDK's `zeron.menu { kind, id, label, run }`
 -- (it needs "ui.add"); choosing it runs `run(context)` in the plugin.
 -- Items show under their plugin's name, so you can tell whose they are.
+-- An item with `only` (session ids) shows on those rows alone.
 
 local M = {}
 
-export type Item = { plugin: string, plugin_name: string, kind: string, id: string, label: string }
+export type Item = { plugin: string, plugin_name: string, kind: string, id: string, label: string, only: { string }? }
 
 -- Published by the host from each plugin's items (src/plugins).
 M.items = ui.shared("plugins.menus", {} :: { Item })
@@ -24,7 +25,7 @@ function M.entries(kind: string, context: { [string]: any }): { any }
 	local out: { any } = {}
 	local heading: string? = nil
 	for _, item in M.items:peek() do
-		if item.kind == kind then
+		if item.kind == kind and (item.only == nil or table.find(item.only, context.id) ~= nil) then
 			-- Under its plugin's name (the host lists them by plugin).
 			if heading ~= item.plugin then
 				heading = item.plugin

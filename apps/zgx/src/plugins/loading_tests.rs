@@ -1123,6 +1123,59 @@ fn a_plugin_breaking_a_rule_fails_alone_and_says_why() {
     assert_eq!(l.failed_plugins.why("fine"), None);
 }
 
+/// `zeron.menu { only }`: the SDK carries the sessions an item is for, and
+/// the same id published again replaces it (a plugin keeps the set up to
+/// date so). A session row's menu (screens/plugins/menus, given the items
+/// as the host publishes them) shows such an item on those rows alone, and
+/// one without `only` on every row.
+#[test]
+fn a_menu_item_with_only_shows_on_its_sessions_alone() {
+    let init = r##"
+local zeron = require("./zeron")("lead")
+local function run() end
+zeron.menu { kind = "session", id = "archive", label = "Archive", only = { "s1" }, run = run }
+zeron.menu { kind = "session", id = "archive", label = "Archive", only = { "s1", "s3" }, run = run }
+zeron.menu { kind = "session", id = "copy", label = "Copy", run = run }
+"##;
+    let root = dir("menu-only");
+    let item = plugin(&root, "lead", init, &["ui.add"], &[], &[]);
+    let (mut a, heard) = app(&root, &[item], vec![]);
+    a.frames(3);
+    assert_eq!(a.error(), None);
+    let published = heard.borrow().iter().rev().find(|(k, _)| k == "plugin.lead.menus").map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap());
+    assert_eq!(
+        published,
+        Some(json!([
+            { "kind": "session", "id": "archive", "label": "Archive", "only": ["s1", "s3"] },
+            { "kind": "session", "id": "copy", "label": "Copy" },
+        ]))
+    );
+
+    let source = r#"
+local menus = require("@app/screens/plugins/menus")
+menus.items:set({
+    { plugin = "lead", plugin_name = "Lead", kind = "session", id = "archive", label = "Archive", only = { "s1", "s3" } },
+    { plugin = "lead", plugin_name = "Lead", kind = "session", id = "copy", label = "Copy" },
+    { plugin = "lead", plugin_name = "Lead", kind = "session", id = "none", label = "None", only = {} },
+})
+local function labels(id: string): string
+    local out = {}
+    for _, e in menus.entries("session", { id = id }) do
+        table.insert(out, e.label or `[{e.heading}]`)
+    end
+    return table.concat(out, ",")
+end
+return ui.column { id = "root", ui.text { id = "s1", labels("s1") }, ui.text { id = "s2", labels("s2") } }
+"#;
+    let root = dir("menu-only-rows");
+    write(&root, "app/screens/plugins/menus.luau", include_str!("../../ui/screens/plugins/menus.luau"));
+    let (mut b, _) = app_of(&root, source, &[], vec![]);
+    b.frames(2);
+    assert_eq!(b.error(), None);
+    assert_eq!(b.text("s1"), "[Lead],Archive,Copy", "{}", b.tree());
+    assert_eq!(b.text("s2"), "[Lead],Copy", "{}", b.tree());
+}
+
 /// B10 (R26): a plugin removed is forgotten whole, what zgx holds of it this
 /// run included: put back before Zeron quits, it starts from its `initial`
 /// (it once came back with the values it had, and a write still waiting

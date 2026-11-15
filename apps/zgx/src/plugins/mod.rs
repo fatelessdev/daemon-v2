@@ -2894,13 +2894,17 @@ impl Bridge {
                 let id = v.field("id").map(text)?;
                 let label: String = v.field("label").map(text)?.chars().take(LABEL).collect();
                 (plugin_menus::valid_kind(&kind) && !id.is_empty() && !label.trim().is_empty()).then(|| {
-                    Value::record([
+                    let mut fields = vec![
                         ("plugin", Value::from(plugin)),
                         ("plugin_name", Value::from(item.name())),
                         ("kind", Value::from(kind.as_str())),
                         ("id", Value::from(id.as_str())),
                         ("label", Value::from(label.as_str())),
-                    ])
+                    ];
+                    if let Some(only) = plugin_menus::only(v) {
+                        fields.push(("only", only));
+                    }
+                    Value::record(fields)
                 })
             })
             .take(20)
