@@ -1,0 +1,87 @@
+---
+title: zgx plugin UI reference
+kind: builder's notes (not a finding)
+checked: 509b0d59650742adcb010c99818b310dc176c1eb
+sources:
+  - apps/zgx/ui/ds/
+  - apps/zgx/plugins-builtin/github/
+  - apps/zgx/plugins-builtin/git/init.luau
+  - apps/zgx/plugins-builtin/git/repo.luau
+  - apps/zgx/plugins-builtin/git/view.luau
+  - apps/zgx/plugins-builtin/droid/
+  - apps/zgx/ui/screens/settings/devices.luau
+  - apps/zgx/ui/screens/shell/sidebar.luau
+  - apps/zgx/ui/screens/panel/home.luau
+  - apps/zgx/ui/screens/plugins/init.luau
+  - apps/zgx/src/plugins/examples_tests.rs
+  - crates/engine/src/plugins/agents.rs
+---
+
+# zgx plugin UI reference
+
+Where things are when a built-in plugin draws a page, a panel tab, a menu or a dialog on zgx in Zeron's own design language, and how to test it headless. Read this before reading `apps/zgx/ui/ds/` again. Line numbers as checked.
+
+Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c.
+
+**Not in `sources` yet, because they are uncommitted in the worktree (add them when B4 and B5 are committed):** `apps/zgx/plugins-builtin/droid/auto_*.luau`, `apps/zgx/ui/droid_automations_fixture.luau`, `apps/zgx/src/plugins/droid/page_tests.rs`. Also described here and outside the repository: zgx-script in `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/` (`node.rs`, `testing.rs`, `driver.rs`) and `crates/zgx/src/inspect.rs` beside it.
+
+## Plugin SDK (`plugins-builtin/<plugin>/zeron.luau`; the droid copy's lines)
+
+- `zeron.page{id,title,icon}` 528; `zeron.tab(kind, build)` 501; `zeron.place{at="hook:panel.empty", ...}` 387 (built inside a component of its own; what fails there draws nothing); `zeron.context("session"|"panel")` 226; `zeron.live(name)` 311 (e.g. `"panel_key"`).
+- `zeron.store(key, default)` 756 (persisted per plugin; host action `<prefix>.store_set`); `zeron.s(key)` 800 (a string) and `zeron.t(key)` 817 (reactive text) read `locales/<lang>.json`.
+- `zeron.models(harness)` 1240 answers `{ {id,label,description,efforts={strings},options} }` (engine shape: `crates/engine/src/plugins/agents.rs` 542-555); `zeron.set_default_model{harness,model,effort?}` 1256 (agents.rs 751-771 checks the model is the harness's). Both go through `ui.call("<prefix>.agents", {op,args,device})` (1190). On zgx's side `set_default_model` also sets the shared `plugins.new_chat_model`, which is what a new chat starts on (`apps/zgx/src/plugins/mod.rs` ~2152-2165).
+- `zeron.open(route)` 1333 invokes `zeron.open` (`"home"`, `{session=...}`, `{plugin=,page=}`; the `{plugin,page}` route hook is in `ui/screens/plugins/init.luau` 187-192); `zeron.compose(text)` 1349 invokes `zeron.compose.insert` (fills, never sends); `zeron.toast` 1380.
+- Every place's build cost is reported with `ui.invoke("<prefix>.cost", ...)` (zeron.luau 355-366): a test host must hear it.
+- Manifest permissions (`zeron-plugin.json`): each SDK call names its own (`pages.add`, `panel.tabs`, `navigate`, `compose`, `models.read`, `models.set`, `web` for `ui.webview`, `files` for the folder dialog).
+- Panel-home entries and their key letters: `plugins-builtin/git/init.luau` 44-96; opening a panel tab: `git/repo.luau` 597-608 (`panel.open_tab{kind,title,icon,data}`).
+
+## Raw elements (zgx-script `node.rs`)
+
+- An unknown property is a runtime error, and the host withdraws the whole plugin ("plugin X failed and is withdrawn"). There is no `border_b`/`border_t`: `border = 1, border_sides = {top,right,bottom,left}`.
+- `tooltip` (node.rs ~4217) takes a string or a node, never a function. To make it follow state, rebuild the element in a `ui.presence` keyed on the state. Many ds components (Badge, PanelHome Row, Button labels) do take functions; raw `ui.div` doesn't.
+- A component's `id` prop becomes its root node's id: don't pass data under `id` to your own `ui.component`s.
+- A Node has one parent: anything drawn twice must be built by a function.
+- A field inside a `ui.presence` that redraws loses focus: keep search fields outside it.
+- `ui.web({})` / `ui.webview{web, html, base_url, on_load, on_message, ...}`: install_web and the props at node.rs ~6400-6460 (`:html(html, base)`, `:run(js)`, `:exit_full_screen()`).
+
+## ds components (`apps/zgx/ui/ds/`, `require("@ds/<name>")`)
+
+- `data_table.luau` Props 16-30: `{columns={{label,align,w}}, rows=n, cell(r,c)->Node, label}`, plus Daemon's hook `on_row(r)` / `row_label(r)` (rows become focusable buttons) at ~27 and ~98-111. It has no sorting header.
+- `dialog.luau` Dialog 309, its props 45-70: `{open=state, title, tone, icon, size sm|md|lg, confirm={label,on_click,keep_open,busy,disabled}, cancel, hold, ...}`; `ui.rich` spans 228-234.
+- `menu.luau`: one design for every menu (header 1-22). `Menu.Panel`, `Menu.Group { heading }`, `Menu.Rule`, `Menu.Row` 176-275 (passes `tooltip`/`disabled` through), `panel` 424. **A ticked row:** `Menu.Row { checked = state or function }` (RowProps 44; the check drawn at 262-263). Zeron's own menus with several ticked rows: `ui/screens/shell/sidebar.luau` ~1086, `ui/screens/panel/home.luau` 633 and ~944. The row-menu pattern (IconButton plus `ui.menu(Menu.panel{open, anchor, ...})`): `ui/screens/settings/devices.luau` 241-300.
+- `settings.luau` Section 175, Group 225 (a card of rows), Row 389-430; `panel_home.luau` Row 68, Choice 148 (`{id,icon,label,key,on_click}`); `badge.luau` Badge 31-88, Dot 295; `status.luau` Spinner 218; `icon_button.luau` 73-117 (`tooltip=false` to drop its own); `chart.luau` header 1-25 (`{type="bar", x, series={{name,color={token=...},values}}, stacked, legend}`); `tabs.luau` (`value` state, `options`, `look`, `trail`, `on_change`; picks on click and on focus, 57-66 and 115-130).
+- Also used by B5, props in each file's head: SearchField, Select, TextField, TextArea, Steps, Stat, Surface, EmptyState, skeleton, banner.
+
+## ds Dropdown (`ui/ds/dropdown.luau`), one choice out of a few
+
+- Item 35-70, Props 87-178 (`value`, `items`, `tone filled|ghost|chip`, `heading`, `on_choose`, `width`, `placement`, `search`, `trigger` 160-162 for the caller's own trigger, `head` and `extra` for the caller's own content at the panel's top and foot). It holds one value; it has no multi-select.
+- **Actions below a rule:** `actions = { { label, icon, on_click, shown } }` (type at 75-80, prop 92, drawn 1564-1580; the rule and the inset show only while an action is `shown`; the keys run through the items and on into the actions, 586-625). This is Zeron's shape for "Clear filters" under a list of choices.
+- `tone = "chip"` trigger 303-322; the trigger is a `ui.button` labelled `props.label` (1044-1046); the panel with `search = false` is a focusable `role = "listbox"` labelled `props.label` (1624-1642), so tests reach `role:listbox "<label>" >> "<item>"` (as `examples_tests.rs` ~3035 does for the Git scope chip).
+- An item with no `icon`/`mark`/`svg`/`hue`/`src`/`emoji` draws a letter tile, its first letter in `$accent` (`tile` 228-269): that was the "green highlight" on B5's filter. Zeron's own few-choice chips give every item an `icon` (and often a `description`): `plugins-builtin/git/view.luau` 175-196 (scope chip, `placement = { side = "bottom", align = "start", offset = 4 }`), `ui/ds/composer.luau` 374-386 and 1418-1450 (access chip, `heading`, offset 6). Other uses: `ui/screens/shell/sidebar.luau` 602, `settings/appearance.luau` 83.
+- The chosen item's row: `bg = "$zeron.menu.selected"` (1259-1261), text ink at 9 % / 6 % (`palettes.luau` 353); its `selected` prop is for assistive technology only (zgx-script node.rs ~4612).
+- `heading` (155-157) draws `Menu.Heading` over the items only with `search = false` (1461-1480).
+- `.dropdown-fold` (`folding` 338-354) exists only for a Dropdown given `expanded` (1203-1208): of Zeron's own, only `ds/model_picker.luau` 885 (the composer's model chip). Folded, it is 0 tall with its head and search clipped inside; zgx's inspector lint (`inspect.rs` ~1057-1100) reports that as "content overflows its clip vertically". The line is Zeron's, not a plugin's.
+- Icon names checked in `ui/ds/icon_svgs.luau`: `list` 108, `calendar` 49, `action-play` 27, `moon` 118, `tuning` (the filter chips').
+
+## Page layout
+
+- A plugin page as Zeron lays one out: `plugins-builtin/github/board.luau` 600-665 (scroll, column max 960, gutters `$space.6`, `$space.4` under 640), registered in `github/init.luau` 99-110.
+- A full example of a multi-screen page: `plugins-builtin/droid/auto_page.luau` (screen state + `ui.presence` per screen) and its modules `auto_*.luau` (header comment of auto_page lists each).
+
+## Headless tests
+
+- Page in its place: a fixture like `apps/zgx/ui/droid_automations_fixture.luau` (`provide = { page = {...} }`), driven by `TestApp` as in `src/plugins/droid/page_tests.rs` (`page_in`: host functions, heard actions, `async_action` stubs for `ui.call`) and `src/plugins/examples_tests.rs` (238, 2806: `host.async_action(name, |asked| async move { Ok(json_value(&v)) })`).
+- `TestApp` (testing.rs): `click/fill/type_text/hover/key/keys/find/target/bounds/tree/wait_until/frames/error`, `pick_folder`. Targets (driver.rs head): `#id`, `role:button "Text"`, `"Text"`, `[n]` for the nth match, `>>` to narrow.
+- A node fading in (a presence's `enter` opacity) takes no clicks: give it frames first. `app.error()` shows a script error; the plugin's withdrawal is reported to `<prefix>.problem`.
+- Windows: the inspector's `snapshot` takes no picture (macOS only); use a PrintWindow capture for evidence.
+
+## Checking a page in the running test zgx (from B5's Sonnet check)
+
+- A covered zgx window draws no frames (the inspector says it "isn't presenting"), so the page looks frozen: bring the window to the front first.
+- The sidebar's "Automations" row returns to the page's last screen; the crumb link "Automations" goes to the list. The list pages by 15: find a row with Search (clear it with the "Clear" button; ctrl+a doesn't select).
+- Ids to reach: `#droid-automation-delete` (the Delete dialog), `#droid-automation-fullscreen` (the Dashboard's full screen; Esc closes), `#droid-open-automations` (the tab's entry on a lead's panel home), `#droid-automations-pane`, `#droid-automation-events`; Create with Droid's composer is `role:textbox "Message"`.
+- The inspector's lint toast names Zeron's and the Git plugin's files; none of the droid plugin's `auto_*.luau` were in it at B5.
+
+## Build commands (compile only)
+
+- `cargo test --locked --bin zeron-zgx --no-run` and `cargo build --locked` in `apps/zgx`, from PowerShell with `vcvars64.bat`'s environment imported (set every `NAME=value` line of `cmd /c '"C:\Program\VC\Auxiliary\Build\vcvars64.bat" >nul && set'`, `RUST_MIN_STACK=8388608`, then `cargo`).
