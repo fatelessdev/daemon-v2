@@ -107,6 +107,23 @@ Keep-file merged into `reference/zgx-plugin-ui.md` (session 15).
 
 **Left open by the builder:** no deviation row for the 60 s bound (now with part b's builder); the workstreams' read has the same flaw (now with part b's builder); "Clear filters" and the multi-select status filter (the user's call, in `HANDOFF.md` "Waiting on the user").
 
+### Part d (session 15's builder, Opus 5.5; reviewed by session 15 on the diff of `data_table.luau` and `continue_in_chat`, the rest on its report)
+
+**Built, uncommitted. `cargo test --locked --bin zeron-zgx plugins::droid`: 37 passed, 0 failed (the builder's run; not run again by the session). Not seen in the app.**
+
+- **The Title sort (row 127, now closed).** Rust: `automations/model.rs` ~293-350 `TitleSort { None, Asc, Desc }` and `locale_compare`; `automations.rs` `filtered` sorts before paging. `ui/ds/data_table.luau`: Daemon's second small hook, a Column's `sort` and `on_sort` (the header a button, an `alt-arrow-up`/`-down` in a 12 pt slot that keeps its room). `auto_list.luau`: `NEXT` (Factory's `rCr`), the state in a `Body` component. As Factory (`uLi` R:169424-169512, `ZD` R:168677-168702, `Co` R:154157-154212): None is the list's own order; a sort doesn't move the page; the sort is None again after a detail was opened; the pane's table stays plain.
+- **Create with Droid (row 125, in place).** `auto_dialogs.luau` 155-300: the marked default model else the first; no model listed keeps the dialog open with "No models available." (Factory's `evaluations.evaluationRunPanel.noModelsAvailable`, R:190716), in secondary ink; a failed set or a failed list read toasts through `P.fail` and keeps the dialog; no chat on another harness. Locales en and zh-Hans.
+- **Tests added:** `page_tests.rs` `the_automations_title_header_sorts_the_list`, `create_with_droid_with_no_model_keeps_the_dialog`; sort cases in `automations.rs`.
+
+**Known gaps, none asked of the user yet:**
+
+1. **Nothing marks Droid's default model**, so it is always the first listed: the SDK's model rows drop the proto's `default` (`crates/engine/src/plugins/agents.rs` `model_row` 542-555) and Droid's catalog sets `default: false` on every model (`crates/harness/src/droid/catalog.rs` ~107). Carrying it means a small change to each.
+2. `locale_compare` approximates JS `localeCompare`: accents are not folded.
+3. Pressing the header loses keyboard focus (the table redraws), and there is no spoken sort state (zgx nodes have no `aria-sort`).
+4. The builder's own choices beyond the brief: a failed model-list read is treated as a failed set; an empty cached list is read again before deciding; the confirm shows the Dialog's `busy` spinner.
+
+Keep-file merged into `reference/zgx-plugin-ui.md`. Row 126 now names the data flow too (session 15).
+
 ### Part b
 
 (To be filled from the builder's report.)

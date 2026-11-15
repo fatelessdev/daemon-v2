@@ -47,7 +47,7 @@ Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 par
 
 ## ds components (`apps/zgx/ui/ds/`, `require("@ds/<name>")`)
 
-- `data_table.luau` Props 16-30: `{columns={{label,align,w}}, rows=n, cell(r,c)->Node, label}`, plus Daemon's hook `on_row(r)` / `row_label(r)` (rows become focusable buttons) at ~27 and ~98-111. It has no sorting header.
+- `data_table.luau` Props 16-30: `{columns={{label,align,w}}, rows=n, cell(r,c)->Node, label}`, plus Daemon's hook `on_row(r)` / `row_label(r)` (rows become focusable buttons) at ~27 and ~98-111. Zeron's has no sorting header; Daemon's second hook adds one (a Column's `sort` and `on_sort`, see "From B6 part d").
 - `dialog.luau` Dialog 309, its props 45-70: `{open=state, title, tone, icon, size sm|md|lg, confirm={label,on_click,keep_open,busy,disabled}, cancel, hold, ...}`; `ui.rich` spans 228-234.
 - `menu.luau`: one design for every menu (header 1-22). `Menu.Panel`, `Menu.Group { heading }`, `Menu.Rule`, `Menu.Row` 176-275 (passes `tooltip`/`disabled` through), `panel` 424. **A ticked row:** `Menu.Row { checked = state or function }` (RowProps 44; the check drawn at 262-263). Zeron's own menus with several ticked rows: `ui/screens/shell/sidebar.luau` ~1086, `ui/screens/panel/home.luau` 633 and ~944. The row-menu pattern (IconButton plus `ui.menu(Menu.panel{open, anchor, ...})`): `ui/screens/settings/devices.luau` 241-300.
 - `settings.luau` Section 175, Group 225 (a card of rows), Row 389-430; `panel_home.luau` Row 68, Choice 148 (`{id,icon,label,key,on_click}`); `badge.luau` Badge 31-88, Dot 295; `status.luau` Spinner 218; `icon_button.luau` 73-117 (`tooltip=false` to drop its own); `chart.luau` header 1-25 (`{type="bar", x, series={{name,color={token=...},values}}, stacked, legend}`); `tabs.luau` (`value` state, `options`, `look`, `trail`, `on_change`; picks on click and on focus, 57-66 and 115-130).
@@ -98,3 +98,28 @@ Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 par
 ## Build commands (compile only)
 
 - `cargo test --locked --bin zeron-zgx --no-run` and `cargo build --locked` in `apps/zgx`, from PowerShell with `vcvars64.bat`'s environment imported (set every `NAME=value` line of `cmd /c '"C:\Program\VC\Auxiliary\Build\vcvars64.bat" >nul && set'`, `RUST_MIN_STACK=8388608`, then `cargo`).
+
+## From B6 part d: a sorting header, sorting in the plugin, models, a dialog that stays open (merged by session 15)
+
+### A sortable column header (`ds/data_table.luau`)
+
+- Zeron's screens have no sortable header. zgx itself has a library widget `ui.data_grid` with a `sort` state (zgx-script `library.rs` ~321-350), but no Zeron screen uses it and it doesn't draw in Zeron's look.
+- Daemon's second hook in `data_table.luau` (beside `on_row`/`row_label`): a Column's `sort` ("none" | "asc" | "desc", a plain value: the caller redraws the table when it changes) and `on_sort()`. With `on_sort` the header cell is a `ui.row` button (`role = "button"`, focusable, labelled with the column's label) holding the label and a 12 pt slot (`ui.div`, `$text.tertiary`) with `alt-arrow-up`/`alt-arrow-down`; the slot stays empty for "none" so the label doesn't move; the arrow sits before the label when the column is `align = "end"`.
+- No accessible sort state: zgx's nodes have no `aria-sort` (props `selected`, `checked`, `expanded`, `description`, `value_text` exist, zgx-script `node.rs` ~4600-4660).
+- A slot holding a glyph, Zeron's way: `ui.div { w, h, shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { ... } }` (`ds/code_editor.luau` 3227, `ds/command_palette.luau` 1772).
+
+### Sorting in the droid plugin
+
+- Paging and filtering are in Rust: `automations.rs` `filtered` (the `automation_filter` rule, `droid.automation.filter`), so the sort is there too: `asked.sort` → `model::TitleSort::named(..).apply(&mut matched)` before the paging. `model::locale_compare` approximates JS `localeCompare` (ICU root order: case ignored first, small before capital on a tie, punctuation < digits < letters, digits one by one; accents not folded).
+- The sort state lives in `auto_list.luau`'s `Body` component (`ui.use_state("none")`), so it is none again whenever the list screen is built anew; the body's presence key includes it.
+
+### Models and a new Droid chat
+
+- `zeron.models(harness)` rows (engine `agents.rs` `model_row` ~542-555) carry `id, label, description, efforts, options`, **not** the proto's `Model.default` (`crates/proto/src/agent.rs`: "clients pick the marked row and fall back to the first row"). Droid's catalog (`crates/harness/src/droid/catalog.rs` ~107) sets `default: false` for every model. zgx's composer picks marked-else-first (`ui/screens/chat/composer.luau` `default_of`, ~89-102). The plugin's `auto_dialogs.luau` `default_model` does the same, so it starts working if the SDK row ever carries `default`.
+- `auto_parts.luau` `P.models()` keeps the list in one state, `{}` after a failed read; `continue_in_chat` asks `zeron.models` again when it holds none.
+- A dialog that stays open while its work runs and says why it didn't finish: `confirm = { keep_open = true, busy = fn, ... }` and a `ui.show(fn, Text { fn, ... })` child (Zeron's `ui.show` with a function: `ui/screens/chat/home.luau` 51, `settings/profile.luau` ~966).
+
+### Headless tests
+
+- `page_tests.rs` `automations_page(models)`: the Automations page with a three-row list read (a setup, Broken, Nightly), the welcome skipped, rules answered by `Automations::filtered`, `zeron.open`/`zeron.compose.insert` and every `plugin.droid.agents` op heard in the third return (`("agents", op)`). Used by `the_automations_title_header_sorts_the_list` and `create_with_droid_with_no_model_keeps_the_dialog`.
+- Row order in a tree: the first index of each `"<name>"` in `app.tree()`.
