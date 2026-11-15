@@ -24,19 +24,19 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Waiting on the user
 
-- **Ctrl+L for autonomy (asked 2026-11-15, session 11).** Factory cycles Droid's autonomy level with Ctrl+L; zgx already binds Ctrl+L on Windows to "Open Location" (`apps/zgx/ui/screens/shell/keys.luau:50`). B3 leaves the key out until the user says which way.
+Nothing. Ctrl+L is answered (Zeron keeps it; `decisions.md`, session 11).
 
 ## The subagent (rewritten each time it reports)
 
-**As of 2026-11-15 about 05:15 UTC: RUNNING.** An Opus 5.5 subagent (high effort), started by session 11, builds brief B3 (`briefs/B3-autonomy-chip.md`) in the worktree, uncommitted. The planning session reviews it, looks at it in zgx and commits.
+**As of 2026-11-15 about 05:30 UTC: TWO RUNNING, in parallel in the one worktree, uncommitted** (the user asked for isolated pieces in parallel). (1) B3, the autonomy chip (`briefs/B3-autonomy-chip.md`): `apps/zgx/src/chat.rs`, `ui/ds/composer.luau`, locales, deviations; it alone runs a test zgx; told the Ctrl+L answer. (2) B4, automations in the Droid proxy (`briefs/B4-proxy-automations.md`): `apps/zgx/src/plugins/droid*`, `plugins-builtin/droid/droid.luau`; no zgx. The planning session reviews each, then commits them as separate commits (stage by file), and runs B4's in-app check after B3's.
 
 **If a later session starts a subagent and this paragraph says RUNNING when you arrive, it died with that session.** Run `git status` and `git diff --stat` in the worktree; run the targeted tests (`cargo test --locked -p zeron-harness --lib droid::store`, `-p zeron-engine --lib droid_mirror`, `-p zeron-engine --test droid_return`, with `RUST_MIN_STACK=8388608`, from PowerShell with vcvars64 loaded); fix or revert what doesn't compile; hand the rest to a new Opus 5.5 subagent. The real-Droid run: start `bun .claude/skills/verify-droid-harness/wider/serve.ts` in the worktree with `DROID_EXECUTABLE` = the main checkout's `droid\dist\droid.exe`, set the four variables it prints, then `pwsh -File .claude\skills\verify-droid-routing-formal\confirm\confirm-wider.ps1 -RealDroid` (about 5 minutes warm). A running engine locks `target\debug\zeron-engine.exe`: rename the exe aside before a build that links it.
 
 ## Do next, in this order
 
 1. Done: everything before B3 (B0, B1, B2 and its follow-ups, the mirror, "Worked for", seen in zgx in session 11). History in `status-log.md` and the briefs.
-2. **B3, Droid's autonomy levels in Zeron's access chip** (`briefs/B3-autonomy-chip.md`): with the subagent. When it reports: review the diff, see the chip in zgx on a `serve.ts` Droid, commit, write the result into the brief.
-3. **Next builds that need no mockup** (Phase 2, the proxy in `apps/zgx/src/plugins/droid.rs`, whose header lists what is not wired yet): automations (the engine's calls and rules are listed in 5.14), a session's live state, missions (5.15), the actions. Write each as a brief from the findings and hand it to a subagent. Pages and panels that Zeron doesn't have wait for the mockups (R13) and the user's pick (AGENTS.md: show a mockup, let them decide).
+2. **B3 and B4, with subagents** (see above). B3: Droid's autonomy levels in Zeron's access chip (`briefs/B3-autonomy-chip.md`): with the subagent. When it reports: review the diff, see the chip in zgx on a `serve.ts` Droid, commit, write the result into the brief.
+3. **Next builds that need no mockup** (Phase 2, the proxy in `apps/zgx/src/plugins/droid.rs`, whose header lists what is not wired yet): a session's live state, missions (5.15), the actions. Write each as a brief from the findings and hand it to a subagent. Pages and panels that Zeron doesn't have wait for the mockups (R13) and the user's pick (AGENTS.md: show a mockup, let them decide).
 4. **For a Fable session, not an Opus one:** a quick once-over of `findings/5.14` and `5.15` (Opus wrote them); then the research left (`research.md`, the R8 worklist in `findings/5-ledger-and-worklist.md`), the four checks that need a running app (5.8 folder trust, 5.2 where "before `#sidebar`" lands, 5.7 a dialog from a row menu, 5.6 Markdown selection in a plugin tab), and R13, the mockups, which need the user.
 5. Open with the user, low priority: the OpenCode Go ring (5.10). Shortfall 2 (no way to reopen a closed window) waits for packaging.
 
@@ -79,6 +79,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `briefs/mirror.md` | The mirror's design (shortfall 1), session 4's follow-ups, rounds 2 and 3 | The planning session, after each subagent report |
 | `findings/5.15-missions-and-mission-control.md` | 5.15: a first look (headers) at Mission Control, the Missions page, onboarding, the mission header; zgx has nothing for missions | Research (Opus; to be looked over) |
 | `briefs/B3-autonomy-chip.md` | B3: Droid's autonomy levels in Zeron's access chip | The planning session |
+| `briefs/B4-proxy-automations.md` | B4: automations in the Droid proxy (data, rules, actions; no page) | The planning session |
 | `briefs/B2-plugin-plumbing.md` | B2 in full; "Session 8" what was built; "Session 9" the review of `droid.rs` and the brief for closing its gaps (not built) | The planning session |
 
 New findings go in a new file under `findings/` (next number 5.16) with a row here, not into a growing old one. Two sessions should never be appending to the same file at once, except `status-log.md`, where each adds one dated line at the end.

@@ -25,6 +25,12 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - **Autonomy: Droid's levels go in Zeron's own access chip** ("can't we show our droid's permissions level the same way"), not in the model menu. Fact for the builder: in zgx the chip's three choices are fixed for every agent (`ui/ds/composer.luau:369`, `src/chat.rs:5746`, `:3315`); it was the GPUI app whose chip followed the agent (`access_modes()`). So this is the small hook of 5.8's way (2): the host sends a Droid chat's four levels and the chip draws what it is given.
 - **Queue: keep Zeron's** ("yes keep zeron's"), after seeing both set side by side. A Droid chat's queue in zgx is Zeron's one list with Steer and reorder; Factory's two headings and Clear all are not built. Needs a row in `references/factory-deviations.md`; closes the handoff prompt's step 1b.
 
+### Answered 2026-11-15 (session 11)
+
+- **Ctrl+L stays Zeron's.** Asked: Factory cycles Droid's autonomy level with Ctrl+L, zgx binds Ctrl+L on Windows to "Open Location" (`apps/zgx/ui/screens/shell/keys.luau:50`). The user picked "Zeron keeps Ctrl+L": the level is picked from the access chip only, and the missing key is a deviation row (B3).
+- **Research on Fable, building on Opus.** "im running multiple acounts multiple sessions and doing research only with fable and implementing with opus ... cease all research (complete the ongoain one) and only focus on building and implementing"; findings an Opus session wrote are marked so and get a quick once-over from a Fable session. Memory `research-on-fable-build-on-opus`.
+- **Build in parallel where pieces are isolated** ("can you work on isolated build/implemetation items parallelly to speed up??"): subagents on files that don't overlap, in the one worktree; cargo's lock queues their builds; only one of them runs a test zgx at a time.
+
 ### Still open
 
 - Q8. Answered 2026-11-14: one sidebar for every harness, no Droid-only filter ("nah im cool").
