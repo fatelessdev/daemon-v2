@@ -25,10 +25,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 ## Waiting on the user
 
 - **Commit B4 on its unit tests?** Nothing draws automations yet, so there's no in-app check until a page exists.
-- **Deviation 117:** the autonomy chip's icon is the nearest Zeron mode's, where Factory draws a bar meter.
-- **Deviation 120:** Shift+Tab doesn't toggle Spec (zgx's composer has no Plan key); Factory's does.
-- **Phone screens:** Zeron's iOS and Android apps are native (Swift and Kotlin on a Rust mobile core) and run no plugins, so the Droid pages and panels are desktop-only; a Droid chat itself already works on the phone. Asked whether phone screens go on the plan (session 11).
-- **R13 mockups:** who makes them (a Sonnet 5.5 subagent here, or another session), starting with Automations.
+- **Deviation 120:** Spec mode itself is there (the Plan row at the foot of the access chip's menu); only Factory's Shift+Tab shortcut for it is missing. Asked whether to add the key.
 
 ## The subagent (rewritten each time it reports)
 
