@@ -262,10 +262,13 @@ fn take_chip(part: &mut MessagePart, doc: &[&SessionMessageEntry]) {
 /// so it stays put as the turn grows.
 fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionMessageEntry> {
     let mut entries: Vec<SessionMessageEntry> = Vec::new();
-    // The open turn's last activity and whether it was stopped.
-    let mut open: Option<(i64, bool)> = None;
-    let close = |entries: &mut Vec<SessionMessageEntry>, open: &mut Option<(i64, bool)>, live: bool| {
-        let Some((updated_at, stopped)) = open.take() else {
+    // The open turn's start (the person's message that began it, as a Zeron
+    // turn is timed from the send and as the mirror times it, droid_mirror.rs;
+    // else its own first message), its last activity and whether it was
+    // stopped.
+    let mut open: Option<(i64, i64, bool)> = None;
+    let close = |entries: &mut Vec<SessionMessageEntry>, open: &mut Option<(i64, i64, bool)>, live: bool| {
+        let Some((started_at, updated_at, stopped)) = open.take() else {
             return;
         };
         let Some(entry) = entries.last_mut() else {
@@ -278,7 +281,7 @@ fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionM
         } else {
             MessageStatus::Complete
         });
-        entry.duration_ms = (!live).then_some((updated_at - entry.created_at).max(0));
+        entry.duration_ms = (!live).then_some((updated_at - started_at).max(0));
     };
     for item in items {
         match item {
@@ -302,7 +305,7 @@ fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionM
             Item::Piece(piece) => {
                 let stopped = view.stopped_at.as_deref() == Some(piece.id.as_str());
                 match &mut open {
-                    Some((updated_at, was_stopped)) => {
+                    Some((_, updated_at, was_stopped)) => {
                         *updated_at = piece.updated_at.max(*updated_at);
                         *was_stopped |= stopped;
                         if let Some(entry) = entries.last_mut() {
@@ -310,7 +313,11 @@ fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionM
                         }
                     }
                     None => {
-                        open = Some((piece.updated_at, stopped));
+                        let started_at = entries
+                            .last()
+                            .filter(|e| e.role == MessageRole::User)
+                            .map_or(piece.created_at, |e| e.created_at.min(piece.created_at));
+                        open = Some((started_at, piece.updated_at, stopped));
                         // A turn that opens on a tool call is first a
                         // stand-in named for the call, then the saved reply
                         // under its own id. The entry keeps one name through
@@ -804,7 +811,7 @@ mod tests {
         assert_eq!(shape(&joined), [("u1".into(), 1), ("a1".into(), 2), ("u2".into(), 1), ("a3".into(), 1)]);
         assert_eq!(joined[1].role, MessageRole::Assistant);
         assert_eq!(joined[1].status, Some(MessageStatus::Complete));
-        assert_eq!(joined[1].duration_ms, Some(1), "from its first message to its last");
+        assert_eq!(joined[1].duration_ms, Some(2), "from the person's message that began it to its last");
     }
 
     #[test]
