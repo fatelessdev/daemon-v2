@@ -8,12 +8,18 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::json;
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales};
+use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
 
 fn page() -> (TestApp, Told) {
-    let entry = crate::ui_dir().join("droid_workstreams_fixture.luau");
+    page_in("droid_workstreams_fixture.luau", |_| {})
+}
+
+/// The plugin in a page's place (`fixture`), `more` adding the host's
+/// functions a page asks of it.
+fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Told) {
+    let entry = crate::ui_dir().join(fixture);
     let item = builtin("droid");
     let told: Told = Told::default();
     let heard = told.clone();
@@ -22,10 +28,11 @@ fn page() -> (TestApp, Told) {
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "store_set", "cost"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
+        more(&host);
         host.set_plugins(item.plugin().into_iter().collect());
         host
     });
@@ -42,6 +49,94 @@ fn publish(app: &TestApp, value: serde_json::Value) {
 
 fn said(told: &Told, name: &str) -> Vec<String> {
     told.borrow().iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect()
+}
+
+/// A node reading `droid.automations()` (no page draws them yet): the SDK
+/// beside a script of the test's own, in a folder of the run's, the host's
+/// `plugin.droid.droid` played here and its rules answered by the proxy's.
+#[test]
+fn droid_automations_reads_the_rows_the_proxy_publishes() {
+    let dir = std::env::temp_dir().join(format!("zgx-droid-automations-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(builtin_dir().join("droid").join("droid.luau"), dir.join("droid.luau")).unwrap();
+    let entry = dir.join("fixture.luau");
+    std::fs::write(
+        &entry,
+        r#"
+local droid = require("./droid")("droid")
+return ui.column {
+	id = "root",
+	ui.presence(function() return "shown" end, function(_)
+		local automations = droid.automations()
+		local preview = droid.automation.schedule("every Monday at 9am PST").preview
+		return ui.presence(function()
+			local now = automations()
+			if now == nil then
+				return "unheard"
+			end
+			local lines = {}
+			for _, r in now.rows do
+				table.insert(lines, `{r.name} · {r.status_label} · {r.schedule_label}`)
+			end
+			if now.failed then
+				table.insert(lines, `failed: {now.failed}`)
+			end
+			return table.concat(lines, "|")
+		end, function(key)
+			local texts = { ui.text { preview } }
+			for line in string.gmatch(key, "[^|]+") do
+				table.insert(texts, ui.text { line })
+			end
+			return ui.column(texts)
+		end)
+	end),
+}
+"#,
+    )
+    .unwrap();
+    let told: Told = Told::default();
+    let heard = told.clone();
+    let mut app = TestApp::new(move |runtime| {
+        let host = ScriptHost::new(runtime, &entry);
+        expose_own(&host, "droid");
+        let (heard, key) = (heard.clone(), "droid_watch_automations".to_string());
+        host.action("plugin.droid.droid_watch_automations", move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        host.function("plugin.droid.droid_rule", |asked: Value| match super::call(&value_json(&asked), |p| p == "droid") {
+            Ok(super::Asked::Local(answer)) => json_value(&answer),
+            other => json_value(&json!({ "error": format!("{other:?}") })),
+        });
+        host
+    });
+    app.frames(10);
+    assert_eq!(app.error(), None);
+    assert_eq!(said(&told, "droid_watch_automations"), vec!["true".to_string()], "the list wanted while the node shows");
+    assert!(app.tree().contains("\"unheard\""), "nothing read yet: {}", app.tree());
+    let listing = json!({
+        "automations": [
+            { "id": "nightly", "name": "Nightly", "path": "/a/nightly", "paused": true, "schedule": "0 6 * * 1-5" },
+            { "id": "broken", "name": "Broken", "path": "/a/broken", "latestRun": { "runId": "r", "status": "failure", "startedAt": "2026-11-05T04:06:00Z" } },
+        ],
+        "pendingSetups": [{ "automationUuid": "u-2", "state": "creating" }],
+    });
+    let mut list = super::automations::Automations::<()>::default();
+    let ticket = list.read_wanted().unwrap();
+    list.read_answered(ticket, Ok(listing));
+    publish(&app, json!({ "workstreams": null, "automations": list.published() }));
+    let tree = app.tree();
+    for text in [
+        "Runs every Monday at 9:00 AM PST (5:00 PM UTC)",
+        "Setting up… · Creating · Not configured",
+        "Broken · Failed · Not configured",
+        "Nightly · Paused · Weekdays at 6am UTC",
+    ] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    // A failed read: no rows, and why.
+    publish(&app, json!({ "automations": { "rows": [], "failed": "offline" } }));
+    let tree = app.tree();
+    assert!(tree.contains("\"failed: offline\"") && !tree.contains("Nightly"), "{tree}");
+    assert_eq!(app.error(), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -87,4 +182,392 @@ fn the_page_lists_each_workstream_as_the_proxy_shapes_it() {
     let tree = app.tree();
     assert!(tree.contains("\"1 agent · Working\"") && !tree.contains("Ship the parser"), "{tree}");
     assert_eq!(app.error(), None);
+}
+
+/// A Workstreams row is a button: pressed, it asks the proxy
+/// (`workstream_open`, the row's id alone) and opens the chat it answers
+/// with; a failure is said in the GPUI app's words.
+#[test]
+fn pressing_a_workstream_row_opens_the_chat_the_proxy_answers_with() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_workstreams_fixture.luau", move |host| {
+        let (open, asked) = (heard.clone(), heard.clone());
+        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match v["id"].as_str() {
+                Some("lead-a") => Ok(json!({ "chat": "c-a" })),
+                _ => Err("offline".to_string()),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+    });
+    publish(
+        &app,
+        json!({ "workstreams": [
+            { "id": "lead-a", "title": "Ship the parser", "agents": 2, "state": "working" },
+            { "id": "lead-b", "title": "Docs", "agents": 1, "state": "idle" },
+        ] }),
+    );
+    app.click("role:button \"Ship the parser\"");
+    app.frames(10);
+    assert_eq!(app.error(), None);
+    let asked: Vec<serde_json::Value> = said(&window, "droid_call").iter().map(|v| serde_json::from_str(v).unwrap()).collect();
+    assert_eq!(asked, vec![json!({ "op": "workstream_open", "id": "lead-a" })], "the id alone: the proxy decides");
+    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
+    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-a" })]);
+    // A failure: said, nothing opened.
+    app.click("role:button \"Docs\"");
+    app.frames(10);
+    assert_eq!(parsed(&told, "toast"), vec![json!("Couldn't resume the mission: offline")]);
+    assert_eq!(said(&window, "zeron.open").len(), 1);
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// The Automations page (`plugins-builtin/droid/auto_page.luau`) in its
+/// page's place: the welcome on the first visit, then the list as the proxy
+/// publishes and filters it; with none, "No automations yet".
+#[test]
+fn the_automations_page_draws_the_list_the_proxy_publishes() {
+    type List = super::automations::Automations<()>;
+    let list: Rc<RefCell<List>> = Rc::default();
+    let rules = list.clone();
+    let (mut app, told) = page_in("droid_automations_fixture.luau", move |host| {
+        let rules = rules.clone();
+        host.function("plugin.droid.droid_rule", move |asked: Value| match super::call(&value_json(&asked), |p| p == "droid" || p == "files") {
+            Ok(super::Asked::Local(answer)) => json_value(&answer),
+            Ok(super::Asked::Listed(asked)) => json_value(&rules.borrow().filtered(&asked)),
+            other => json_value(&json!({ "error": format!("{other:?}") })),
+        });
+    });
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+    assert!(said(&told, "add_page").iter().any(|v| v.contains("\"Automations\"")), "{:?}", told.borrow());
+    assert_eq!(said(&told, "droid_watch_automations"), vec!["true".to_string()]);
+    // The first visit: How automations work.
+    let tree = app.tree();
+    assert!(tree.contains("\"Put Droid to work on a trigger\""), "{tree}");
+    let listing = json!({
+        "automations": [
+            { "id": "nightly", "name": "Nightly", "path": "/a/nightly", "paused": true, "schedule": "0 6 * * 1-5" },
+            { "id": "broken", "name": "Broken", "path": "/a/broken", "latestRun": { "runId": "r", "status": "failure", "startedAt": "2026-11-05T04:06:00Z" } },
+        ],
+        "pendingSetups": [{ "automationUuid": "u-2", "state": "creating" }],
+    });
+    {
+        let mut l = list.borrow_mut();
+        let ticket = l.read_wanted().unwrap();
+        l.read_answered(ticket, Ok(listing));
+    }
+    let published = list.borrow().published();
+    publish(&app, json!({ "automations": published }));
+    let tree = app.tree();
+    for text in ["Automations", "New automation", "Title", "Trigger type", "Runs on", "Nightly", "Broken", "Setting up…", "This machine", "Scheduled"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    assert!(!tree.contains("No automations yet"), "{tree}");
+    // None at all.
+    *list.borrow_mut() = List::default();
+    {
+        let mut l = list.borrow_mut();
+        let ticket = l.read_wanted().unwrap();
+        l.read_answered(ticket, Ok(json!({ "automations": [], "pendingSetups": [] })));
+    }
+    let published = list.borrow().published();
+    publish(&app, json!({ "automations": published }));
+    let tree = app.tree();
+    assert!(tree.contains("\"No automations yet\"") && tree.contains("\"Browse templates\""), "{tree}");
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// The Automations page with the list below read, the welcome put away: the
+/// proxy's rules answered as `automations` answers them, Droid's models
+/// `models`; what the window and the host's agents are asked, heard.
+fn automations_page(models: serde_json::Value) -> (TestApp, Told, Told) {
+    type List = super::automations::Automations<()>;
+    let list: Rc<RefCell<List>> = Rc::default();
+    let rules = list.clone();
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_automations_fixture.luau", move |host| {
+        let rules = rules.clone();
+        host.function("plugin.droid.droid_rule", move |asked: Value| match super::call(&value_json(&asked), |p| p == "droid" || p == "files") {
+            Ok(super::Asked::Local(answer)) => json_value(&answer),
+            Ok(super::Asked::Listed(asked)) => json_value(&rules.borrow().filtered(&asked)),
+            other => json_value(&json!({ "error": format!("{other:?}") })),
+        });
+        for name in ["zeron.open", "zeron.compose.insert"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+        host.async_action("plugin.droid.droid_call", |_asked: Value| async move { Ok::<_, String>(Value::Nil) });
+        let (heard, models) = (heard.clone(), models.clone());
+        host.async_action("plugin.droid.agents", move |asked: Value| {
+            let asked = value_json(&asked);
+            let op = asked["op"].as_str().unwrap_or_default().to_string();
+            heard.borrow_mut().push(("agents".into(), op.clone()));
+            let answer = if op == "models" { models.clone() } else { json!({ "model": "m-1" }) };
+            async move { Ok::<_, String>(json_value(&answer)) }
+        });
+    });
+    {
+        let mut l = list.borrow_mut();
+        let ticket = l.read_wanted().unwrap();
+        l.read_answered(
+            ticket,
+            Ok(json!({
+                "automations": [
+                    { "id": "nightly", "name": "Nightly", "path": "/a/nightly", "paused": true, "schedule": "0 6 * * 1-5" },
+                    { "id": "broken", "name": "Broken", "path": "/a/broken" },
+                ],
+                "pendingSetups": [{ "automationUuid": "u-2", "state": "creating" }],
+            })),
+        );
+    }
+    let published = list.borrow().published();
+    publish(&app, json!({ "automations": published }));
+    app.click("role:button \"Skip\"");
+    app.frames(30);
+    assert_eq!(app.error(), None);
+    (app, told, window)
+}
+
+/// The page's Title header: none, ascending, descending, none again (`rCr`),
+/// the rows in each order; none is the list's own (setups first).
+#[test]
+fn the_automations_title_header_sorts_the_list() {
+    let (mut app, told, _) = automations_page(json!([]));
+    let order = |app: &mut TestApp| {
+        let tree = app.tree();
+        let mut at: Vec<(usize, &str)> = ["Setting up…", "Broken", "Nightly"]
+            .into_iter()
+            .map(|name| (tree.find(&format!("\"{name}\"")).unwrap_or_else(|| panic!("{name}: {tree}")), name))
+            .collect();
+        at.sort();
+        at.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&mut app), ["Setting up…", "Broken", "Nightly"], "none: the list's own order");
+    for want in [["Broken", "Nightly", "Setting up…"], ["Setting up…", "Nightly", "Broken"], ["Setting up…", "Broken", "Nightly"]] {
+        app.click("role:button \"Title\"");
+        app.frames(10);
+        assert_eq!(order(&mut app), want);
+    }
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// Create with Droid when Droid lists no model: the dialog stays and says
+/// so, no model is set and no chat opened.
+#[test]
+fn create_with_droid_with_no_model_keeps_the_dialog() {
+    let (mut app, told, window) = automations_page(json!([]));
+    app.click("droid-automations-new");
+    app.frames(20);
+    app.click("droid-templates-create-with-droid");
+    app.frames(20);
+    app.fill("droid-automation-droid-what", "Summarize my open pull requests every morning");
+    app.click("role:button \"Continue in chat\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"No models available.\"")), "{}", app.tree());
+    app.frames(20);
+    assert!(app.find("droid-automation-create-with-droid").is_some(), "the dialog stays: {}", app.tree());
+    assert!(said(&window, "zeron.open").is_empty() && said(&window, "zeron.compose.insert").is_empty(), "{:?}", window.borrow());
+    assert!(!said(&window, "agents").iter().any(|op| op == "set_default_model"), "{:?}", window.borrow());
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// Every screen of the Automations page, walked as a person would: a row's
+/// Overview and Dashboard, its edit form, the row menu, Templates and the
+/// five-step wizard with its step errors, Create with Droid filling the
+/// composer (not sending). The host's calls answered as the bridge shapes
+/// them (`automations::history`, `events`), the window's heard.
+#[test]
+fn the_automations_page_walks_every_screen() {
+    type List = super::automations::Automations<()>;
+    let list: Rc<RefCell<List>> = Rc::default();
+    let rules = list.clone();
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_automations_fixture.luau", move |host| {
+        let rules = rules.clone();
+        host.function("plugin.droid.droid_rule", move |asked: Value| match super::call(&value_json(&asked), |p| p == "droid" || p == "files") {
+            Ok(super::Asked::Local(answer)) => json_value(&answer),
+            Ok(super::Asked::Listed(asked)) => json_value(&rules.borrow().filtered(&asked)),
+            other => json_value(&json!({ "error": format!("{other:?}") })),
+        });
+        for name in ["zeron.open", "zeron.compose.insert"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+        let runs = json!({
+            "runs": [
+                { "runId": "r2", "kind": "scheduled", "status": "success", "startedAt": "2026-11-14T06:00:00Z", "durationMs": 64000, "sessionId": "s-2" },
+                { "runId": "r1", "kind": "manual", "status": "failed", "startedAt": "2026-11-13T06:00:00Z", "durationMs": 3000 },
+            ],
+            "totalCount": 2,
+        });
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            let asked = value_json(&asked);
+            let answer = match super::call(&asked, |p| p == "droid" || p == "files") {
+                Ok(super::Asked::Engine { answer: super::Answer::History(_), .. }) => super::automations::history(runs.clone(), None, chrono::Utc::now()),
+                Ok(super::Asked::Engine { answer: super::Answer::Events(page), .. }) => super::automations::events(runs.clone(), page),
+                Ok(super::Asked::Engine { answer: super::Answer::Visual, .. }) => {
+                    Ok(json!({ "exists": true, "content": "<html><body>theme</body></html>" }))
+                }
+                Ok(super::Asked::Open { .. } | super::Asked::Session { .. }) => Ok(json!({ "chat": "c-1" })),
+                Ok(super::Asked::Folder { .. }) => Ok(json!("/work")),
+                Ok(_) => Ok(serde_json::Value::Null),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|v| json_value(&v)) }
+        });
+        host.async_action("plugin.droid.agents", move |asked: Value| {
+            let asked = value_json(&asked);
+            let answer = match asked["op"].as_str() {
+                Some("models") => json!([{ "id": "m-1", "label": "Model One", "efforts": ["low", "high"] }]),
+                _ => json!({ "model": "m-1" }),
+            };
+            async move { Ok::<_, String>(json_value(&answer)) }
+        });
+    });
+    let ok = |app: &TestApp, told: &Told, at: &str| {
+        assert_eq!(app.error(), None, "{at}");
+        assert!(said(told, "problem").is_empty(), "{at}: {:?}", told.borrow());
+    };
+    let listing = json!({
+        "automations": [
+            { "id": "nightly", "name": "Nightly", "description": "Every night", "path": "/a/nightly", "paused": true, "schedule": "0 6 * * 1-5", "prompt": "Check it.", "model": "m-1" },
+            { "id": "broken", "name": "Broken", "path": "/a/broken", "latestRun": { "runId": "r", "status": "failure", "startedAt": "2026-11-05T04:06:00Z" } },
+        ],
+        "pendingSetups": [{ "automationUuid": "u-2", "state": "creating" }],
+    });
+    {
+        let mut l = list.borrow_mut();
+        let ticket = l.read_wanted().unwrap();
+        l.read_answered(ticket, Ok(listing));
+    }
+    let published = list.borrow().published();
+    publish(&app, json!({ "automations": published }));
+    // How automations work, skipped.
+    app.click("role:button \"Skip\"");
+    app.frames(30);
+    ok(&app, &told, "welcome");
+    assert!(!app.tree().contains("\"Put Droid to work on a trigger\""), "{}", app.tree());
+    // The row menu.
+    app.click("role:button \"Automation actions\" [3]");
+    app.frames(5);
+    let tree = app.tree();
+    for text in ["Run now", "Edit with session", "Resume", "Delete"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    app.key(zgx::input::Key::Escape);
+    app.frames(10);
+    ok(&app, &told, "menu");
+    // The trigger filter: "Trigger type" over its two choices, each with
+    // its glyph as Zeron's own chips list theirs (no letter tile in the
+    // accent); Scheduled applied, then All again.
+    app.click("role:button \"Filter automations\"");
+    app.frames(10);
+    assert!(app.find("role:listbox \"Filter automations\"").is_some(), "{}", app.tree());
+    assert!(app.find("role:listbox \"Filter automations\" >> \"Trigger type\"").is_some(), "{}", app.tree());
+    for tile in ["A", "S"] {
+        assert!(app.find(&format!("role:listbox \"Filter automations\" >> \"{tile}\"")).is_none(), "a letter tile {tile}: {}", app.tree());
+    }
+    // (No "Clear filters" while nothing is applied: Factory's R:547368.)
+    assert!(app.find("\"Clear filters\"").is_none(), "{}", app.tree());
+    app.click("role:listbox \"Filter automations\" >> \"Scheduled\"");
+    app.frames(10);
+    assert!(app.find("role:button \"Filter automations, 1 applied\"").is_some(), "{}", app.tree());
+    app.click("role:button \"Filter automations, 1 applied\"");
+    app.frames(10);
+    app.click("role:listbox \"Filter automations, 1 applied\" >> \"All\"");
+    app.frames(10);
+    assert!(app.find("role:button \"Filter automations\"").is_some(), "{}", app.tree());
+    // Applied again, "Clear filters" under it takes it back to All.
+    app.click("role:button \"Filter automations\"");
+    app.frames(10);
+    app.click("role:listbox \"Filter automations\" >> \"Scheduled\"");
+    app.frames(10);
+    app.click("role:button \"Filter automations, 1 applied\"");
+    app.frames(10);
+    app.click("\"Clear filters\"");
+    app.frames(10);
+    assert!(app.find("role:button \"Filter automations\"").is_some(), "{}", app.tree());
+    ok(&app, &told, "trigger filter");
+    // A row: its Overview.
+    app.click("role:button \"Nightly\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Triggers\"") && a.tree().contains("\"Go to Session\"")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Configuration", "Prompt", "Events", "Model One", "Check it."] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    ok(&app, &told, "overview");
+    // Its Dashboard (once the detail has faded in: a node fading in takes
+    // no clicks yet).
+    app.frames(20);
+    app.click("role:tab \"Dashboard\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Recent runs\"")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.tree().lines().any(|l| l.contains("#droid-automation-fullscreen") && !l.contains("disabled"))), "{}", app.tree());
+    ok(&app, &told, "dashboard");
+    // Edit: Save off until a field changes.
+    app.click("droid-automation-edit");
+    app.frames(10);
+    ok(&app, &told, "edit");
+    let save = |app: &mut TestApp| app.tree().lines().find(|l| l.contains("#droid-automation-edit-save")).unwrap_or_default().to_string();
+    assert!(save(&mut app).contains("disabled"), "{}", app.tree());
+    app.fill("droid-automation-edit-name", "Nightly run");
+    app.frames(5);
+    assert!(!save(&mut app).contains("disabled"), "{}", app.tree());
+    ok(&app, &told, "edit changed");
+    app.click("droid-automation-edit-cancel");
+    app.frames(10);
+    ok(&app, &told, "edit cancelled");
+    // Back to the list, then Templates and the wizard.
+    app.click("role:link \"Automations\"");
+    app.frames(20);
+    app.click("droid-automations-new");
+    app.frames(20);
+    ok(&app, &told, "templates");
+    app.click("droid-template-scheduled");
+    app.frames(20);
+    ok(&app, &told, "wizard");
+    app.click("droid-wizard-next");
+    app.frames(5);
+    assert!(app.tree().contains("\"Add a name\""), "{}", app.tree());
+    app.fill("droid-wizard-name", "Morning digest");
+    app.click("droid-wizard-next");
+    app.frames(10);
+    app.fill("droid-wizard-schedule", "0 9 * * *");
+    app.frames(5);
+    app.click("droid-wizard-next");
+    app.frames(10);
+    app.click("droid-wizard-next");
+    app.frames(10);
+    app.click("droid-wizard-next");
+    app.frames(5);
+    assert!(app.tree().contains("\"Describe what Droid should do\""), "{}", app.tree());
+    app.fill("droid-wizard-prompt", "Summarize my pull requests.");
+    app.click("droid-wizard-next");
+    app.frames(10);
+    assert!(app.tree().contains("\"Create with session\""), "{}", app.tree());
+    ok(&app, &told, "wizard steps");
+    app.click("droid-wizard-cancel");
+    app.frames(20);
+    // Create with Droid: the composer filled, not sent.
+    app.click("droid-templates-create-with-droid");
+    app.frames(20);
+    ok(&app, &told, "create with droid");
+    assert!(app.find("droid-automation-create-with-droid").is_some(), "{}", app.tree());
+    app.fill("droid-automation-droid-what", "Summarize my open pull requests every morning");
+    app.click("role:button \"Continue in chat\"");
+    assert!(app.wait_until(|_| !said(&window, "zeron.compose.insert").is_empty()), "{:?}", window.borrow());
+    assert_eq!(said(&window, "zeron.open"), vec!["\"home\"".to_string()]);
+    let draft = &said(&window, "zeron.compose.insert")[0];
+    assert!(draft.contains("Summarize my open pull requests every morning") && !draft.contains("with Factory"), "{draft}");
+    assert!(said(&told, "send").is_empty());
+    ok(&app, &told, "end");
 }

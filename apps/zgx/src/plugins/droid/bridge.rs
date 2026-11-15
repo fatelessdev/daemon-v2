@@ -1,23 +1,25 @@
 //! The window's side of a plugin's Droid (droid.rs): each plugin's
-//! `plugin.<id>.droid` and its two actions, and what they share while any
+//! `plugin.<id>.droid` and its actions, and what they share while any
 //! page shows the workstreams: the one broadcast watch, the read every
 //! `REFRESH` and as the window comes to the front, and the window's chats
-//! (sessions.rs `with_chats`) as they change. Bridge methods of Daemon's
-//! own, kept out of mod.rs (which calls `droid_expose` once per plugin,
-//! beside its GitHub).
+//! (sessions.rs `with_chats`) as they change. The automations' side is
+//! automations_bridge.rs. Bridge methods of Daemon's own, kept out of mod.rs
+//! (which calls `droid_expose` once per plugin, beside its GitHub).
 
 use std::{rc::Rc, time::Duration};
 
 use serde_json::{Value as Json, json};
 use zgx_script::{Shared, Value};
 
-use super::super::{Bridge, call, json_value, value_json};
+use super::super::{Bridge, call, json_value};
+use super::automations::{Landed, READ_BOUND};
 use super::{Heard, REFRESH, WORKING_STATES, WORKSTREAMS};
 
 impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
-    /// (`droid_call`), and whether it wants the workstreams kept up to date
-    /// (`droid_watch`, true while its page shows).
+    /// (`droid_call`; a rule a form asks as it types, now: `droid_rule`), and
+    /// whether it wants the workstreams or the automations kept up to date
+    /// (`droid_watch`, `droid_watch_automations`, true while its page shows).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
@@ -28,18 +30,22 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
-                async move {
-                    let item = me.upgrade().and_then(|b| b.item(&plugin));
-                    let asked = value_json(&asked);
-                    let (method, params) = super::call(&asked, |p| item.as_ref().is_some_and(|i| i.may(p)))?;
-                    let reply = call(method, params).await?;
-                    // (Only the workstreams are wired: answered as rows of
-                    // this reply, which isn't kept. What the pages show is
-                    // the window's one read's (`droid_list`), so an answer
-                    // landing late never overwrites a newer listing.)
-                    let b = me.upgrade().ok_or("This plugin isn't on")?;
-                    let rows = b.droid.borrow().rows_of(&reply);
-                    Ok(json_value(&rows))
+                // (Answered in automations_bridge.rs. The workstreams asked
+                // this way are rows of this reply, which isn't kept: what the
+                // pages show is the window's one read's (`droid_list`), so an
+                // answer landing late never overwrites a newer listing.)
+                async move { Bridge::droid_answer(me, plugin, asked).await }
+            }
+        });
+        host.function(format!("plugin.{id}.droid_rule"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| Bridge::droid_rule(&me, &plugin, &asked)
+        });
+        host.action(format!("plugin.{id}.droid_watch_automations"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_automations(&plugin, on.truthy());
                 }
             }
         });
@@ -190,30 +196,45 @@ impl Bridge {
     }
 
     /// The workstreams read again, then published: one read on its way at
-    /// a time, and at most one more wanted after it. A read that failed
-    /// keeps what was last listed (with nothing listed, the page shows what
-    /// the chats alone give); the next is the next `REFRESH`'s.
+    /// a time, and at most one more wanted after it. A read that failed, or
+    /// had no answer within `READ_BOUND` (deviation 130), keeps what was
+    /// last listed (with nothing listed, the page shows what the chats alone
+    /// give); the next is the next `REFRESH`'s, as the GPUI section's.
     fn droid_list(self: &Rc<Self>) {
-        if !self.droid.borrow_mut().read_wanted() {
-            return;
-        }
+        let Some(ticket) = self.droid.borrow_mut().read_wanted() else { return };
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             let answer = call(WORKSTREAMS, json!({})).await;
-            let Some(b) = me.upgrade() else { return };
-            if let Err(why) = &answer {
-                eprintln!("zeron-zgx: plugins: the workstreams weren't read: {why}");
-            }
-            // (The chats as they are now, with the listing: a lead's chat
-            // can get its session without the window's `sessions` moving,
-            // and its row would be listed twice, by session and by chat.)
-            crate::sessions::with_chats(|here, chats| b.droid.borrow_mut().chats_read(here, chats));
-            let again = b.droid.borrow_mut().read_answered(answer.ok());
-            b.droid_publish();
-            if again {
-                b.droid_list();
+            if let Some(b) = me.upgrade() {
+                b.droid_listed(ticket, answer);
             }
         });
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(READ_BOUND).await;
+            if let Some(b) = me.upgrade() {
+                b.droid_listed(ticket, Err(format!("Droid's daemon did not answer {WORKSTREAMS} within {} s", READ_BOUND.as_secs())));
+            }
+        });
+    }
+
+    /// Try `ticket` of the workstreams' read landed (its answer, or the
+    /// bound passing, whichever is first; the other is then stale).
+    fn droid_listed(self: &Rc<Self>, ticket: u64, answer: Result<Json, String>) {
+        let why = answer.as_ref().err().cloned();
+        let landed = self.droid.borrow_mut().read_answered(ticket, answer.ok());
+        let Landed::Done { again } = landed else { return };
+        if let Some(why) = why {
+            eprintln!("zeron-zgx: plugins: the workstreams weren't read: {why}");
+        }
+        // (The chats as they are now, with the listing: a lead's chat can
+        // get its session without the window's `sessions` moving, and its
+        // row would be listed twice, by session and by chat.)
+        crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
+        self.droid_publish();
+        if again {
+            self.droid_list();
+        }
     }
 
     fn droid_heard(self: &Rc<Self>, broadcast: &Json) {
@@ -254,12 +275,12 @@ impl Bridge {
     }
 
     /// What the window holds, to each plugin that shows it and may.
-    fn droid_publish(&self) {
+    pub(super) fn droid_publish(&self) {
         let (value, to): (Value, Vec<Shared>) = {
             let d = self.droid.borrow();
             let to = d
-                .watching
-                .iter()
+                .showing()
+                .into_iter()
                 .filter(|p| self.item(p).is_some_and(|i| i.may("droid")))
                 .filter_map(|p| d.shared.get(p).cloned())
                 .collect();

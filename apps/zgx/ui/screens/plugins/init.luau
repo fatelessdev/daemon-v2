@@ -184,6 +184,11 @@ local function run(r: any)
 			route.open_session(to.session)
 		elseif type(to) == "table" and type(to.settings) == "string" and to.settings ~= "account" then
 			route.settings(to.settings)
+		-- (Daemon: a plugin's page, `{ plugin, page }`: the Droid plugin's
+		-- workstream tab opening its Automations page, Factory's "Open in
+		-- Automations".)
+		elseif type(to) == "table" and type(to.plugin) == "string" and type(to.page) == "string" then
+			route.plugin_page(to.plugin, to.page)
 		end
 	elseif r.kind == "compose" and type(r.value) == "string" then
 		chat.store.insert(string.sub(r.value, 1, 20000))

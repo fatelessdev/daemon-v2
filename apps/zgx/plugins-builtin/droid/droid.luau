@@ -2,52 +2,278 @@
 -- Droid, through Daemon ("droid"): what the app's proxy
 -- (apps/zgx/src/plugins/droid.rs) hears of this device's Droid, for this
 -- plugin alone. Kept here rather than in zeron.luau, so upstream's SDK stays
--- as it ships.
+-- as it ships. The proxy decides; a page draws what it's given, in the words
+-- it's given (Factory's, as the GPUI app shows them).
 --
 --   droid.workstreams()   in a build function: keeps the workstreams up to
 --                         date while the node shows (Droid's daemon pushes
 --                         its working states; the app reads them again every
 --                         30 seconds and as the window comes to the front)
 --                         and returns a function reading them: `{ { id,
---                         chat?, title?, agents, state } }`, most recently
---                         active first (`state` "question" | "approval" |
---                         "working" | "idle"; no `title`: untitled), or nil
---                         until first read
+--                         chat?, title?, agents, state, sessions } }`, most
+--                         recently active first (`state` "question" |
+--                         "approval" | "working" | "idle"; no `title`:
+--                         untitled; `sessions` the lead's and every agent's
+--                         Droid session, the lead's first: what its
+--                         Automations tab filters by), or nil until first read
+--
+--   droid.workstream.open(id)  a row pressed: a promise of { chat }, the
+--                         chat to open: the one that holds its lead, else a
+--                         new chat resumed on the lead (the proxy decides
+--                         which, from what it listed). Failed: the bare
+--                         reason (say it as `workstreams.resume_failed`)
+--
+--   droid.automations()   in a build function: keeps this device's
+--                         automations up to date while the node shows (read
+--                         again every 30 seconds, as the window comes to the
+--                         front, and after any automation action, by any
+--                         plugin) and returns a function reading them, nil
+--                         until first read, then `{ rows = { Row }, failed =
+--                         string? }`. `failed`: the last read failed (`rows`
+--                         is empty then; the GPUI page says "Couldn't load
+--                         automations on This machine."). Rows run as
+--                         Factory's list orders them: setups Droid hasn't
+--                         scaffolded first, then by name. A Row:
+--     id, name, description?, uuid?
+--     status         "creating" | "running" | "paused" | "degraded" |
+--                    "failed" | "active": the list's dot
+--     status_label   "Creating" … "Active";  tone "info" | "neutral" |
+--                    "warning" | "error" | "success" (the dot's colour)
+--     spinner        the dot spins (a pause or resume on its way, a run, a
+--                    setup);  tooltip  the dot's ("Pausing…", "Resuming…",
+--                    else status_label);  pausing  true | false | nil
+--     chip, chip_label, chip_tooltip?   the detail page's chip: "active" |
+--                    "paused" | "active_degraded" | "creating"
+--     pane_status, pane_status_label    the workstream tab's filter:
+--                    "active" | "paused"
+--     paused, trigger ("scheduled"), trigger_label ("Scheduled"), runs_on
+--                    ("This machine")
+--     schedule?      the cron;  schedule_label  the Overview's SCHEDULE
+--                    ("Weekdays at 6am UTC", "<cron> (UTC)" with
+--                    schedule_raw true: draw it mono, or "Not configured")
+--     last_run_label "Nov 3, 2026 · 04:06Z" or "Never", from the listing
+--                    alone (the Overview's is history(id)'s)
+--     model?, reasoning_effort?, prompt?, working_directory?, next_run_at?,
+--     last_run_at?, target_session_id? (the workstream tab lists those
+--     aimed at its lead or agents), workstream_id?, template_id?, valid
+--     run_now_unavailable?   why Run now is off (its tooltip)
+--     actions_unavailable?   why every action but Delete is off (a setup)
+--     pending?       { session?, waiting_for_input, failed }: a setup under
+--                    way (its row opens its session; waiting_for_input:
+--                    Factory's Attention dialog first)
+--
+--   droid.automation      what one automation is asked; each a promise:
+--     .history(id)        { last_run_label, success_rate_label ("92%", "—"),
+--                         success_rate_7d?, last_run?, runs = { Run },
+--                         recent = { Run } (the Dashboard's ten), total,
+--                         stats = { days = { { date, succeeded, failed } }
+--                         (14 UTC days), runs, runs_label ("RUNS (14D)"),
+--                         failed, success_rate?, success_rate_label,
+--                         average_duration_ms?, average_duration_label,
+--                         sample_label } }. A Run: { id, kind?, status,
+--                         outcome ("success" | "failure" | "in_progress" |
+--                         "cancelled" | "pending"), outcome_label ("Success",
+--                         "Failed", …), event_label ("Run success", …), tone,
+--                         started_at, started_label ("2026-11-03 04:06", "…
+--                         (create)"), duration_ms?, duration_label ("42s",
+--                         "—"), session?, error? }
+--     .events(id, page?)  a page of the Events (ten a page, from 0): { runs
+--                         = { Run }, total, page, summary ("1-10 of 18"),
+--                         page_label ("Page 1"), has_next }
+--     .visual(id, session?)  the run's page as Droid gives it: { exists,
+--                         content? (HTML, for a `web` view), isStale }
+--     .pause(id), .resume(id), .delete(id)   nil once done (ask Delete's
+--                         confirmation first; nothing but Delete while a
+--                         setup runs)
+--     .edit(id, update)   Save: `update` the whole form, { name, schedule
+--                         (plain words or cron; sent as cron), prompt,
+--                         description?, model?, reasoning_effort?,
+--                         working_directory? }; nil once saved, else
+--                         "Failed to save automation: …"
+--     .run_now(id)        { chat }: the `[Automation] <name>` chat its run
+--                         went to, to open ("Failed to run automation: …")
+--     .setup(fields)      Create with session: { chat }, the setup chat
+--                         ("Failed to create automation: …"); `fields` the
+--                         wizard's: { name, description?, schedule, prompt,
+--                         model?, reasoning_effort?, working_directory?,
+--                         visualization?, memory?, template? }
+--     .review(id, focus?) Review & Improve's Start session: { chat }
+--                         ("Failed to start the session: …")
+--     .open_session(session, title?)  a run's (or a setup's) Droid session
+--                         opened: { chat }, the chat that holds it, else a
+--                         new Droid chat bound to it ("Couldn't open the
+--                         Droid session: …")
+--     .refresh()          the list read again now, for every page
+--   droid.folder(title?)  a promise of the folder chosen in the window's
+--                         folder dialog (its path), or nil ("files" too)
+--   and the rules a form asks as it types, answered now (no promise; `{
+--   error }` if this plugin may not):
+--     .schedule(text)     { cron?, valid (empty or reads), preview? ("Runs
+--                         every Monday at 9:00 AM PST (5:00 PM UTC)"),
+--                         error?, placeholder }
+--     .schedule_label(cron?)  { label, raw }
+--     .check_edit(update, initial?)  { errors = { name?, schedule?,
+--                         description? }, preview?, ready (Save would send),
+--                         changed (a field differs from `initial`'s, the
+--                         same fields: Save stays off, "No changes have been
+--                         made", until one does) }
+--     .filter(opts)       which rows a list shows, from the list as last read
+--                         (read it in a build that reads droid.automations()
+--                         to follow it): `opts` { query?, trigger? ("all" |
+--                         "scheduled"), statuses? ({ "active" | "paused" }),
+--                         sessions? (only those aimed at one), sort?
+--                         ("none" | "asc" | "desc": by name, before the
+--                         paging), page_size?, page? (from 0) } → { ids
+--                         (the page's, in order),
+--                         matched, total (before the search and filters),
+--                         page, page_count, summary ("15 of 18"), applied
+--                         (filters set) }
+--     .check_setup(fields)  { errors = { name?, schedule?, where?,
+--                         instructions?, additional? } }: each wizard
+--                         step's, none when it's complete
+--     .templates(query?)  { use_cases = { Template }, from_scratch = {
+--                         Template } }, as the search leaves them; a
+--                         Template: { id, name, description, wizard_title,
+--                         schedule?, schedule_label?, prompt,
+--                         memory_strategy? }
+--     .welcome()          { cards = { { title, eyebrow, runs = { { text,
+--                         term } } } } }: `term` runs emphasised
+--     .draft(name, description)  Create with Droid: { draft? (the new
+--                         chat's composer text; none without a
+--                         description), suggestions }
 
 return function(id: string): any
 	local prefix = `plugin.{id}`
 	local heard = ui.shared(`{prefix}.droid`, {} :: any)
 	local M = {}
 
-	-- How many nodes show the workstreams; the host told only as that goes
-	-- from none to some and back.
-	local showing = 0
-	local told = false
-	local asking = false
-	local function tell()
-		asking = false
-		if (showing > 0) ~= told then
-			told = showing > 0
-			ui.invoke(`{prefix}.droid_watch`, told)
+	-- How many nodes show `what`; the host told (`action`) only as that
+	-- goes from none to some and back.
+	local function shown(action: string): () -> ()
+		local showing = 0
+		local told = false
+		local asking = false
+		local function tell()
+			asking = false
+			if (showing > 0) ~= told then
+				told = showing > 0
+				ui.invoke(`{prefix}.{action}`, told)
+			end
 		end
-	end
-	local function soon()
-		if not asking then
-			asking = true
-			ui.after(0, tell)
+		local function soon()
+			if not asking then
+				asking = true
+				ui.after(0, tell)
+			end
+		end
+		return function()
+			showing += 1
+			soon()
+			pcall(ui.on_cleanup, function()
+				showing -= 1
+				soon()
+			end)
 		end
 	end
 
+	local workstreams = shown("droid_watch")
 	function M.workstreams(): () -> any
-		showing += 1
-		soon()
-		pcall(ui.on_cleanup, function()
-			showing -= 1
-			soon()
-		end)
+		workstreams()
 		return function(): any
 			return (heard:get() or {}).workstreams
 		end
+	end
+
+	local automations = shown("droid_watch_automations")
+	function M.automations(): () -> any
+		automations()
+		return function(): any
+			return (heard:get() or {}).automations
+		end
+	end
+
+	local function ask(op: string, fields: { [string]: any }?): any
+		local asked: { [string]: any } = fields or {}
+		asked.op = op
+		return ui.call(`{prefix}.droid_call`, asked)
+	end
+	local function rule(op: string, fields: { [string]: any }?): any
+		local asked: { [string]: any } = fields or {}
+		asked.op = op
+		return ui.call_sync(`{prefix}.droid_rule`, asked)
+	end
+
+	local A = {}
+	function A.history(automation: string): any
+		return ask("automation_history", { id = automation })
+	end
+	function A.events(automation: string, page: number?): any
+		return ask("automation_events", { id = automation, page = page or 0 })
+	end
+	function A.visual(automation: string, session: string?): any
+		return ask("automation_visual", { id = automation, session = session or ui.null })
+	end
+	function A.pause(automation: string): any
+		return ask("automation_pause", { id = automation })
+	end
+	function A.resume(automation: string): any
+		return ask("automation_resume", { id = automation })
+	end
+	function A.delete(automation: string): any
+		return ask("automation_delete", { id = automation })
+	end
+	function A.edit(automation: string, update: { [string]: any }): any
+		return ask("automation_edit", { id = automation, update = update })
+	end
+	function A.run_now(automation: string): any
+		return ask("automation_run", { id = automation })
+	end
+	function A.setup(fields: { [string]: any }): any
+		return ask("automation_setup", { setup = fields })
+	end
+	function A.review(automation: string, focus: string?): any
+		return ask("automation_review", { id = automation, focus = focus or ui.null })
+	end
+	function A.schedule(text: string): any
+		return rule("schedule", { text = text })
+	end
+	function A.schedule_label(cron: string?): any
+		return rule("schedule_label", { cron = cron or ui.null })
+	end
+	function A.check_edit(update: { [string]: any }, initial: { [string]: any }?): any
+		return rule("automation_check_edit", { update = update, initial = initial or ui.null })
+	end
+	function A.filter(opts: { [string]: any }): any
+		return rule("automation_filter", table.clone(opts))
+	end
+	function A.open_session(session: string, title: string?): any
+		return ask("automation_open_session", { session = session, title = title or ui.null })
+	end
+	function A.refresh(): any
+		return ask("automations_refresh")
+	end
+	function A.check_setup(fields: { [string]: any }): any
+		return rule("automation_check_setup", { setup = fields })
+	end
+	function A.templates(query: string?): any
+		return rule("automation_templates", { query = query or "" })
+	end
+	function A.welcome(): any
+		return rule("automation_welcome")
+	end
+	function A.draft(name: string?, description: string?): any
+		return rule("automation_draft", { name = name or "", description = description or "" })
+	end
+	M.automation = A
+
+	M.workstream = {
+		open = function(workstream: string): any
+			return ask("workstream_open", { id = workstream })
+		end,
+	}
+
+	function M.folder(title: string?): any
+		return ask("folder", { title = title or "" })
 	end
 
 	return M

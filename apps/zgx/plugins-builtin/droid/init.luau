@@ -3,20 +3,42 @@
 -- Workstreams, listing this device's workstreams (a lead session and the
 -- agents it spawned, GLOSSARY.md) as the GPUI sidebar's section lists them,
 -- each row the lead's name, how many agents it has and what its team most
--- needs (a question, an approval, an agent at work). The rows come shaped
+-- needs (a question, an approval, an agent at work); pressed, it opens the
+-- lead's chat. The rows come shaped
 -- and ordered from the app's proxy (droid.luau, apps/zgx/src/plugins/
 -- droid.rs): the plugin draws them and decides nothing.
 --
 -- Plain design-system rows for now (`@ds`, as lent to plugins): the page's
 -- real design waits on its mockups.
+--
+-- Automations (auto_page.luau): a second page of its own, under
+-- Workstreams in the sidebar, as Workstreams is (deviation 116); and a
+-- workstream's Automations tab in its lead's chat panel ("panel.tabs"),
+-- opened from the panel's empty page (its letter, A) while the chat is a
+-- lead's.
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
 local ListRow = require("@ds/list_row").ListRow
 local Text = require("@ds/text")
 local EmptyState = require("@ds/empty_state")
+local PanelHome = require("@ds/panel_home")
 
 type Row = { id: string, chat: string?, title: string?, agents: number, state: string }
+
+local automations = require("./auto_page")(zeron, droid)
+local parts = automations.parts
+
+-- A row pressed opens its lead's chat, as the GPUI section's row does
+-- (crates/ui/src/shell/workstreams_section.rs `render_workstream_row`): the
+-- proxy answers with the chat that holds it, else a new one resumed on the
+-- lead (shell.rs `resume_mission`), and says why when it can't
+-- ("Couldn't resume the mission: …", the GPUI app's words).
+local function open(id: string)
+	droid.workstream.open(id):after(parts.open_chat, function(err: any)
+		parts.fail(zeron.s("workstreams.resume_failed", { err = parts.reason(err) }))
+	end)
+end
 
 local function row(w: Row): Node
 	local title = w.title or zeron.s("workstreams.untitled")
@@ -27,6 +49,9 @@ local function row(w: Row): Node
 	return ListRow {
 		class = "droid-workstream-row",
 		label = title,
+		on_click = function()
+			open(w.id)
+		end,
 		ui.column {
 			w_full = true,
 			px = "$space.3",
@@ -76,5 +101,72 @@ zeron.page {
 				return ui.column { w_full = true, table.unpack(list) }
 			end, { w_full = true }),
 		}
+	end,
+}
+
+local PANE = "droid-automations"
+
+zeron.page {
+	id = "automations",
+	title = zeron.t("page.automations"),
+	icon = "clock-circle",
+	build = function(_page: any): Node
+		return automations.Page {}
+	end,
+}
+
+zeron.tab(PANE, function(tab: any): Node
+	return automations.Pane { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
+
+-- The panel's empty page: Automations (Factory's right pane launcher,
+-- `rightPaneV2Launcher.automations`, R:562799), after Zeron's own rows and
+-- only on a lead's chat, its letter A (`panel_key`, as the Git plugin's C
+-- and H).
+zeron.place {
+	at = "hook:panel.empty",
+	after = function(): Node
+		local session = zeron.context("session")
+		local panel = zeron.context("panel")
+		if not session or not panel then
+			return ui.div {}
+		end
+		local teams = droid.workstreams()
+		local function lead(): boolean
+			return automations.sessions_of(teams(), session.id) ~= nil
+		end
+		local function open()
+			panel.open_tab {
+				kind = PANE,
+				title = zeron.s("automations.pane.tab"),
+				icon = "clock-circle",
+				data = { chat = session.id, key = `{PANE}:{session.id}` },
+			}
+		end
+		local key = zeron.live("panel_key")
+		local now = key()
+		local seen = if type(now) == "table" then now.n else nil
+		ui.effect(function()
+			local k = key()
+			if type(k) ~= "table" or k.n == seen then
+				return
+			end
+			seen = k.n
+			if string.upper(tostring(k.key or "")) == "A" and lead() then
+				ui.after(0, open)
+			end
+		end)
+		return ui.show(lead, ui.column {
+			id = "droid-empty-rows",
+			w_full = true,
+			gap = "$zeron.list.gap",
+			PanelHome.Choice {
+				id = "droid-open-automations",
+				icon = "clock-circle",
+				label = zeron.t("automations.pane.tab") :: any,
+				key = "A",
+				on_click = open,
+			},
+		})
 	end,
 }

@@ -129,6 +129,11 @@ zeron-proto = { path = "../../crates/proto" }
 # (Already in the build through zeron-proto: its times are chrono's, and its
 # rows are read straight from the engine's JSON, not cloned first.)
 chrono = "0.4"
+# Daemon's automations' schedules, words and cron (src/plugins/droid/
+# automations/schedule.rs): the GPUI app's patterns and named time zones, at
+# its versions.
+regex = "1"
+chrono-tz = { version = "=0.10.4", features = ["case-insensitive"] }
 serde = "1"
 zeron-update = { path = "../../crates/update" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
