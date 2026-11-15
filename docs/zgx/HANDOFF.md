@@ -10,14 +10,14 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > - **Code: the worktree `.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, nothing pushed.** Upstream Zeron v0.3.4 is merged there; all implementation happens there. These notes live on `daemon/workstream-parity` in the main checkout.
 > - **Built and committed on zgx:** B1 zgx on Daemon's engine, B2 plugin plumbing, the mirror (deviation 114), B3 autonomy chip (`5823e68d`), B4 to B6 the Automations page, proxy and Workstreams row (`fe2d7034`), B9 background processes in Zeron's task list (`f6ea2c10`, row 132), B8 test engine's keeper off 37643 (`67aee8d7`), B7 Droid's status line in the turn's working word's place (`70d36d8e`, row 43), B10 wallpaper in chats (`d87a3508`). Tests at session 17: harness `droid::` 117, zgx `plugins::droid` 51, `chat_wallpaper` 5, `wallpaper` 6 (+1 ignored), `i18n_tests` 4. B7 to B10 not seen in the app yet.
-> - **B11 is building** (see "The builder").
+> - **B11 and B13 are building** (see "The builder").
 > - **The user's rules for this round (`decisions.md`):** build every brief whose research is ticked, test it, commit it on the worktree branch without waiting for the user's own try; drive the app only at the very end, with one Haiku 5.5 in-app check at high effort (memory `in-app-check-by-haiku`); stop and ask the user only when you cannot go on without them. Session 17: an Opus session only builds, from ticked research; no research on Fable in a building session.
 > - **Progress (session 16's estimate):** research about half done (7 of 14 worklist rows ticked); built on zgx about 25%. The unticked rows (roster, missions, shared folder, models, worktrees, spec review, session actions, PRs and settings) need research, on a Fable session, before any brief (`findings/5-ledger-and-worklist.md` 5.1).
 
 ## Do next, in this order
 
 1. **B11** (`briefs/B11-listeners-card-and-flow.md`): when its builder reports, review the diff, run `plugins::droid`, commit by file. Then fix deviation row 43's pointer to the deleted `docs/zgx/handover/B7/state.md` (in the worktree's `references/factory-deviations.md`; say the reason inline instead).
-2. **B12** (`briefs/B12-ledger-migration-tab.md`) after B11's commit, the same way.
+2. **B13** (`briefs/B13-engine-accepts-only-its-daemon.md`, the user's yes): review, run `droid::daemon`, commit. **B12** (`briefs/B12-ledger-migration-tab.md`) after B11's commit, the same way.
 3. Run `bun docs/zgx/reference/fresh.ts --rev claude/zgx-upstream-merge-349f10`; correct what it lists. Merge `reference/B11-keep.md` (and B12's) into a topic file.
 4. **Last, the in-app check** by a Haiku 5.5 subagent at high effort: bugs A and E (fixed in `fe2d7034`), B7's status line, B9's tasks, B10's wallpaper and its default look choices, B11/B12 if built. The method and evidence rules are in `briefs/B6-in-app-check.md`; write a new check brief from it. Launch the test zgx only with `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1` and run its `-Check` right after (`reference/zgx-test-launch.md`). Check every claim against its screenshots.
 5. **For a Fable session, not an Opus one:** the research left (`research.md`, the R8 worklist in 5.1), the checks that need a running app (5.8 folder trust, 5.2 where "before `#sidebar`" lands, 5.7 a dialog from a row menu, 5.6 Markdown selection in a plugin tab), the loops pill's short read (5.16), and R13, the mockups, which need the user.
@@ -25,7 +25,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Waiting on the user
 
-- **B8's optional guard (asked in session 17).** The engine already closes a stray Droid on 37643 at its first check (Factory's `XH`, `must_stop` in `crates/harness/src/droid/daemon.rs`); after it has launched it trusts any Droid answering there (`LAUNCHED`, and `start()` returns once anything listens). The change: remember the spawned child's pid and, when a *different* pid is seen on the port, stop it and start again. Session 17 recommends it with two guards: act only when Windows names a different pid, never on none/0 (B8's builder saw no listener on 37643 in 37 of 40 samples while the daemon ran); a deviation row (Factory trusts after its first check). It takes effect only in an installed build, and installing any build already replaces the running daemon, so the user installs after the current work is done.
+- **B8's optional guard: ANSWERED, yes** (the user, 2026-11-15, session 17; `decisions.md`). Being built as B13.
 - **A model's `default` mark carried to plugins**, so Create with Droid starts on Droid's real default (open since B6 part d).
 - **B9's stop message:** Factory's TUI posts "PID N - <label> was stopped" after a kill (`droid/src/app.tsx` 10496-10504); zgx's task list just drops the row. Left out; row 132 says it waits on the user.
 - **B7's host hop, to confirm:** the plugin hands its worded line to the host (`droid_turn_word`, the window's `chat.turn_word`), which Zeron's turn foot reads; a plugin can only add or replace nodes, so it can't swap the working word only while the line applies. No zh-Hans words for the two lines (English shows).
@@ -36,7 +36,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-15 about 16:45 UTC (session 17): B11 is RUNNING** (an Opus 5.5 subagent at high effort, started about 16:35 UTC, on `briefs/B11-listeners-card-and-flow.md`; told not to commit; its keep-file goes to `reference/B11-keep.md`, a handover if any to `reference/B11-state.md`). If you arrive and this still says RUNNING, it died with session 17: read `reference/B11-state.md` if there, and `git status` in the worktree, and resume with a new Opus builder.
+**As of 2026-11-15 about 16:55 UTC (session 17): TWO builders are RUNNING, both Opus 5.5 at high effort, told not to commit.** B11 (started about 16:35 UTC, `briefs/B11-listeners-card-and-flow.md`; keep-file to `reference/B11-keep.md`, a handover if any to `reference/B11-state.md`) and B13 (started about 16:55 UTC, `briefs/B13-engine-accepts-only-its-daemon.md`; updates `reference/zgx-test-launch.md`, a handover if any to `reference/B13-state.md`). They share the worktree on separate files (B13: `daemon.rs`, `daemon_process.rs`, one new deviation row). If you arrive and this still says RUNNING, they died with session 17: read those state files if there, and `git status` in the worktree, and resume each with a new Opus builder.
 
 ## How the user wants the work done
 
@@ -78,6 +78,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `briefs/README.md` | How a brief is handed over; **"Every brief": the rules every subagent follows** | The planning session |
 | `briefs/B11-listeners-card-and-flow.md` | B11: the proxy's shared-folder reader and listeners; the pane's Listener card and data flow | The planning session |
 | `briefs/B12-ledger-migration-tab.md` | B12 (after B11): the Ledger's progress report as a workstream's Migration tab | The planning session |
+| `briefs/B13-engine-accepts-only-its-daemon.md` | B13 (the user's yes, session 17): after its first check the engine still checks that 37643's daemon is the one it spawned, and closes a stray | The planning session |
 | `briefs/B6-in-app-check.md` | The in-app check's method and evidence rules (run 1 of B5/B6); the template for the round's final check | The planning session |
 | `reference/README.md` | The rules for builders' references | The planning session |
 | `reference/zgx-plugin-ui.md` | zgx's `ds` components, plugin SDK, page layouts | From keep-files |
