@@ -39,6 +39,7 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - **Fullscreen on the run page: build it** (deviation 68's gap closes on zgx).
 - **Create with Droid's draft drops "with Factory"** ('Create an automation named "…"'), airgap.
 - **Build in parallel where pieces are isolated** ("can you work on isolated build/implemetation items parallelly to speed up??"): subagents on files that don't overlap, in the one worktree; cargo's lock queues their builds; only one of them runs a test zgx at a time.
+- **In-app checks on Sonnet, not Opus** (the user: "cant we do it using a cheaper model like haiku or sonnet to save on usage??", after B5 used 26% to 69% of the 5-hour window in 50 minutes). The builder (Opus) writes the code, its tests and notes for the checker; a Sonnet subagent then runs the in-app check through the inspector and writes the repeatable check script, from the builder's notes and the verify skill; bugs it finds go back to the builder. Sonnet rather than Haiku: the test-port safety rule and judging screenshots against the mockup need care. First used for B5.
 
 ### Still open
 
