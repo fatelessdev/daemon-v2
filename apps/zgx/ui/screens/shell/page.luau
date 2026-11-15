@@ -22,6 +22,7 @@ local fit = require("@app/screens/shell/fit")
 local sessions = require("@account/sessions")
 local appearance = require("@app/screens/shell/appearance")
 local art = require("@app/screens/shell/art")
+local chat_wallpaper = require("@app/screens/shell/chat_wallpaper")
 local boundary = require("@app/screens/shell/boundary")
 local updates = require("@app/screens/shell/updates")
 local splits = require("@app/screens/shell/split")
@@ -247,7 +248,9 @@ return function(props: Props): Node
 		ds.Wallpaper {
 			effect = appearance.effect_now,
 			shown = function(): boolean
-				return home() and not on_plugin()
+				-- (Daemon: an open chat's too, while its switch is on:
+				-- screens/shell/chat_wallpaper.)
+				return (home() or chat_wallpaper.in_chat(in_session, grouped)) and not on_plugin()
 			end,
 			-- (Laid at the window's width, as a state zgx follows: a resize
 			-- runs no script here.)

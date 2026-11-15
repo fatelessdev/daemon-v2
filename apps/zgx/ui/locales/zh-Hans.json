@@ -1355,6 +1355,11 @@
           "label": "扫描线",
           "description": "添加明显的水平显示扫描线纹理。"
         }
+      },
+      "wallpaper_in_chats": {
+        "label": "Wallpaper in chats",
+        "terms": "background image behind conversation transcript",
+        "description": "Keep the new-chat wallpaper behind conversations too."
       }
     },
     "notifications": {

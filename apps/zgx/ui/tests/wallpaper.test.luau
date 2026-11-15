@@ -99,6 +99,9 @@ test("wallpaper: a new chat's picture stays built while a session shows, and is 
 	local app = mount("shell_fixture.luau")
 	app:resize(1400, 900)
 	app:frames(30)
+	-- (Daemon: its "Wallpaper in chats" off, pinning stock Zeron's
+	-- new-chat-only art: screens/shell/chat_wallpaper.)
+	app:set_state("shell_wallpaper_in_chats", false)
 	app:set_state("shell_wallpaper_image", { path = "assets/art/plate-1-night.jpg", name = "night", w = 2100, h = 700, x = 0.5, y = 0.5, zoom = 1 })
 	app:set_state("shell_wallpaper", "image")
 	app:set_state("shell_wallpaper_effect", "dither")
