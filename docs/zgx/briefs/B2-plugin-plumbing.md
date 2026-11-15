@@ -104,3 +104,11 @@ An Opus 5.5 subagent built the "Session 9" brief as written; the planning model 
   - A chat-only row's `id` is its chat's id when it has no session (the GPUI row has an empty id there).
   - The agent count and the state words ("Has a question", "Waiting for approval", "Working") are scaffolding of B2's own: the GPUI section shows no count and draws Zeron's status mark. The Chinese strings are the subagent's translation.
 - **Not done:** no journey for the page in the `verify-droid-harness` skill; "Worked for" was not looked at.
+
+### Session 10, later (to about 04:30 UTC): the follow-ups
+
+A second Opus 5.5 subagent; the planning model read the diff and committed.
+
+- **A repeatable check of the page, in the `verify-droid-harness` skill:** `wider/zgx-workstreams.ts` (Bun; talks to zgx's inspector itself) and `features/zgx-app.md` (how to start `serve.ts`, launch the test zgx, run the check, and what it does not cover). Given a running `serve.ts` Droid and a zgx on it with `--inspect`, it opens the page, starts a workstream with a title of its own and checks the row appears without a reload, says its agent is working, and goes idle when the agent finishes. It refuses to run without the test Droid's port, or with 37643. Run on session 10's zgx: 5 of 5 pass. The skill folder is ignored by git (`.gitignore:16`), so the files were copied into both checkouts by hand and are in no commit.
+- **`only` on `zeron.menu` (`1a377555`; `findings/5.12`):** an optional list of session ids; left out, every row, as before; an empty list, no row. Carried through the SDK's `publish_items` and its 17 copies, the host's `set_menus` (`plugin_menus::only`), honoured in `ui/screens/plugins/menus.luau`. No item is added to the Droid plugin yet. Tests: `plugin_menus` 2, `a_menu_item_with_only_shows_on_its_sessions_alone` 1, `sdk_copies_match_canonical` 1, `plugins::loading_tests` 32, `plugins::droid` 11. Its limits, not built: a plugin's own menus (`zeron.menu_entries`) don't apply it; a `file` item with `only` never shows.
+- **"Worked for", seen:** a Droid chat sent from zgx on the test Droid ran its command and finished; with Settings' compact transcript on, its line read "Worked for 1s" for a turn of about 21 seconds. Why, and the question it raises, are in `HANDOFF.md`, "Waiting on the user".
