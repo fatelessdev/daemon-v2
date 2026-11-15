@@ -1,0 +1,28 @@
+# B7: a Droid session's live state in the proxy, and the status line above the composer
+
+Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/HANDOFF.md`.
+
+Written by session 13 (2026-11-15, a Fable session) from `findings/5.16-session-state-and-the-proxy.md` (worklist row "Session store and driver glue", ticked) and 5.8's status-line paragraph. **Not handed out yet: it touches the files B6 part b's builder is in (`apps/zgx/src/plugins/droid.rs`, `droid/bridge.rs`, `plugins-builtin/droid/droid.luau`, `init.luau`), so it starts after that builder reports.** For one Opus 5.5 subagent at high effort, following `briefs/README.md`, "Every brief". Work in the worktree `.claude\worktrees\zgx-upstream-merge-349f10`, on top of what is uncommitted there; commit nothing. While the user's "no testing" stands: tests are written and compiled only (`cargo build --locked`, `cargo test --locked --bin zeron-zgx --no-run` in `apps/zgx`).
+
+## What to build
+
+1. **The session watch in the proxy** (5.16, "The proxy's shape"):
+   - A plugin shows a chat's Droid state by its chat id: `droid.session(chat)` in `droid.luau`, counted per chat the way `shown("droid_watch_automations")` counts the automations' readers, so the window holds one watch per chat however many nodes read it, and lets it go when none does.
+   - The proxy finds the chat's Droid session and device (`sessions::with_chats`: `harnessSessionId`, `deviceId`, and that the chat's harness is Droid; a chat that isn't Droid's, or has no session yet, publishes nothing and is looked at again when the chat's row changes) and subscribes `WatchDroidSession { sessionId, targetDeviceId? }` as the GPUI app does (`crates/ui/src/shell/droid_session.rs:65-180`): `targetDeviceId` only for a chat another device hosts; a failed or ended watch is tried again every 2 s while a plugin still shows the chat.
+   - Published, shaped in Rust (5.4): `plugin.<id>.droid.sessions[chat] = { status = { text, spins }? }`. Leave room for `loops` and `returned` (5.16), not built here.
+   - The state and its rules are pure and unit-tested in a file of their own beside `automations.rs` (which chats are watched, what a frame publishes, when a watch is let go); the bridge only spawns and publishes, as `automations_bridge.rs` does.
+2. **The status line:** `status` is `StatusLine::of(state)` with its words and spinner rule (`crates/ui/src/harness/status_line.rs`, Factory's active-session status, R:878660-878705: compacting first, then a model retry while the session works). `status_line.rs` reads only `zeron_proto::droid_session::DroidSessionState`; zgx can't depend on the GPUI crate, so move the type to where both can use it (the proto crate beside `Autonomy`, or the harness crate) and leave the GPUI file using it from there. One copy, not two.
+3. **The plugin node:** in the Droid plugin, a node placed at `#chat-composer` (as 5.7 and 5.8 say; read how the Git or GitHub plugin places one there and how B5's pieces read `zeron.context("session")`), drawn only on a Droid chat with a status: the text in the muted small style Zeron's own composer notes use, with ds's spinner when `spins`. Words through `locales/` with Factory's text unchanged ("Compressing session history. The session will continue automatically when done.", "Retrying the model request (attempt {n})..."). Read zgx's own working line first (`ui/screens/chat/session.luau`, `turn_state.luau`): 5.8 found it says nothing about compaction or a retry; if that has changed since, stop and report rather than have two lines say the same thing.
+
+## Tests (written, compiled; run when the user lifts "no testing")
+
+- The pure state: a non-Droid chat publishes nothing; a compacting frame publishes Factory's words with `spins`; a retry frame only while working; the last reader going lets the watch go; a watch that ends is looked at again while shown.
+- A headless page test (`page_tests.rs`): with `plugin.droid.droid.sessions[chat].status` played, the line draws on that chat and not on another.
+
+## Not in this brief
+
+The loops pill, the returned draft, the session actions and the background processes (5.16 says what each still needs). No deviation row is expected: this is Factory's line in Zeron's type. If the builder finds a difference from Factory no row covers, it reports it as a question.
+
+## Result
+
+(To be filled from the builder's report.)
