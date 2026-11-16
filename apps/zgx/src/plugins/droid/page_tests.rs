@@ -935,3 +935,28 @@ fn the_migration_tab_is_offered_on_a_ledger_lead_and_draws_its_report() {
     assert_eq!(parsed(&told, "open_tab").len(), 2, "not offered: {:?}", told.borrow());
     ok(&app, &told, "not a ledger");
 }
+
+/// Droid's status line while a prompt still waits for its first reply (a
+/// model request retried before anything streams): the transcript's waiting
+/// line draws what's said in the working word's place. It called
+/// `turn_line` before the local was declared, so a retry before the first
+/// reply threw "attempt to call a nil value" (the round's in-app check,
+/// 2026-11-16, `ui/ds/transcript.luau` `waiting_line`).
+#[test]
+fn the_status_line_shows_while_a_prompt_waits_for_its_reply() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/turn_word_waiting_fixture.luau");
+    let mut app = TestApp::new(|runtime| {
+        let host = ScriptHost::new(runtime, path);
+        let waiting = json!([{ "id": "m1", "role": "user", "text": "MODEL_RETRY now", "waiting": "waiting", "here": true }]);
+        host.shared("transcript_messages", json_value(&waiting));
+        host
+    });
+    app.ui.scene.borrow_mut().resize(900., 900.);
+    app.frames(20);
+    assert_eq!(app.error(), None, "{}", app.tree());
+    let retrying = zeron_proto::droid_status_line::StatusLine::Retrying { attempt: 2 }.text();
+    app.host.shared("turn_word", Value::Nil).set(json_value(&json!({ "text": retrying, "spinner": true })));
+    app.frames(20);
+    assert_eq!(app.error(), None, "{}", app.tree());
+    assert!(app.tree().contains("Retrying the model request"), "{}", app.tree());
+}
