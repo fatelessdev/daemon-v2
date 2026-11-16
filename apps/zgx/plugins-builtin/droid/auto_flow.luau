@@ -23,15 +23,18 @@ local Icon = require("@ds/icon")
 local Surface = require("@ds/surface")
 local ink = require("@ds/visual_ink")
 
--- The faces' and lines' colours, as the GPUI painter's `colors` took them
--- (top the raised surface, the sides the card's and the window's, lines the
--- border), on Zeron's surfaces from lightest to deepest.
-local TONES: { [string]: string } = {
-	top = "$surface.raised",
-	left = "$surface.base",
-	right = "$surface.sunken",
-	wall = "$surface.sunken",
-	outline = "$border",
+-- The faces' and lines' colours. Factory's (R:564942-564945): top
+-- `surface-3`, left `surface-2`, right `surface-1`, all three steps above
+-- the floor, and the outline `border-2`. Zeron's `surface.sunken` sits below
+-- the pane (near black on a dark theme: the round's in-app check, 2026-11-16),
+-- so the faces are the text's ink over the pane, three steps up, the way
+-- Zeron's own raised surface is made (`ui/ds/palettes.luau`, text at 6%).
+local TONES: { [string]: any } = {
+	top = { token = "text", alpha = 0.16 },
+	left = { token = "text", alpha = 0.11 },
+	right = { token = "text", alpha = 0.07 },
+	wall = { token = "text", alpha = 0.07 },
+	outline = "$border.strong",
 	slot = "$border",
 }
 
@@ -95,6 +98,9 @@ return function(zeron: any, _droid: any, P: any)
 			for _, node in flow.nodes or {} do
 				for _, d in node.draw or {} do
 					local tone = TONES[d.tone] or "$border"
+					if type(tone) == "table" then
+						tone = ink.hex(tone)
+					end
 					if d.op == "fill" then
 						c:fill(path(d.points, true), tone)
 					else
