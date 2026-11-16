@@ -1,0 +1,47 @@
+# Round check (session 19): B7 to B12 in a running test zgx
+
+Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/HANDOFF.md`. Written from `B6-in-app-check.md` (its rules, paths and start steps stand unless this file says otherwise; read it whole first).
+
+The round's one in-app check (memory `in-app-check-by-haiku`): a Haiku 5.5 subagent at high effort drives the app; the planning session checks every claim against the evidence before anything counts. The engine and zgx were rebuilt from the worktree at `a393ad77` (B12) by the planning session; the checker builds nothing.
+
+## Rules
+
+`B6-in-app-check.md` rules 1 to 5, word for word. In short: never touch port 37643 or the user's Daemon; change no code; no PASS without the inspector lines and a screenshot you opened yourself; stuck → `SendMessage` to `main` and end your turn with the question; keep output short.
+
+**Launch only with the skill's script** (B6's `S/zgx-test.ps1` is retired): `pwsh -NoProfile -File .claude\skills\verify-droid-harness\scripts\zgx-test.ps1 -Port <port> -DroidHome <home> -DryRun`, then without `-DryRun`, then **`-Check` at once**. If `-Check` fails, stop everything (it stops the test zgx and engine itself) and report: do not launch again. Run `-Check` once more at the end.
+
+## Paths
+
+- Worktree: `C:\Users\dashi\Documents\daemon-v2\.claude\worktrees\zgx-upstream-merge-349f10` (all commands from here).
+- B6's helpers `S` = `C:\Users\dashi\AppData\Local\Temp\claude\f749b0e42f62f65d\91c5b8db-6828-4fdc-aa45-a96bcdafa2f3\scratchpad\`: `zi.ts`, `shot.ps1`, `front.ps1`, `b5_wake_lead.ts` (not its `b5_seed.ts` or `zgx-test.ps1`).
+- This round's seed: `C:\Users\dashi\AppData\Local\Temp\claude\f43194e75fcb1a9f\cc01fe5a-4178-405e-936f-a122210a0081\scratchpad\r19_seed.ts` (`bun <it> <port> <work>`): a space; a lead "Release train" on the Ledger with that folder; a listener agent "Sentry triage" and an agent "Builder" in its team; in the folder `ledger/progress.json` (62 %, status "Checks running", one effort "Run the checks", two history entries), `ledger/promise.md`, `ledger/plan.md`, `listeners/sentry-triage/listener.json` (sources GitHub "daemon-v2" and Sentry "web"); automations Release notes and Release health (aimed at the lead), Sentry sweep (aimed at the listener), and 16 others. It prints `lead`, `listener`, `worker`. If it throws, stop and ask (rule 4): don't edit it.
+- Evidence: `.claude/skills/verify-droid-harness/evidence/<UTC stamp>-r19-in-app/` (`NN-<item>.png`, `checks.md`).
+- What B11's card and flow should do: `docs/zgx/reference/zgx-droid-listeners.md`, "Not yet seen in the app". B12's tab: `docs/zgx/reference/zgx-droid-ledger.md`.
+
+## Start
+
+1. `DROID_EXECUTABLE=C:\Users\dashi\Documents\daemon-v2\droid\dist\droid.exe bun .claude/skills/verify-droid-harness/wider/serve.ts` in the background; record its pid, port, work folder, and Droid's home (first line of its `wire.jsonl`).
+2. `bun <r19_seed.ts> <port> <work>`; record the ids. `bun S/b5_wake_lead.ts <port> <lead>`.
+3. Launch as above; `-Check`; set `ZGX_INSPECT_PID`; `zi frames`; `front.ps1`; screenshot.
+4. First-run screens: don't sign in to anything; if an account is asked for, stop and ask.
+
+## Items (PASS / FAIL / BLOCKED, with evidence)
+
+1. **B10, wallpaper in chats.** On Home the wallpaper art shows. Open any chat (the lead's, item 3): the art shows behind the chat too (screenshot both). Settings → Appearance: a "wallpaper in chats" switch exists and is on (quote the tree line). Turn it off: the chat has no art; turn it back on. The look is judged by the user from the screenshots: don't grade it.
+2. **Workstreams row** (sidebar → Workstreams): "Release train" is listed (within about 30 s of the wake) and pressing it opens its chat (B6 item 7a). Quote the tree.
+3. **Panel's empty page on the lead's chat:** in the lead's chat open the side panel's home: it offers **Migration** (`#droid-open-migration`, letter M) above **Automations** (`#droid-open-automations`, letter A). Quote both lines in order; screenshot.
+4. **B12, the Migration tab.** Press Migration. Within about 20 s it shows: the title, chips "promise" and "plan" (hover one: its path `ledger/promise.md` shows), a meter at 62 % with an info button ("Agent estimate of progress" on hover), History with "Branch cut" and "Checks started", then Now with "Updated …", status "Checks running", the summary with **most checks pass** in bold and "the plan" as plain words (not a link), Active efforts "Run the checks"; Up next "Publish the notes, then tag the release." Screenshot the whole tab, scrolled if needed. Open the effort: its description and two agents: "Builder" (pressing it opens Builder's chat) and one reading "Agent unavailable" (disabled). Quote each.
+5. **B12, letter M:** close the tab, back on the panel's home press the key `m`: the Migration tab opens.
+6. **B11, the Automations tab's Listener card.** Panel home → Automations (or key `a`): the list shows Release notes, Release health, and Sentry sweep. Open **Sentry sweep**: its Overview starts with the Listener card: "Listener", "Sentry triage", the description "Watches new errors and opens a fix for each.", "Data sources" with GitHub "daemon-v2" and Sentry "web" (within 60 s of opening the tab). **The GitHub mark:** zoom the screenshot on the GitHub source: is a GitHub mark drawn, or a blank square? Say which. Press "Open listener agent" (`#droid-pane-open-listener-agent`): Sentry triage's chat opens; say whether it opened as its own chat or inside the lead's (quote the sidebar and the title).
+7. **B11, the flow:** back to Sentry sweep, its Dashboard (or wherever `#droid-pane-flow` is): the isometric flow draws above the stats (screenshot). Hover two stages: their tooltips (quote them); Integrations' tooltip lists the connected sources. Press Triage: Sentry triage's chat opens.
+8. **Bug A re-check:** Automations page → New automation → Create with Droid; type "Check the release"; Continue in chat: a new chat with the draft unsent. Then open the lead's chat and its Automations tab: **no empty "Create with Droid" dialog comes back** over it. Screenshot.
+9. **Bug E re-check:** Automations page → Morning PR digest (never run) → Dashboard: Factory's "No visual output available" and its hint in readable text, not black serif text; Fullscreen off. Screenshot.
+10. **B7, Droid's status line, and B9, background processes in the task list:** the scripted model has no trigger for compacting, a model retry or a background process, so mark both **BLOCKED (no trigger in serve.ts)**, unless you find one already in `wider/serve.ts` (read it; add nothing).
+
+## End
+
+Stop zgx (its pid), its engine (only the one whose exe is the worktree's `target\debug\zeron-engine.exe`), and `serve.ts` (its pid). Run `zgx-test.ps1 -Check` once more. Check with a process list that nothing you started is left and you stopped nothing else. Report: the table (item, result, one line of proof, screenshot names), every bug and how to reproduce it, what you were unsure of, processes started and stopped.
+
+## Result
+
+(Filled by the planning session after checking the evidence.)
