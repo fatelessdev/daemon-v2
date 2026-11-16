@@ -43,7 +43,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-16 (session 22, at its 90% stop): NO builder and NO agent is running.** All questions answered; briefs B14 and B15 not written yet (plan in "Do next" 1).
+**As of 2026-11-16 (session 22, continued on the user's word past the 90% reading): ONE builder is running**, an Opus 5.5 subagent on B14a (`briefs/B14-spec-review.md`), in the worktree, committing nothing. If session 22 dies, it dies with it: check the worktree's `git status` for its partial work and hand the rest to a new builder from the brief. B14b, B14c and B15 follow, one at a time.
 
 ## How the user wants the work done
 
@@ -88,6 +88,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/zgx-droid-spec-review.md` | Where the zgx pieces a spec review build calls are (the 5.23 agent's notes, reviewed) | From 5.23's keep-file |
 | `findings/5.20-ledger-progress-on-zgx.md` | The Ledger's progress report as a Migration tab (B12's source) | Research |
 | `briefs/README.md` | How a brief is handed over; **"Every brief": the rules every subagent follows** | The planning session |
+| `briefs/B14-spec-review.md` | B14 spec review in three parts (a: rules, proxy, question, card; b: the Plan tab; c: comments), with the user's session 22 answers | The planning session |
 | `briefs/B13-engine-accepts-only-its-daemon.md` | B13 (the user's yes, session 17): after its first check the engine still checks that 37643's daemon is the one it spawned, and closes a stray | The planning session |
 | `briefs/B6-in-app-check.md` | The in-app check's method and evidence rules (run 1 of B5/B6); the template for the round's final check | The planning session |
 | `reference/README.md` | The rules for builders' references | The planning session |
