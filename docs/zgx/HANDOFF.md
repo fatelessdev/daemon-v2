@@ -43,7 +43,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-16 (session 22): B14a (`4add3969`) and B14b (`bc6cc5be`) are committed in the worktree. ONE builder is running**, an Opus 5.5 subagent on B14c (comments, the composer focus call, pictures in the plan), editing the worktree directly, committing nothing. If session 22 dies, check the worktree's `git status` and hand the rest to a new builder from the brief. Then B15a to B15c. (B14a's builder left `.claude/worktrees/agent-a2e76eba1ccf9128e`, branch `b14a-zgx-spec-review`, already merged; remove both once the harness unlocks it.)
+**As of 2026-11-16 (session 22): B14 is done and committed in the worktree** (B14a `4add3969`, B14b `bc6cc5be`, B14c `6c7da645`). Next: B15a, then B15b and B15c (`briefs/B15-session-actions.md`), one Opus builder at a time, editing the worktree directly; then the Haiku in-app check. If no builder is named running here, none is. (B14a's builder left `.claude/worktrees/agent-a2e76eba1ccf9128e`, branch `b14a-zgx-spec-review`, already merged; remove both once the harness unlocks it.)
 
 ## How the user wants the work done
 

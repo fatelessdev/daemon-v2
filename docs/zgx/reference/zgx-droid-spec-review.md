@@ -1,7 +1,7 @@
 ---
 title: zgx pieces a spec review build calls (5.23)
 kind: builder's notes (not a finding)
-checked: bc6cc5be18a368f404d235126b6a80ff7a59b969
+checked: 6c7da645e02dcb71f1acecef843ab150de1ee89c
 sources:
   - apps/zgx/src/chat.rs
   - apps/zgx/ui/ds/activity.luau
@@ -44,6 +44,15 @@ sources:
   - crates/engine/src/rpc.rs
   - crates/engine/src/sessions.rs
   - crates/rpc/src/lib.rs
+  - apps/zgx/src/selection_ends.rs
+  - apps/zgx/src/main.rs
+  - apps/zgx/ui/ds/markdown_marks.luau
+  - apps/zgx/plugins-builtin/droid/plan_comments.luau
+  - apps/zgx/plugins-builtin/droid/plan_pictures.luau
+  - apps/zgx/plugins-builtin/droid/zeron-plugin.json
+  - crates/proto/src/droid_session.rs
+  - crates/engine/src/droid_session.rs
+  - crates/harness/src/droid/mod.rs
 ---
 
 Where things are, for the spec review build (design in `docs/zgx/findings/5.23-spec-review-on-zgx.md` §4).
@@ -195,3 +204,57 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md`, which cove
 - v2: `ui/screens/panel/init.luau`'s H6 hooks weren't brought over to `ui/templates/zeron-v2/` (a v3-only change, as B14a's card-opener hook). Under v2, `close_tab` does nothing and `replace` is ignored; `plugins/init.luau` checks for `Panel.close_plugin_tab` before calling it.
 - `crates/engine/src/droid_review.rs` has 3 unit tests. `spec.rs` has `an_answered_calls_input_is_read_from_its_host`. `surfaces.rs` has `a_tab_is_closed_by_its_key`.
 - The TestApp API source lives in the cargo git checkout: `~/.cargo/git/checkouts/zgx-*/d391ea7/crates/zgx-script/src/testing.rs`. It has `find`, `target`, `click`, `wait_until`, `tree`, and `host.set_state`. Target syntax is documented at line ~570.
+
+Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b's notes). All paths are relative to the worktree root.
+
+## H3: the selection with its ends
+
+- `apps/zgx/src/selection_ends.rs`: `install(host, ui, handle)` registers the host function `daemon.selection`. From Luau: `ui.call_sync("daemon.selection", nil)`.
+  - Answers nil with nothing selected.
+  - Otherwise `crate::selected(ui)`'s `{text, top, bottom}` plus `anchor` and `focus`, each `{offset, id?}`. `offset` is a UTF-8 byte offset into the node's text; `id` is the script id of the text node (via `ViewHandle::ids()`), missing when it has none.
+  - Installed in `main.rs` `serve_with` after `cx.render` (one line, plus `mod selection_ends;`). A page test must install it itself (`crate::selection_ends::install(&app.host, app.ui.downgrade(), app.handle.clone())`).
+- Grant: capability `daemon.selection` (`grants::SELECTION`), covering `daemon.selection` and `clear_selection`; the "droid" permission grants it (`grants.rs` `capabilities()`).
+
+## H4: standing marks on `@ds/markdown`
+
+- `Markdown { marks = { name, list(), on_mark?(id), under?(block) } }`. Logic in `ui/ds/markdown_marks.luau`; `markdown.luau` only calls in (`MarkdownMarks.run`, `.put`, `.pin`, `.block`).
+- Each text node a marked Markdown draws (paragraph, heading, list item words, table cell, code block) gets id `<name>:<block>.<run>` (top-level block from 1, run within it from 1). A selection end becomes `{block, run, at}` with `Marks.at(name, id, offset)`; `Marks.before(a, b)` orders ends.
+- A mark `{id, from, to}` covers `[from, to)` across runs. Marked spans: bg `$zeron.diff.comment_wash`, underline in `$accent`; a click calls `on_mark(id)` unless the span already has `on_click` or `href`. A chip (icon span) is washed whole.
+- Each top-level block is a presence keyed by `Marks.signature(list, n)`: only blocks whose marks changed are rebuilt. `under(n)` is drawn under block `n` and brings its own top padding.
+- Without `marks`, `markdown.luau` behaves as before (the `put` fallback inserts the span directly).
+
+## The Plan tab's comments
+
+- `apps/zgx/plugins-builtin/droid/plan_comments.luau`: `require("./plan_comments")(zeron).new(r, allowed)` returns `c`:
+  - `c.marks` for `Markdown`;
+  - `c.Body(content, view)`: the plan in a selectable column, with the "Add comment" bar (Toolbar look "island") absolutely over it. `view` is the scroll's ref (the bar's least top).
+- The selection is read on `on_release` / `on_key_up` with `ui.after(0, read)`; zgx has no selection-change event.
+- States: `droid.plan.<n>.draft`, `.draft_text`, `.bar`, `.picked`, and per card `.body.<id>`, `.over.<id>`, `.keys.<id>`. Comment ids are `c<k>`, the counter kept on the review (`r.made`); the draft's mark id is `__draft__`.
+- A comment kept in `r.comments`: `{id, anchor, body, from, to}`. `spec.rs` works out the line number Droid is told (`XJl`) from `anchor`.
+- Ids for tests: `droid-plan-add-comment`, `droid-plan-draft-cancel`, `droid-plan-draft-save`, `droid-plan-comment-<id>`, `droid-plan-comment-delete-<id>`, runs `droid-plan-<n>:<block>.<run>`.
+- Words: `plan.comment.*` in `plugins-builtin/droid/locales/en.json`.
+
+## Focusing the composer (row 142)
+
+- SDK `zeron.focus_composer()` invokes `zeron.compose.focus` (capability `zeron.compose`); the host (`src/plugins/mod.rs`) requests `compose_focus`, which `ui/screens/plugins/init.luau` turns into `ChatShared.focus:add(1)`.
+- The Plan tab calls it after a sent-back (cancel) answer goes through (`plan_pane.luau` `settle`).
+- As always after an SDK edit: copy `plugins-sdk/zeron.luau` byte-for-byte to every `plugins-builtin/*/zeron.luau` and `plugins-dev/*/zeron.luau`.
+
+## Plan pictures (row 143)
+
+- `apps/zgx/plugins-builtin/droid/plan_pictures.luau`: `require("./plan_pictures")(zeron, droid)(chat)` returns the `Pictures` object `@ds/markdown` takes (`resolve(src)`, `fetch(src)`; pass `group` too).
+- Web sources (`pWd`'s prefixes) are drawn as they are; anything else is a path (`yWd`) read with `droid.review.picture(chat, path)` (proxy op `review_picture`).
+- The proxy (`spec_bridge.rs`) sends `DroidSessionAction::WorkspaceFile { file_path }` (`crates/proto`), which the engine hands to `zeron_harness::droid::workspace_file`: `daemon.get_workspace_file_content {sessionId, filePath, encoding: "base64"}`. `spec::picture_kept` writes the bytes to `<temp>/zeron-zgx-plan-pictures/<hash>.<ext>` and answers `{src}`, or `{error}` when Droid answered with a failure.
+- A transport error comes back as a failed call: the plugin keeps the picture loading and asks again after `min(1000 * 2^(tries-1), 15000)` ms. An `{error}` answer is final.
+- ReplyPicture fetches on draw, so all of a plan's pictures are read at once (deviation 144).
+- zgx draws a plugin's remote picture only with `Capability::Fetch` (`lower.rs` `remote_status_in`), so the Droid plugin's manifest asks `"network"`. A test drawing a web picture needs `host.fetcher(...)` (an offline 404 one, as `examples_tests::offline`), else it is a script error.
+
+## Testing notes
+
+- zgx draws a text given an `id` inside a box of that id: the selection's end is in the inner text node. `selection_ends.rs` climbs to the nearest id'd ancestor while each step is an only child.
+- `app.hover` only settles; a tween (the card's Delete fading in) needs `app.frames(n)` before a click, since zgx doesn't hit a node at opacity 0.
+- Selecting in a test: `zgx_script::driver::drag_between(&mut app.ui, from, to)` across the run's bounds, then frames.
+
+## Gone
+
+- `spec.rs`'s `with_message` path (`Answer.message`): a cancel never carries the comments; the pane sends them with `review_retry`.
