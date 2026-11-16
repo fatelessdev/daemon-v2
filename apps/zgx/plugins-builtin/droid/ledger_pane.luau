@@ -19,9 +19,15 @@
 -- - else (`Wsc`): "Loading progress…", or the state's title and words (an
 --   unreadable report with its own chip).
 --
+-- The view stays on the newest History entry, the older ones above it,
+-- until the person scrolls or opens something in it (`qsc`, R:558430-
+-- 558458). A web link to a pull request is a pill of the PR glyph and its
+-- repository and number (`K_e`'s links, R:557775-557797).
+--
 -- Document chips and the report's own chip can't be pressed yet, and links
--- into the shared folder read as plain words (deviation 134; the chips'
--- glyphs, deviation 82).
+-- into the shared folder read as plain words (deviation 134); other web
+-- links stay Zeron's underlined words (deviation 82: Zeron has no link
+-- glyph).
 
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
@@ -52,6 +58,11 @@ return function(zeron: any, droid: any, P: any)
 		return w ~= nil and w.ledger == true
 	end
 
+	-- A chip's glyph: the promise's shield and the plan's map (the header's
+	-- `PKe` icons, R:558860-558868), else code for JSON and a page for the
+	-- rest (`PKe`'s own, R:557657).
+	local CHIP_ICONS: { [string]: string } = { promise = "shield-check", plan = "map-arrow-right" }
+
 	-- A document's chip (`PKe`): its glyph, name and extension, its path on
 	-- hover. Not pressable yet (deviation 134).
 	local function chip(doc: any): Node
@@ -66,7 +77,7 @@ return function(zeron: any, droid: any, P: any)
 			border = 1,
 			border_color = "$border",
 			tooltip = doc.path,
-			Icon { name = if doc.extension == ".json" then "file-code" else "document", size = 12, color = "$text.secondary" },
+			Icon { name = CHIP_ICONS[doc.kind] or (if doc.extension == ".json" then "file-code" else "document"), size = 12, color = "$text.secondary" },
 			ui.row {
 				Text { doc.name, style = "label" },
 				Text { doc.extension, style = "label", tone = "tertiary" },
@@ -91,13 +102,24 @@ return function(zeron: any, droid: any, P: any)
 		return Icon { name = if open then "alt-arrow-down" else "alt-arrow-right", size = 10, color = "$text.tertiary" }
 	end
 
+	-- The pull requests the shown reports link to, by link, with their names
+	-- (the proxy's `pull_requests`, Factory's `G0` and `jot`): each drawn as
+	-- a pill of the PR glyph and its name.
+	local named: { [string]: string } = {}
+	local function pill(url: string): { icon: string, label: string }?
+		local label = named[url]
+		return if label then { icon = "pull-request", label = label } else nil
+	end
+
 	local function prose(text: string, ink: string): Node
-		return Markdown { text = text, small = true, ink = ink }
+		return Markdown { text = text, small = true, ink = ink, link_pill = pill }
 	end
 
 	-- Words opened and shut, kept across the tab's redraws (by id).
-	local function toggled(state: any, id: string): () -> ()
+	-- (`unpin`: something opened in the view, which keeps it where it is.)
+	local function toggled(state: any, id: string, unpin: () -> ()): () -> ()
 		return function()
+			unpin()
 			local now = table.clone(state:peek())
 			now[id] = if now[id] then nil else true
 			state:set(now)
@@ -165,13 +187,15 @@ return function(zeron: any, droid: any, P: any)
 
 	-- One entry of the history (`Gsc`): its time (the full time on hover),
 	-- its title opening to its description when it has one.
-	local function history_row(h: any, opened: any): Node
+	local function history_row(h: any, opened: any, pin: any, last: boolean): Node
 		local has = (h.description or "") ~= ""
 		local open = opened:peek()[h.id] == true
 		local title: Node = Text { h.title, style = "caption", min_w = 0, wrap = true }
 		return ui.column {
+			id = `droid-ledger-history-{h.id}`,
 			class = "droid-ledger-history",
 			w_full = true,
+			on_resize = if last then pin.last else nil,
 			gap = "$zeron.space.hair",
 			py = "$space.1",
 			if h.time then Text { h.time, style = "label", tone = "tertiary", tooltip = h.full_time } else nil,
@@ -182,7 +206,7 @@ return function(zeron: any, droid: any, P: any)
 					role = "button",
 					label = zeron.s("progress.details", { title = h.title }),
 					cursor = "pointer",
-					on_click = toggled(opened, h.id),
+					on_click = toggled(opened, h.id, pin.unpin),
 					title,
 					chevron(open),
 				}
@@ -211,7 +235,10 @@ return function(zeron: any, droid: any, P: any)
 			disabled = not named,
 			cursor = if named then "pointer" else nil,
 			hover = if named then { bg = "$hover" } else nil,
-			tooltip = if (a.assignment or "") ~= "" then a.assignment else nil,
+			-- (Its assignment as compact Markdown in the secondary ink, to its
+			-- left: `Qsc`'s `K_e` tooltip.)
+			tooltip = if (a.assignment or "") ~= "" then prose(a.assignment, "$text.secondary") else nil,
+			tooltip_placement = if (a.assignment or "") ~= "" then { side = "left" } else nil,
 			on_click = if named
 				then function()
 					P.go_to_session(a.session, a.name)
@@ -224,7 +251,7 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- An effort under Active (`$sc`): opening to its description and agents.
-	local function effort_row(e: any, opened: any): Node
+	local function effort_row(e: any, opened: any, pin: any): Node
 		local agents = e.agents or {}
 		local expandable = (e.description or "") ~= "" or #agents > 0
 		local open = expandable and opened:peek()[e.id] == true
@@ -259,7 +286,7 @@ return function(zeron: any, droid: any, P: any)
 				label = if expandable then zeron.s("progress.details", { title = e.title }) else nil,
 				cursor = if expandable then "pointer" else nil,
 				hover = if expandable then { bg = "$hover" } else nil,
-				on_click = if expandable then toggled(opened, e.id) else nil,
+				on_click = if expandable then toggled(opened, e.id, pin.unpin) else nil,
 				mark(e.working > 0),
 				Text { e.title, style = "caption", truncate = true, min_w = 0, grow = 1 },
 				count,
@@ -275,15 +302,22 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- The report (`qsc`): History, Now, Active, Up next.
-	local function ready(read: () -> any, opened_history: any, opened_efforts: any): Node
+	local function ready(read: () -> any, opened_history: any, opened_efforts: any, pin: any): Node
 		local report = (read() or {}).report or {}
+		for url, label in report.pull_requests or {} do
+			named[url] = label
+		end
 		local history: { Node } = {}
-		for _, h in report.history or {} do
-			table.insert(history, history_row(h, opened_history))
+		local entries = report.history or {}
+		if #entries == 0 then
+			pin.none()
+		end
+		for i, h in entries do
+			table.insert(history, history_row(h, opened_history, pin, i == #entries))
 		end
 		local efforts: { Node } = {}
 		for _, e in report.efforts or {} do
-			table.insert(efforts, effort_row(e, opened_efforts))
+			table.insert(efforts, effort_row(e, opened_efforts, pin))
 		end
 		-- "Updated …", moving on with the panel's clock (the proxy's 30 s).
 		local function updated(): string
@@ -309,6 +343,7 @@ return function(zeron: any, droid: any, P: any)
 					id = "droid-ledger-history",
 					label = zeron.s("progress.history"),
 					w_full = true,
+					on_resize = pin.history,
 					table.unpack(history),
 				}
 				else nil,
@@ -391,55 +426,100 @@ return function(zeron: any, droid: any, P: any)
 		end)
 		local opened_history = ui.use_state({} :: { [string]: boolean })
 		local opened_efforts = ui.use_state({} :: { [string]: boolean })
+		-- The view on the newest History entry (`qsc`'s effect): while
+		-- pinned, each resize (the view's, the report's, the entries') puts
+		-- that entry's top at the view's top, the entries above it scrolled
+		-- out, or as near as the report's end lets it; a scroll of more than
+		-- 2 points the pin didn't make (the person's, or the view trimming
+		-- what no longer reaches), or an entry or effort opened (Factory: any
+		-- click in it), lets go for as long as the tab shows. (zgx has no
+		-- click-capture: the pane's own presses are the clicks that move it;
+		-- deviation 136.)
+		-- `at`: the offset the pin last set, already within what the view
+		-- can reach, so the view keeps it as set (Factory reads it back, `j`).
+		local offset = ui.use_state(0)
+		local pinned = { on = true, at = 0, history = 0, last = 0, view = 0, content = 0 }
+		local function settle()
+			if not pinned.on or pinned.history == 0 or pinned.last == 0 then
+				return
+			end
+			local reach = math.max(0, pinned.content - pinned.view)
+			local to = math.clamp(pinned.history - pinned.last, 0, reach)
+			pinned.at = to
+			offset:set(to)
+		end
+		ui.effect(function()
+			if math.abs(offset:get() - pinned.at) > 2 then
+				pinned.on = false
+			end
+		end)
+		local function sized(field: string): (size: { w: number, h: number }) -> ()
+			return function(size: { w: number, h: number })
+				(pinned :: any)[field] = size.h
+				settle()
+			end
+		end
+		local pin = {
+			unpin = function()
+				pinned.on = false
+			end,
+			history = sized("history"),
+			last = sized("last"),
+			-- No entry to hold (Factory's effect finds none and does nothing).
+			none = function()
+				pinned.history, pinned.last = 0, 0
+			end,
+		}
+		-- (The view stays put as the report moves, its offset with it: only
+		-- the header and what the report says are drawn again, everything
+		-- but the clock's, and what's opened and shut in place.)
 		return ui.column {
 			id = "droid-migration-pane",
 			w_full = true,
 			h_full = true,
-			-- (Drawn again as the report moves: everything but the clock's.)
 			ui.presence(function(): string
 				local w = team()
 				local p = read()
 				return `{w and w.title or ""}|{p and p.state or "loading"}|{p and p.key or ""}`
 			end, function(): Node
 				local w = team()
-				local p = read()
-				local title = (w and w.title) or zeron.s("workstreams.untitled")
-				return ui.column {
+				return header((w and w.title) or zeron.s("workstreams.untitled"), read())
+			end, { w_full = true }),
+			ui.scroll {
+				id = "droid-ledger-scroll",
+				w_full = true,
+				grow = 1,
+				offset = offset,
+				on_resize = sized("view"),
+				fade = { 16, 16 },
+				fade_overflow = true,
+				ui.column {
 					w_full = true,
-					h_full = true,
-					header(title, p),
-					ui.scroll {
-						w_full = true,
-						grow = 1,
-						fade = { 16, 16 },
-						fade_overflow = true,
-						ui.column {
-							w_full = true,
-							px = "$space.3",
-							pb = "$space.3",
-							-- (Opened and shut in place: the entries' and efforts' own
-							-- redraws.)
-							ui.presence(function(): string
-								local h, e = {}, {}
-								for id in opened_history:get() do
-									table.insert(h, id)
-								end
-								for id in opened_efforts:get() do
-									table.insert(e, id)
-								end
-								table.sort(h)
-								table.sort(e)
-								return `{table.concat(h, ",")}|{table.concat(e, ",")}`
-							end, function(): Node
-								if p and p.state == "ready" then
-									return ready(read, opened_history, opened_efforts)
-								end
-								return empty(p)
-							end, { w_full = true }),
-						},
-					},
-				}
-			end, { w_full = true, h_full = true }),
+					px = "$space.3",
+					pb = "$space.3",
+					on_resize = sized("content"),
+					ui.presence(function(): string
+						local p = read()
+						local h, e = {}, {}
+						for id in opened_history:get() do
+							table.insert(h, id)
+						end
+						for id in opened_efforts:get() do
+							table.insert(e, id)
+						end
+						table.sort(h)
+						table.sort(e)
+						return `{p and p.state or "loading"}|{p and p.key or ""}|{table.concat(h, ",")}|{table.concat(e, ",")}`
+					end, function(): Node
+						local p = read()
+						if p and p.state == "ready" then
+							return ready(read, opened_history, opened_efforts, pin)
+						end
+						pin.none()
+						return empty(p)
+					end, { w_full = true }),
+				},
+			},
 		}
 	end)
 

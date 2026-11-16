@@ -936,6 +936,73 @@ fn the_migration_tab_is_offered_on_a_ledger_lead_and_draws_its_report() {
     ok(&app, &told, "not a ledger");
 }
 
+/// The Migration tab's Factory details (the user's answers to B12's
+/// questions, 2026-11-16): the view held on the newest History entry until
+/// the person scrolls (`qsc`'s effect, R:558430-558458); a pull request's
+/// link as a pill of the name the proxy gives it (`ledger::pull_requests`:
+/// GitHub's `#N`, GitLab's `!N`), any other link left as words (`K_e`).
+#[test]
+fn the_migration_tab_holds_the_newest_entry_and_draws_pull_requests_as_pills() {
+    let (mut app, told) = page_in("droid_migration_fixture.luau", |_| {});
+    let rows = json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "working", "sessions": ["lead"], "ledger": true }]);
+    // (Room enough under the newest entry for it to reach the view's top:
+    // with less, the view stops at its end, as Factory's `scrollTop` does.)
+    let more: String = (1..=40).map(|i| format!("
+
+Then part {i}.")).collect();
+    let report = |entries: usize| {
+        let history: Vec<serde_json::Value> = (1..=entries)
+            .map(|i| json!({ "id": format!("h{i}"), "title": format!("Step {i} done"), "description": "", "time": "9:05 AM", "full_time": "Nov 16, 2026, 9:05 AM" }))
+            .collect();
+        json!({ "workstreams": rows, "progress": { "lead": {
+            "state": "ready", "key": format!("r{entries}"), "working": false, "documents": [],
+            "report": {
+                "percent": 10, "updated": { "just_now": true }, "status": "Moving",
+                "summary": "Opened [the PR](https://github.com/Factory-AI/factory/pull/0123) and read [the docs](https://example.com/docs).",
+                "efforts": [], "remaining": format!("Merge [it](https://gitlab.com/g/sub/proj/-/merge_requests/7).{more}"),
+                "history": history,
+                "pull_requests": { "https://github.com/Factory-AI/factory/pull/0123": "Factory-AI/factory#123", "https://gitlab.com/g/sub/proj/-/merge_requests/7": "g/sub/proj!7" },
+            },
+        } } })
+    };
+    publish(&app, report(30));
+    assert!(app.wait_until(|a| a.find("#droid-ledger-history-h30").is_some()), "{}", app.tree());
+    app.frames(10);
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+
+    // Pills for the pull requests; the other link stays its words.
+    let tree = app.tree();
+    for text in ["Factory-AI/factory#123", "g/sub/proj!7", "the docs"] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    assert!(!tree.contains("the PR"), "the PR's words give way to its pill: {tree}");
+
+    // Held: the newest entry at the view's top, the older ones above it.
+    let top = |app: &mut TestApp| app.bounds("#droid-ledger-scroll").y;
+    let newest = |app: &mut TestApp, id: &str| app.bounds(&format!("#droid-ledger-history-{id}")).y;
+    let view = top(&mut app);
+    assert!((newest(&mut app, "h30") - view).abs() <= 2.0, "h30 at {} under a view at {view}", newest(&mut app, "h30"));
+    assert!(newest(&mut app, "h1") < view, "the older entries scrolled out above");
+
+    // A new entry: held on it.
+    publish(&app, report(31));
+    assert!(app.wait_until(|a| a.find("#droid-ledger-history-h31").is_some()), "{}", app.tree());
+    app.frames(10);
+    assert!((newest(&mut app, "h31") - top(&mut app)).abs() <= 2.0, "held on h31");
+
+    // Scrolled up: let go, a new entry no longer pulls the view.
+    app.scroll("#droid-ledger-scroll", -200.0);
+    app.frames(10);
+    let before = newest(&mut app, "h31");
+    publish(&app, report(32));
+    assert!(app.wait_until(|a| a.find("#droid-ledger-history-h32").is_some()), "{}", app.tree());
+    app.frames(10);
+    assert!((newest(&mut app, "h32") - top(&mut app)).abs() > 2.0, "no longer held");
+    assert!((newest(&mut app, "h31") - before).abs() <= 2.0, "the view stayed where it was scrolled");
+    assert_eq!(app.error(), None);
+}
+
 /// Droid's status line while a prompt still waits for its first reply (a
 /// model request retried before anything streams): the transcript's waiting
 /// line draws what's said in the working word's place. It called

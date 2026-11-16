@@ -194,7 +194,8 @@ fn chip(kind: &str, path: &str) -> Json {
 }
 
 /// The report's sections, ready to draw (`Kau`, `qsc`): prose already cut
-/// down to what `K_e` lets through (`ledger::prose`).
+/// down to what `K_e` lets through (`ledger::prose`), and the pull requests
+/// it links to by link, with their names (`pull_requests`: the pills).
 fn report_of<Tz: chrono::TimeZone>(read: &Read, team: &HashMap<&str, (String, bool)>, now: &chrono::DateTime<Tz>) -> Json
 where
     Tz::Offset: std::fmt::Display,
@@ -247,14 +248,36 @@ where
         Some(ledger::Updated::Ago(ago)) => json!({ "ago": ago }),
         None => Json::Null,
     };
+    let summary = ledger::prose(&p.summary);
+    let remaining = ledger::prose(&p.remaining_work);
+    let mut pull_requests = serde_json::Map::new();
+    {
+        let mut name = |text: &str| {
+            for (url, label) in ledger::pull_requests(text) {
+                pull_requests.insert(url, json!(label));
+            }
+        };
+        name(&summary);
+        name(&remaining);
+        for e in &efforts {
+            name(e["description"].as_str().unwrap_or_default());
+            for a in e["agents"].as_array().into_iter().flatten() {
+                name(a["assignment"].as_str().unwrap_or_default());
+            }
+        }
+        for h in &history {
+            name(h["description"].as_str().unwrap_or_default());
+        }
+    }
     json!({
         "percent": p.estimate.map(ledger::estimate_percent),
         "updated": updated,
         "status": p.status,
-        "summary": ledger::prose(&p.summary),
+        "summary": summary,
         "efforts": efforts,
-        "remaining": ledger::prose(&p.remaining_work),
+        "remaining": remaining,
         "history": history,
+        "pull_requests": pull_requests,
     })
 }
 

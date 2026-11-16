@@ -85,6 +85,11 @@ export type Props = {
 	-- files (`file`: the chip a prompt's mention is), or one of its agent's
 	-- skills (`skill`, its name: the chip a picked skill is). Nil: a link.
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	-- What a web link is drawn as, rather than as underlined words: a pill
+	-- of one of the design system's icons (ds/icon's names) and its own
+	-- words, still opening the link (a plugin's report: a pull request as
+	-- its repository and number). Nil: a link.
+	link_pill: ((target: string) -> { icon: string, label: string }?)?,
 	-- What the message carries, by name (a sent prompt's: its files,
 	-- pictures, quotes, chats…): an "(attachment: <name>)" in its words
 	-- naming one of them is drawn as that one's chip. (Only a prompt's:
@@ -284,6 +289,7 @@ type Ctx = {
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_pill: ((target: string) -> { icon: string, label: string }?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -447,6 +453,22 @@ local function mention_chip(span: { [any]: any }, target: string, name: string)
 	span.icon = if chat
 		then chip_icon { src = "assets/icons/ui/side-chat.svg", tint = "$zeron.chip.glyph" }
 		else chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
+end
+
+-- A web link the page draws as a pill (`link_pill`): a mention's pill, its
+-- icon the design system's glyph (as code, so a plugin draws it too).
+local SVGS: { [string]: string } = require("@self/icon_svgs")
+local function link_pill(span: { [any]: any }, pill: { icon: string, label: string })
+	span.color = nil
+	span.underline = false
+	span.underline_offset = nil
+	span.hover = {}
+	span.bg = "$zeron.chip.bg"
+	span[1] = pill.label
+	span.padding = CHIP_PADDING
+	span.radius = CHIP_RADIUS
+	local code = SVGS[pill.icon]
+	span.icon = if code then chip_icon { src = `code:{code}`, tint = "$zeron.chip.glyph" } else nil
 end
 
 -- a command or skill picked in the composer has nothing to open, but reads
@@ -770,6 +792,10 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				or (chip and chip.file)
 			then
 				mention_chip(span, r.a, r.x)
+			end
+			local pill = if ctx and ctx.link_pill and opens(r.a) then ctx.link_pill(r.a) else nil
+			if pill then
+				link_pill(span, pill)
 			end
 			local target = r.a
 			local open = if ctx then ctx.open else nil
@@ -1763,8 +1789,8 @@ end
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.link_pill or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, link_pill = props.link_pill, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
 	-- A text that grows: what a ```mermaid fence reads to know whether
 	-- it's still being written (ds/mermaid).

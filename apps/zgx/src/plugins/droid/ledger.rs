@@ -322,27 +322,45 @@ pub fn file_target(href: &str) -> Option<String> {
     path.split('/').all(|segment| !segment.is_empty() && segment != "." && segment != "..").then(|| path.to_owned())
 }
 
-/// `G0` (R:310217): a link to a GitHub pull request
-/// (`/{owner}/{repo}/pull/{number}`): its repository's path and number.
-pub fn pull_request(url: &str) -> Option<(String, u64)> {
-    let lower = url.get(..19).map(str::to_ascii_lowercase).unwrap_or_default();
-    let path = if lower.starts_with("https://github.com/") {
-        &url[19..]
-    } else if lower.starts_with("http://github.com/") {
-        &url[18..]
-    } else {
-        return None;
+/// `G0` (R:310217-310240) over `Q8n`'s match (https, no user or password,
+/// R:310186): a link to a pull request on github.com
+/// (`/{owner}/{repo}/pull/{number}`) or a merge request on gitlab.com
+/// (`/{group}/…/{project}/-/merge_requests/{number}`), named as Factory names
+/// it: its repository's path and `#N`, GitLab's `!N` (`jot`).
+pub fn pull_request(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let github = match host {
+        "github.com" => true,
+        "gitlab.com" => false,
+        _ => return None,
     };
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let at = segments.iter().rposition(|s| *s == "pull")?;
+    let at = segments.iter().rposition(|s| *s == if github { "pull" } else { "merge_requests" })?;
     let number: u64 = segments.get(at + 1)?.parse().ok()?;
-    (at >= 2).then(|| (segments[..at].join("/"), number))
+    let repo = if github {
+        &segments[..at]
+    } else {
+        if at == 0 || segments[at - 1] != "-" {
+            return None;
+        }
+        &segments[..at - 1]
+    };
+    (repo.len() >= 2).then(|| format!("{}{}{number}", repo.join("/"), if github { '#' } else { '!' }))
 }
 
-pub fn is_pull_request(url: &str) -> bool {
-    pull_request(url).is_some()
+/// Each pull request a report's prose (as `prose` wrote it) links to, its
+/// link and its name: what the Migration tab draws as a pill (`K_e`'s links,
+/// R:557785-557797).
+pub fn pull_requests(prose: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    LINK_TARGET.captures_iter(prose).filter_map(|c| {
+        let url = c[1].to_owned();
+        pull_request(&url).map(|name| (url, name))
+    })
 }
+
+static LINK_TARGET: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\]\((https://[^)\s]+)\)").unwrap());
 
 static FENCE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^ {0,3}(`{3,}|~{3,})").unwrap());
 static QUOTE: LazyLock<regex::Regex> =
@@ -370,7 +388,7 @@ static INLINE: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// as plain ones (`del` unwrapped), a link that isn't the web's as its words
 /// (R:557775, `return y`; a shared-folder path's chip, R:557774, waits for
 /// zgx's Files tab: deviation 134), a pull request's link named
-/// `owner/repo#N` (R:557790, `jot`).
+/// `owner/repo#N` or `group/project!N` (R:557790, `jot`).
 fn inline(run: &str) -> String {
     INLINE
         .replace_all(run, |c: &regex::Captures| {
@@ -382,7 +400,7 @@ fn inline(run: &str) -> String {
                     return words.to_owned();
                 }
                 return match pull_request(href) {
-                    Some((repo, number)) => format!("[{repo}#{number}]({href})"),
+                    Some(name) => format!("[{name}]({href})"),
                     None => c[0].to_owned(),
                 };
             }
@@ -396,7 +414,7 @@ fn inline(run: &str) -> String {
                 let url = whole.trim_end_matches(['.', ',', ':', ';', '!', '?', '*', '_', '~', '\'', '"']);
                 let rest = &whole[url.len()..];
                 return match pull_request(url) {
-                    Some((repo, number)) => format!("[{repo}#{number}]({url}){rest}"),
+                    Some(name) => format!("[{name}]({url}){rest}"),
                     None => whole.to_owned(),
                 };
             }
@@ -624,12 +642,15 @@ mod tests {
         assert_eq!(file_target("mailto:a@b.c"), None);
         assert_eq!(file_target("../secret.md"), None);
         assert_eq!(file_target("a//b.md"), None);
-        assert!(is_pull_request("https://github.com/acme/app/pull/12"));
-        assert!(is_pull_request("https://github.com/acme/app/pull/12/files?w=1"));
-        assert!(!is_pull_request("https://github.com/acme/app/issues/12"));
-        assert!(!is_pull_request("https://example.com/acme/app/pull/12"));
-        assert_eq!(pull_request("https://github.com/acme/app/pull/12/files"), Some(("acme/app".into(), 12)));
+        assert_eq!(pull_request("https://github.com/acme/app/pull/12").as_deref(), Some("acme/app#12"));
+        assert_eq!(pull_request("https://github.com/acme/app/pull/012/files?w=1").as_deref(), Some("acme/app#12"));
+        assert_eq!(pull_request("https://github.com/acme/app/issues/12"), None);
+        assert_eq!(pull_request("https://example.com/acme/app/pull/12"), None);
+        assert_eq!(pull_request("http://github.com/acme/app/pull/12"), None, "https only (`Q8n`)");
+        assert_eq!(pull_request("https://me@github.com/acme/app/pull/12"), None, "no user");
         assert_eq!(pull_request("https://github.com/acme/pull/12"), None, "an owner and a repository");
+        assert_eq!(pull_request("https://gitlab.com/g/sub/proj/-/merge_requests/7").as_deref(), Some("g/sub/proj!7"));
+        assert_eq!(pull_request("https://gitlab.com/g/proj/merge_requests/7"), None, "GitLab's `-` before it");
     }
 
     /// `prose_tree`'s test (GPUI ledger.rs): the same input, its blocks now
@@ -671,6 +692,8 @@ mod tests {
             prose("Opened [this](https://github.com/acme/app/pull/12) and https://github.com/acme/app/pull/13; ~~old~~ new."),
             "Opened [acme/app#12](https://github.com/acme/app/pull/12) and [acme/app#13](https://github.com/acme/app/pull/13); old new."
         );
+        let named: Vec<(String, String)> = pull_requests(&prose("[a](https://github.com/acme/app/pull/12), [b](https://docs.example.com)")).collect();
+        assert_eq!(named, vec![("https://github.com/acme/app/pull/12".into(), "acme/app#12".into())]);
         assert_eq!(prose("Keep `[x](y.md)` as code  "), "Keep `[x](y.md)` as code");
     }
 
