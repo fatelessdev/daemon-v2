@@ -1028,6 +1028,13 @@ impl SessionsEngine {
             .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"));
         request.cwd = crate::repos::resolve_chat_cwd(&request.cwd, &scratch_root)
             .map_err(EngineError::Other)?;
+        // Daemon: a Droid child chat's run says so, for the driver's
+        // `/rewind-conversation` (Factory's `e2`); a sender's own value is
+        // replaced (`CHILD_CHAT_OPTION`).
+        zeron_proto::mission::stamp_child_chat(
+            &mut request.model_options,
+            harness_id == HarnessId::Droid && self.inner.child_chat(chat_id),
+        );
         // Native-only catalog entries have no portable file fallback. Reject
         // cross-harness delivery before recording or routing the user turn.
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
@@ -2899,6 +2906,13 @@ impl Inner {
     /// instead. Never for a chat that has a parent: delegation is one level
     /// deep, so a side chat can't create chats and keeps its provider's own.
     /// Nor while its parent is unknown here (its run outran its row).
+    /// Whether `chat_id` is a child chat (it has a parent chat).
+    fn child_chat(&self, chat_id: &str) -> bool {
+        self.workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| chat.parent_chat_id.is_some())
+    }
+
     fn side_chats_only(&self, chat_id: &str, harness_id: HarnessId) -> bool {
         !self.registry.native_subagents(harness_id)
             && self.workspace().is_none_or(|ws| {

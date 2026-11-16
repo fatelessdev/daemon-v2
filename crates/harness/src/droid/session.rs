@@ -762,12 +762,15 @@ impl Runner {
     /// The guarded commands offered now: `/create-skill` not while the
     /// session's mission holds it ([`Mission::holds_skill_creation`]);
     /// `/rewind-conversation` not in a mission, Droid 1.0's or a Missions 2.0
-    /// lead's (`nb`'s `e2`, R:875760, as the window's Rewind button:
+    /// lead's, nor in a child chat as the engine stamps it (`nb`'s `e2`,
+    /// R:875760, as the window's Rewind button:
     /// apps/zgx/src/plugins/droid/rewind.rs `offered`).
     fn offer(&self) -> super::app_commands::Offer {
         super::app_commands::Offer {
             skill_creation: !self.mission.holds_skill_creation(),
-            rewind: !(self.mission_mode() || self.lead()),
+            rewind: !(self.mission_mode()
+                || self.lead()
+                || zeron_proto::mission::child_chat(&self.request.model_options)),
         }
     }
 
@@ -2157,6 +2160,22 @@ mod background_tests {
             ("rewind-conversation", None, false),
             "nA(): the modal at its list"
         );
+    }
+
+    #[tokio::test]
+    async fn a_child_chat_is_offered_no_rewind_conversation() {
+        let (port, _calls) = compacting_daemon(json!({})).await;
+        let runner = |child: bool| {
+            let mut asked = request(None);
+            zeron_proto::mission::stamp_child_chat(&mut asked.model_options, child);
+            asked
+        };
+        let (tx, _rx) = mpsc::channel(256);
+        let own = Runner::new(DaemonHost::open(port).await.unwrap(), tx.clone(), runner(false));
+        assert!(own.offer().rewind);
+        let child = Runner::new(DaemonHost::open(port).await.unwrap(), tx, runner(true));
+        assert!(!child.offer().rewind, "e2: no rewind in a child session");
+        assert!(child.offer().skill_creation);
     }
 
     /// A daemon whose folder check answers `checked` (an error frame's
