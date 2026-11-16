@@ -37,6 +37,8 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 
 P1 (`plugins-builtin/droid/plan_pane.luau`, `plan_bar.luau`, locales): header, the plan through `@ds/markdown` unwindowed, the approval bar (autonomy button with bars, Keep iterating / Request changes, Approve Spec / Approve Mission with the This chat / New chat menu, spinners, "Starting new chat…"), the failure bar, Mission kind (no autonomy, no new-chat menu, Request changes needs a comment), the opener on the chat page, and **H6** `panel.close_tab { key }` so Close and every finished submit remove the tab. Factory's words exactly (§5).
 
+Also in B14b (the user, session 22, row 140): an engine call that reads an `ExitSpecMode` / `ProposeMission` call's input from the run journal (beside `ReadToolOutput`), so an answered card shows its title and opens the Plan tab read-only with its plan, as Factory's card. Zeron's document is not changed. Row 140 then closes (state, and "Writing spec…" stays as built: zgx has no input-streaming state). B14a's notes are in `reference/zgx-droid-spec-review.md`, "What B14a built".
+
 ## B14c: comments
 
 **H3** (the selection with block and character offsets lent to the Droid plugin), **H4** (standing marks on `@ds/markdown`: accent wash, underline, a click on a mark gives its id), the "Add comment" bar over a selection (message-plus, acts on click; no Bold/Italic/Code, deviation 84), and **each comment as Zeron's `CommentCard` under the paragraph it marks** (draft as `InlineComposer`'s look with Factory's words and keys: Enter saves, Escape cancels, ⌘Enter too; body edited in place; Delete), every comment its own card. Feedback text and line numbers from R1. Row: rewrites 83 for zgx (cards under the paragraph, every comment a card).
@@ -47,4 +49,5 @@ What you built, file by file; which upstream files and how many lines; the tests
 
 ## Status
 
-- B14a: started session 22.
+- B14a: built by an Opus builder, reviewed, tests rerun by the planning session (plugins::droid 96, i18n_tests 4, spec 20), committed `4add3969` (session 22). Its open points: row 140 (answered in B14b); `chat::tests::a_reload_moves_nothing` failed once under load in the full run, passes alone.
+- B14b: started session 22.
