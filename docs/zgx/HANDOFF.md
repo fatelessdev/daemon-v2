@@ -123,7 +123,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `findings/5.15-missions-and-mission-control.md` | A first look at Mission Control, the Missions page, onboarding, the mission header (row unticked) | Research |
 | `findings/5.16-session-state-and-the-proxy.md` | A Droid session's live state field by field, the proxy's watch and actions; the loops pill | Research |
 | `findings/5.17-listeners-on-zgx.md` | A workstream's listeners on zgx (B11's source) | Research |
-| `findings/5.22-roster-on-zgx.md` | A first pass on the roster (the Agents tab): its inputs, which the proxy has, what it lacks (`WatchMission`, the lead's spawns, last-opened times); row unticked | Research |
+| `findings/5.22-roster-on-zgx.md` | The roster on zgx (the Agents tab, agents as child chats, the Subagents tab): Factory's roster read from the renderer, GPUI's departures, the proxy's additions, hooks H1 to H4, briefs B17a to B17e proposed, questions Q1 to Q11 (session 26) | Research |
 | `findings/5.23-spec-review-on-zgx.md` | Spec review on zgx: Factory's behaviour, GPUI's, what zgx has and lacks, the design (R1, R2, P1, P2, C1, hooks H1 to H6), questions Q1 to Q6 (§6); reviewed and ticked (session 22) | Research |
 | `findings/5.24-session-actions-on-zgx.md` | Session actions on zgx (rewind, compress, handoff, context, copy as Markdown, folder trust, create skill, search, stop, loops…), what the proxy adds, the hooks, questions Q1 to Q11 at its end; reviewed and ticked (session 22) | Research |
 | `reference/zgx-droid-session-actions.md` | Session actions on zgx (B15): the typed commands' flow, the proxy ops, the chat-making helper, the ring hook, the plugin modules | From B15a's keep-file |
