@@ -52,6 +52,7 @@ Rules for this file (the user, 2026-11-10):
 - [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
 - [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
 - [in-app-check-by-haiku](#in-app-check-by-haiku): The live in-app check (driving a test zgx's UI) is done by a Haiku 5.5 subagent at high effort, at the end of a round; the planning session checks every claim against its evidence
+- [mutation-testing-windows](#mutation-testing-windows): How `bun scripts/mutation.ts` behaves on this laptop: harness integration tests fail the cargo-mutants baseline, full runs are days long
 
 ## pwsh7-audit-gate
 
@@ -648,3 +649,17 @@ What it is: an Agent subagent on Haiku 5.5 at high effort launches a test zgx be
 - The planning session reads every screenshot and the quoted inspector lines itself before believing a PASS, and writes the result into the check brief's "Run N".
 - After the run, stop only the checker's own `serve.ts`, test zgx and test engine, matched by their exe paths in the worktree.
 - **Until B8 (`docs/zgx/briefs/B8-test-engine-port-guard.md`) is committed and its launch script's dry check passes, no test zgx is launched** ([[test-zgx-apart-from-installed-daemon]], finding 5.21): a test engine's Droid keeper still stops the user's Droid daemon. After B8, launch only through the skill's `scripts/zgx-test.ps1`, which refuses an engine without the fix.
+
+## mutation-testing-windows
+
+*project*
+
+2026-11-16: the testing policy (AGENTS.md "Testing rules", branch `testing-policy`) runs mutation testing through `bun scripts/mutation.ts changed|full`: cargo-mutants 27.1.0 (installed with `cargo install --locked`) for the root workspace and apps/zgx, Stryker 10.1.1 for droid/.
+
+- cargo-mutants first runs the mutated package's tests on an unmutated copy (its baseline). On this laptop `zeron-harness`'s integration tests fail there before anything is mutated: `codex_availability` (npm .cmd shim) and `misc` (Node gets a `c:` path, not a `file://` URL). Pass `-- --lib` (or `-- -- --skip <name>`) after the script's own `--` to get past it; the real fix is those tests.
+- Without `--in-place`, cargo-mutants copies the tree and builds it cold: about 9 minutes for one harness file.
+- Stryker runs in place in droid/ (Bun's isolated node_modules don't survive its sandbox copy); `disableTypeChecks: false` keeps it from stamping every file.
+- Scale (2026-11-16): full Rust 84,764 mutants, zgx 6,213, droid 3,050 files at ~1 min per file with 3 test files. A full run is days, not a night.
+
+**Why:** cost two failed demo runs to find.
+**How to apply:** read a cargo-mutants exit 4 as a baseline failure, not a survivor; scope runs with `--only` and tool args. Related: [[build-env-windows]].

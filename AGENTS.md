@@ -58,3 +58,73 @@ The common case: to bring a Factory feature to life, Daemon built its own piece 
 3. Build one version that keeps the better part of each, and retire the other code path in harness mode.
 
 Done when one version remains and each of its parts is the better of the two, with the reason. When the better choice isn't clear, or the merge would change what the Factory feature does, stop and ask the user, setting both versions side by side. Where the merged version departs from Factory, add the row to `references/factory-deviations.md`.
+
+## Testing rules
+
+### Why
+Example-based unit tests written by agents mostly restate the
+implementation. They pass by construction, catch few real bugs, break
+whenever code is restructured, lock in bad code, and waste CI time and
+tokens. Tests here must catch breakage, which the mutation gate proves.
+
+### Primary checks
+- **E2E tests** are the main way to verify features. Test through public
+  behaviour (UI, CLI, HTTP API), not internals.
+  - Every E2E run must produce a verifiable, repeatable artifact:
+    screenshot, output file, recorded response or log.
+  - Command: `bun .claude/skills/verify-droid-harness/drive.ts [journey…]`
+    (a real `droid daemon` driven as Daemon drives it; evidence in
+    `.claude/skills/verify-droid-harness/evidence/<stamp>-<journey>/`). zgx's
+    interface: `apps/zgx/scripts/smoke.sh` (macOS) and the
+    `verify-droid-harness` skill's `wider/zgx-workstreams.ts`.
+- **Property-based tests** (proptest for Rust, fast-check for droid/'s
+  TypeScript) for logic. Assert rules that hold for ALL inputs, for example:
+  - decode(encode(x)) == x
+  - running an operation twice == running it once
+  - sorting preserves elements and order is monotonic
+  - never throws or crashes on valid input
+  - never returns a 5xx error
+- Golden master / snapshot tests of real output are fine for refactors.
+- When something must be tested below E2E level, test the largest unit
+  possible, never the smallest.
+
+### Before writing code that needs isolated tests
+- List every way the component could fail, in the PR or task notes.
+- Write property tests that cover those failure modes.
+
+### Mutation gate (mandatory)
+- Every new or changed test must catch at least one mutant that no
+  existing test catches. A test that catches none is deleted, not fixed
+  up to pass.
+- Run before declaring a task done: `bun scripts/mutation.ts changed`
+  (cargo-mutants on the root workspace and apps/zgx, Stryker on droid/;
+  only the lines changed since `origin/daemon/droid`, `--base <ref>` for
+  another, `--only rust,zgx,droid` to narrow it; reports in
+  `target/mutation/`). On Windows run it from PowerShell with the MSVC
+  environment loaded. Stryker mutates droid/ in place until it finishes, so
+  don't build Droid in the same checkout meanwhile.
+- The full run happens nightly: `bun scripts/mutation.ts full`
+  (`--shard k/n` to split it; `.github/workflows/mutation.yml`).
+
+### Bug fixes
+- Add a property test (or E2E test) that would have caught the whole
+  class of bug, not a single hard-coded example.
+- It must fail on the unfixed code and pass on the fix.
+
+### Banned
+- Example-based unit tests written after the code that restate the
+  implementation.
+- Tautological tests: tests that pass by definition (e.g. asserting a
+  constant contains its own substrings, or a mock returns what it was
+  told to return).
+- Change-detector tests: tests that break when code is restructured but
+  can't catch a behaviour bug (asserting call order, private methods,
+  internal structure).
+- Coverage targets of any kind.
+- TDD as a ritual.
+- Editing a test or weakening an assertion just to make it pass.
+- Mocking the thing under test.
+
+### Allowed
+- Executable specs (e.g. Quint) for state machines and user flows, and
+  code contracts (e.g. LemmaScript for TypeScript).

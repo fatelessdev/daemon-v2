@@ -161,6 +161,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 mimalloc = { version = "0.1", features = ["v2"] }
 anyhow = "1"
 tempfile = "3"
+# Property-based tests (AGENTS.md, Testing rules).
+proptest = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
