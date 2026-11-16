@@ -82,8 +82,8 @@ mod tests {
     #[test]
     fn the_apps_own_come_first_and_keep_their_names() {
         let commands = json!({"commands": [{"name": "Compress", "description": "Mine"}, {"name": "deploy"}]});
-        let entries = slash_commands(&commands, &json!({}), super::super::app_commands::rows(true));
+        let entries = slash_commands(&commands, &json!({}), super::super::app_commands::rows(super::super::app_commands::Offer::ALL));
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["compress", "handoff", "create-skill", "deploy"]);
+        assert_eq!(names, ["compress", "handoff", "create-skill", "rewind-conversation", "deploy"]);
     }
 }

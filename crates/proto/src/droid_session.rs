@@ -516,6 +516,9 @@ pub enum DroidSessionAction {
     StopLoop { cron_id: String },
     /// The messages the session can rewind to (`[RewindPoint]`).
     RewindPoints,
+    /// "Copy as Markdown": the session as the desktop app writes it
+    /// (`C0a`); answers `{markdown}`.
+    Markdown,
     /// Rewind to just before a message (`execute_rewind`); answers
     /// `{newSessionId}`.
     #[serde(rename_all = "camelCase")]
@@ -598,7 +601,9 @@ impl RewindPoint {
 }
 
 /// One session Droid's search found (`daemon.search_sessions`), with the
-/// first snippet of its best hit.
+/// first snippet of its best hit; and, as the desktop app's search reads it
+/// (`Che` R:922707-922717), how many hits it has and every hit's snippets,
+/// as Droid wrote them (`<mark>` on the match).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchHit {
@@ -610,6 +615,12 @@ pub struct SessionSearchHit {
     pub updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// `hits.length`.
+    #[serde(default)]
+    pub hit_count: usize,
+    /// Every hit's snippets, in order (`hits.flatMap(h => h.snippets)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<String>,
 }
 
 impl SessionSearchHit {
@@ -629,6 +640,14 @@ impl SessionSearchHit {
                         .and_then(|hits| hits.first())
                         .and_then(|hit| hit["snippets"].as_array()?.first()?.as_str())
                         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")),
+                    hit_count: session["hits"].as_array().map_or(0, Vec::len),
+                    snippets: session["hits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|hit| hit["snippets"].as_array().into_iter().flatten())
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect(),
                 })
             })
             .collect()
@@ -675,5 +694,26 @@ mod sender_tests {
         assert_eq!(DroidSender::from_chat_key(&lead.chat_key(), "orchestrator"), Some(lead));
         assert!(DroidSender::of(&serde_json::json!({"role": "user"})).is_none());
         assert!(DroidSender::from_chat_key("chat-1", "x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn a_hit_counts_its_hits_and_keeps_every_snippet_as_the_app_reads_them() {
+        let hits = SessionSearchHit::from_result(&serde_json::json!({"sessions": [
+            {"sessionId": "s-1", "title": " ", "updatedAt": 5.0, "hits": [
+                {"snippets": ["a <mark>cat</mark>", "two\n<mark>cats</mark>"]},
+                {"snippets": ["three"]},
+            ]},
+            {"sessionId": "s-2", "title": "Two"},
+        ]}));
+        assert_eq!(hits[0].title, None);
+        assert_eq!((hits[0].hit_count, hits[0].snippets.len()), (2, 3), "Che: hits.length, the snippets flattened");
+        assert_eq!(hits[0].snippets[1], "two\n<mark>cats</mark>", "as Droid wrote them");
+        assert_eq!(hits[0].snippet.as_deref(), Some("a <mark>cat</mark>"));
+        assert_eq!((hits[1].hit_count, hits[1].snippets.len()), (0, 0));
     }
 }

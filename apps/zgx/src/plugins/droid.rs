@@ -57,6 +57,7 @@ mod automations;
 mod automations_bridge;
 mod bridge;
 mod context_breakdown;
+mod copy_markdown;
 mod create_skill;
 mod ledger;
 mod listener_flow;
@@ -70,6 +71,7 @@ mod progress_bridge;
 mod rewind;
 mod session_actions;
 mod session_actions_bridge;
+mod session_search;
 mod session_watch;
 mod session_watch_bridge;
 mod shared_folder;
@@ -97,6 +99,9 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // for a plugin that may also see your files.
         Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
         Some("folder") => Ok(Asked::Folder { title: asked["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Choose a Folder").to_string() }),
+        // Daemon: Droid's sessions searched for the palette, and a hit opened
+        // (session_search.rs).
+        Some(op) if session_search::OPS.contains(&op) => session_search::call(op, asked),
         // Daemon: a spec's or mission's review (spec.rs), a chat's session
         // actions (session_actions.rs).
         Some(op) => match (spec::call(op, asked), session_actions::call(op, asked)) {
@@ -161,6 +166,9 @@ pub enum Answer {
     /// Done, and the automations read again for everyone; `failed`, the
     /// words before the engine's when it isn't.
     Done { failed: Option<&'static str> },
+    /// Daemon: Droid's search's hits as the palette's rows
+    /// (session_search.rs).
+    Search,
 }
 
 impl Asked {

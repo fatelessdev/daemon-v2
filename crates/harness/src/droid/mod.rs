@@ -36,6 +36,7 @@ pub mod opencode;
 mod permission;
 mod rpc;
 mod session;
+pub mod session_markdown;
 mod stale_prompts;
 pub mod store;
 mod subagent;
@@ -347,6 +348,33 @@ pub async fn folder_trust(path: &str, trust: bool) -> Result<serde_json::Value, 
         store::call(port, "daemon.trust_folder", json!({"path": path})).await?;
     }
     store::call(port, "daemon.check_folder_trust", json!({"path": path})).await
+}
+
+/// "Copy as Markdown": the session as the desktop app writes it
+/// ([`session_markdown`], `C0a`), from every message Droid's daemon keeps
+/// for it (`daemon.get_session_messages`, pages newest first, read whole).
+pub async fn session_markdown(session: &str) -> Result<String, HarnessError> {
+    session_markdown_on(daemon_client::port(&Default::default()), session).await
+}
+
+/// [`session_markdown`] on the daemon at `port`.
+pub async fn session_markdown_on(port: u16, session: &str) -> Result<String, HarnessError> {
+    let mut messages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = json!({"sessionId": session, "limit": 100});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let page = store::call(port, "daemon.get_session_messages", params).await?;
+        messages.extend(page["messages"].as_array().into_iter().flatten().cloned());
+        match page["nextCursor"].as_str().filter(|_| page["hasMore"] == true) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    messages.reverse();
+    Ok(session_markdown::markdown(&messages, None))
 }
 
 /// `/context`: the session's context window, by what fills it.

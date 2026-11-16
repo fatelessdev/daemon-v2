@@ -2,14 +2,19 @@
 -- Rewind (B15b, findings 5.24 "Rewind"): the Factory desktop app's button on
 -- each of the person's messages and its modal.
 --
--- The button (`pAl` R:442773-442810): the `rewind` glyph, "Rewind
--- conversation to this message" as its tooltip and name, among a message's
--- hover actions beside Zeron's Copy (Zeron's `chat.message.actions`, the
--- person's messages only: `IC = role === User`, R:449622), where the proxy
--- offers Rewind (`droid.session(chat).rewind`, Factory's `nb` R:875789:
--- apps/zgx/src/plugins/droid/rewind.rs). Pressed (`nA` R:875786-875796):
--- while Droid isn't idle, Factory's toast and nothing opens; else the modal,
--- at its confirm step for that message.
+-- Two ways in, as Factory's (`nA` R:875786-875796, `M.open`): while Droid
+-- isn't idle, Factory's toast and nothing opens; else the modal.
+--   The button (`pAl` R:442773-442810): the `rewind` glyph, "Rewind
+--   conversation to this message" as its tooltip and name, among a
+--   message's hover actions beside Zeron's Copy (Zeron's
+--   `chat.message.actions`, the person's messages only: `IC = role ===
+--   User`, R:449622), where the proxy offers Rewind
+--   (`droid.session(chat).rewind`, Factory's `nb` R:875789:
+--   apps/zgx/src/plugins/droid/rewind.rs). It opens the modal at its
+--   confirm step for that message.
+--   `/rewind-conversation` (`sb`, R:876348), run by Droid's driver
+--   (crates/harness/src/droid/app_commands.rs) and told as an event
+--   (session_commands.luau). It opens the modal at its list.
 --
 -- The modal (`fWd` R:858872-859020, size Md, "Rewind Conversation"), on the
 -- person's messages that have words, newest first (`uWd`), as Droid's
@@ -30,13 +35,11 @@
 -- archived), then `done(chat, words)`: the new chat to open with the
 -- message's words in its composer (session_commands.luau).
 --
--- Only the button opens it on Daemon: `/rewind-conversation`, the pick
--- step's only way in, is left out (deviation 33).
---
 --   local Rewind = require("./rewind")(zeron, droid)
 --   zeron.place { at = Rewind.AT, after = function()
 --     return Rewind.Button { chat = <session's id>, message = <message's id>, ask = … }
 --   end }
+--   Rewind.open(chat, Rewind.offered(now), nil, ask)   -- the command
 --   Rewind.Dialog { chat, points, message?, open, done }
 
 local Text = require("@ds/text")
@@ -90,15 +93,47 @@ return function(zeron: any, droid: any)
 		zeron.toast(if said ~= "" then `{title}: {said}` else title)
 	end
 
+	-- What the proxy offers a chat of Rewind, from its session's state
+	-- (`droid.session(chat)`'s): `{ idle }`, or nil where it isn't offered.
+	function M.offered(now: any): any
+		return if type(now) == "table" and type(now.rewind) == "table" then now.rewind else nil
+	end
+
+	-- Rewind asked of chat `chat` (`nA`), `rewind` what the proxy offers it:
+	-- nothing where it isn't offered; Factory's toast while Droid isn't
+	-- idle; else the person's messages read, then `ask(chat, points,
+	-- message)`: the modal asked open at `message` (Droid's id) or, with
+	-- none, at its list. `settled()` once nothing waits.
+	function M.open(chat: string, rewind: any, message: string?, ask: (chat: string, points: { any }, message: string?) -> (), settled: (() -> ())?)
+		local function over()
+			if settled then
+				settled()
+			end
+		end
+		if rewind == nil then
+			return over()
+		end
+		if rewind.idle ~= true then
+			zeron.toast(zeron.s("rewind.only_when_idle"))
+			return over()
+		end
+		droid.session_act(chat, { kind = "rewindPoints" }):after(function(points: any)
+			over()
+			ask(chat, if type(points) == "table" then points else {}, message)
+		end, function(why: any)
+			over()
+			failed(why)
+		end)
+	end
+
 	-- The button for message `message` (its id as the transcript has it) of
 	-- chat `chat`, read where it's placed (`zeron.context`, in the place's
 	-- build function); `ask(chat, points, message)`: the modal asked open.
-	M.Button = ui.component(function(props: { chat: string, message: string, ask: (chat: string, points: { any }, message: string) -> () }): Node
+	M.Button = ui.component(function(props: { chat: string, message: string, ask: (chat: string, points: { any }, message: string?) -> () }): Node
 		local chat: string, id: string = props.chat, M.droid_id(props.message)
 		local read = droid.session(chat)
 		local function offered(): any
-			local now = read()
-			return if type(now) == "table" and type(now.rewind) == "table" then now.rewind else nil
+			return M.offered(read())
 		end
 		local asking = false
 		local function press()
@@ -106,17 +141,9 @@ return function(zeron: any, droid: any)
 			if rewind == nil or asking then
 				return
 			end
-			if rewind.idle ~= true then
-				zeron.toast(zeron.s("rewind.only_when_idle"))
-				return
-			end
 			asking = true
-			droid.session_act(chat, { kind = "rewindPoints" }):after(function(points: any)
+			M.open(chat, rewind, id, props.ask, function()
 				asking = false
-				props.ask(chat, if type(points) == "table" then points else {}, id)
-			end, function(why: any)
-				asking = false
-				failed(why)
 			end)
 		end
 		return ui.show(function(): boolean

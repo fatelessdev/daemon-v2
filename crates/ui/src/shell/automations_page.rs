@@ -67,6 +67,8 @@ impl Shell {
                                 title: title.clone(),
                                 updated_at: None,
                                 snippet: None,
+                                hit_count: 0,
+                                snippets: Vec::new(),
                             },
                             cx,
                         );
@@ -149,6 +151,8 @@ impl Shell {
                         title: title.clone(),
                         updated_at: None,
                         snippet: None,
+                        hit_count: 0,
+                        snippets: Vec::new(),
                     },
                     cx,
                 ),

@@ -115,6 +115,9 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
         DroidSessionAction::StopLoop { cron_id } => {
             loop_done(zeron_harness::droid::update_session_loop(&session_id, &cron_id, None).await)
         }
+        DroidSessionAction::Markdown => zeron_harness::droid::session_markdown(&session_id)
+            .await
+            .map(|markdown| serde_json::json!({ "markdown": markdown })),
         DroidSessionAction::RewindPoints => zeron_harness::droid::rewind_points(&session_id)
             .await
             .map(|points| serde_json::to_value(points).unwrap_or_default()),

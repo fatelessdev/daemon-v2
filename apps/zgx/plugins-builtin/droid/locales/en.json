@@ -387,7 +387,11 @@
     "compressed": "{n, plural, =0 {Nothing to compress yet} one {Compressed # message into a summary} other {Compressed # messages into a summary}}",
     "compress_failed": "Failed to compress session",
     "handoff_failed": "Failed to hand off session",
-    "continues": "This session is a continuation from a compressed session:"
+    "continues": "This session is a continuation from a compressed session:",
+    "copy_markdown": "Copy as Markdown",
+    "copied_markdown": "Copied session as Markdown",
+    "copy_markdown_failed": "Failed to copy session as Markdown",
+    "clipboard_unavailable": "Clipboard is unavailable. Try again."
   },
   "create_skill": {
     "title": "Create Skill",
@@ -449,5 +453,10 @@
     "rewind": "Rewind",
     "rewinding": "Rewinding…",
     "failed": "Failed to rewind conversation"
+  },
+  "session_search": {
+    "section": "In Sessions",
+    "untitled": "Untitled Session",
+    "matches": "{n, plural, one {# match} other {# matches}}"
   }
 }

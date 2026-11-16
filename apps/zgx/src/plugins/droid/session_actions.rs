@@ -30,7 +30,7 @@ use zeron_proto::droid_session::AppCommand;
 /// The actions a plugin may ask through `session_act` (5.24's list; a
 /// folder change needs its chat and waits in the backlog, user Q11; a
 /// rewind is `rewind`'s, which makes its chat).
-const ACTIONS: &[&str] = &["rewindPoints", "contextBreakdown", "fork", "skills", "pauseLoop", "resumeLoop", "stopLoop"];
+const ACTIONS: &[&str] = &["rewindPoints", "markdown", "contextBreakdown", "fork", "skills", "pauseLoop", "resumeLoop", "stopLoop"];
 
 /// A session op a plugin asked.
 #[derive(Debug, PartialEq)]
@@ -93,7 +93,8 @@ pub enum Taken {
 /// acts on it: `/compress` a toast (deviation 43's count), a failure
 /// Factory's toast (`S3`/`ly`: "Failed to compress session" / "Failed to
 /// hand off session" with the error), `/handoff` a new chat, `/create-skill`
-/// its dialog with the text (`J1`: `w1(args?.trim() ?? "")`).
+/// its dialog with the text (`J1`: `w1(args?.trim() ?? "")`),
+/// `/rewind-conversation` the rewind modal at its list (`sb`: `nA()`).
 pub fn taken(answer: &Json) -> Option<Taken> {
     let command: AppCommand = serde_json::from_value(answer.clone()).ok()?;
     if let Some(error) = command.error {
@@ -106,6 +107,7 @@ pub fn taken(answer: &Json) -> Option<Taken> {
             None => Taken::Event(json!({ "kind": "failed", "name": "handoff", "error": "Droid made no new session" })),
         },
         "create-skill" => Taken::Event(json!({ "kind": "create_skill", "text": command.text.unwrap_or_default() })),
+        "rewind-conversation" => Taken::Event(json!({ "kind": "rewind_conversation" })),
         _ => return None,
     })
 }
@@ -171,6 +173,7 @@ mod tests {
         );
         assert_eq!(t(json!({ "seq": 2, "name": "handoff", "newSession": "s-9", "removed": 4 })), Some(Taken::Handoff { session: "s-9".into() }));
         assert_eq!(t(json!({ "seq": 3, "name": "create-skill", "text": "Triage CI" })), Some(Taken::Event(json!({ "kind": "create_skill", "text": "Triage CI" }))));
+        assert_eq!(t(json!({ "seq": 4, "name": "rewind-conversation" })), Some(Taken::Event(json!({ "kind": "rewind_conversation" }))));
         assert_eq!(t(json!({ "seq": 3, "name": "create-skill" })), Some(Taken::Event(json!({ "kind": "create_skill", "text": "" }))));
     }
 

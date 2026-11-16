@@ -74,6 +74,7 @@ impl Bridge {
                     }
                     Answer::Events(page) => reply.and_then(|r| automations::events(r, page)),
                     Answer::Visual => reply.map(automations::visual),
+                    Answer::Search => reply.map(|hits| crate::sessions::with_chats(|here, chats| super::session_search::rows(&hits, chats, here))),
                     Answer::Done { failed } => reply.map(|_| Json::Null).map_err(|e| match failed {
                         Some(failed) => format!("{failed}: {e}"),
                         None => e,

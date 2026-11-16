@@ -13,7 +13,9 @@
 //! (`StatusLine`, Factory's active-session status, R:878660-878705) as
 //! `{ key, attempt?, spins }`, worded by the plugin from its `locales/`.
 //! Daemon: and `rewind = { idle }` where Rewind is offered (rewind.rs,
-//! Factory's `nb`), `idle` whether Droid's working state is idle.
+//! Factory's `nb`), `idle` whether Droid's working state is idle; and
+//! `missionAgent = true` on a mission's agent, which isn't offered "Copy as
+//! Markdown" (copy_markdown.rs, Factory's `isMissionAgent`).
 //! Room is left for the queue's loops and the returned draft (findings 5.16).
 //!
 //! And what the plugin says of a chat in its turn's working word's place
@@ -117,6 +119,9 @@ struct Watched<W> {
     /// Daemon: whether the chat is offered Rewind (rewind.rs `offered`,
     /// Factory's `nb`), as of the window's chats.
     rewind: bool,
+    /// Daemon: whether the chat is a mission's agent (copy_markdown.rs), as
+    /// of the window's chats.
+    agent: bool,
 }
 
 /// The chats plugins show, each watched once (`W`, the watch; `E`, what the
@@ -171,11 +176,13 @@ impl<W, E> Sessions<W, E> {
                 taken: 0,
                 events: Vec::new(),
                 rewind: false,
+                agent: false,
             });
             w.plugins.insert(plugin.to_string());
             if new {
                 w.target = target_of(chats, here, chat);
                 w.rewind = super::rewind::offered(chats, chat);
+                w.agent = super::copy_markdown::mission_agent(chats, chat);
                 out.tries.extend(self.try_for(chat));
             }
             return out;
@@ -202,8 +209,10 @@ impl<W, E> Sessions<W, E> {
         // parent set since.)
         for (chat, w) in &mut self.chats {
             let offered = super::rewind::offered(chats, chat);
-            if w.rewind != offered {
+            let agent = super::copy_markdown::mission_agent(chats, chat);
+            if w.rewind != offered || w.agent != agent {
                 w.rewind = offered;
+                w.agent = agent;
                 out.publish |= w.target.is_some() && w.state.is_some();
             }
         }
@@ -365,6 +374,10 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     // asks (`nA` R:875786-875796: `workingState !== Idle`).
     if w.rewind {
         e.insert("rewind".into(), json!({ "idle": state.working_state == "idle" }));
+    }
+    // Daemon: a mission's agent, not offered "Copy as Markdown".
+    if w.agent {
+        e.insert("missionAgent".into(), json!(true));
     }
     Some(Json::Object(e))
 }

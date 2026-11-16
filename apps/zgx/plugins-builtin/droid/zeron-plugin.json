@@ -16,6 +16,7 @@
     "models.set",
     "web",
     "files",
-    "network"
+    "network",
+    "clipboard"
   ]
 }

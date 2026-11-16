@@ -33,7 +33,11 @@
     "compressed": "{n, plural, =0 {Nothing to compress yet} one {Compressed # message into a summary} other {Compressed # messages into a summary}}",
     "compress_failed": "Failed to compress session",
     "handoff_failed": "Failed to hand off session",
-    "continues": "This session is a continuation from a compressed session:"
+    "continues": "This session is a continuation from a compressed session:",
+    "copy_markdown": "复制为 Markdown",
+    "copied_markdown": "已复制会话为 Markdown",
+    "copy_markdown_failed": "复制会话为 Markdown 失败",
+    "clipboard_unavailable": "剪贴板不可用，请重试。"
   },
   "create_skill": {
     "title": "Create Skill",
@@ -95,5 +99,10 @@
     "rewind": "Rewind",
     "rewinding": "Rewinding…",
     "failed": "Failed to rewind conversation"
+  },
+  "session_search": {
+    "section": "在会话中",
+    "untitled": "未命名会话",
+    "matches": "{n, plural, other {# 处匹配}}"
   }
 }

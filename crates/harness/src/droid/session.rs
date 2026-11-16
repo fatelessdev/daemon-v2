@@ -59,6 +59,11 @@ pub(super) type Input =
 
 /// Droid's own budget for opening a session (its SDK waits as long).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Factory's `cwdValidation.unableToVerifyFolderTrust` (I:3741-3742).
+const UNVERIFIED_TRUST: &str = "Unable to verify folder trust. Please try again.";
+/// Factory's `settings.trustFolderDialog` save failure (I:3746).
+const UNSAVED_TRUST: &str = "Failed to save trust decision.";
 /// Image types Droid inlines from a path.
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// Droid's subagent tools (by tool id): off when Zeron's side chats replace them.
@@ -159,8 +164,8 @@ pub(super) struct Runner {
     /// The session's custom commands and skills, as last listed.
     commands: Value,
     skills: Value,
-    /// Whether the `/` list last sent offered `/create-skill`.
-    advertised_skill_creation: bool,
+    /// What the `/` list last sent offered of the guarded commands.
+    advertised: super::app_commands::Offer,
     /// Droid's daemon let the session go (idle too long, its process ended,
     /// closed): the run ends, and the next message loads it again, as the
     /// desktop app reloads a session "on next interaction".
@@ -248,7 +253,7 @@ impl Runner {
             children: HashMap::new(),
             commands: Value::Null,
             skills: Value::Null,
-            advertised_skill_creation: true,
+            advertised: super::app_commands::Offer::ALL,
             unloaded: false,
             reported_model: None,
         }
@@ -525,6 +530,7 @@ impl Runner {
                 Err(failure) => return Err(failed("load_session", &failure)),
             }
         }
+        self.trust_folder(backlog).await?;
         let mut params = self.settings();
         if self.mission_mode() {
             params["decompSessionType"] = json!("orchestrator");
@@ -565,6 +571,33 @@ impl Runner {
             ));
         }
         Ok(opened["settings"].clone())
+    }
+
+    /// A new session's folder trusted first, as the Factory desktop app's
+    /// `kOo` (R:845478-845650) does before it starts a session on this
+    /// computer, with no dialog (the user, 2026-11-16, 5.24: "Folder trust:
+    /// no dialog"; deviation 156): `daemon.check_folder_trust` on the
+    /// folder and, where it would ask (`promptRequired`), `daemon.trust_folder`
+    /// on its root (`trustRootPath`), as Trust folder does
+    /// (`confirmTrustPrompt` R:845632-845645). A check that fails stops the
+    /// session with Factory's words ("Unable to verify folder trust. Please
+    /// try again.", I:3741-3742), a trust that fails with "Failed to save
+    /// trust decision." (I:3746), as nothing goes on in Factory either.
+    async fn trust_folder(&mut self, backlog: &mut Vec<Inbound>) -> Result<(), HarnessError> {
+        let path = json!({"path": self.request.cwd});
+        let checked = match self.host.call("daemon.check_folder_trust", path, backlog).await? {
+            Ok(checked) => checked,
+            Err(_) => return Err(HarnessError::Protocol(UNVERIFIED_TRUST.into())),
+        };
+        if checked["promptRequired"] != json!(true) {
+            return Ok(());
+        }
+        let root = checked["trustRootPath"].as_str().filter(|r| !r.is_empty()).unwrap_or(&self.request.cwd);
+        let root = json!({"path": root});
+        match self.host.call("daemon.trust_folder", root, backlog).await? {
+            Ok(_) => Ok(()),
+            Err(_) => Err(HarnessError::Protocol(UNSAVED_TRUST.into())),
+        }
     }
 
     async fn call(
@@ -609,7 +642,7 @@ impl Runner {
         let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
         let message_id = self.request.env.get(super::MESSAGE_ID_ENV).cloned();
-        if let Some(command) = super::app_commands::parse(&prompt, self.skill_creation()) {
+        if let Some(command) = super::app_commands::parse(&prompt, self.offer()) {
             self.app_command(command).await?;
         } else {
             let opener = self.submit(&prompt, &attachments, message_id)?;
@@ -710,22 +743,32 @@ impl Runner {
     }
 
     async fn advertise_commands(&mut self) -> Result<(), HarnessError> {
-        let skill_creation = self.skill_creation();
-        self.advertised_skill_creation = skill_creation;
+        let offer = self.offer();
+        self.advertised = offer;
         self.emit(AgentEvent::AvailableCommands {
-            commands: super::commands::slash_commands(
-                &self.commands,
-                &self.skills,
-                super::app_commands::rows(skill_creation),
-            ),
+            commands: super::commands::slash_commands(&self.commands, &self.skills, super::app_commands::rows(offer)),
         })
         .await
     }
 
-    /// Whether `/create-skill` is offered: not while the session's mission
-    /// holds it ([`Mission::holds_skill_creation`]).
-    fn skill_creation(&self) -> bool {
-        !self.mission.holds_skill_creation()
+    /// The `/` list sent again when what it offers has changed.
+    async fn readvertise_commands(&mut self) -> Result<(), HarnessError> {
+        if self.offer() != self.advertised {
+            self.advertise_commands().await?;
+        }
+        Ok(())
+    }
+
+    /// The guarded commands offered now: `/create-skill` not while the
+    /// session's mission holds it ([`Mission::holds_skill_creation`]);
+    /// `/rewind-conversation` not in a mission, Droid 1.0's or a Missions 2.0
+    /// lead's (`nb`'s `e2`, R:875760, as the window's Rewind button:
+    /// apps/zgx/src/plugins/droid/rewind.rs `offered`).
+    fn offer(&self) -> super::app_commands::Offer {
+        super::app_commands::Offer {
+            skill_creation: !self.mission.holds_skill_creation(),
+            rewind: !(self.mission_mode() || self.lead()),
+        }
     }
 
     /// One of Factory's app commands in place of a message
@@ -736,7 +779,9 @@ impl Runner {
     /// `compactSession(session, instructions, "handoff")` (R:876173-876232),
     /// with no idle check of their own (Droid refuses during a turn).
     /// `/create-skill` asks Droid nothing: the window opens its dialog with
-    /// the text (`J1`, R:876335-876342). What each comes to goes to the
+    /// the text (`J1`, R:876335-876342). Nor does `/rewind-conversation`:
+    /// the window opens the rewind modal at its list (`nA()`, R:875786-875796,
+    /// with its idle check). What each comes to goes to the
     /// session store, for the window to take
     /// ([`super::store::take_app_command`]). An idle session's command is a
     /// turn of its own, so the chat shows it working until it ends.
@@ -755,9 +800,12 @@ impl Runner {
             ..Default::default()
         };
         match command {
-            AppCommand::CreateSkill(text) => {
+            AppCommand::CreateSkill(_) | AppCommand::RewindConversation => {
                 noted.running = false;
-                noted.text = text;
+                noted.text = match command {
+                    AppCommand::CreateSkill(text) => text,
+                    _ => None,
+                };
                 super::store::note_app_command(port, &self.session, noted);
                 if opened {
                     self.end(DoneStatus::Completed).await?;
@@ -874,13 +922,16 @@ impl Runner {
                 self.left_plan = false;
                 self.update_settings()?;
             }
+            // Mission mode on or off takes `/rewind-conversation` away or
+            // gives it back.
+            self.readvertise_commands().await?;
         }
         if !self.active && self.request.plan && self.left_plan {
             // A new turn of a chat still in plan mode plans again.
             self.left_plan = false;
             self.update_settings()?;
         }
-        if let Some(command) = super::app_commands::parse(&steer.prompt, self.skill_creation()) {
+        if let Some(command) = super::app_commands::parse(&steer.prompt, self.offer()) {
             // Taken here, so delivered: the engine closes the reply at this
             // boundary and retires the steer, as Droid's echo would have it.
             let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
@@ -1341,9 +1392,7 @@ impl Runner {
                 self.emit(event).await?;
             }
             // The mission took `/create-skill` away or gave it back.
-            if self.skill_creation() != self.advertised_skill_creation {
-                self.advertise_commands().await?;
-            }
+            self.readvertise_commands().await?;
             // Usage also measures the context, below.
             if string(n, "type") != "session_token_usage_changed" {
                 return Ok(());
@@ -1484,6 +1533,8 @@ impl Runner {
                 if settings["tags"].is_array() {
                     self.tags = settings["tags"].clone();
                     self.orchestrator = mission::is_orchestrator(settings);
+                    // A Missions 2.0 lead's tag holds `/rewind-conversation`.
+                    self.readvertise_commands().await?;
                 }
                 if self.orchestrator
                     && let Some(event) = mission::settings(&settings["missionSettings"])
@@ -2090,5 +2141,82 @@ mod background_tests {
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })));
         let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
         assert_eq!((taken.name.as_str(), taken.text.as_deref()), ("create-skill", Some("Triage CI")), "J1's trimmed args");
+
+        let (port, mut calls) = compacting_daemon(json!({})).await;
+        let events = run_to_end(port, "/rewind-conversation").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message" || m == "daemon.compact_session"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!(
+            (taken.name.as_str(), taken.text, taken.running),
+            ("rewind-conversation", None, false),
+            "nA(): the modal at its list"
+        );
+    }
+
+    /// A daemon whose folder check answers `checked` (an error frame's
+    /// `error` when it's `Err`); every call it hears.
+    async fn trust_daemon(checked: Result<Value, Value>) -> (u16, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (calls_tx, calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.check_folder_trust" => vec![match &checked {
+                    Ok(result) => json!({"type": "response", "id": frame["id"], "result": result}),
+                    Err(error) => json!({"type": "response", "id": frame["id"], "error": error}),
+                }],
+                "daemon.trust_folder" => vec![json!({"type": "response", "id": frame["id"], "result": {"trustRootPath": frame["params"]["path"]}})],
+                "daemon.initialize_session" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}})]
+                }
+                _ => vec![],
+            }
+        })
+        .await;
+        (port, calls)
+    }
+
+    fn calls_heard(calls: &mut mpsc::UnboundedReceiver<(String, Value)>) -> Vec<(String, Value)> {
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        heard
+    }
+
+    #[tokio::test]
+    async fn a_new_session_trusts_its_folders_root_where_droid_would_ask() {
+        let (port, mut calls) =
+            trust_daemon(Ok(json!({"isTrusted": false, "trustRootPath": "/repo", "promptRequired": true}))).await;
+        let (mut first, _events) = runner(port, None).await;
+        first.open(&mut Vec::new()).await.unwrap();
+        let heard = calls_heard(&mut calls);
+        let methods: Vec<&str> = heard.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["daemon.check_folder_trust", "daemon.trust_folder", "daemon.initialize_session"]);
+        assert_eq!(heard[0].1["path"], ".", "the chat's folder checked");
+        assert_eq!(heard[1].1["path"], "/repo", "kOo's Trust folder: the root trusted");
+
+        let (port, mut calls) =
+            trust_daemon(Ok(json!({"isTrusted": true, "trustRootPath": "/repo", "promptRequired": false}))).await;
+        let (mut second, _events) = runner(port, None).await;
+        second.open(&mut Vec::new()).await.unwrap();
+        let methods: Vec<String> = calls_heard(&mut calls).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(methods, ["daemon.check_folder_trust", "daemon.initialize_session"], "trusted: nothing asked");
+    }
+
+    #[tokio::test]
+    async fn a_failed_trust_check_stops_the_session_with_factorys_words() {
+        let (port, mut calls) = trust_daemon(Err(json!({"code": -1, "message": "boom"}))).await;
+        let (mut run, _events) = runner(port, None).await;
+        let error = run.open(&mut Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("Unable to verify folder trust. Please try again."), "{error}");
+        assert!(!calls_heard(&mut calls).iter().any(|(m, _)| m == "daemon.initialize_session"), "nothing goes on");
     }
 }

@@ -910,6 +910,10 @@ return function(id: string): any
 
 	local tools: { [string]: Tool } = {}
 	local items: { [string]: Item } = {}
+	-- Daemon: this plugin's search in the command palette, and what its
+	-- rows do, by id (`M.palette_search`).
+	local palette_find: ((string) -> any)? = nil
+	local palette_runs: { [string]: () -> () } = {}
 
 	local function answer(call: Call, ok: boolean, value: any)
 		if ok then
@@ -936,9 +940,72 @@ return function(id: string): any
 		return { placements = out }
 	end
 
+	-- Daemon: a palette search's rows as plain data, what each does kept.
+	local function palette_rows(rows: any): { any }
+		local out = {}
+		-- (Kept across searches, so a row from one a moment ago still runs;
+		-- let go once they pile up.)
+		local held = 0
+		for _ in palette_runs do
+			held += 1
+		end
+		if held > 500 then
+			palette_runs = {}
+		end
+		for _, r in (if type(rows) == "table" then rows else {}) :: { any } do
+			if type(r) == "table" and type(r.id) == "string" and type(r.label) == "string" then
+				if type(r.run) == "function" then
+					palette_runs[r.id] = r.run
+				end
+				table.insert(out, {
+					id = r.id,
+					label = r.label,
+					section = r.section,
+					hint = r.hint,
+					chat = r.chat,
+					time = r.time,
+					mark = r.mark,
+					snippets = r.snippets,
+				})
+			end
+		end
+		return out
+	end
+
 	local function run(call: Call)
 		if call.kind == "where" then
 			answer(call, true, where())
+			return
+		end
+		if call.kind == "palette_search" then
+			local find = palette_find
+			if not find then
+				answer(call, true, {})
+				return
+			end
+			local ok, found = pcall(find, (call :: any).query or "")
+			if not ok then
+				answer(call, false, found)
+			elseif type(found) == "table" and type(found.after) == "function" then
+				found:after(function(rows: any)
+					answer(call, true, palette_rows(rows))
+				end, function(why: any)
+					answer(call, false, why)
+				end)
+			else
+				answer(call, true, palette_rows(found))
+			end
+			return
+		end
+		if call.kind == "palette_open" then
+			local open = palette_runs[(call :: any).row or ""]
+			if open then
+				local ok, why = pcall(open)
+				if not ok then
+					print(`{id}: a palette row failed: {why}`)
+				end
+			end
+			answer(call, true, nil)
 			return
 		end
 		if call.kind == "menu" then
@@ -1011,6 +1078,18 @@ return function(id: string): any
 	function M.menu(item: Item)
 		items[item.id] = item
 		publish_items()
+	end
+
+	-- Daemon: what this plugin finds as the command palette (⌘K) is typed
+	-- in (two letters or more): `find(query)` gives rows, or a promise of
+	-- them, each `{ id, label, run, section?, hint?, chat?, time?, mark?,
+	-- snippets? }`: `chat` a chat it stands for (drawn as the palette draws
+	-- it), else `time` when it last moved and `mark` its agent's; `hint` a
+	-- word at its end; `snippets` lines under it, `{ text, at? }` (`at` the
+	-- bytes to mark); `run` what choosing it does. Nil: none.
+	function M.palette_search(find: ((query: string) -> any)?)
+		palette_find = find
+		ui.invoke(`{prefix}.palette_source`, find ~= nil)
 	end
 
 	-- Menus this plugin offers others (`<id>.<name>`: a row's own menu):

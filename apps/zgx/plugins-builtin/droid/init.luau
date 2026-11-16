@@ -55,6 +55,10 @@ require("./status_line")(zeron, droid)
 -- (session_commands.luau; B15a).
 require("./session_commands")(zeron, droid)
 
+-- Droid's sessions found by what they say, in the command palette
+-- (session_search.luau; B15c).
+require("./session_search")(zeron, droid)
+
 -- A row pressed opens its lead's chat, as the GPUI section's row does
 -- (crates/ui/src/shell/workstreams_section.rs `render_workstream_row`): the
 -- proxy answers with the chat that holds it, else a new one resumed on the

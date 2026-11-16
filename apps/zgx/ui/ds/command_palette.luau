@@ -96,6 +96,9 @@ export type Item = {
 	hint: (string | () -> string)?,
 	shortcut: string?,
 	session: Session?,
+	-- Daemon: a session's lines under it (Droid's search's snippets, B15c:
+	-- screens/shell/palette_finds.luau), each marked at `at`'s bytes.
+	snippets: { { text: string, at: { number }? } }?,
 	-- A setting, flipped in place (the palette stays open).
 	toggle: State<boolean>?,
 	-- The page it opens.
@@ -160,6 +163,8 @@ local typing_paths: { () -> boolean }
 local W = 640
 local SEARCH_H, SCOPES_H, FOOT_H = 52, 38, 40
 local ROW, SESSION, HEAD, HEAD_FIRST, INSET, SLOT = 36, 52, 32, 26, 6, 18
+-- Daemon: a snippet's line under a session's row.
+local SNIPPET = 16
 -- The list's height at most, and an empty one's.
 local VIEW_MAX, NOTE_H = 440, 196
 -- How far the card's top sits from the window's (clear of its title bar,
@@ -1019,7 +1024,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				add_row({
 					kind = "item",
 					key = "item:" .. h.item.id,
-					h = (if h.item.session then SESSION else ROW) + g,
+					h = (if h.item.session then SESSION + #(h.item.snippets or {}) * SNIPPET else ROW) + g,
 					item = h.item,
 				})
 			end
@@ -1787,6 +1792,11 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				if s.pr then
 					table.insert(line, pr_badge(s.pr))
 				end
+				-- (Daemon: its hint, as a command's row ends with one: Droid's
+				-- "3 matches".)
+				if item.hint then
+					table.insert(line, ui.text { item.hint, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" })
+				end
 				local corner = standing(s)
 				if corner then
 					table.insert(line, corner)
@@ -1825,7 +1835,18 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				for _, node in line do
 					table.insert(line_row, node)
 				end
-				table.insert(content, ui.column { grow = 1, min_w = 0, gap = "$zeron.space.hair", ui.row(line_row), ui.row(detail_row) })
+				local lines: { [any]: any } = { grow = 1, min_w = 0, gap = "$zeron.space.hair", ui.row(line_row), ui.row(detail_row) }
+				-- (Daemon: its snippets, each one line, marked where it matched.)
+				for _, snip in item.snippets or {} do
+					table.insert(lines, ui.row {
+						w_full = true,
+						h = SNIPPET - 2,
+						items = "center",
+						overflow = "hidden",
+						marked(snip.text, snip.at, { text_size = "$font.size.xs", color = "$text.secondary", grow = 1, shrink = 1 }),
+					})
+				end
+				table.insert(content, ui.column(lines))
 			else
 				table.insert(content, glyph(item))
 				table.insert(content, live(item.id, "label", item.label, { text_size = "$font.size.md", color = "$text.primary", grow = 1 }))

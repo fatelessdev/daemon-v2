@@ -58,6 +58,7 @@ pub mod host_bar;
 pub mod locales;
 pub mod network;
 pub mod plugin_menus;
+pub mod palette_sources;
 
 use std::{
     cell::{Cell, RefCell},
@@ -221,6 +222,9 @@ pub struct Bridge {
     /// The ids whose `plugin.<id>.*` are registered.
     exposed: RefCell<HashSet<String>>,
     calls: RefCell<HashMap<String, Calls>>,
+    /// Daemon: the plugins' searches in the command palette
+    /// (palette_sources.rs).
+    palette: palette_sources::PaletteSources,
     inbox: RefCell<HashMap<String, Inbox>>,
     item_menus: RefCell<BTreeMap<String, Vec<Value>>>,
     toasted: RefCell<HashMap<String, Instant>>,
@@ -481,6 +485,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         loaded: RefCell::default(),
         exposed: RefCell::default(),
         calls: RefCell::default(),
+        palette: Default::default(),
         inbox: RefCell::default(),
         item_menus: RefCell::default(),
         toasted: RefCell::default(),
@@ -1960,6 +1965,11 @@ impl Bridge {
             self.status_answer(plugin, id, &call, answer);
             return;
         }
+        // Daemon: its finds for the palette (palette_sources.rs).
+        if call.field("kind").map(text).as_deref() == Some("palette_search") {
+            self.palette_answered(plugin, &id, answer);
+            return;
+        }
         if call.field("kind").map(text).as_deref() != Some("tool") {
             return;
         }
@@ -2048,6 +2058,15 @@ impl Bridge {
             move |answer| {
                 if let Some(b) = me.upgrade() {
                     b.result(&plugin, &answer);
+                }
+            }
+        });
+        // Daemon: a search offered to the palette (palette_sources.rs).
+        host.action(format!("plugin.{id}.palette_source"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on| {
+                if let Some(b) = me.upgrade() {
+                    b.palette_offer(&plugin, on.truthy());
                 }
             }
         });
@@ -3020,6 +3039,20 @@ impl Bridge {
                     && let Err(why) = b.setting_set(&value_json(&asked))
                 {
                     eprintln!("zeron-zgx: plugins: a setting wasn't set: {why}");
+                }
+            }
+        });
+        // Daemon: what plugins find as the palette is typed in, and a row
+        // of theirs chosen (palette_sources.rs).
+        host.async_action("plugins.palette_search", {
+            let me = me.clone();
+            move |query| Bridge::palette_search(me.clone(), text(&query))
+        });
+        host.action("plugins.palette_open", {
+            let me = me.clone();
+            move |asked| {
+                if let Some(b) = me.upgrade() {
+                    b.palette_open(&value_json(&asked));
                 }
             }
         });

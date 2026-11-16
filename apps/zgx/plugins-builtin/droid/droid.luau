@@ -41,11 +41,24 @@
 --                         }`, the chat a handoff's chat continues, until its
 --                         session works (session_commands.luau); `rewind`
 --                         `{ idle }` where Rewind is offered, `idle` whether
---                         Droid is idle (rewind.luau)
+--                         Droid is idle (rewind.luau); `missionAgent` true
+--                         on a mission's agent (no "Copy as Markdown")
 --
 --   droid.droid_chats()   the chats `session(chat)` reads with something
 --                         heard (Droid chats with a session), in a build
 --                         function: as they change
+--   droid.copy_chats()    those of them offered "Copy as Markdown": not a
+--                         mission's agent (session_commands.luau)
+--
+--   droid.search(query)   Droid's search over its sessions' content
+--                         (`SearchDroidSessions`): a promise of rows `{
+--                         session, title?, time?, count, snippets = { {
+--                         text, at } }, chat? }` (at most two snippets;
+--                         `chat` the chat here holding it), shaped by
+--                         apps/zgx/src/plugins/droid/session_search.rs
+--   droid.search_open(session, title?)  a promise of `{ chat }`: the chat
+--                         holding the session, made and bound when none
+--                         does (session_search.luau)
 --
 --   droid.session_act(chat, action)  one of the engine's session actions
 --                         on chat `chat`'s session (`action` a
@@ -558,8 +571,26 @@ return function(id: string): any
 		return out
 	end
 
+	function M.copy_chats(): { string }
+		local out: { string } = {}
+		for chat, now in (heard:get() or {}).sessions or {} do
+			if not (type(now) == "table" and now.missionAgent == true) then
+				table.insert(out, chat)
+			end
+		end
+		table.sort(out)
+		return out
+	end
+
 	function M.session_act(chat: string, action: { [string]: any }): any
 		return ask("session_act", { chat = chat, action = action })
+	end
+
+	function M.search(query: string): any
+		return ask("search_sessions", { query = query })
+	end
+	function M.search_open(session: string, title: string?): any
+		return ask("search_open", { session = session, title = title or ui.null })
 	end
 
 	function M.context_breakdown(chat: string): any

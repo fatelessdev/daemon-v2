@@ -25,6 +25,8 @@ local templates = require("@app/screens/templates/state")
 local themes = require("@app/screens/themes/state")
 local keys = require("@app/screens/shell/keys")
 local host = require("@app/screens/settings/host")
+-- Daemon: plugins' finds after Zeron's (Droid's sessions).
+local finds = require("@app/screens/shell/palette_finds")
 
 -- What was used lately, by id, the latest first (kept across launches).
 local recent = ui.persist("shell_palette_recent", {} :: { string })
@@ -556,7 +558,15 @@ return function(): Node
 			open = view.palette,
 			recent = recent,
 			-- (Its placeholder read as it's drawn: the locale shown then.)
-			root = setmetatable({ id = "root", title = "Zeron", items = root, search = search_files, scopes = true }, {
+			root = setmetatable({ id = "root", title = "Zeron", items = root, search = function(query: string): any
+				return finds.with(search_files(query), query, function()
+					local by: { [string]: Item } = {}
+					for _, it in session_items() do
+						by[it.id] = it
+					end
+					return by
+				end)
+			end, scopes = true }, {
 				__index = function(_, field: string): any
 					return if field == "placeholder" then locale.s("shell.palette.search") else nil
 				end,

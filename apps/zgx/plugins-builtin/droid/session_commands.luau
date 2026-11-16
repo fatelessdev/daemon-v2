@@ -1,6 +1,7 @@
 --!strict
 -- What a Droid chat's typed commands come to, and its context breakdown
--- (B15a). `/compress`, `/handoff` and `/create-skill` are Droid's driver's
+-- (B15a). `/compress`, `/handoff`, `/create-skill` and
+-- `/rewind-conversation` are Droid's driver's
 -- (crates/harness/src/droid/app_commands.rs); the window takes each finished
 -- one and the proxy publishes it as an event on the chat
 -- (`droid.session(chat)`'s `events`, apps/zgx/src/plugins/droid/
@@ -17,6 +18,8 @@
 --   create_skill   `/create-skill`'s dialog, the text it was given trimmed
 --                  (`J1` R:876335: `w1(args?.trim() ?? "")`;
 --                  create_skill.luau)
+--   rewind_conversation  the rewind modal at its list (`sb`: `nA()`,
+--                  R:876348; rewind.luau `open`, the idle toast included)
 --
 -- Above a handoff's new chat, until its session works, Factory's empty
 -- state (R:880199-880214): "This session is a continuation from a
@@ -27,6 +30,16 @@
 -- breakdown (context_breakdown.luau): this plugin's "context" menu item,
 -- offered on the Droid chats it shows (ui/screens/plugins/menus.luau
 -- `first`).
+--
+-- And "Copy as Markdown" (B15c), Factory's session menu item (`St`
+-- R:465696-465708) on the chat's row menu (zgx has no header menu;
+-- deviation 56): on the Droid chats shown that aren't a mission's agent
+-- (`isMissionAgent`, R:465545), the session as Factory writes it (`C0a`,
+-- from Droid's daemon: `session_act { kind = "markdown" }`), copied, then
+-- Factory's toast "Copied session as Markdown" (`NY` R:480653-480680); a
+-- failure: "Failed to copy session as Markdown" and why (Droid's words, or
+-- Factory's "Clipboard is unavailable. Try again." when the window's
+-- clipboard won't take it).
 --
 -- And Rewind (B15b, rewind.luau): Factory's button among the person's
 -- messages' hover actions, its modal, and once a rewind has made its chat,
@@ -67,7 +80,7 @@ return function(zeron: any, droid: any)
 	local seen: { [number]: boolean } = {}
 	local floor: { [string]: number } = {}
 
-	local function act(chat: string, e: any)
+	local function act(chat: string, e: any, now: any)
 		if e.kind == "compressed" then
 			zeron.toast(zeron.s("session_commands.compressed", { n = tonumber(e.removed) or 0 }))
 		elseif e.kind == "failed" then
@@ -77,6 +90,10 @@ return function(zeron: any, droid: any)
 			zeron.open({ session = e.chat })
 		elseif e.kind == "create_skill" then
 			ask_dialog("create_skill", chat, string.match(tostring(e.text or ""), "^%s*(.-)%s*$") or "")
+		elseif e.kind == "rewind_conversation" then
+			Rewind.open(chat, Rewind.offered(now), nil, function(chat: string, points: { any }, message: string?)
+				ask_dialog("rewind", chat, nil, { points = points, message = message })
+			end)
 		end
 	end
 
@@ -94,15 +111,43 @@ return function(zeron: any, droid: any)
 			local id = tonumber(e.id) or 0
 			if id > floor[chat] and not seen[id] then
 				seen[id] = true
-				act(chat, e)
+				act(chat, e, now)
 			end
 		end
 	end
 
-	-- The breakdown offered on the Droid chats shown (`only`).
+	-- "Copy as Markdown" on the Droid chats shown that may copy (`only`).
+	local copying = false
+	local function copy(chat: string)
+		if copying then
+			return
+		end
+		copying = true
+		local function failed(said: string)
+			local title = zeron.s("session_commands.copy_markdown_failed")
+			zeron.toast(if said ~= "" then `{title}: {said}` else title)
+		end
+		droid.session_act(chat, { kind = "markdown" }):after(function(answer: any)
+			copying = false
+			local text = if type(answer) == "table" then tostring(answer.markdown or "") else ""
+			-- (`NY`: a clipboard that won't take it is "Clipboard is
+			-- unavailable. Try again.")
+			if pcall(ui.clipboard.write, text) then
+				zeron.toast(zeron.s("session_commands.copied_markdown"))
+			else
+				failed(zeron.s("session_commands.clipboard_unavailable"))
+			end
+		end, function(why: any)
+			copying = false
+			failed(if type(why) == "table" and why.message then tostring(why.message) else tostring(why or ""))
+		end)
+	end
+
+	-- The breakdown offered on the Droid chats shown (`only`), and the copy
+	-- on those of them that may copy.
 	local offered = ""
-	local function offer(chats: { string })
-		local key = table.concat(chats, "\n")
+	local function offer(chats: { string }, copies: { string })
+		local key = table.concat(chats, "\n") .. "\n|\n" .. table.concat(copies, "\n")
 		if key == offered then
 			return
 		end
@@ -115,6 +160,17 @@ return function(zeron: any, droid: any)
 			run = function(context: any)
 				if type(context) == "table" and type(context.id) == "string" then
 					ask_dialog("breakdown", context.id)
+				end
+			end,
+		}
+		zeron.menu {
+			kind = "session",
+			id = "copy_markdown",
+			label = zeron.s("session_commands.copy_markdown"),
+			only = copies,
+			run = function(context: any)
+				if type(context) == "table" and type(context.id) == "string" then
+					copy(context.id)
 				end
 			end,
 		}
@@ -190,7 +246,7 @@ return function(zeron: any, droid: any)
 			return Rewind.Button {
 				chat = session.id,
 				message = message.id,
-				ask = function(chat: string, points: { any }, message: string)
+				ask = function(chat: string, points: { any }, message: string?)
 					ask_dialog("rewind", chat, nil, { points = points, message = message })
 				end,
 			}
@@ -228,13 +284,14 @@ return function(zeron: any, droid: any)
 			ui.effect(function()
 				local now = read()
 				local chats = droid.droid_chats()
+				local copies = droid.copy_chats()
 				-- (Acted on after the build: a toast, a chat opened, a
 				-- dialog, the menu told.)
 				ui.after(0, function()
 					if now ~= nil then
 						heard(chat, now)
 					end
-					offer(chats)
+					offer(chats, copies)
 				end)
 			end)
 			return ui.column {

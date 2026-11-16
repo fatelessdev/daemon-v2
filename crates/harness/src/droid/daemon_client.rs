@@ -405,7 +405,10 @@ impl Scope {
             }
             "daemon.list_models"
             | "daemon.list_available_sessions"
-            | "daemon.list_opened_sessions" => {}
+            | "daemon.list_opened_sessions"
+            // A folder's trust, asked before a new session opens there.
+            | "daemon.check_folder_trust"
+            | "daemon.trust_folder" => {}
             _ => {
                 if params["sessionId"].as_str().is_none_or(str::is_empty) {
                     let Some(session) = self.primary() else {
@@ -591,6 +594,14 @@ pub(crate) mod tests {
                 let frame: Value = serde_json::from_str(&text).unwrap();
                 let replies = if frame["method"] == "daemon.authenticate" {
                     vec![json!({"type":"response","id":frame["id"],"result":{"userId":"airgapped-user","orgId":"airgapped-org"}})]
+                } else if frame["method"] == "daemon.check_folder_trust" {
+                    // Every folder trusted, unless `serve` says otherwise.
+                    let answered = serve(frame.clone());
+                    if answered.is_empty() {
+                        vec![json!({"type":"response","id":frame["id"],"result":{"isTrusted":true,"trustRootPath":frame["params"]["path"],"promptRequired":false}})]
+                    } else {
+                        answered
+                    }
                 } else {
                     serve(frame)
                 };
