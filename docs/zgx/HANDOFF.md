@@ -128,6 +128,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `findings/5.24-session-actions-on-zgx.md` | Session actions on zgx (rewind, compress, handoff, context, copy as Markdown, folder trust, create skill, search, stop, loops…), what the proxy adds, the hooks, questions Q1 to Q11 at its end; reviewed and ticked (session 22) | Research |
 | `reference/zgx-droid-session-actions.md` | Session actions on zgx (B15): the typed commands' flow, the proxy ops, the chat-making helper, the ring hook, the plugin modules | From B15a's keep-file |
 | `reference/zgx-droid-spec-review.md` | Spec review on zgx: where the pieces are and what B14a, B14b and B14c built | From 5.23's keep-file |
+| `findings/5.25-shared-folder-on-zgx.md` | The shared folder on zgx: Factory's Files tab mapped, GPUI's rules to carry, zgx's `files_pane`/`file_viewer`, briefs B16a to B16e proposed, questions Q1 to Q14 (session 26) | Research |
 | `findings/5.20-ledger-progress-on-zgx.md` | The Ledger's progress report as a Migration tab (B12's source) | Research |
 | `briefs/README.md` | How a brief is handed over; **"Every brief": the rules every subagent follows** | The planning session |
 | `briefs/B15-session-actions.md` | B15 session actions in three parts (a: proxy actions and commands, context dialog; b: rewind; c: copy as Markdown, search, folder trust); its "Status" holds the running builder's handoff | The planning session |
@@ -145,4 +146,4 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/zgx-droid-ledger.md` | B12: the Ledger's rules, the proxy's `progress` shape, the Migration tab | From B12's keep-file |
 | `reference/fresh.ts` | Lists notes under `docs/zgx` whose sources changed since `checked` | — |
 
-New findings go in a new file under `findings/` (next number 5.25) with a row here. If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
+New findings go in a new file under `findings/` (next number 5.26) with a row here. If a fact in any file looks stale, check it against the code or `upstream/main` and correct it in place.
