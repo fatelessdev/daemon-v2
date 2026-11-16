@@ -1,7 +1,7 @@
 ---
 title: A Ledger workstream's Migration tab on zgx (the report's rules, the proxy's published shape, the tab)
 kind: builder's notes (not a finding)
-checked: 920af4fe77f589cfba23940f808eb02efade2b9c (plus B12's uncommitted changes in the worktree)
+checked: a393ad77c65c1d53269758614fddf174bca66236
 sources:
   - apps/zgx/src/plugins/droid/ledger.rs
   - apps/zgx/src/plugins/droid/progress.rs

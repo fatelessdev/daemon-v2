@@ -1,7 +1,7 @@
 ---
 title: Droid session watch and status line on zgx (B7 keep-file)
 kind: builder's notes (not a finding)
-checked: 70d36d8ee30532fb9879319df84735e66132066d
+checked: a393ad77c65c1d53269758614fddf174bca66236
 sources:
   - crates/proto/src/droid_status_line.rs
   - crates/ui/src/shell/droid_session.rs
@@ -22,7 +22,7 @@ sources:
   - apps/zgx/ui/droid_status_line_fixture.luau
 ---
 
-Written by B7's builder (2026-11-15). `checked` is the worktree's HEAD; the B7 code on top of it was uncommitted when this was written, so move `checked` to the commit that lands it.
+Written by B7's builder (2026-11-15), committed in `70d36d8e`. Checked again at B12's commit (session 19): B11 and B12 added their own actions and per-workstream counters beside these (`droid.luau` `per_team`), and nothing in this chain moved; `droid.session(chat)` is `droid.luau` 262, `droid.turn_word` 348.
 
 # A Droid chat's session state on zgx, and its status line
 

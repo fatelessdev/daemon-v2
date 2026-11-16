@@ -1,7 +1,7 @@
 ---
 title: A workstream's listeners and shared folder on zgx (the reader B12 builds on, the published shape, the card and flow)
 kind: builder's notes (not a finding)
-checked: 920af4fe77f589cfba23940f808eb02efade2b9c
+checked: a393ad77c65c1d53269758614fddf174bca66236
 sources:
   - apps/zgx/src/plugins/droid.rs
   - apps/zgx/src/plugins/droid/shared_folder.rs
@@ -27,7 +27,7 @@ Written by B11's builders (2026-11-15). What a later builder needs from B11: the
 
 ## The chain, end to end
 
-1. **Shared folder, pure** (`droid/shared_folder.rs`): `Folders`, one per proxy (`Proxy.folders`), one listing per folder however many readers. Calls `LIST` = `"ListSharedFiles" { spaceId }` → `{ documents, truncated }`, `READ` = `"ReadSharedFile" { spaceId, documentId }` → `{ document, text? }` or not found. A document is read only for an `(id, version)` not yet read and not on its way; a failed or timed-out read is tried again with the next listing; a failed listing keeps the last one. Pace: `Pace::Shown` 15 s (the Files tab itself, Factory `fk.Active`), `Pace::Background` 60 s (`fk.Background`); a folder runs at its fastest reader's pace and stops with none (`tick` → `None`).
+1. **Shared folder, pure** (`droid/shared_folder.rs`): `Folders`, one per proxy (`Proxy.folders`), one listing per folder however many readers. Calls `LIST` = `"ListSharedFiles" { spaceId }` → `{ documents, truncated }`, `READ` = `"ReadSharedFile" { spaceId, documentId }` → `{ document, text? }` or not found. A document is read only for an `(id, version)` not yet read and not on its way; a failed or timed-out read is tried again with the next listing; a failed listing keeps the last one. Since B12: a failed listing (or one that hits the bound) returns `moved: true` once, and the next answered one `moved: true` again, so readers republish; `listing(space)` says `Waiting | Failed | Answered` (only the Ledger reads it, for Unavailable; the listeners' card republishes the same content), `settled(space, d)` whether a version has been read, and `Document.updated_at` carries `updatedAt`. Pace: `Pace::Shown` 15 s (the Files tab itself, Factory `fk.Active`), `Pace::Background` 60 s (`fk.Background`); a folder runs at its fastest reader's pace and stops with none (`tick` → `None`).
 2. **Listener rules** (`droid/listeners.rs`): the GPUI `harness/listeners.rs` rules with their tests (`config_slug`, `parse_config`, `badges`, `automations_by_session`, `mark`, `distinct_sources`, `next_run_label`, `schedule_line`, `short_title`, `Stage` + `key()`), plus `Source` (from GPUI `roster::Source`, with `glyph()`). `agent_of_pull_request` was not carried (nothing reads it yet).
 3. **Flow geometry** (`droid/listener_flow.rs`): GPUI `harness/listener_flow.rs` minus `dashes` (the canvas dashes `{9, 6}` itself), plus `shapes(&[DataSource]) -> Json` (below).
 4. **Proxy** (`droid.rs`): `listening` (workstream lead → plugins), `listen(plugin, workstream, on)`, `read_listeners()` (asks `Folders::read_only("listeners", …, listener_config)`), `listeners(now)`, `configs(space)`, `published()` adds `listeners` and marks automation rows.
@@ -40,7 +40,7 @@ Written by B11's builders (2026-11-15). What a later builder needs from B11: the
 - `Folders::read_only(reader: &'static str, wanted: &HashMap<space_id, Pace>, picks: fn(&Document) -> bool) -> Vec<Start>`: reader `reader` now reads exactly `wanted`; folders it no longer wants are let go. Call it again whenever what's wanted may have changed.
 - Hand the `Vec<Start>` to `Bridge::droid_folders_start(starts)` (listeners_bridge.rs, `pub(super)`): it lists now and starts each folder's loop as `Start { space, list_now, start_loop }` says. The loop, listings, reads, bounds and publishing are shared; a new reader writes none of them.
 - Read back: `documents(space) -> &[Document]` (`id, path, version, retired, file`, the listing's order; empty before a listing answers), `text(space, &doc) -> Option<&str>` (that version's text once read), `truncated(space)`.
-- B12's reader: its own `read_only("ledger", …)` with `Pace::Shown` while the Migration tab shows (its picks: the report and documents it draws), called after each workstream listing beside `droid_listeners_listed` (or from it), and on the tab's own show/hide action, as `droid_watch_listeners` calls `listen`. `space_id` is the workstream listing's `spaceId` (`ListMissionsV2`).
+- B12's reader, built so (`progress.rs`, `zgx-droid-ledger.md`): its own `read_only("ledger", …)` with `Pace::Shown` while the Migration tab shows (its picks: the report and documents it draws), called after each workstream listing beside `droid_listeners_listed` (or from it), and on the tab's own show/hide action, as `droid_watch_listeners` calls `listen`. `space_id` is the workstream listing's `spaceId` (`ListMissionsV2`).
 - Tests: `shared_folder.rs` (4: only new versions read, a failed read retried next listing, pace switches with shown/not shown, a hung call doesn't block the next).
 
 ## What's published
@@ -82,7 +82,7 @@ Written by B11's builders (2026-11-15). What a later builder needs from B11: the
 
 ## Tests
 
-- Last run (2026-11-15): `plugins::droid` 72 passed (51 before B11), `i18n_tests` 4 passed; the build's two warnings are elsewhere (`src/agents.rs:90`, `src/sessions.rs:858`).
+- Last run (2026-11-16, at B12's commit): `plugins::droid` 87 passed (72 after B11, 51 before it), `i18n_tests` 4 passed; B12 changed two of `shared_folder.rs`'s expectations (a failed listing moves once); the build's two warnings are elsewhere (`src/agents.rs:90`, `src/sessions.rs:858`).
 - `cargo test --locked --bin zeron-zgx plugins::droid` in `apps/zgx`: `shared_folder.rs` (4), `listeners.rs` (8), `listener_flow.rs` (6), `schedule.rs` `the_next_run_is_worked_out_as_factorys_ppi_does`, `droid.rs` `a_shown_workstream_publishes_its_listeners_and_marks_their_automations`, and `page_tests.rs` `the_automations_tab_draws_a_listeners_card_and_flow` (fixture `ui/droid_automations_pane_fixture.luau`: the tab in a `.plugin-tab.plugin-droid` slot with `provide = { tab = { kind = "droid-automations", data = { chat = "c-lead" } } }`).
 
 ## Not yet seen in the app

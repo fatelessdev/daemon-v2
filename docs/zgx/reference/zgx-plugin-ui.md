@@ -1,7 +1,7 @@
 ---
 title: zgx plugin UI reference
 kind: builder's notes (not a finding)
-checked: 509b0d59650742adcb010c99818b310dc176c1eb
+checked: a393ad77c65c1d53269758614fddf174bca66236
 sources:
   - apps/zgx/ui/ds/
   - apps/zgx/plugins-builtin/github/
@@ -24,14 +24,14 @@ Where things are when a built-in plugin draws a page, a panel tab, a menu or a d
 
 Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 part a's builder, plus what session 14 read for B6 part c; B6 part c's keep-file merged by session 15; part d's was appended nearly as its builder wrote it ("From B6 part d", at the end) and still wants merging into the sections above.
 
-**Not in `sources` yet, because they are uncommitted in the worktree (add them when B4 and B5 are committed):** `apps/zgx/plugins-builtin/droid/auto_*.luau`, `apps/zgx/ui/droid_automations_fixture.luau`, `apps/zgx/src/plugins/droid/page_tests.rs`. Also described here and outside the repository: zgx-script in `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/` (`node.rs`, `testing.rs`, `driver.rs`) and `crates/zgx/src/inspect.rs` beside it.
+Checked again at B12's commit (session 19): the droid plugin's files B4 to B12 added (`auto_*.luau`, `status_line.luau`, `ledger_pane.luau`) are covered by the `plugins-builtin/droid/` source; the `{plugin,page}` route hook moved to `ui/screens/plugins/init.luau` 190-191; `data_table.luau`'s hooks are at 24 (`on_sort`), 36-37 (`on_row`, `row_label`), 88 and 135. Also described here and outside the repository: zgx-script in `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/zgx-script/src/` (`node.rs`, `testing.rs`, `driver.rs`) and `crates/zgx/src/inspect.rs` beside it.
 
 ## Plugin SDK (`plugins-builtin/<plugin>/zeron.luau`; the droid copy's lines)
 
 - `zeron.page{id,title,icon}` 528; `zeron.tab(kind, build)` 501; `zeron.place{at="hook:panel.empty", ...}` 387 (built inside a component of its own; what fails there draws nothing); `zeron.context("session"|"panel")` 226; `zeron.live(name)` 311 (e.g. `"panel_key"`).
 - `zeron.store(key, default)` 756 (persisted per plugin; host action `<prefix>.store_set`); `zeron.s(key)` 800 (a string) and `zeron.t(key)` 817 (reactive text) read `locales/<lang>.json`.
 - `zeron.models(harness)` 1240 answers `{ {id,label,description,efforts={strings},options} }` (engine shape: `crates/engine/src/plugins/agents.rs` 542-555); `zeron.set_default_model{harness,model,effort?}` 1256 (agents.rs 751-771 checks the model is the harness's). Both go through `ui.call("<prefix>.agents", {op,args,device})` (1190). On zgx's side `set_default_model` also sets the shared `plugins.new_chat_model`, which is what a new chat starts on (`apps/zgx/src/plugins/mod.rs` ~2152-2165).
-- `zeron.open(route)` 1333 invokes `zeron.open` (`"home"`, `{session=...}`, `{plugin=,page=}`; the `{plugin,page}` route hook is in `ui/screens/plugins/init.luau` 187-192); `zeron.compose(text)` 1349 invokes `zeron.compose.insert` (fills, never sends); `zeron.toast` 1380.
+- `zeron.open(route)` 1333 invokes `zeron.open` (`"home"`, `{session=...}`, `{plugin=,page=}`; the `{plugin,page}` route hook is in `ui/screens/plugins/init.luau` 190-191); `zeron.compose(text)` 1349 invokes `zeron.compose.insert` (fills, never sends); `zeron.toast` 1380.
 - Every place's build cost is reported with `ui.invoke("<prefix>.cost", ...)` (zeron.luau 355-366): a test host must hear it.
 - Manifest permissions (`zeron-plugin.json`): each SDK call names its own (`pages.add`, `panel.tabs`, `navigate`, `compose`, `models.read`, `models.set`, `web` for `ui.webview`, `files` for the folder dialog).
 - Panel-home entries and their key letters: `plugins-builtin/git/init.luau` 44-96; opening a panel tab: `git/repo.luau` 597-608 (`panel.open_tab{kind,title,icon,data}`).
@@ -47,7 +47,7 @@ Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 par
 
 ## ds components (`apps/zgx/ui/ds/`, `require("@ds/<name>")`)
 
-- `data_table.luau` Props 16-30: `{columns={{label,align,w}}, rows=n, cell(r,c)->Node, label}`, plus Daemon's hook `on_row(r)` / `row_label(r)` (rows become focusable buttons) at ~27 and ~98-111. Zeron's has no sorting header; Daemon's second hook adds one (a Column's `sort` and `on_sort`, see "From B6 part d").
+- `data_table.luau` Props 16-30: `{columns={{label,align,w}}, rows=n, cell(r,c)->Node, label}`, plus Daemon's hook `on_row(r)` / `row_label(r)` (rows become focusable buttons) at 36-37 and ~135. Zeron's has no sorting header; Daemon's second hook adds one (a Column's `sort` and `on_sort`, see "From B6 part d").
 - `dialog.luau` Dialog 309, its props 45-70: `{open=state, title, tone, icon, size sm|md|lg, confirm={label,on_click,keep_open,busy,disabled}, cancel, hold, ...}`; `ui.rich` spans 228-234.
 - `menu.luau`: one design for every menu (header 1-22). `Menu.Panel`, `Menu.Group { heading }`, `Menu.Rule`, `Menu.Row` 176-275 (passes `tooltip`/`disabled` through), `panel` 424. **A ticked row:** `Menu.Row { checked = state or function }` (RowProps 44; the check drawn at 262-263). Zeron's own menus with several ticked rows: `ui/screens/shell/sidebar.luau` ~1086, `ui/screens/panel/home.luau` 633 and ~944. The row-menu pattern (IconButton plus `ui.menu(Menu.panel{open, anchor, ...})`): `ui/screens/settings/devices.luau` 241-300.
 - `settings.luau` Section 175, Group 225 (a card of rows), Row 389-430; `panel_home.luau` Row 68, Choice 148 (`{id,icon,label,key,on_click}`); `badge.luau` Badge 31-88, Dot 295; `status.luau` Spinner 218; `icon_button.luau` 73-117 (`tooltip=false` to drop its own); `chart.luau` header 1-25 (`{type="bar", x, series={{name,color={token=...},values}}, stacked, legend}`); `tabs.luau` (`value` state, `options`, `look`, `trail`, `on_change`; picks on click and on focus, 57-66 and 115-130).
@@ -80,6 +80,7 @@ Merged by session 14 (2026-11-15) from the keep-files of B5's builder and B6 par
 
 - A plugin page as Zeron lays one out: `plugins-builtin/github/board.luau` 600-665 (scroll, column max 960, gutters `$space.6`, `$space.4` under 640), registered in `github/init.luau` 99-110.
 - A full example of a multi-screen page: `plugins-builtin/droid/auto_page.luau` (screen state + `ui.presence` per screen) and its modules `auto_*.luau` (header comment of auto_page lists each).
+- A panel tab drawn from a published report: `plugins-builtin/droid/ledger_pane.luau` (B12: `@ds/markdown` small for prose, `@ds/progress` for the meter, chips with a path tooltip; `zgx-droid-ledger.md` maps it), registered in `init.luau` beside the Automations tab, its empty-page entry a `PanelHome.Choice` shown only on a Ledger lead.
 
 ## Headless tests
 
