@@ -74,3 +74,12 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 
 - Keep: the proxy publishes a state key and the plugin words it from its locales (Factory's words); Factory's text sizes mapped onto Zeron's text styles. Each gets a deviation row.
 - Build Factory's way: Now pinned to the top of the Migration tab until a scroll or click (`qsc`, R:558430-558458), the assignment tooltip in Markdown, the PR icon beside PR links, shield-check and map-arrow-right on the document chips. The user: the pinning must not be the transcript's prompt pinning, which they don't want.
+
+## Session 20's questions (2026-11-16) and session 21's rules
+
+- **B9's stop message:** asked whether to add Factory's TUI line "PID N - <label> was stopped" after a kill, the user: "do i really need to see it?". None is posted; the desktop app posts none either. Row 132 settled (`f9f694ef`).
+- **More research (roster 5.22, or models and defaults):** "Not until i say so". No new research row is started until the user says; finishing 5.23 and 5.24 was asked for ("continue the two research subagents and finish their work").
+- **The 11 failing zgx tests:** "Diagnose now".
+- **The in-app check's look notes** (flow faces near black, retry line faint, Continue in chat appends): "Umm you already know my preferences and i have explictily listed what i need built and in what way so make this deciiosn urself". Decided by the sessions: faces lifted to Factory's steps (`f9f694ef`), appending kept (row 137), the retry line left as Zeron draws it.
+- **Research on Opus, not Fable (the user, 2026-11-16, session 21):** "maybe they used fable to od research in that sessions thats why it hit the usage limit so fast sooo uhh dont do the same mistake use opus for research only". Research steps go to Opus 5.5 subagents. Replaces 2026-11-15's "research only with fable".
+- **Limits (the user, 2026-11-16, session 21):** "dont worry about the fable and wekly limit usage". The 93% weekly Fable stop is lifted; the 90% 5-hour stop stands (session 21's reading: it was not named).

@@ -48,7 +48,7 @@ Rules for this file (the user, 2026-11-10):
 - [test-it-yourself](#test-it-yourself): Do the checking yourself (scripts, a real droid daemon, driving the app); hand the user a manual test only when there is no other way
 - [research-in-parallel](#research-in-parallel): While builds, tests or implementing subagents run, carry on with the plan's open research and keep the plan file updated
 - [test-zgx-apart-from-installed-daemon](#test-zgx-apart-from-installed-daemon): Never launch the test zgx without its own data folder and a serve.ts Droid port; without the port it takes over the user's Droid daemon on 37643
-- [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): On the zgx move, research is done by Fable sessions and building by Opus sessions; an Opus session does no research
+- [research-on-fable-build-on-opus](#research-on-fable-build-on-opus): REVERSED 2026-11-16: on the zgx move research is done by Opus (subagents), never by Fable; the weekly and Fable limits are no longer watched
 - [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
 - [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
 - [in-app-check-by-haiku](#in-app-check-by-haiku): The live in-app check (driving a test zgx's UI) is done by a Haiku 5.5 subagent at high effort, at the end of a round; the planning session checks every claim against its evidence
@@ -601,6 +601,8 @@ The user, 2026-11-15, while a test zgx ran beside their installed Daemon: "is th
 ## research-on-fable-build-on-opus
 
 *feedback*
+
+**Reversed 2026-11-16 (session 21; the entry keeps its old name).** The user: "maybe they used fable to od research in that sessions thats why it hit the usage limit so fast sooo uhh dont do the same mistake use opus for research only". Session 20 had handed two research rows to Fable subagents and hit its 5-hour limit nine minutes later. So: a research step on the zgx move goes to an Opus 5.5 subagent at high effort, whatever model the planning session is; never to a Fable subagent, and a Fable planning session doesn't do the long reading itself. Builds still go to Opus 5.5 builders; in-app checks still to Haiku 5.5 ([[in-app-check-by-haiku]]). The same day: "dont worry about the fable and wekly limit usage", so the 93% weekly Fable stop is lifted (the 90% 5-hour stop in [[stop-at-95-percent]] was not named and stands: my reading). What follows is the earlier rule, kept for its other points (the cheap-model in-app checks).
 
 The user, 2026-11-15 (session 11, an Opus 5.5 session that had done R8 research while a build ran): "im running multiple acounts multiple sessions and doing research only with fable and implementing with opus ... cease all research (complete the ongoain one) and only focus on building and implementing".
 
