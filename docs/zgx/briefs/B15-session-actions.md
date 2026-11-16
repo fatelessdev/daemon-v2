@@ -46,7 +46,13 @@ As B14's.
       - `DroidSessionState.app_command: Option<AppCommand>` (serde default, skip if none).
       - New `pub struct AppCommand { seq: u64, name: String ("compress"|"handoff"|"create-skill"), running: bool, text?, removed?: u64, new_session?, error? }` (camelCase).
       - `DroidSessionAction::TakeAppCommand { seq }` and `DroidSessionAction::StartSkillCreation { text }` (added at the top of the enum). Engine and GPUI matches on `DroidSessionAction` are NOT updated yet (engine `act()` in `crates/engine/src/droid_session.rs` is exhaustive: add arms; GPUI files that construct actions only, should compile).
-    Nothing else written yet.
+    - Also written (found by session 23 in W's `git diff`; never compiled or tested):
+      - Engine `act()` arms for `TakeAppCommand` and `StartSkillCreation`.
+      - New `crates/harness/src/droid/app_commands.rs`: `enum AppCommand`, `ROWS` (Factory's words), `rows(skill_creation)`, `parse(prompt, skill_creation)` (reads a picked chip through `invocation_prompt`), three unit tests.
+      - `commands.rs`: `slash_commands(commands, skills, app)` puts the app's rows first and drops theirs named alike in any case; a test. The caller (`session.rs` `advertise_commands`) is NOT updated yet.
+      - `store.rs`: `HELD_COMMANDS`, `COMMAND_SEQ`, `next_command_seq`, `note_app_command`, `take_app_command` (take-once), and `watch()` applies a held one. No tests yet.
+      - `mod.rs`: `mod app_commands;`, `pub fn take_app_command`, `pub async fn start_skill_creation` (load, Spec mode, `add_user_message`).
+    Not started: `mission.rs` lock, `session.rs` Runner wiring, and everything in the zgx app and plugin.
   - **The design (decided by this builder within the user's answers; report it)**
     The user (decisions.md, session 22): kept commands stay `/` commands, "listed by the Droid driver and run by the engine". The finding's section "How a kept command reaches the plugin" does not exist; this is the design:
     1. **The driver lists** `/compress`, `/handoff`, `/create-skill` before Droid's custom commands and skills (Factory's `zOo` R:848611-848651 dedupes theirs against the app's case-insensitively). Descriptions word for word (I:3795-3803) minus "(alias: compact)"; **no argument hints** (`input_hint: None`). `/create-skill` left out of the list while the session's mission locks it: Factory `J1 = cd && !Xs && !Am` (R:876335-876342), `Am = tA && !Paused` (R:875576-875578), `tA = isMissionRunning || mission state in Wtu {Initializing, Running, Paused, OrchestratorTurn, Completed} (R:874378) || progressLog has MissionAccepted/MissionRunStarted (Cnu R:881560, Ktu)`. Track the state in `crates/harness/src/droid/mission.rs` `Mission` (it sees `loaded()` snapshot and `mission_state_changed`, `mission_progress_entry`), re-advertise when the lock flips. A locked `/create-skill` typed anyway is not parsed as a command (goes to Droid as typed).
@@ -98,7 +104,7 @@ As B14's.
     - Edit 33: `/context` gone (the ring's click, user Q8); `/create-skill`'s guard Factory's (`Am`), Start on ⌘/Ctrl+Enter and disabled while empty (Factory's); no argument hints; `/cwd` not on zgx yet (backlog, user Q11); `/handoff` takes instructions.
     - New, open for the user: the typed command shows as the person's message (see design 2); the breakdown's eight colours are Zeron tokens; Cancel stays live while starting.
   - **Left, step by step**
-    1. Engine `act()` arms; harness `app_commands.rs`, `commands.rs` param, `mission.rs` lock, `store.rs` note/take, `session.rs` Runner wiring, `mod.rs` fns; unit tests (parse, rows, lock, take-once).
+    1. (Engine arms, `app_commands.rs`, `commands.rs` param, `store.rs` note/take, `mod.rs` fns: written, check them and make them compile.) `mission.rs` lock, `session.rs` Runner wiring and `advertise_commands`; unit tests (lock, take-once).
     2. zgx: `context_breakdown.rs`, `create_skill.rs` (+ md copies), `new_chat.rs`, session_watch events/continues/compressing, bridge take-and-act, ops `session_act`, `create_skill`, `context_breakdown` in `droid.rs` `call` + `droid_answer`.
     3. Plugin: `droid.luau` calls, `session_commands.luau`, `create_skill.luau`, `context_breakdown.luau`, status_line key, locales en.json, init require.
     4. Zeron hooks (plugin_menus.rs, menus.luau, ds/composer.luau, screens/chat/composer.luau); v2 bless; row 139 names the ring hook.
