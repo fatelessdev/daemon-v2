@@ -2657,6 +2657,8 @@ fn forwardable(method: &str) -> bool {
             | methods::READ_CHAT_IMAGE_CHUNK
             // A command's whole output lives in its host's run journal.
             | methods::READ_TOOL_OUTPUT
+            // Daemon: and a Droid review's call input.
+            | methods::READ_REVIEW_INPUT
             // Updates report/apply on the device whose binary they concern.
             | methods::UPDATE_STATUS
             | methods::APPLY_UPDATE
@@ -6191,6 +6193,10 @@ impl RpcService for EngineRpc {
                     })?;
                 RpcReply::value(&chunk)
             }
+            // Daemon: a Droid review's call input (droid_review.rs).
+            methods::READ_REVIEW_INPUT => RpcReply::value(
+                &crate::droid_review::serve(params, &self.workspace, self.doc_host.device_id(), &self.sessions).await?,
+            ),
             methods::PUBLISH_VISUAL => {
                 let p: PublishVisualParams = parse_params(params)?;
                 let title: String = p

@@ -10,8 +10,11 @@
 --   type line ("Writing spec…" while it's written, else the state's word,
 --   "Approved" as a badge) and, while it waits, "Awaiting review" at its
 --   end. A click opens the review (`Review {title}`) when there's a plan to
---   show: zgx's doc keeps no tool input, so only while its review waits
---   (the question carries the plan). An approved spec's saved file has
+--   show (`v`): zgx's doc keeps no tool input, so the waiting review's
+--   (the question carries the plan), else, once the call is answered, what
+--   it asked read back from its host's run journal (`On.input`, row 140);
+--   pending while its review waits, else read-only (`handleOpenSpecReview`,
+--   R:870767-870805). An approved spec's saved file has
 --   Download, Default App and File Explorer as small buttons of their own
 --   (deviation 89; Factory's "Open in" menu, `Prt`).
 -- - A mission proposal: Factory's ordinary row (`Ppl`, R:436073): "Propose
@@ -30,12 +33,14 @@ local M = {}
 
 -- What the chat page lends a card: its `ask` (session.ask), whether it
 -- runs, the review opened (`pending`: answerable, else read-only), and a
--- saved spec's file opened (`how`: "open", "reveal", "download").
+-- saved spec's file opened (`how`: "open", "reveal", "download"), and what
+-- an answered call asked (`{ kind, plan, title? }`, or nil), told to `got`.
 export type On = {
 	ask: () -> any,
 	running: () -> boolean,
 	open: (review: { tool: string, kind: string, title: string?, pending: boolean }) -> (),
 	file: (where: { path: string?, ref: string? }, how: string) -> (),
+	input: ((tool: string, got: (any) -> ()) -> ())?,
 }
 
 export type Review = {
@@ -75,6 +80,43 @@ local SPEC_WORD: { [string]: string } = {
 	failed = "ds.review_card.failed",
 }
 
+-- What an answered call asked (row 140): read once its call is answered
+-- (`waiting_state` gone), nil until then or when its host doesn't keep it.
+local function asked(id: string, review: () -> Review, on: On): () -> any
+	local input = ui.use_state(nil :: any)
+	local read = false
+	ui.effect(function()
+		if read or review().waiting_state ~= nil or not on.input then
+			return
+		end
+		read = true
+		ui.after(0, function()
+			local ask_input = on.input :: any
+			ask_input(id, function(found: any)
+				input:set(found)
+			end)
+		end)
+	end)
+	return function(): any
+		return input:get()
+	end
+end
+
+-- The title the card shows: the row's, what the call asked, the waiting
+-- review's.
+local function title_of(r: Review, input: any, a: any): string?
+	for _, t in { r.title, if input then input.title else nil, if a then a.title else nil } do
+		if type(t) == "string" and t ~= "" then
+			return t
+		end
+	end
+	return nil
+end
+
+local function has_plan(input: any): boolean
+	return type(input) == "table" and type(input.plan) == "string" and string.find(input.plan, "%S") ~= nil
+end
+
 local function reveal_word(): string
 	local ok, name = pcall(function(): any
 		return ui.shared("platform", ""):peek()
@@ -87,17 +129,23 @@ local function spec_card(now: () -> any, on: On): Node
 	local function review(): Review
 		return now().review
 	end
+	local input = asked(id, review, on)
 	local function state(): string
 		return (stands(id, review(), on))
 	end
 	local function title(): string
 		local _, a = stands(id, review(), on)
-		local t = review().title or (if a then a.title else nil)
-		return if type(t) == "string" and t ~= "" then t else locale.s("ds.review_card.untitled")
+		return title_of(review(), input(), a) or locale.s("ds.review_card.untitled")
 	end
-	-- Openable with a plan to show (`v`): here, while its review waits.
-	local function openable(): boolean
+	-- Waiting on the person (`isPendingReview`).
+	local function awaiting(): boolean
 		return state() == "awaiting-review"
+	end
+	-- Openable with a plan to show (`v`): the waiting review's, else what
+	-- the answered call asked; never while it's written.
+	local function openable(): boolean
+		local s, a = stands(id, review(), on)
+		return s ~= "loading" and (a ~= nil or has_plan(input()))
 	end
 	local function saved(): { path: string?, ref: string? }?
 		local r = review()
@@ -135,7 +183,8 @@ local function spec_card(now: () -> any, on: On): Node
 		end,
 		on_click = function()
 			if openable() then
-				on.open({ tool = id, kind = "spec", title = title(), pending = true })
+				local _, a = stands(id, review(), on)
+				on.open({ tool = id, kind = "spec", title = title(), pending = a ~= nil })
 			end
 		end,
 		ui.div {
@@ -167,7 +216,7 @@ local function spec_card(now: () -> any, on: On): Node
 			end),
 		},
 		-- While it waits: Factory's shimmering "Awaiting review".
-		ui.show(openable, ui.row {
+		ui.show(awaiting, ui.row {
 			shrink = 0,
 			gap = "$space.1",
 			items = "center",
@@ -192,17 +241,19 @@ local function mission_row(now: () -> any, on: On): Node
 	local function review(): Review
 		return now().review
 	end
+	local input = asked(id, review, on)
 	local function state(): string
 		return (stands(id, review(), on))
 	end
 	local function title(): string?
 		local _, a = stands(id, review(), on)
-		local t = review().title or (if a then a.title else nil)
-		return if type(t) == "string" and t ~= "" then t else nil
+		return title_of(review(), input(), a)
 	end
-	-- `A`: a proposal to show, not loading, and somewhere to open it.
+	-- `A`: a proposal to show (the waiting review's, else what the answered
+	-- call asked), not loading, and somewhere to open it.
 	local function openable(): boolean
-		return state() == "awaiting-review" and select(2, stands(id, review(), on)) ~= nil
+		local s, a = stands(id, review(), on)
+		return s ~= "loading" and (a ~= nil or has_plan(input()))
 	end
 	local function word(): string?
 		local s = state()
@@ -237,7 +288,9 @@ local function mission_row(now: () -> any, on: On): Node
 		label = locale.s("ds.review_card.propose_mission"),
 		on_click = function()
 			if openable() then
-				on.open({ tool = id, kind = "mission", title = title(), pending = true })
+				-- (Pending while it awaits approval, R:436344-436352.)
+				local s, a = stands(id, review(), on)
+				on.open({ tool = id, kind = "mission", title = title(), pending = s == "awaiting-review" and a ~= nil })
 			end
 		end,
 		status.StatusIcon { kind = glyph :: any, size = 14 },
@@ -264,11 +317,12 @@ local function mission_row(now: () -> any, on: On): Node
 	}
 end
 
-function M.Card(props: { tool: () -> any, on: On }): Node
+-- (A component: it keeps what its answered call asked.)
+M.Card = ui.component(function(props: { tool: () -> any, on: On }): Node
 	if props.tool().review.kind == "mission" then
 		return mission_row(props.tool, props.on)
 	end
 	return spec_card(props.tool, props.on)
-end
+end)
 
 return M

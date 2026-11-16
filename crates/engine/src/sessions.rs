@@ -744,6 +744,12 @@ impl SessionsEngine {
         })?
     }
 
+    /// Daemon: the run journal, for a Droid review's call input
+    /// (`ReadReviewInput`, crate::droid_review).
+    pub(crate) fn run_journal(&self) -> Arc<RunJournal> {
+        self.inner.journal.clone()
+    }
+
     /// What this engine's runs are doing, for the Cloud runner heartbeat:
     /// turns in flight, those parked on a question, and runs whose turn ended
     /// with background work still live. A runaway subagent can't hold the

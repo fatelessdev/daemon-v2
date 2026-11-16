@@ -26,6 +26,11 @@
 //!   Download, deviations 87 and 89), its path read from the whole output
 //!   (`ref`) when the summary lost it; "path" answers `{ path }`, "download"
 //!   `{ path }` (where it went) or null.
+//! - `review_input { chat, tool }`: what an answered call asked, `{ kind,
+//!   plan, title? }`, read from the run journal of the chat's host
+//!   (`ReadReviewInput`, row 140): an answered card's title, and the plan
+//!   its Plan tab shows read-only (Factory's card always has the input,
+//!   `Wjn`/`Etl` R:408085-408570). Null when the journal doesn't keep it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -58,6 +63,7 @@ pub enum Op {
     Retry { chat: String, plan: String, comments: Vec<(String, String)> },
     Save { kind: Kind, plan: String, name: Option<String> },
     File { path: Option<String>, blob: Option<String>, how: How },
+    Input { chat: String, tool: String },
 }
 
 /// What the person chose.
@@ -121,8 +127,37 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             let (path, blob) = (text(asked, "path"), text(asked, "ref"));
             if path.is_none() && blob.is_none() { Err("Which file?".into()) } else { Ok(Op::File { path, blob, how }) }
         }
+        "review_input" => (|| {
+            let chat = chat()?;
+            Ok(Op::Input { chat, tool: text(asked, "tool").ok_or("Which call?")? })
+        })(),
         _ => return None,
     })
+}
+
+/// `ReadReviewInput`'s params for chat `chat`'s call `tool`, on the chat's
+/// host `host` (the device that ran it, as `ReadToolOutput`'s).
+pub fn input_params(chat: &str, tool: &str, host: Option<String>) -> Json {
+    let mut params = json!({ "chatId": chat, "toolId": tool });
+    if let Some(device) = host {
+        params["targetDeviceId"] = json!(device);
+    }
+    params
+}
+
+/// What `ReadReviewInput` answered, as the plugin reads it: `{ kind, plan,
+/// title? }` with a plan, else null.
+pub fn input_read(answer: &Json) -> Json {
+    match answer["plan"].as_str() {
+        Some(plan) if !plan.trim().is_empty() => {
+            let mut out = json!({ "kind": answer["kind"].as_str().unwrap_or("spec"), "plan": plan });
+            if let Some(title) = answer["title"].as_str().filter(|t| !t.trim().is_empty()) {
+                out["title"] = json!(title);
+            }
+            out
+        }
+        _ => Json::Null,
+    }
 }
 
 /// The feedback the comments say (`zVn`), each at its line in `plan`
@@ -327,7 +362,17 @@ mod tests {
         assert_eq!(call("review_file", &json!({ "how": "open" })), Some(Err("Which file?".into())));
         assert_eq!(call("review_file", &json!({ "ref": "c/t", "how": "reveal" })), Some(Ok(Op::File { path: None, blob: Some("c/t".into()), how: How::Reveal })));
         assert_eq!(call("review_save", &json!({ "kind": "mission", "plan": "p" })), Some(Ok(Op::Save { kind: Kind::Mission, plan: "p".into(), name: None })));
+        assert_eq!(call("review_input", &json!({ "chat": "c", "tool": "t1" })), Some(Ok(Op::Input { chat: "c".into(), tool: "t1".into() })));
+        assert_eq!(call("review_input", &json!({ "chat": "c" })), Some(Err("Which call?".into())));
         assert_eq!(call("workstreams", &json!({})), None);
+    }
+
+    #[test]
+    fn an_answered_calls_input_is_read_from_its_host() {
+        assert_eq!(input_params("c", "t1", Some("d2".into())), json!({ "chatId": "c", "toolId": "t1", "targetDeviceId": "d2" }));
+        assert_eq!(input_params("c", "t1", None), json!({ "chatId": "c", "toolId": "t1" }));
+        assert_eq!(input_read(&json!({ "kind": "mission", "plan": "Do it", "title": "M" })), json!({ "kind": "mission", "plan": "Do it", "title": "M" }));
+        assert_eq!(input_read(&json!({ "kind": "spec", "plan": " ", "title": "T" })), Json::Null, "no plan: nothing to show");
     }
 
     #[test]

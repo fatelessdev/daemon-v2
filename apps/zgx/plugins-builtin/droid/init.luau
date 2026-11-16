@@ -24,6 +24,9 @@
 --
 -- And Droid's status line (status_line.luau): compacting, or a model retry,
 -- said in a Droid chat's turn's working word's place.
+--
+-- A spec's or mission proposal's review (plan_pane.luau): the chat panel's
+-- Plan tab, as the Factory desktop app's review panel.
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
@@ -31,7 +34,6 @@ local ListRow = require("@ds/list_row").ListRow
 local Text = require("@ds/text")
 local EmptyState = require("@ds/empty_state")
 local PanelHome = require("@ds/panel_home")
-local Markdown = require("@ds/markdown")
 
 type Row = { id: string, chat: string?, title: string?, agents: number, state: string }
 
@@ -139,41 +141,13 @@ zeron.tab(MIGRATION, function(tab: any): Node
 	return ledger.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
 
--- A spec's or mission proposal's review, opened from its card in the chat
--- (ui/ds/review_card.luau, ui/screens/chat/review_open.luau) in the chat
--- panel's Plan tab. A placeholder until the Plan tab is built (B14b): the
--- waiting review's title and plan, read-only.
-local PLAN = "droid-plan"
-
-zeron.tab(PLAN, function(tab: any): Node
-	local data = if type(tab.data) == "table" then tab.data else {}
-	local reviews = droid.reviews()
-	local function review(): any
-		local r = reviews()[data.chat or ""]
-		return if r and (data.tool == nil or r.tool == nil or r.tool == data.tool) then r else nil
-	end
-	return ui.scroll {
-		id = "droid-plan",
-		w_full = true,
-		h_full = true,
-		ui.presence(function(): string
-			local r = review()
-			return if r then r.request else "none"
-		end, function(key: string): Node
-			local r = review()
-			if key == "none" or not r then
-				return ui.column {}
-			end
-			return ui.column {
-				w_full = true,
-				p = "$space.4",
-				gap = "$space.3",
-				Text { r.title or data.title or zeron.s("plan.untitled"), style = "title", heading = 1 },
-				Markdown { text = r.plan },
-			}
-		end, { w_full = true }),
-	}
-end)
+-- A spec's or mission proposal's review in the chat panel's Plan tab
+-- (plan_pane.luau, plan_bar.luau): opened as the chat's review comes, and
+-- from its card in the chat (ui/ds/review_card.luau,
+-- ui/screens/chat/review_open.luau).
+local plan = require("./plan_pane")(zeron, droid)
+zeron.tab(plan.KIND, plan.Tab)
+plan.opener()
 
 -- The panel's empty page: Migration and Automations, in the order of
 -- Factory's right pane launcher (`rightPaneV2Launcher.progress` then

@@ -55,6 +55,22 @@ pub fn tab(asked: &Json) -> Result<Json, String> {
     if let Some(icon) = name(&asked["icon"], 40) {
         out["icon"] = json!(icon);
     }
+    // Daemon: the one there by `data.key` swapped for this one, when its
+    // data differs (the Droid plugin's Plan tab showing another review).
+    if asked["replace"].as_bool() == Some(true) {
+        out["replace"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Daemon: `close_tab { session | page, key }` as the host takes it: the
+/// plugin's own tab found by its `data.key` (H6, the Droid plugin's Plan tab
+/// going as Factory's does after Close and a submit).
+pub fn close_tab(asked: &Json) -> Result<Json, String> {
+    let mut out = tab(&json!({ "session": asked["session"], "page": asked["page"], "kind": "x", "title": "x" }))?;
+    let key = asked["key"].as_str().map(str::trim).filter(|k| !k.is_empty() && k.len() <= 512).ok_or("close_tab needs the tab's `key` (its data.key)")?;
+    out.as_object_mut().map(|o| o.retain(|k, _| k == "session" || k == "page"));
+    out["key"] = json!(key);
     Ok(out)
 }
 
@@ -208,6 +224,15 @@ mod tests {
         assert!(tab(&json!({ "session": "s1", "kind": "pr", "title": "x", "data": big })).unwrap_err().contains("KB"));
         let odd = tab(&json!({ "session": "s1", "kind": "pr", "title": "x", "icon": "../etc" })).unwrap();
         assert!(odd.get("icon").is_none(), "an icon that isn't a name is left out");
+        let swap = tab(&json!({ "session": "s1", "kind": "pr", "title": "x", "replace": true })).unwrap();
+        assert_eq!(swap["replace"], true);
+    }
+
+    #[test]
+    fn a_tab_is_closed_by_its_key() {
+        assert_eq!(close_tab(&json!({ "session": "s1", "key": "plan:c1" })).unwrap(), json!({ "session": "s1", "key": "plan:c1" }));
+        assert!(close_tab(&json!({ "session": "s1" })).unwrap_err().contains("key"));
+        assert!(close_tab(&json!({ "key": "k" })).unwrap_err().contains("session"));
     }
 
     #[test]

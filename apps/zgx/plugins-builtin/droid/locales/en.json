@@ -328,6 +328,45 @@
     }
   },
   "plan": {
-    "untitled": "Specification"
+    "untitled": "Specification",
+    "tab": "Plan",
+    "download": "Download Markdown",
+    "close": "Close spec review",
+    "empty": "No spec content.",
+    "retry": "Retry sending feedback",
+    "kept": "Your comments are kept here until they are sent.",
+    "sending": "Sending feedback…",
+    "not_sent": "Feedback could not be sent",
+    "approve_mission": "Approve Mission",
+    "approve_spec": "Approve Spec",
+    "request_changes": "Request changes",
+    "keep_iterating": "Keep iterating",
+    "needs_comment": "Add an inline comment to request changes",
+    "this_chat": "This chat",
+    "this_chat_hint": "Keep the current conversation",
+    "new_chat": "New chat",
+    "new_chat_hint": "Start fresh with only the approved spec",
+    "savings": "({savings}% context savings)",
+    "starting": "Starting new chat…",
+    "autonomy": "Autonomy",
+    "level": {
+      "off": {
+        "label": "Autonomy: Off",
+        "tooltip": "Autonomy: Off (all actions require approval)"
+      },
+      "low": {
+        "label": "Autonomy: Low",
+        "tooltip": "Autonomy: Low (edits and read-only commands)"
+      },
+      "medium": {
+        "label": "Autonomy: Medium",
+        "tooltip": "Autonomy: Medium (allow reversible commands)"
+      },
+      "high": {
+        "label": "Autonomy: High",
+        "tooltip": "Autonomy: High (allow all commands)"
+      }
+    },
+    "handoff_failed": "Failed to continue the spec in a new chat"
   }
 }

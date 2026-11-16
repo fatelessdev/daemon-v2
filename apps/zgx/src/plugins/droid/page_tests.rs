@@ -28,7 +28,7 @@ fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Tol
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_listeners", "droid_watch_progress", "open_tab", "store_set", "cost"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_listeners", "droid_watch_progress", "droid_watch_reviews", "droid_watch_session", "open_tab", "close_tab", "store_set", "cost"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -1026,4 +1026,178 @@ fn the_status_line_shows_while_a_prompt_waits_for_its_reply() {
     app.frames(20);
     assert_eq!(app.error(), None, "{}", app.tree());
     assert!(app.tree().contains("Retrying the model request"), "{}", app.tree());
+}
+
+/// The Plan tab (plan_pane.luau, plan_bar.luau) in a chat's panel
+/// (ui/droid_plan_fixture.luau), as Factory's review panel (`ZJl`, `Plu`):
+/// a waiting spec's header, plan and approval bar (`GJl`: the autonomy
+/// button stepping through the offered levels, Keep iterating, Approve Spec
+/// with This chat / New chat); approving in a new chat answers the request
+/// at the level chosen, closes the tab (H6) and opens the chat answered; a
+/// new chat that couldn't start is said (`E0`); a mission's bar (no autonomy,
+/// Request changes needing a comment); an answered call read back from its
+/// journal (row 140), read-only; and the transcript opening the tab once a
+/// request (`beu`).
+#[test]
+fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_plan_fixture.luau", move |host| {
+        let (open, asked) = (heard.clone(), heard.clone());
+        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match (v["op"].as_str(), v["request"].as_str()) {
+                (Some("review_input"), _) => Ok(json!({ "kind": "spec", "plan": "# Old plan\n\nDone before.", "title": "Old spec" })),
+                (Some("review_answer"), Some("r4")) => Err("Failed to continue the spec in a new chat".to_string()),
+                (Some("review_answer"), _) if v["new_chat"] == json!(true) => Ok(json!({ "chat": "c-next" })),
+                _ => Ok(serde_json::Value::Null),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+    });
+    let ok = |app: &TestApp, told: &Told, at: &str| {
+        assert_eq!(app.error(), None, "{at}");
+        assert!(said(told, "problem").is_empty(), "{at}: {:?}", told.borrow());
+    };
+    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
+    let answers = |window: &Told| -> Vec<serde_json::Value> { parsed(window, "droid_call").into_iter().filter(|a| a["op"] == "review_answer").collect() };
+    let closed = |told: &Told| -> Vec<serde_json::Value> { parsed(told, "close_tab").into_iter().map(|t| t["key"].clone()).collect() };
+    let spec = |request: &str| {
+        json!({ "reviews": { "c-spec": {
+            "kind": "spec", "plan": "# The plan\n\nBuild the **parser** first.", "title": "Ship the parser", "request": request, "tool": "t-1",
+            "levels": ["off", "low", "medium"], "handoff": true, "default_level": "medium", "savings": 40,
+        } } })
+    };
+    // (The panel here only hears `close_tab`: the closed tab mounted afresh
+    // once the next request waits, as the opener's `open_tab` would.)
+    let remount = |app: &TestApp, n: &str| {
+        app.host.set_state("droid_plan_fixture.mount", Value::from(n)).unwrap();
+        app.frames(5);
+    };
+    ok(&app, &told, "mounted");
+    assert!(!app.tree().contains("\"placeholder\""), "the plugin fills its tab: {}", app.tree());
+    assert_eq!(said(&told, "droid_watch_reviews"), vec!["true".to_string()], "{:?}", told.borrow());
+
+    // A waiting spec: the header, the plan, the approval bar.
+    publish(&app, spec("r1"));
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Ship the parser", "The plan", "Keep iterating", "Approve Spec", "Autonomy: Medium"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    assert!(tree.contains("parser"), "the plan's prose: {tree}");
+    assert!(app.find("droid-plan-download").is_some() && app.find("droid-plan-close").is_some(), "{tree}");
+    ok(&app, &told, "waiting");
+
+    // The autonomy button steps through the offered levels, round.
+    app.click("droid-plan-autonomy");
+    assert!(app.wait_until(|a| a.tree().contains("\"Autonomy: Off\"")), "{}", app.tree());
+    app.click("droid-plan-autonomy");
+    assert!(app.wait_until(|a| a.tree().contains("\"Autonomy: Low\"")), "{}", app.tree());
+
+    // Approve opens This chat / New chat; New chat answers at Low, closes
+    // the tab and opens the chat answered.
+    app.click("droid-plan-approve");
+    assert!(app.wait_until(|a| a.tree().contains("\"Start fresh with only the approved spec\"")), "{}", app.tree());
+    assert!(app.tree().contains("\"(40% context savings)\""), "{}", app.tree());
+    if let Err(e) = app.target("\"New chat\"") {
+        panic!("{e}: {}", app.tree());
+    }
+    app.click("\"New chat\"");
+    assert!(app.wait_until(|_| !said(&window, "zeron.open").is_empty()), "{:?} {}", window.borrow(), app.tree());
+    let asked = answers(&window);
+    assert_eq!(asked.len(), 1, "{:?}", window.borrow());
+    assert_eq!(
+        (&asked[0]["chat"], &asked[0]["request"], &asked[0]["level"], &asked[0]["new_chat"], &asked[0]["comments"]),
+        (&json!("c-spec"), &json!("r1"), &json!("low"), &json!(true), &json!([]))
+    );
+    assert_eq!(closed(&told), vec![json!("plan:c-spec")]);
+    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-next" })]);
+    ok(&app, &told, "approved");
+
+    // The next request: Keep iterating sends the review back, no comments.
+    publish(&app, spec("r3"));
+    remount(&app, "1");
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    assert!(app.tree().contains("\"Autonomy: Medium\""), "a new review starts clean: {}", app.tree());
+    app.click("droid-plan-reject");
+    assert!(app.wait_until(|_| answers(&window).len() == 2), "{:?}", window.borrow());
+    let asked = answers(&window);
+    assert_eq!((&asked[1]["request"], &asked[1]["outcome"], &asked[1]["comments"]), (&json!("r3"), &json!("cancel"), &json!([])));
+    assert!(app.wait_until(|_| closed(&told).len() == 2), "{:?}", told.borrow());
+    ok(&app, &told, "sent back");
+
+    // A new chat that couldn't start: said, and the tab closed.
+    publish(&app, spec("r4"));
+    remount(&app, "2");
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    app.click("droid-plan-approve");
+    assert!(app.wait_until(|a| a.find("\"New chat\"").is_some()), "{}", app.tree());
+    app.click("\"New chat\"");
+    assert!(app.wait_until(|_| !said(&told, "toast").is_empty()), "{:?}", told.borrow());
+    assert!(said(&told, "toast")[0].contains("Failed to continue the spec in a new chat"), "{:?}", told.borrow());
+    assert!(app.wait_until(|_| closed(&told).len() == 3), "{:?}", told.borrow());
+    ok(&app, &told, "handoff failed");
+
+    // A mission: no autonomy button; Request changes waits for a comment.
+    app.host.set_state("droid_plan_fixture.mode", Value::from("mission")).unwrap();
+    app.frames(5);
+    publish(
+        &app,
+        json!({ "reviews": { "c-mission": {
+            "kind": "mission", "plan": "## Milestones\n\n1. Move invoices", "title": "Port billing", "request": "r2", "tool": "m-1",
+            "levels": ["off", "low", "medium", "high"], "handoff": false, "default_level": "high",
+        } } }),
+    );
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Port billing", "Milestones", "Request changes", "Approve Mission"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    assert!(app.find("droid-plan-autonomy").is_none(), "{tree}");
+    app.click("droid-plan-reject");
+    app.frames(10);
+    assert_eq!(answers(&window).len(), 3, "a mission sent back needs a comment: {:?}", window.borrow());
+    app.click("droid-plan-approve");
+    assert!(app.wait_until(|_| answers(&window).len() == 4), "{:?}", window.borrow());
+    let asked = answers(&window);
+    assert_eq!((&asked[3]["chat"], &asked[3]["request"], &asked[3]["new_chat"]), (&json!("c-mission"), &json!("r2"), &json!(false)));
+    assert!(app.wait_until(|_| closed(&told).last() == Some(&json!("plan:c-mission"))), "{:?}", told.borrow());
+    ok(&app, &told, "mission");
+
+    // An answered call: its plan read back from the journal, read-only;
+    // Close closes it.
+    app.host.set_state("droid_plan_fixture.mode", Value::from("answered")).unwrap();
+    assert!(app.wait_until(|a| a.tree().contains("\"Old spec\"")), "{}", app.tree());
+    // (The tabs before, still mounted here after their `close_tab`, read
+    // theirs too once their review left: only this one's is looked at.)
+    let read: Vec<serde_json::Value> = parsed(&window, "droid_call").into_iter().filter(|a| a["op"] == "review_input" && a["chat"] == "c-old").collect();
+    assert_eq!(read, vec![json!({ "op": "review_input", "chat": "c-old", "tool": "t-old" })]);
+    assert!(app.tree().contains("\"Old plan\""), "{}", app.tree());
+    assert!(app.find("droid-plan-approval").is_none(), "read-only: {}", app.tree());
+    app.click("droid-plan-close");
+    assert!(app.wait_until(|_| closed(&told).last() == Some(&json!("plan:c-old"))), "{:?}", told.borrow());
+    ok(&app, &told, "answered");
+
+    // The transcript opens the tab as a request comes, once a request.
+    app.host.set_state("droid_plan_fixture.mode", Value::from("transcript")).unwrap();
+    app.frames(5);
+    let fresh = |request: &str| json!({ "reviews": { "c-new": { "kind": "spec", "plan": "x", "title": "Fresh", "request": request, "tool": "t-9", "levels": [], "handoff": false } } });
+    publish(&app, fresh("r9"));
+    assert!(app.wait_until(|_| !said(&told, "open_tab").is_empty()), "{:?}", told.borrow());
+    assert_eq!(
+        parsed(&told, "open_tab"),
+        vec![json!({
+            "session": "c-new", "kind": "droid-plan", "title": "Plan", "icon": "document", "replace": true,
+            "data": { "chat": "c-new", "key": "plan:c-new", "tool": "t-9", "kind": "spec", "title": "Fresh", "pending": true },
+        })]
+    );
+    publish(&app, fresh("r9"));
+    app.frames(10);
+    assert_eq!(parsed(&told, "open_tab").len(), 1, "once a request: {:?}", told.borrow());
+    publish(&app, fresh("r10"));
+    assert!(app.wait_until(|_| parsed(&told, "open_tab").len() == 2), "{:?}", told.borrow());
+    ok(&app, &told, "opened");
 }

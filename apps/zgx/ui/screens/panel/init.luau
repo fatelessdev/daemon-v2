@@ -584,6 +584,11 @@ function M.open_plugin_tab(session: any, tab: { [string]: any })
 			end
 		end
 	end
+	-- Daemon: `replace`, swapped for this one when its data differs (H6).
+	if found and tab.replace == true and require("@app/screens/panel/plugin_tab_close").differs(state.find(k, found), tab.data) then
+		state.close(k, found)
+		found = nil
+	end
 	if found then
 		state.activate(k, found)
 	else
@@ -593,6 +598,13 @@ function M.open_plugin_tab(session: any, tab: { [string]: any })
 	if set_files then
 		set_files(true)
 	end
+end
+
+-- Daemon: a plugin's own tab closed by its `data.key` (H6,
+-- screens/panel/plugin_tab_close): as a person's close in the panel
+-- showing, else from its session's tabs.
+function M.close_plugin_tab(session: any, tab: { [string]: any })
+	require("@app/screens/panel/plugin_tab_close").close(state, session, tab, if shown_key then shown_key() else nil, closer)
 end
 
 -- A lane (a side chat, a subagent) as a tab of `session`'s panel: the one

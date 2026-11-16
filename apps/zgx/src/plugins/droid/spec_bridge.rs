@@ -94,6 +94,12 @@ impl Bridge {
                     }
                 }
             }
+            // (Row 140: the journal of the chat's host; nothing when it
+            // doesn't keep the call.)
+            Op::Input { chat, tool } => {
+                let params = spec::input_params(&chat, &tool, crate::chat::host_of(&chat));
+                Ok(call("ReadReviewInput", params).await.map(|a| spec::input_read(&a)).unwrap_or(Json::Null))
+            }
         }
     }
 }

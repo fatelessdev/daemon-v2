@@ -178,6 +178,9 @@
 --                         `saved_file` or `output_ref`): `how` "open"
 --                         (its default app), "reveal" (its folder) or
 --                         "path" ({ path })
+--     .input(chat, tool)  what an answered call asked, read from the chat's
+--                         host's run journal: { kind, plan, title? }, or nil
+--                         when it isn't kept (row 140)
 --   droid.folder(title?)  a promise of the folder chosen in the window's
 --                         folder dialog (its path), or nil ("files" too)
 --   and the rules a form asks as it types, answered now (no promise; `{
@@ -480,6 +483,9 @@ return function(id: string): any
 		end,
 		file = function(where: { path: string?, ref: string? }, how: string): any
 			return ask("review_file", { path = where.path or ui.null, ref = where.ref or ui.null, how = how })
+		end,
+		input = function(chat: string, tool: string): any
+			return ask("review_input", { chat = chat, tool = tool })
 		end,
 	}
 

@@ -2419,6 +2419,15 @@ impl Bridge {
                 }
             }
         });
+        // Daemon: a plugin's own tab closed (H6).
+        host.action(format!("plugin.{id}.close_tab"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                if let Some(b) = me.upgrade() {
+                    b.close_tab(&plugin, &value_json(&asked));
+                }
+            }
+        });
         host.action(format!("plugin.{id}.add_page"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2464,6 +2473,28 @@ impl Bridge {
                 tab["plugin"] = json!(plugin);
                 let name = item.name().to_string();
                 self.request("panel_tab", &name, json_value(&tab));
+            }
+            Err(why) => eprintln!("zeron-zgx: plugin {plugin}: {why}"),
+        }
+    }
+
+    /// Daemon: a tab of the plugin's own closed by its `data.key` ("panel.tabs"),
+    /// as the Factory desktop app's Plan tab goes after Close and a submit
+    /// (`Plu`, R:900958-900980): the app closes it (screens/plugins).
+    fn close_tab(&self, plugin: &str, asked: &Json) {
+        let Some(item) = self.item(plugin) else { return };
+        if !item.may("panel.tabs") {
+            eprintln!("zeron-zgx: plugin {plugin}: close_tab without \"panel.tabs\"");
+            return;
+        }
+        match surfaces::close_tab(asked) {
+            Ok(tab) if tab.get("page").is_some_and(|p| p["plugin"] != plugin) => {
+                eprintln!("zeron-zgx: plugin {plugin}: close_tab on another plugin's page");
+            }
+            Ok(mut tab) => {
+                tab["plugin"] = json!(plugin);
+                let name = item.name().to_string();
+                self.request("panel_tab_close", &name, json_value(&tab));
             }
             Err(why) => eprintln!("zeron-zgx: plugin {plugin}: {why}"),
         }

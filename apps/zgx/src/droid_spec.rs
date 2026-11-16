@@ -15,8 +15,9 @@
 //!   crates/doc `sanitize_tool_call`: inputs stay in the host's run journal),
 //!   so a row has no plan or title. Where `Wjn` asks "is there a plan", the
 //!   card counts one while the call's review waits (the question carries
-//!   it); the title comes from the waiting review, else the input when a
-//!   doc ever carries it.
+//!   it); once the call is answered the card reads its plan and title back
+//!   from the host's journal (`ReadReviewInput`, crates/engine
+//!   droid_review.rs, through the Droid proxy's `review_input`; row 140).
 //! - A call's input still streaming (`Fu.Streaming`): zgx's tool part has
 //!   only `resolved` and `isError`, so `loading` is `PD`'s half alone: no
 //!   plan while the call is under way (GPUI's rule).

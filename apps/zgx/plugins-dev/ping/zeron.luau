@@ -85,9 +85,13 @@
 --   zeron.open_url(url)  a web link, where you open links (Settings →
 --                        Links: the browser beside the chat, or yours)
 --                                                            ("links.open")
---   zeron.need("panel").open_tab { kind, title, icon?, data? }
+--   zeron.need("panel").open_tab { kind, title, icon?, data?, replace? }
 --       a tab of your own in the open chat's panel (on a page of yours,
---       the page's own panel), kept with its tabs
+--       the page's own panel), kept with its tabs; `replace`: the one
+--       there by `data.key` is swapped for this one when its data differs
+--                                                            ("panel.tabs")
+--   zeron.need("panel").close_tab { key }
+--       your tab whose `data.key` is `key` closed, as a person's close
 --                                                            ("panel.tabs")
 --   zeron.tab(kind, function(tab) return <node> end)
 --       how a kind of your tabs draws; `tab` is { kind, title, data }
@@ -282,7 +286,7 @@ return function(id: string): any
 			local panel = value
 			-- (A session's panel, or a page's: a plugin's page has its own.)
 			local session, page = panel.session, panel.page
-			panel.open_tab = function(tab: { kind: string, title: string, icon: string?, data: any? })
+			panel.open_tab = function(tab: { kind: string, title: string, icon: string?, data: any?, replace: boolean? })
 				ui.invoke(`{prefix}.open_tab`, {
 					session = session,
 					page = page,
@@ -290,7 +294,12 @@ return function(id: string): any
 					title = tab.title,
 					icon = tab.icon,
 					data = if tab.data == nil then ui.null else tab.data,
+					replace = tab.replace == true,
 				})
+			end
+			-- (Daemon: H6.)
+			panel.close_tab = function(tab: { key: string })
+				ui.invoke(`{prefix}.close_tab`, { session = session, page = page, key = tab.key })
 			end
 			return panel
 		elseif name == "file" then

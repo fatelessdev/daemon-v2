@@ -296,6 +296,10 @@ pub mod methods {
     /// output, from the run journal of the device that ran it, redacted;
     /// relay-forwardable (target the chat's host).
     pub const READ_TOOL_OUTPUT: &str = "ReadToolOutput";
+    /// Daemon: `{chatId, toolId}` → `{kind, plan, title?}`: a Droid spec's
+    /// or mission proposal's call input, from the run journal of the device
+    /// that ran it; relay-forwardable (target the chat's host).
+    pub const READ_REVIEW_INPUT: &str = "ReadReviewInput";
     // Terminals (ControlRpc, relay-forwardable; SubscribeTerminal streams).
     pub const OPEN_TERMINAL: &str = "OpenTerminal";
     pub const SUBSCRIBE_TERMINAL: &str = "SubscribeTerminal";

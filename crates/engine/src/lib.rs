@@ -23,6 +23,8 @@ mod droid_transcript;
 mod droid_sync;
 mod droid_child;
 mod droid_mirror;
+// Daemon: a Droid review's call input from the run journal (`ReadReviewInput`).
+mod droid_review;
 #[doc(hidden)]
 pub use droid_mirror::{keepers_running as droid_mirror_keepers_running, keepers_started as droid_mirror_keepers_started};
 
