@@ -108,3 +108,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-16, session 22: the user asked for a handoff a new session can continue from with no repeated work: session 22's findings, decisions, builds and pitfalls folded into HANDOFF.md (new "Know before building" section; no separate file); B15a's builder keeps its own handoff in `briefs/B15-session-actions.md` "Status".
 - 2026-11-16, session 23: B15a's first builder found gone; its uncommitted harness half recorded in the brief; a fresh Opus builder started on the rest.
 - 2026-11-16, session 23: B15a committed (d5a52689) after review and a test rerun; its keep-file became reference/zgx-droid-session-actions.md; B15b's builder started.
+- 2026-11-16, session 23: B15b committed (8f4d7bf3) after review and a test rerun; its keep-file merged into reference/zgx-droid-session-actions.md; B15c's builder started.

@@ -1,7 +1,7 @@
 ---
-title: zgx Droid session actions (B15, from B15a's keep-file)
+title: zgx Droid session actions (B15, from B15a's and B15b's keep-files)
 kind: builder's notes (not a finding)
-checked: d5a52689
+checked: 8f4d7bf3
 sources:
   - crates/harness/src/droid/app_commands.rs
   - crates/harness/src/droid/session.rs
@@ -22,9 +22,13 @@ sources:
   - apps/zgx/ui/ds/composer.luau
   - apps/zgx/ui/screens/chat/composer.luau
   - apps/zgx/plugins-builtin/droid/
+  - apps/zgx/src/plugins/droid/rewind.rs
+  - apps/zgx/src/sessions.rs
+  - apps/zgx/ui/droid_rewind_fixture.luau
+  - apps/zgx/ui/ds/transcript.luau
 ---
 
-# Droid session actions on zgx (B15a)
+# Droid session actions on zgx (B15)
 
 
 ## Typed commands: how `/compress`, `/handoff`, `/create-skill` flow
@@ -83,3 +87,44 @@ sources:
 - **i18n on Windows.** Run `tools/i18n.py --locales plugins-builtin/droid/locales merge <fragment>` with a stub `fcntl.py` on `PYTHONPATH`, then `tools/i18n.py fallback`. This time it left `ui/ds/locale_en.luau` unchanged.
 - **Empty `only`.** A `zeron.menu` item with `only = {}` shows nowhere; `only = nil` shows everywhere.
 - **Asked variant names.** `Asked` already had `Session { session, title }` (automations), so the new variant is `SessionOp`.
+
+
+## Rewind (B15b)
+
+### Map
+
+- **The button** sits in Zeron's own hook `chat.message.actions` (`ui/ds/transcript.luau`, the hover strip beside Copy, upstream). It is placed at `.message-user >> hook:chat.message.actions`, so it only shows on the person's messages. No Zeron UI file was edited.
+  - The place function reads `zeron.context("session")` and `zeron.context("message")` and passes them as props (session_commands.luau).
+- **Offer and guard.** `session_watch.rs` `entry()` publishes `rewind = { idle }` for a chat that `rewind::offered` (Factory's `nb`) and whose session has sent a frame.
+  - `Watched.rewind` is set in `show()` and recomputed in `chats_read()`.
+  - Not offered: a chat with `parentChatId` (worker, child or called session) or with `modelOptions.missionMode` set ("on" or "v2").
+  - `idle` = `working_state == "idle"`.
+- **Pressing it** (rewind.luau `Button`):
+  - not idle: Factory's toast;
+  - idle: `droid.session_act(chat, { kind = "rewindPoints" })` (Droid's daemon), then the dialog state `{ kind = "rewind", points, message }`.
+- **The modal** (rewind.luau `Dialog`):
+  - The confirm step uses ds Dialog's own foot (Cancel, then Rewind / Rewinding…), with `hold` while it works.
+  - The pick step (rows numbered newest-highest, `alt-arrow-right` chevrons, `ui.scroll` 360 tall) and the confirm step's Back are built but unreachable: only `/rewind-conversation` opens them, and deviation 33 leaves that command out.
+- **The op.** `rewind { chat, message }` becomes `Op::Rewind`. `session_actions_bridge.rs` `rewind_chat` runs:
+  1. the `Rewind` action, titled `rewind::fork_title`;
+  2. `NewChat` with the source's config and `archive_source: true`;
+  3. `sessions::move_pin(from, to)`, which goes through `Sessions::want`, so it becomes a `changeSidebarPin` unpin and pin in place.
+  - It answers `{ chat }`.
+- **Draft and opening.** `rewound(chat, words)` (session_commands.luau) stores `drafts[chat]` and calls `zeron.open`. The new chat's `hook:chat.transcript` node takes the draft in a `ui.after(0)` callback and calls `zeron.compose(words)`.
+- **Ids.** A transcript user message's id is Droid's own id on the host. A synced copy shows `droid-msg:<id>`, which `Rewind.droid_id` strips.
+- **`session_act` no longer whitelists `rewind`.** The `rewind` op is the one path.
+
+### Pitfalls met
+
+- **Read contexts in the place function, not in a `ui.component` it returns.** The component's body runs later and would read the window's context instead (nil session in tests).
+- **Don't set a state inside an effect that reads it and also schedules a `ui.after`.** The re-run drops the callback. Take the value inside the callback instead.
+- **Test tree text truncates long lines** ("Changed fil…"). Assert on a prefix.
+- **`"text"` selectors match exact text; `~"text"` matches contained text.** `hook:` works as a part of a `>>` chain.
+
+### Tests
+
+- `plugins::droid::page_tests::rewind_offers_factorys_button_and_modal` (fixture `ui/droid_rewind_fixture.luau`).
+- `rewind::tests` (2) and `session_watch::tests::rewind_is_offered_with_droids_working_state`.
+- `sessions::tests::a_pin_moved_to_another_chat_keeps_its_place`.
+- `session_actions` tests extended.
+- Older session_watch tests now expect `rewind` in their entries.
