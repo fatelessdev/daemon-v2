@@ -39,8 +39,9 @@ use zeron_proto::{
 const TURN: Duration = Duration::from_secs(180);
 /// A mission's turn waits on its workers: allow a quiet stretch.
 const MISSION_TURN: Duration = Duration::from_secs(600);
-/// Mission Control's "Proceed with the proposal".
-const PROCEED: &str = "Proceed with the proposal";
+/// Approving a mission proposal: Droid's own "Yes, allow" (proceed_once),
+/// which its review answers (the Plan tab, kind Mission).
+const PROCEED: &str = "yes";
 /// The model the fixtures were recorded with.
 const RECORDED_MODEL: &str = "custom:GPT-6-Luna-0";
 
@@ -775,7 +776,9 @@ async fn missions_run_with_live_workers(backend: Backend) {
         .iter()
         .find(|q| q.header == "Mission proposal")
         .expect("proposal asked");
-    assert_eq!(proposal.options, [PROCEED, "Proceed with comment", "No and explain why"]);
+    // A review (the Plan tab's, kind Mission) over Droid's own options.
+    assert!(proposal.prefill.as_deref().is_some_and(|p| p.contains("\"kind\":\"mission\"")), "{proposal:?}");
+    assert!(proposal.options.iter().any(|o| o == "Yes, allow"), "{proposal:?}");
 
     // The mission's state folds like Droid's store.
     let mut mission = MissionSnapshot::default();

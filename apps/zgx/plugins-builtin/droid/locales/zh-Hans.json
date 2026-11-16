@@ -22,5 +22,8 @@
     "pane": {
       "clear": "清除筛选"
     }
+  },
+  "plan": {
+    "untitled": "Specification"
   }
 }

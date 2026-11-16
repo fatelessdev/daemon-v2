@@ -125,7 +125,7 @@ impl Held {
     fn of(session: &str, id: &str, method: &str, params: &Value) -> Option<Self> {
         let (questions, kind) = match method {
             "daemon.ask_user" => (permission::ask_user_questions(params), HeldKind::Ask),
-            "daemon.request_permission" if permission::mission_proposal(params).is_none() => {
+            "daemon.request_permission" if !permission::is_mission_proposal(params) => {
                 match permission::decide(params, false) {
                     permission::Decision::Ask { question, choices } => {
                         (vec![question.clone()], HeldKind::Permission(choices, question))

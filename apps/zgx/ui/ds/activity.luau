@@ -28,6 +28,7 @@ local Markdown = require("@self/markdown")
 local locale = require("@self/locale")
 local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
+local ReviewCard = require("@self/review_card")
 
 -- (`cloud`, `git`: a Cloud machine's own setup steps, the machine and its
 -- checkout.)
@@ -67,6 +68,8 @@ export type Tool = {
 	-- engine keeps them: copies on the chat's host, which the row opens to
 	-- (Zeron's chip previews, crates/ui tool_images.rs).
 	pictures: { { path: string, name: string? } }?,
+	-- Daemon: a Droid spec's or mission proposal's card (ds/review_card).
+	review: ReviewCard.Review?,
 }
 
 export type Writing = { words: (id: string) -> string?, seeded: () -> boolean }
@@ -88,6 +91,9 @@ export type Props = {
 	-- A subagent's spawn row (its tool's `subagent`): what opens it (its
 	-- lane). Without it, the row opens its call as any does.
 	open_subagent: ((sub: any) -> ())?,
+	-- Daemon: what a review's card asks of its chat (ds/review_card `On`).
+	-- Without it, the row is drawn as any tool's.
+	review: ReviewCard.On?,
 	-- Where a tool's pictures are read from (ds/transcript's
 	-- `shown_pictures`: files on the chat's host). Without it, none show.
 	pictures: ReplyPicture.Pictures?,
@@ -596,11 +602,32 @@ local function row(
 	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?,
 	settled: boolean?,
-	pictures: ReplyPicture.Pictures?
+	pictures: ReplyPicture.Pictures?,
+	review: ReviewCard.On?
 ): Node
 	local t = now()
 	if t.kind == "thought" then
 		return thought_row(now, below, writing, group, resized)
+	end
+	-- Daemon: a Droid spec's or mission proposal's card on its branch.
+	if review and t.review then
+		return ui.column {
+			w_full = true,
+			relative = true,
+			on_resize = resized,
+			ui.canvas {
+				absolute = true,
+				left = 0,
+				top = 0,
+				bottom = 0,
+				w = BRANCH_END + 1,
+				pointer_events = "none",
+				draw = function(c, _, h)
+					c:fill(branch_of(h, below()), "$zeron.tree")
+				end,
+			},
+			ui.div { w_full = true, pl = ui.raw(GUTTER, "past the tree's gutter"), ReviewCard.Card { tool = now, on = review } },
+		}
 	end
 	local function tint(): string
 		return if now().failed then "$danger" else "$text.secondary"
@@ -953,7 +980,7 @@ return ui.component(function(props: Props): Node
 				return place() < last_branch:get()
 			end, function(): boolean
 				return live() and place() == count:get()
-			end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures)
+			end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures, props.review)
 		end
 		-- (A call arriving joins as a row joining a `ui.each` does; the rest
 		-- are made as they come into view, as they were.)

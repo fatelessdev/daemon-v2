@@ -5536,6 +5536,10 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
             ]),
         ));
     }
+    // Daemon: a Droid spec's or mission proposal's card (droid_spec.rs, H2).
+    if let Some(review) = crate::droid_spec::row(part) {
+        fields.push(("review", review));
+    }
     // What its row opens to (src/tool_details.rs).
     fields.extend(crate::tool_details::tool_fields(part));
     let stats = part["diffStats"].as_array();
@@ -5764,7 +5768,12 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     let fast = fast_in(&config["modelOptions"]);
     let options = options_value(&config["modelOptions"]);
     let answered = if open.answering.is_some() { open.answers.len() } else { 0 };
-    let ask = asked(open.entries.iter().rev().filter_map(|e| e.json.as_ref())).and_then(|p| ask_value(p, answered)).unwrap_or(Value::Nil);
+    let waits = asked(open.entries.iter().rev().filter_map(|e| e.json.as_ref()));
+    // Daemon: a Droid spec's or mission's review is the Plan tab's, kept for
+    // the Droid proxy (droid_spec.rs `waiting`, H1).
+    let reply = open.entries.iter().rev().filter_map(|e| e.json.as_ref()).find(|e| e["role"].as_str() == Some("assistant"));
+    let review = crate::droid_spec::waiting(&open.id, waits, reply, config);
+    let ask = review.or_else(|| waits.and_then(|p| ask_value(p, answered))).unwrap_or(Value::Nil);
     let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
     let live = chats.running(&open.id);
     let tasks = background_tasks(&session);

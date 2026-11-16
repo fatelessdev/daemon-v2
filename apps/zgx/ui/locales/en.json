@@ -591,7 +591,7 @@
         "edits": "Auto-accept edits",
         "edits_hint": "Apply edits, ask before other actions.",
         "full": "Full access",
-        "full_hint": "Run commands and edits without asking.",
+        "full_hint": "Run commands and edits without asking.",
         "autonomy": {
           "heading": "Autonomy level",
           "off": "Autonomy off",
@@ -1122,6 +1122,28 @@
         "attachments": "No attachments match “{q}”"
       },
       "placeholder": "Search files, chats, attachments"
+    },
+    "review_card": {
+      "untitled": "Untitled specification",
+      "specification": "Specification",
+      "writing": "Writing spec…",
+      "awaiting_review": "Awaiting review",
+      "approved": "Approved",
+      "changes_requested": "Changes requested",
+      "not_reviewed": "Not reviewed",
+      "interrupted": "Interrupted",
+      "failed": "Failed",
+      "review": "Review {title}",
+      "download": "Download",
+      "default_app": "Default App",
+      "file_explorer": "File Explorer",
+      "finder": "Finder",
+      "propose_mission": "Propose Mission",
+      "open": "Open",
+      "accepted": "accepted",
+      "changes_requested_status": "changes requested",
+      "awaiting_approval": "awaiting approval",
+      "plan_tab": "Plan"
     }
   },
   "settings": {

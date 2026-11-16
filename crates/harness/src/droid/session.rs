@@ -1578,54 +1578,6 @@ impl Runner {
         }
         let input = self.input.clone();
         match method {
-            "daemon.request_permission" if permission::mission_proposal(params).is_some() => {
-                let question = permission::mission_proposal(params).expect("checked");
-                // Droid pins the proposal into its transcript above the menu;
-                // here it reads as the reply's own markdown.
-                if let Some(proposal) = permission::mission_proposal_body(params) {
-                    let _ = self.tx.try_send(Ok(AgentEvent::TextDelta {
-                        text: format!("
-
-{proposal}
-
-"),
-                    }));
-                }
-                let Some(input) = input else {
-                    return self.client.reply(&id, json!({"selectedOption": "cancel"}));
-                };
-                let client = self.client.clone();
-                let reply_to = id.clone();
-                let task = self.dialogs.spawn(async move {
-                    let answers = (input)(vec![question.clone()]).await.unwrap_or_default();
-                    // The TUI's mapping: both proceeds approve once, the
-                    // comment rides along; "No and explain why" cancels and
-                    // the person explains in the chat.
-                    let answer = match permission::mission_choice(&question, &answers) {
-                        Some(permission::PROCEED) => json!({"selectedOption": "proceed_once"}),
-                        Some(permission::PROCEED_WITH_COMMENT) => {
-                            let comment = permission::mission_comment();
-                            let typed = (input)(vec![comment.clone()]).await.unwrap_or_default();
-                            match typed
-                                .iter()
-                                .find(|a| a.question_id == comment.id)
-                                .map(|a| a.labels.join("
-"))
-                            {
-                                Some(text) if !text.trim().is_empty() => {
-                                    json!({"selectedOption": "proceed_once", "comment": text.trim()})
-                                }
-                                Some(_) => json!({"selectedOption": "proceed_once"}),
-                                None => json!({"selectedOption": "cancel"}),
-                            }
-                        }
-                        _ => json!({"selectedOption": "cancel"}),
-                    };
-                    let _ = client.reply(&reply_to, answer);
-                });
-                self.keep_asking(id, method, params, task);
-                Ok(())
-            }
             "daemon.request_permission" => {
                 match permission::decide(params, false) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),

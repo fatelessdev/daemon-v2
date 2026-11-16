@@ -42,7 +42,7 @@ export type Draft = Transcript.Draft
 -- What the agent asks, waiting on an answer: an approval, or a question.
 export type Ask = {
 	request: string,
-	kind: "approval" | "question",
+	kind: "approval" | "question" | "review",
 	approval: any?,
 	question: any?,
 }
@@ -296,11 +296,14 @@ end
 -- chat shown's running turn, as Zeron's does (settings.rs
 -- `escape_stops_active_agent`). True if it did.
 -- The same for a chat beside the one shown (a side chat with the keyboard).
-function M.escape_chat(id: string, running: boolean): boolean
+-- Daemon: never a chat whose Droid review waits (`ask` a review), as
+-- Factory's `disableEscapeInterrupt` for a pending spec or proposal
+-- (R:880196), panel open or not.
+function M.escape_chat(id: string, running: boolean, ask: any?): boolean
 	if shared.let_go() then
 		return true
 	end
-	if not prefs.escape_stops:peek() or not running then
+	if not prefs.escape_stops:peek() or not running or (type(ask) == "table" and ask.kind == "review") then
 		return false
 	end
 	M.interrupt(id)
@@ -317,7 +320,7 @@ function M.escape(): boolean
 	end
 	local now = route.current:peek()
 	local s = M.session:peek()
-	if now.name ~= "session" or not s or s.id ~= now.session or not s.running then
+	if now.name ~= "session" or not s or s.id ~= now.session or not s.running or (s.ask and s.ask.kind == "review") then
 		return false
 	end
 	M.interrupt(s.id)

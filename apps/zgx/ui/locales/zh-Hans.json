@@ -591,7 +591,7 @@
         "edits": "自动接受编辑",
         "edits_hint": "应用编辑，执行其他操作前先询问。",
         "full": "完全访问",
-        "full_hint": "运行命令和编辑时不询问。",
+        "full_hint": "运行命令和编辑时不询问。",
         "autonomy": {
           "heading": "Autonomy level",
           "off": "Autonomy off",
@@ -1122,6 +1122,28 @@
         "attachments": "没有与“{q}”匹配的附件"
       },
       "placeholder": "搜索文件、对话和附件"
+    },
+    "review_card": {
+      "untitled": "Untitled specification",
+      "specification": "Specification",
+      "writing": "Writing spec…",
+      "awaiting_review": "Awaiting review",
+      "approved": "Approved",
+      "changes_requested": "Changes requested",
+      "not_reviewed": "Not reviewed",
+      "interrupted": "Interrupted",
+      "failed": "Failed",
+      "review": "Review {title}",
+      "download": "Download",
+      "default_app": "Default App",
+      "file_explorer": "File Explorer",
+      "finder": "Finder",
+      "propose_mission": "Propose Mission",
+      "open": "Open",
+      "accepted": "accepted",
+      "changes_requested_status": "changes requested",
+      "awaiting_approval": "awaiting approval",
+      "plan_tab": "Plan"
     }
   },
   "settings": {

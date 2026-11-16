@@ -81,6 +81,8 @@ impl Bridge {
                 }
             }
             Asked::Open { method, params, failed } => open(method, params).await.map(|chat| json!({ "chat": chat })).map_err(|e| format!("{failed}: {e}")),
+            // Daemon: a review's (spec_bridge.rs).
+            Asked::Review(op) => Bridge::droid_review(me.clone(), op).await,
         };
         if let Some(b) = me.upgrade() {
             if let Some((id, _)) = &pausing {

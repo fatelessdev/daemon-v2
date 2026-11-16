@@ -155,6 +155,29 @@
 --                         new Droid chat bound to it ("Couldn't open the
 --                         Droid session: …")
 --     .refresh()          the list read again now, for every page
+--   droid.reviews()       in a build function: keeps the reviews the chats
+--                         shown wait on published while the node shows and
+--                         returns a function reading them: `{ [chat] = {
+--                         request, question, kind ("spec" | "mission"),
+--                         plan, title?, savings?, options = { { label,
+--                         outcome } }, handoff, levels, new_levels,
+--                         default_level, tool?, submitting } }`, the levels
+--                         Droid's wire names ("off" … "high")
+--                         (apps/zgx/src/plugins/droid/spec.rs)
+--   droid.review          a review answered or its spec kept; promises:
+--     .answer(chat, request, choice, comments)  `choice` { outcome } (Droid's;
+--                         "cancel" sends it back) or { level?, new_chat? }
+--                         (approve); `comments` { { anchor, body } }. { ok },
+--                         { chat } (a new chat: go to it), { feedback_failed }
+--                         (sent back, its comments not delivered), or
+--                         "Failed to continue the spec in a new chat"
+--     .retry(chat, plan, comments)  the comments sent again: { ok } or {
+--                         feedback_failed }
+--     .save(kind, plan, name?)  the save dialog: { path } or nil
+--     .file(where, how)   a saved spec (`where` { path? , ref? }, a card's
+--                         `saved_file` or `output_ref`): `how` "open"
+--                         (its default app), "reveal" (its folder) or
+--                         "path" ({ path })
 --   droid.folder(title?)  a promise of the folder chosen in the window's
 --                         folder dialog (its path), or nil ("files" too)
 --   and the rules a form asks as it types, answered now (no promise; `{
@@ -434,6 +457,31 @@ return function(id: string): any
 		return rule("automation_draft", { name = name or "", description = description or "" })
 	end
 	M.automation = A
+
+	local reviewing = shown("droid_watch_reviews")
+	function M.reviews(): () -> any
+		reviewing()
+		return function(): any
+			return (heard:get() or {}).reviews or {}
+		end
+	end
+
+	M.review = {
+		answer = function(chat: string, request: string, choice: { [string]: any }, comments: { any }?): any
+			local asked: { [string]: any } = table.clone(choice)
+			asked.chat, asked.request, asked.comments = chat, request, comments or {}
+			return ask("review_answer", asked)
+		end,
+		retry = function(chat: string, plan: string, comments: { any }): any
+			return ask("review_retry", { chat = chat, plan = plan, comments = comments })
+		end,
+		save = function(kind: string, plan: string, name: string?): any
+			return ask("review_save", { kind = kind, plan = plan, name = name or ui.null })
+		end,
+		file = function(where: { path: string?, ref: string? }, how: string): any
+			return ask("review_file", { path = where.path or ui.null, ref = where.ref or ui.null, how = how })
+		end,
+	}
 
 	M.workstream = {
 		open = function(workstream: string): any

@@ -62,6 +62,8 @@ mod progress_bridge;
 mod session_watch;
 mod session_watch_bridge;
 mod shared_folder;
+mod spec;
+mod spec_bridge;
 
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
@@ -84,7 +86,11 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // for a plugin that may also see your files.
         Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
         Some("folder") => Ok(Asked::Folder { title: asked["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Choose a Folder").to_string() }),
-        Some(op) => automations::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())),
+        // Daemon: a spec's or mission's review (spec.rs).
+        Some(op) => match spec::call(op, asked) {
+            Some(review) => review.map(Asked::Review),
+            None => automations::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())),
+        },
         None => Err(UNKNOWN.into()),
     }
 }
@@ -119,6 +125,9 @@ pub enum Asked {
     /// answered with its path, or null when none was (the edit form's and
     /// the wizard's Working directory; "files" too).
     Folder { title: String },
+    /// A spec's or mission proposal's review answered, saved or its file
+    /// opened (spec.rs, spec_bridge.rs).
+    Review(spec::Op),
 }
 
 /// How an engine call's answer reaches the plugin.
@@ -276,6 +285,8 @@ pub struct Proxy<S, W, E> {
     /// The Ledger workstreams whose Migration tab plugins show, and their
     /// reports (progress.rs).
     pub reports: progress::Reports,
+    /// The plugins that show the reviews the chats wait on (spec.rs).
+    pub reviews: spec::Reviews,
 }
 
 /// The engine's calls behind it.
@@ -308,6 +319,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             listening: HashMap::new(),
             folders: Default::default(),
             reports: Default::default(),
+            reviews: Default::default(),
         }
     }
 }
@@ -426,6 +438,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "sessions": self.sessions.published(),
             "listeners": listeners,
             "progress": progress,
+            "reviews": self.reviews.published(&crate::droid_spec::reviews()),
         })
     }
 
@@ -438,6 +451,7 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(self.sessions.showing())
             .chain(self.listening.values().flatten())
             .chain(self.reports.showing.values().flatten())
+            .chain(&self.reviews.watching)
             .collect()
     }
 
@@ -860,7 +874,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

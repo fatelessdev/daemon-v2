@@ -78,6 +78,15 @@ impl Bridge {
                 }
             }
         });
+        // Daemon: the reviews the chats wait on (spec_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_reviews"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_reviews(&plugin, on.truthy());
+                }
+            }
+        });
         host.action(format!("plugin.{id}.droid_turn_word"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {

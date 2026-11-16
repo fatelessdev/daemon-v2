@@ -15,6 +15,7 @@ local route = require("@app/screens/shell/route")
 -- Its side chats and subagents, in a card at the top right (the title
 -- bar's "Show session details").
 local lanes = require("@app/screens/chat/lanes")
+local ReviewOpen = require("@app/screens/chat/review_open")
 local TurnGlue = require("@app/screens/chat/turn_glue")
 local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
@@ -331,6 +332,10 @@ local function Session(id: Id?): Node
 									lanes.open_subagent(s, sub)
 								end
 							end,
+							-- Daemon: a Droid review's card (screens/chat/review_open).
+							on_review = ReviewOpen.on(which, function(): any
+								return store.session:get()
+							end),
 							open_link = open_link,
 							-- Their context menus (screens/chat/link_menu).
 							link_chip = LinkChips(function(): any

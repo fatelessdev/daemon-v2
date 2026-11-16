@@ -620,6 +620,9 @@ function M.open_lane_tab(session: string, lane: { kind: string, id: string, titl
 end
 if lanes_card then
 	lanes_card.opener = M.open_lane_tab
+	-- Daemon: a Droid review's card opens its Plan tab (screens/chat/review_open).
+	local review_open = (require :: any)("@app/screens/chat/review_open")
+	review_open.opener = M.open_plugin_tab
 end
 
 -- What a tab's menu has after Close and its kin: a side chat's, the

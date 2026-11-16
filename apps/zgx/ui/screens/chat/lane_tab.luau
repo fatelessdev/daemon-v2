@@ -724,7 +724,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			return prefs.send_with:get()
 		end,
 		on_escape = function(): boolean
-			return store.escape_chat(chat, running:peek())
+			local s = session:peek()
+			return store.escape_chat(chat, running:peek(), if s then s.ask else nil)
 		end,
 		disabled = function(): boolean
 			local s = session:get()
@@ -1305,7 +1306,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 				body.on_key = function(e: any): boolean
 					if e.key == "Escape" and not e.shift and not e.cmd and not e.alt then
 						local s = view.session:peek()
-						return store.escape_chat(chat, s ~= nil and s.running == true)
+						return store.escape_chat(chat, s ~= nil and s.running == true, if s then s.ask else nil)
 					end
 					return false
 				end

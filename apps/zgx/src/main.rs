@@ -40,6 +40,7 @@ mod cloud;
 mod dev;
 mod dictation;
 mod droid_autonomy;
+mod droid_spec;
 mod completion;
 mod desktop_blur;
 mod engine;
