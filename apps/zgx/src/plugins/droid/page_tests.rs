@@ -1611,9 +1611,12 @@ fn rewind_offers_factorys_button_and_modal() {
 
     // Then through: the new chat opened, the message's words in its composer.
     app.click("role:button \"Rewind\"");
-    assert!(app.wait_until(|_| !said(&window, "zeron.compose.insert").is_empty()), "{:?}", window.borrow());
+    // (Written into the fork's own draft, `session`, whether it's shown yet
+    // or not, then the fork opened.)
+    assert!(app.wait_until(|_| !said(&window, "zeron.open").is_empty()), "{:?}", window.borrow());
     assert_eq!(said(&window, "zeron.open"), [json!({ "session": "c-fork" }).to_string()]);
-    assert_eq!(said(&window, "zeron.compose.insert"), [json!("First question\n\nwith   lines").to_string()]);
+    let composed: Vec<serde_json::Value> = said(&window, "zeron.compose.insert").iter().map(|v| serde_json::from_str(v).unwrap()).collect();
+    assert_eq!(composed, [json!({ "text": "First question\n\nwith   lines", "replace": false, "session": "c-fork" })]);
     assert!(app.wait_until(|a| a.find("droid-rewind").is_none()), "closed: {}", app.tree());
 
     // `/rewind-conversation` (`sb`: `nA()`, told as an event): while Droid

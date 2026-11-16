@@ -44,7 +44,7 @@
 -- And Rewind (B15b, rewind.luau): Factory's button among the person's
 -- messages' hover actions, its modal, and once a rewind has made its chat,
 -- that chat opened with the message's words put in its composer (`LZd`:
--- the draft) as its node is drawn, so they land in its own draft.
+-- the draft), written into that chat's own draft (`zeron.compose`'s `session`).
 --
 -- One dialog at a time, drawn by the node whose chat it is.
 
@@ -62,14 +62,12 @@ return function(zeron: any, droid: any)
 		dialog:set({ kind = kind, chat = chat, text = text, points = more and more.points, message = more and more.message, n = asked })
 	end
 
-	-- A rewind's new chat and the words for its composer, until its node
-	-- is drawn.
-	local drafts = ui.state("droid.rewind.drafts", {} :: { [string]: string })
+	-- A rewind's new chat opened with the words in its composer: written
+	-- into its draft (`session = chat`, after what's there) whether or not
+	-- it's shown yet; arriving there gives the composer the keys.
 	local function rewound(chat: string, words: string)
 		if words ~= "" then
-			local all = table.clone(drafts:peek())
-			all[chat] = words
-			drafts:set(all)
+			zeron.compose(words, { session = chat })
 		end
 		zeron.open({ session = chat })
 	end
@@ -262,25 +260,6 @@ return function(zeron: any, droid: any)
 			end
 			local chat: string = session.id
 			local read = droid.session(chat)
-			-- (A rewind's words, once, into this chat's composer: after
-			-- the build, as the page has moved to it.)
-			ui.effect(function()
-				if drafts:get()[chat] == nil then
-					return
-				end
-				-- (Taken in the callback: a state this effect reads, set
-				-- in it, would run it again and drop the callback.)
-				ui.after(0, function()
-					local all = table.clone(drafts:peek())
-					local words = all[chat]
-					if words == nil then
-						return
-					end
-					all[chat] = nil
-					drafts:set(all)
-					zeron.compose(words)
-				end)
-			end)
 			ui.effect(function()
 				local now = read()
 				local chats = droid.droid_chats()

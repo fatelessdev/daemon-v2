@@ -81,6 +81,8 @@ pub const BLOCKED: &[&str] = &[
     "agents.set_key",
     // (An API key, and what an agent's keys are called.)
     "agents.add_key",
+    // (Cloud's API key, 739ab418: refused in agents.rs but missing here.)
+    "agents.cloud_key",
     "agents.rename",
     "agents.sign_in",
     "agents.sign_out",
