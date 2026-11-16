@@ -104,7 +104,7 @@ sources:
   - idle: `droid.session_act(chat, { kind = "rewindPoints" })` (Droid's daemon), then the dialog state `{ kind = "rewind", points, message }`.
 - **The modal** (rewind.luau `Dialog`):
   - The confirm step uses ds Dialog's own foot (Cancel, then Rewind / Rewinding…), with `hold` while it works.
-  - The pick step (rows numbered newest-highest, `alt-arrow-right` chevrons, `ui.scroll` 360 tall) and the confirm step's Back are built but unreachable: only `/rewind-conversation` opens them, and deviation 33 leaves that command out.
+  - The pick step (rows numbered newest-highest, `alt-arrow-right` chevrons, `ui.scroll` 360 tall) and the confirm step's Back are reached through `/rewind-conversation` (added in B15c, below).
 - **The op.** `rewind { chat, message }` becomes `Op::Rewind`. `session_actions_bridge.rs` `rewind_chat` runs:
   1. the `Rewind` action, titled `rewind::fork_title`;
   2. `NewChat` with the source's config and `archive_source: true`;
@@ -128,3 +128,35 @@ sources:
 - `sessions::tests::a_pin_moved_to_another_chat_keeps_its_place`.
 - `session_actions` tests extended.
 - Older session_watch tests now expect `rewind` in their entries.
+
+## Copy, search, trust (B15c)
+
+### Map
+
+- **Rewind's second way in (session 24, the user's "add it").** `/rewind-conversation` is the Droid driver's app command (`app_commands.rs`, offered as `Offer { rewind }`: not in a mission or on its lead, Factory's `e2`). The window takes it as the event `rewind_conversation`; `session_commands.luau` opens `Rewind.open` at its pick step (idle guard and toast first). Listed in a child chat too, where it opens nothing (the driver can't tell a child chat: row 33).
+- **Folder trust (row 156).** `crates/harness/src/droid/session.rs` `trust_folder`, run before `initialize_session` for a new session only: `daemon.check_folder_trust { path: cwd }`, then `daemon.trust_folder { path: trustRootPath }` when `promptRequired`. Both methods are on `daemon_client.rs`'s session-less list. Errors are Factory's words as `HarnessError::Protocol`.
+- **Copy as Markdown (row 56).**
+  - Format: `crates/harness/src/droid/session_markdown.rs` `markdown(messages, owner)` (`C0a`, `Y6e` rows, `b0a`/`y0a` tool calls, hooks and the compression notice left out). `droid::session_markdown(session)` pages `daemon.get_session_messages` (100 a page) and reverses to oldest first.
+  - Engine: `DroidSessionAction::Markdown` answers `{ markdown }`; the proxy's `session_act` allows `"markdown"`.
+  - Who gets it: `session_watch.rs` publishes `missionAgent = true` on a child chat of a mission (`copy_markdown.rs` `mission_agent`); `droid.copy_chats()` is the Droid chats without it.
+  - Plugin: `session_commands.luau` `zeron.menu { kind = "session", id = "copy_markdown", only = copies }`, then `pcall(ui.clipboard.write, …)` and Factory's toasts. The manifest gains "clipboard".
+- **Session search (rows 157, 158).**
+  - Proto: `SessionSearchHit` gains `hit_count` and `snippets` (every hit's, flattened: `Che`). GPUI's two literals got the new fields (compile only).
+  - Proxy: `apps/zgx/src/plugins/droid/session_search.rs`. Ops `search_sessions { query }` (engine `SearchDroidSessions`, answer `Answer::Search`: rows `{ session, title?, time?, count, snippets = [{ text, at }], chat? }`, two snippets, `kif`-cleaned, marks as byte indexes, `chat` the chat here holding the session) and `search_open { session, title? }` (`Asked::Session`, the GPUI `open_droid_search_hit` path in `automations_bridge.rs` `open_session`).
+  - Host hook, general: `apps/zgx/src/plugins/palette_sources.rs`. A plugin allowed "ui.add" offers a search with `plugin.<id>.palette_source(true)` (an own action, in `grants::OWN_ACTIONS`). `plugins.palette_search(query)` pushes a `palette_search` call to each offering plugin that's on, waits for each answer (`result()`'s new branch), and returns the rows tagged with their plugin. `plugins.palette_open { plugin, row }` pushes a `palette_open` call. A plugin's reload lets its waiting searches go.
+  - SDK: `zeron.palette_search(find)`; `find(query)` gives rows or a promise of them; the SDK keeps each row's `run` by id and answers plain rows. Copied to the four builtins.
+  - Palette: `ui/screens/shell/palette_finds.luau` (Daemon's file) wraps `search_files`: Zeron's file rows first, then the plugins' rows as session rows (`scope = "sessions"`, the held chat's look from `session_items`). The hook in `palette.luau` is the root's `search` function (about ten lines). `ui/ds/command_palette.luau` gains `Item.snippets` (a 16 px line each, `marked`) and draws a session row's `hint`. Zeron v2 copies neither file.
+  - Plugin: `plugins-builtin/droid/session_search.luau`; `droid.search`, `droid.search_open` in `droid.luau`; words `session_search.*`.
+
+### Pitfalls met
+
+- **A plugin's action must be in `grants::OWN_ACTIONS`**, or `ui.invoke` fails with "the app does not expose it to plugins" and the whole plugin stops loading (every Droid page test fails).
+- **`ui.clipboard.write` raises with no window platform** (headless tests) or no grant: wrap it in `pcall`.
+- **Never run `cargo fmt`**: the repo isn't rustfmt-formatted, and it rewrites dozens of files.
+- **Shell heredocs with quotes break** in this Bash; write scripts with the file tool and run them with `python -I`.
+
+### Tests
+
+- Harness: `session_markdown::tests` (3), the folder-trust tests in `session.rs` (2), `app_commands` and `commands` updated for `Offer`.
+- Proto: `search_tests` (1).
+- zgx: `plugins::droid::session_search::tests` (3), `plugins::palette_sources::tests` (2), `palette_finds_tests` (1, on the shell's fixture), `page_tests::session_search_answers_the_palette_and_opens_a_hit`, the Copy section of `session_commands_act_once_and_open_their_dialogs`, the `/rewind-conversation` section of `rewind_offers_factorys_button_and_modal`, `copy_markdown::tests`.
