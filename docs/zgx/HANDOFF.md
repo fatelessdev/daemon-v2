@@ -39,7 +39,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-16 (session 23): a fresh Opus 5.5 builder on B15a** (session 23's subagent; session 22's died with its session after the harness half: proto, `app_commands.rs`, store note/take, `mod.rs` fns, engine arms, all uncommitted and untested, listed in the brief's "Status"), editing the worktree directly, committing nothing, keeping its handoff in `briefs/B15-session-actions.md` "Status". B14 is done (a `4add3969`, b `bc6cc5be`, c `6c7da645`). Leftover from B14a's builder, which was launched in a worktree of its own by mistake: `.claude/worktrees/agent-a2e76eba1ccf9128e` and branch `b14a-zgx-spec-review` (merged; the harness had it locked): remove both once unlocked.
+**As of 2026-11-16 (session 23): a fresh Opus 5.5 builder on B15a** (session 23's subagent; session 22's died with its session after the harness half: proto, `app_commands.rs`, store note/take, `mod.rs` fns, engine arms, all uncommitted and untested, listed in the brief's "Status"), editing the worktree directly, committing nothing, keeping its handoff in `briefs/B15-session-actions.md` "Status". B14 is done (a `4add3969`, b `bc6cc5be`, c `6c7da645`). B14a's stray worktree and branch `b14a-zgx-spec-review` were removed by session 23.
 
 ## How the user wants the work done
 
