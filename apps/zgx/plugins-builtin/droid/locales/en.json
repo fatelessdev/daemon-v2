@@ -259,6 +259,42 @@
     },
     "tile": "Scheduled"
   },
+  "progress": {
+    "tab": "Migration",
+    "documents": "Workstream documents",
+    "estimate_label": "Estimated progress",
+    "estimate_value": "About {value}%",
+    "estimate_description": "Agent estimate of progress",
+    "about_estimate": "About the progress estimate",
+    "timeline": "Workstream timeline",
+    "history": "History",
+    "now": "Now",
+    "updated": "Updated {time}",
+    "updated_just_now": "Updated just now",
+    "active": "Active",
+    "remaining": "Up next",
+    "working_count": "{count} working",
+    "working_count_description": "Agents working: {count} of {total}",
+    "details": "Details for {title}",
+    "agents": "Agents on {title}",
+    "working": "Working",
+    "idle": "Idle",
+    "open_agent": "Open agent session: {name}, {state}",
+    "agent_unavailable": "Agent unavailable",
+    "loading": "Loading progress…",
+    "missing": {
+      "title": "No progress yet",
+      "description": "This will fill in once the orchestrator publishes its first report."
+    },
+    "unreadable": {
+      "title": "Progress couldn't be read",
+      "description": "The latest report isn't valid JSON or doesn't match the expected format. Open it to see what the orchestrator wrote."
+    },
+    "unavailable": {
+      "title": "Progress isn't available",
+      "description": "Progress is published in the workstream's shared folder, which can't be reached from here."
+    }
+  },
   "listener": {
     "title": "Listener",
     "data_sources": "Data sources",

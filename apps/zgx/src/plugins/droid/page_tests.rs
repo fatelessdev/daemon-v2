@@ -28,7 +28,7 @@ fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Tol
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_listeners", "store_set", "cost"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_listeners", "droid_watch_progress", "open_tab", "store_set", "cost"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -772,4 +772,166 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     assert_eq!(new, vec![json!({ "chat": "chat-a", "text": null, "spinner": false })]);
     assert!(app.tree().contains("\"chat-a: working\""), "{}", app.tree());
     assert_eq!(app.error(), None);
+}
+
+/// A Ledger workstream's Migration tab (ledger_pane.luau) in its lead's
+/// chat (ui/droid_migration_fixture.luau): its report wanted while it shows
+/// (`droid_watch_progress`); each state with no report in its words (Factory's
+/// `Wsc`); a ready report's header (the documents, the estimate) and body
+/// (`qsc`: History, Now, Active, Up next), an effort opening to its agents
+/// and an agent to its session (`Qsc`); then the panel's empty page offering
+/// Migration, letter M, only on a Ledger lead's chat.
+#[test]
+fn the_migration_tab_is_offered_on_a_ledger_lead_and_draws_its_report() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_migration_fixture.luau", move |host| {
+        let (open, asked) = (heard.clone(), heard.clone());
+        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match super::call(&v, |p| p == "droid") {
+                Ok(super::Asked::Session { .. }) => Ok(json!({ "chat": "c-9" })),
+                Ok(_) => Ok(serde_json::Value::Null),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+    });
+    let ok = |app: &TestApp, told: &Told, at: &str| {
+        assert_eq!(app.error(), None, "{at}");
+        assert!(said(told, "problem").is_empty(), "{at}: {:?}", told.borrow());
+    };
+    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
+    let rows = |ledger: bool| {
+        json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 2, "state": "working", "sessions": ["lead", "a1", "a2"], "ledger": ledger }])
+    };
+    let shown = |progress: serde_json::Value| json!({ "workstreams": rows(true), "progress": { "lead": progress } });
+    ok(&app, &told, "mounted");
+    assert!(!app.tree().contains("\"placeholder\""), "the plugin fills its tab: {}", app.tree());
+
+    // Listed, nothing read yet: the report wanted, and loading.
+    publish(&app, json!({ "workstreams": rows(true) }));
+    assert!(parsed(&told, "droid_watch_progress").contains(&json!({ "workstream": "lead", "on": true })), "{:?}", told.borrow());
+    assert!(app.wait_until(|a| a.tree().contains("\"Loading progress…\"")), "{}", app.tree());
+    assert!(app.tree().contains("\"Port billing\""), "{}", app.tree());
+    ok(&app, &told, "loading");
+
+    // Each state with no report, in its words; an unreadable report with its chip.
+    let chip = |kind: &str, path: &str, name: &str, extension: &str| json!({ "kind": kind, "path": path, "name": name, "extension": extension });
+    for (state, words) in [
+        ("loading", vec!["Loading progress…"]),
+        ("unavailable", vec!["Progress isn't available", "Progress is published in the workstream's shared folder, which can't be reached from here."]),
+        ("unreadable", vec!["Progress couldn't be read", "progress", ".json"]),
+        ("missing", vec!["No progress yet", "This will fill in once the orchestrator publishes its first report."]),
+    ] {
+        let file = if state == "unreadable" { chip("progress", "ledger/progress.json", "progress", ".json") } else { serde_json::Value::Null };
+        publish(&app, shown(json!({ "state": state, "key": state, "working": false, "documents": [], "file": file })));
+        let tree = app.tree();
+        for w in words {
+            assert!(tree.contains(&format!("\"{}", w.chars().take(48).collect::<String>())), "{state}: {w}: {tree}");
+        }
+        assert!(app.find("droid-ledger-timeline").is_none(), "{state}: {tree}");
+        ok(&app, &told, state);
+    }
+
+    // Ready: the header and the report's sections.
+    let report = |updated: serde_json::Value| {
+        shown(json!({
+            "state": "ready",
+            "key": "r1",
+            "working": true,
+            "documents": [chip("promise", "ledger/promise.md", "promise", ".md"), chip("plan", "ledger/plan.md", "plan", ".md")],
+            "report": {
+                "percent": 42,
+                "updated": updated,
+                "status": "Invoices moving",
+                "summary": "Half the **tables** are across.",
+                "efforts": [{
+                    "id": "e1", "title": "Move invoices", "description": "Copy then verify.", "working": 1, "total": 2,
+                    "agents": [
+                        { "session": "a1", "name": "Ada", "working": true, "assignment": "Copy the rows" },
+                        { "session": "a9", "name": null, "working": false, "assignment": "" },
+                    ],
+                }],
+                "remaining": "Switch the readers over.",
+                "history": [{ "id": "h1", "title": "Planned the cut-over", "description": "Agreed the order.", "time": "9:05 AM", "full_time": "Nov 16, 2026, 9:05 AM" }],
+            },
+        }))
+    };
+    publish(&app, report(json!({ "ago": "5 minutes ago" })));
+    assert!(app.wait_until(|a| a.find("droid-ledger-timeline").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    for text in [
+        "Port billing", "promise", "plan", ".md", "Planned the cut-over", "9:05 AM", "Now", "Updated 5 minutes ago", "Invoices moving", "Active",
+        "Move invoices", "1 working", "Up next", "Switch the readers over.",
+    ] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    assert!(tree.contains("tables"), "the summary's prose: {tree}");
+    assert!(app.find("droid-ledger-estimate").is_some(), "the estimate's meter: {tree}");
+    assert!(app.find("role:button \"About the progress estimate\"").is_some(), "{tree}");
+    // History before Now, Now before Up next (`qsc`).
+    let at = |t: &str| tree.find(&format!("\"{t}\"")).unwrap();
+    assert!(at("Planned the cut-over") < at("Now") && at("Now") < at("Up next"), "{tree}");
+    // Closed until pressed: an entry's description, an effort's agents.
+    assert!(!tree.contains("Agreed the order.") && !tree.contains("\"Ada\""), "{tree}");
+    ok(&app, &told, "ready");
+
+    // The clock moves only "Updated …".
+    publish(&app, report(json!({ "just_now": true })));
+    assert!(app.wait_until(|a| a.tree().contains("\"Updated just now\"")), "{}", app.tree());
+    ok(&app, &told, "clock");
+
+    app.click("role:button \"Details for Planned the cut-over\"");
+    assert!(app.wait_until(|a| a.tree().contains("Agreed the order.")), "{}", app.tree());
+    app.click("role:button \"Details for Move invoices\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Ada\"")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Copy then verify.", "Working", "Agent unavailable", "Idle"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    ok(&app, &told, "opened");
+    // An agent opens its session (`Asked::Session`), the chat answered opened.
+    app.frames(20);
+    app.click("role:button \"Open agent session: Ada, Working\"");
+    assert!(app.wait_until(|_| !said(&window, "zeron.open").is_empty()), "{:?}", window.borrow());
+    let asked: Vec<serde_json::Value> = parsed(&window, "droid_call").into_iter().filter(|a| a["op"] == "automation_open_session").collect();
+    assert_eq!(asked.len(), 1, "{:?}", window.borrow());
+    assert_eq!((&asked[0]["session"], &asked[0]["title"]), (&json!("a1"), &json!("Ada")));
+    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-9" })]);
+    ok(&app, &told, "open agent");
+
+    // The panel's empty page: the tab gone, its report no longer wanted;
+    // Migration offered before Automations on a Ledger lead's chat.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("empty")).unwrap();
+    assert!(app.wait_until(|a| a.find("#droid-open-migration").is_some()), "{}", app.tree());
+    assert!(app.wait_until(|_| parsed(&told, "droid_watch_progress").last() == Some(&json!({ "workstream": "lead", "on": false }))), "{:?}", told.borrow());
+    let tree = app.tree();
+    assert!(tree.find("droid-open-migration").unwrap() < tree.find("droid-open-automations").unwrap(), "{tree}");
+    assert!(tree.contains("\"M\""), "its letter: {tree}");
+    app.click("#droid-open-migration");
+    assert!(app.wait_until(|_| !said(&told, "open_tab").is_empty()), "{:?}", told.borrow());
+    let tab = parsed(&told, "open_tab").remove(0);
+    assert_eq!(
+        (tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["chat"].as_str(), tab["data"]["key"].as_str()),
+        (Some("droid-migration"), Some("Migration"), Some("checklist"), Some("c-lead"), Some("droid-migration:c-lead")),
+        "{tab}"
+    );
+    assert!(super::super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
+    // Its letter, M, as the home hears it.
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "m", "n": 1 }))).unwrap();
+    assert!(app.wait_until(|_| parsed(&told, "open_tab").len() == 2), "{:?}", told.borrow());
+    assert_eq!(parsed(&told, "open_tab")[1]["kind"], "droid-migration");
+    ok(&app, &told, "offered");
+
+    // Not a Ledger workstream: Automations only, and M opens nothing.
+    publish(&app, json!({ "workstreams": rows(false) }));
+    assert!(app.wait_until(|a| a.find("#droid-open-migration").is_none()), "{}", app.tree());
+    assert!(app.find("#droid-open-automations").is_some(), "{}", app.tree());
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "M", "n": 2 }))).unwrap();
+    app.frames(10);
+    assert_eq!(parsed(&told, "open_tab").len(), 2, "not offered: {:?}", told.borrow());
+    ok(&app, &told, "not a ledger");
 }

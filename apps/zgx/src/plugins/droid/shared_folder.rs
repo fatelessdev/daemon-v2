@@ -19,6 +19,11 @@
 //!   that failed is tried again with the next listing (GPUI 636-638; Factory's
 //!   `retry: false`).
 //!
+//! For the Ledger (B12) it also says how the latest listing went
+//! (`listing`: waiting, failed, answered; a failure moves what readers see),
+//! each document's `updatedAt`, and whether a version has been read
+//! (`settled`).
+//!
 //! Every listing and every read has its own ticket and is bounded by the
 //! bridge at `automations::READ_BOUND`, as the proxy's other reads are
 //! (deviations 129, 130): one that never answers counts as failed then, so
@@ -69,6 +74,9 @@ pub struct Document {
     pub retired: bool,
     /// A binary upload (`file`), read as bytes rather than text.
     pub file: bool,
+    /// When this version was written (`updatedAt`, RFC 3339): the Ledger's
+    /// "Updated …" (B12).
+    pub updated_at: Option<String>,
 }
 
 impl Document {
@@ -79,6 +87,7 @@ impl Document {
             version: v["version"].as_str().map(str::to_string).or_else(|| v["version"].as_i64().map(|n| n.to_string()))?,
             retired: !v["retiredAt"].is_null(),
             file: !v["file"].is_null(),
+            updated_at: v["updatedAt"].as_str().map(str::to_string),
         })
     }
 
@@ -107,6 +116,19 @@ pub struct Start {
     pub start_loop: bool,
 }
 
+/// How a folder's latest listing went (the Ledger's states, B12: Factory's
+/// report query `isPending` before any answer, `isError` after a failed
+/// one, R:897720-897789).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing {
+    /// None has answered yet.
+    Waiting,
+    /// The latest failed (what was listed before stays).
+    Failed,
+    /// The latest answered.
+    Answered,
+}
+
 /// What a landed listing leaves to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Listed {
@@ -122,6 +144,8 @@ struct Folder {
     /// Who reads it: each reader's pace and picks.
     readers: HashMap<&'static str, (Pace, Picks)>,
     listing: Option<Vec<Document>>,
+    /// The latest listing failed.
+    failed: bool,
     truncated: bool,
     reading: Read,
     /// What each `(id, version)` read gave: its text, or none (not found,
@@ -207,10 +231,12 @@ impl Folders {
         let again = folder.reading.finish();
         let documents = answer.and_then(|a| a["documents"].as_array()).map(|d| d.iter().filter_map(Document::of).collect::<Vec<_>>());
         let Some(documents) = documents else {
-            return Listed::Done { reads: Vec::new(), moved: false, again };
+            let moved = !std::mem::replace(&mut folder.failed, true);
+            return Listed::Done { reads: Vec::new(), moved, again };
         };
+        let recovered = std::mem::replace(&mut folder.failed, false);
         let truncated = answer.is_some_and(|a| a["truncated"].as_bool() == Some(true));
-        let moved = folder.listing.as_ref() != Some(&documents) || folder.truncated != truncated;
+        let moved = recovered || folder.listing.as_ref() != Some(&documents) || folder.truncated != truncated;
         let listed: HashSet<(String, String)> = documents.iter().map(Document::key).collect();
         folder.texts.retain(|k, _| listed.contains(k));
         let mut reads = Vec::new();
@@ -267,6 +293,22 @@ impl Folders {
     pub fn text(&self, space: &str, d: &Document) -> Option<&str> {
         self.spaces.get(space)?.texts.get(&d.key())?.as_deref()
     }
+
+    /// Whether document `d` has been read at its version, its text or none
+    /// (not found, a binary): a read on its way, or one that failed and
+    /// waits for the next listing, hasn't.
+    pub fn settled(&self, space: &str, d: &Document) -> bool {
+        self.spaces.get(space).is_some_and(|f| f.texts.contains_key(&d.key()))
+    }
+
+    /// How `space`'s latest listing went.
+    pub fn listing(&self, space: &str) -> Listing {
+        match self.spaces.get(space) {
+            Some(f) if f.failed => Listing::Failed,
+            Some(f) if f.listing.is_some() => Listing::Answered,
+            _ => Listing::Waiting,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -319,7 +361,7 @@ mod tests {
         // A new version: read; the old version's text let go.
         let newer = list(&mut f, "sp", Some(listing(&[("a", "listeners/a/listener.json", "2")])));
         assert_eq!(reads(&newer), [("a", "2")]);
-        assert_eq!(f.text("sp", &Document { id: "a".into(), path: String::new(), version: "1".into(), retired: false, file: false }), None);
+        assert_eq!(f.text("sp", &Document { id: "a".into(), path: String::new(), version: "1".into(), retired: false, file: false, updated_at: None }), None);
         // A binary upload isn't picked by the listeners.
         let mut bin = listing(&[("b", "listeners/b/listener.json", "1")]);
         bin["documents"][0]["file"] = json!({ "fileId": "f" });
@@ -337,10 +379,17 @@ mod tests {
         let Listed::Done { reads, .. } = list(&mut f, "sp", docs()) else { panic!() };
         assert!(!f.read_landed("sp", "a", "1", reads[0].ticket, None), "failed: nothing to show");
         assert_eq!(super::tests::reads(&list(&mut f, "sp", docs())), [("a", "1")], "read again");
-        // A failed listing keeps what was listed and reads nothing.
+        // A failed listing keeps what was listed and reads nothing; it moves
+        // what readers see once (the Ledger says so), not again.
+        assert_eq!(f.listing("sp"), Listing::Answered);
         let failed = list(&mut f, "sp", None);
-        assert_eq!(failed, Listed::Done { reads: vec![], moved: false, again: false });
+        assert_eq!(failed, Listed::Done { reads: vec![], moved: true, again: false });
         assert_eq!(f.documents("sp").len(), 1);
+        assert_eq!(f.listing("sp"), Listing::Failed);
+        assert_eq!(list(&mut f, "sp", None), Listed::Done { reads: vec![], moved: false, again: false });
+        // Answered again, the same documents: it moves back.
+        assert!(matches!(list(&mut f, "sp", docs()), Listed::Done { moved: true, .. }));
+        assert_eq!(f.listing("sp"), Listing::Answered);
         // Not found: read, with no text, and not read again.
         let mut f = Folders::default();
         want(&mut f, &[("sp", Pace::Background)]);
@@ -381,7 +430,8 @@ mod tests {
         // bound lands it as failed.
         let hung = f.list_wanted("sp").unwrap();
         assert_eq!(f.list_wanted("sp"), None, "one on its way");
-        assert_eq!(f.listed("sp", hung, None), Listed::Done { reads: vec![], moved: false, again: true }, "wanted meanwhile: once more");
+        assert_eq!(f.listing("sp"), Listing::Waiting);
+        assert_eq!(f.listed("sp", hung, None), Listed::Done { reads: vec![], moved: true, again: true }, "wanted meanwhile: once more");
         let next = f.list_wanted("sp").expect("not held back");
         // Its answer coming after all: dropped.
         assert_eq!(f.listed("sp", hung, Some(&docs())), Listed::Stale);

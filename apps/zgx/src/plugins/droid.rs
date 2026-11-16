@@ -30,6 +30,13 @@
 //! folder?, title?, flow } } }`, and on each automation row aimed at one,
 //! `listener`: the automation pane's Listener card and data flow.
 //!
+//! And a Ledger workstream's progress report while a plugin shows its
+//! Migration tab (progress.rs, its rules in ledger.rs, read from the shared
+//! folder by shared_folder.rs), published as `progress = { [workstream] = {
+//! state, key, working, documents, file?, report? } }` and again every 30 s
+//! while shown (progress_bridge.rs); each row says whether its workstream is
+//! on the Ledger (`ledger`).
+//!
 //! Next, not wired yet: `missions` (`ListMissions`), the session state's
 //! loops and returned draft, and the session actions (`DroidSessionAction`,
 //! `LaunchDroidWorkstream`).
@@ -44,11 +51,14 @@ use super::github::Retry;
 mod automations;
 mod automations_bridge;
 mod bridge;
+mod ledger;
 mod listener_flow;
 mod listeners;
 mod listeners_bridge;
 #[cfg(test)]
 mod page_tests;
+mod progress;
+mod progress_bridge;
 mod session_watch;
 mod session_watch_bridge;
 mod shared_folder;
@@ -263,6 +273,9 @@ pub struct Proxy<S, W, E> {
     pub listening: HashMap<String, BTreeSet<String>>,
     /// The shared folders read for them (shared_folder.rs).
     pub folders: shared_folder::Folders,
+    /// The Ledger workstreams whose Migration tab plugins show, and their
+    /// reports (progress.rs).
+    pub reports: progress::Reports,
 }
 
 /// The engine's calls behind it.
@@ -294,6 +307,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             sessions: Default::default(),
             listening: HashMap::new(),
             folders: Default::default(),
+            reports: Default::default(),
         }
     }
 }
@@ -405,18 +419,48 @@ impl<S, W, E> Proxy<S, W, E> {
                 row["listener"] = json!(target);
             }
         }
-        json!({ "workstreams": rows, "automations": automations, "sessions": self.sessions.published(), "listeners": listeners })
+        let progress = self.reports.published(self.listing.as_ref(), &self.folders, &self.live, &chrono::Local::now());
+        json!({
+            "workstreams": rows,
+            "automations": automations,
+            "sessions": self.sessions.published(),
+            "listeners": listeners,
+            "progress": progress,
+        })
     }
 
     /// Every plugin to publish to: those showing the workstreams, the
-    /// automations, a chat or a workstream's listeners.
+    /// automations, a chat, a workstream's listeners or its Migration tab.
     pub fn showing(&self) -> BTreeSet<&String> {
         self.watching
             .iter()
             .chain(&self.automations.watching)
             .chain(self.sessions.showing())
             .chain(self.listening.values().flatten())
+            .chain(self.reports.showing.values().flatten())
             .collect()
+    }
+
+    /// Plugin `plugin` showing workstream `workstream`'s Migration tab, or
+    /// no longer; then the folders to read, as `read_progress` leaves them.
+    pub fn show_progress(&mut self, plugin: &str, workstream: &str, on: bool) -> Vec<shared_folder::Start> {
+        self.reports.show(plugin, workstream, on);
+        self.read_progress()
+    }
+
+    /// The shared folders the Ledger's reports are read from, as the
+    /// listing and what's shown now leave them: each shown Ledger
+    /// workstream's, every 15 s (`Wau`'s `keepPolling`, R:899310), none
+    /// once its tab is gone. What each folder newly read asks.
+    pub fn read_progress(&mut self) -> Vec<shared_folder::Start> {
+        let wanted = self.reports.wanted(self.listing.as_ref());
+        self.folders.read_only(progress::READER, &wanted, progress::report)
+    }
+
+    /// The reports read since, parsed (once a version) before publishing.
+    pub fn sync_progress(&mut self) {
+        let wanted = self.reports.wanted(self.listing.as_ref());
+        self.reports.sync(&self.folders, &wanted);
     }
 
     /// Plugin `plugin` showing workstream `workstream`'s listeners, or no
@@ -573,6 +617,8 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "agents": agents.len(),
             "state": corner(&agents, live),
             "sessions": sessions,
+            // (On the Ledger: its Migration tab is offered, `mi`, R:906816.)
+            "ledger": w["ledger"].as_bool() == Some(true),
         });
         rows.push((w["updatedAt"].as_str().and_then(millis), chat.map(|c| c.id.as_str()), row));
     }
@@ -587,12 +633,32 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "agents": 0,
             "state": "idle",
             "sessions": c.session.as_slice(),
+            "ledger": false,
         });
         rows.push((c.at, Some(c.id.as_str()), row));
     }
     // (Stable: rows as recent as each other keep the listing's order.)
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     Json::Array(rows.into_iter().map(|(_, _, row)| row).collect())
+}
+
+/// A listed agent's status: its live one when heard, else its transcript's
+/// (`MissionV2AgentStatus`, snake_case on the wire).
+fn agent_status<'a>(a: &'a Json, live: &HashMap<String, &'static str>) -> &'a str {
+    match a["sessionId"].as_str().and_then(|s| live.get(s)) {
+        Some(heard) => heard,
+        None => a["status"].as_str().unwrap_or("idle"),
+    }
+}
+
+/// A listed agent's name, as the desktop roster names it (R:902237-902243):
+/// its title, trimmed, else `missionV2Agents.fallbackAgentName` ("Agent
+/// {{id}}", its session's first 8 characters).
+fn agent_name(a: &Json) -> String {
+    match a["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => title.to_string(),
+        None => format!("Agent {}", a["sessionId"].as_str().unwrap_or_default().chars().take(8).collect::<String>()),
+    }
 }
 
 /// A row's name, as the section's `name`: its chat's title, else the
@@ -609,12 +675,7 @@ fn name(chat: Option<&str>, listing: Option<&str>) -> Option<String> {
 /// looked at. Each agent's status is its live one when heard, else its
 /// transcript's (`MissionV2AgentStatus`, snake_case on the wire).
 fn corner(agents: &[&Json], live: &HashMap<String, &'static str>) -> &'static str {
-    fn status<'a>(a: &'a Json, live: &HashMap<String, &'static str>) -> &'a str {
-        match a["sessionId"].as_str().and_then(|s| live.get(s)) {
-            Some(heard) => heard,
-            None => a["status"].as_str().unwrap_or("idle"),
-        }
-    }
+    let status = agent_status;
     let count = |a: &Json, k: &str| a[k].as_u64().unwrap_or(0);
     if agents.iter().any(|a| count(a, "pendingQuestions") > 0) {
         "question"
@@ -723,7 +784,7 @@ mod tests {
         let rows = rows(&listing(), &none);
         assert_eq!(ids(&rows), ["lead-b", "lead-a"], "most recently active first; lead-c archived in Droid");
         // An archived agent isn't counted, and its question doesn't count.
-        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "state": "working", "sessions": ["lead-a", "a1", "a2", "a3"] }));
+        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "state": "working", "sessions": ["lead-a", "a1", "a2", "a3"], "ledger": false }));
         // A blank title is no name: the page says it's untitled.
         assert_eq!(rows[0]["title"], Json::Null);
         // Its chat archived here: gone too. Matched by session on this device only.
@@ -758,7 +819,7 @@ mod tests {
         ]);
         let rows = rows(&listing(), &chats);
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
-        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "state": "idle", "sessions": [] }));
+        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "state": "idle", "sessions": [], "ledger": false }));
         assert_eq!(rows[2]["chat"], "c-a");
         // Nothing listed (the read failed): the chats alone.
         // (c-a by its session, which it has.)
@@ -799,7 +860,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

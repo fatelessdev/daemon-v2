@@ -17,6 +17,11 @@
 -- opened from the panel's empty page (its letter, A) while the chat is a
 -- lead's.
 --
+-- A Ledger workstream's Migration tab (ledger_pane.luau), the progress
+-- report its orchestrator keeps, in its lead's chat panel beside
+-- Automations, opened from the panel's empty page (its letter, M) while the
+-- chat is a Ledger lead's.
+--
 -- And Droid's status line (status_line.luau): compacting, or a model retry,
 -- said in a Droid chat's turn's working word's place.
 
@@ -31,6 +36,7 @@ type Row = { id: string, chat: string?, title: string?, agents: number, state: s
 
 local automations = require("./auto_page")(zeron, droid)
 local parts = automations.parts
+local ledger = require("./ledger_pane")(zeron, droid, parts)
 
 -- Droid's status line in a Droid chat's turn's working word's place
 -- (status_line.luau; deviation 43).
@@ -126,10 +132,17 @@ zeron.tab(PANE, function(tab: any): Node
 	return automations.Pane { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
 
--- The panel's empty page: Automations (Factory's right pane launcher,
--- `rightPaneV2Launcher.automations`, R:562799), after Zeron's own rows and
--- only on a lead's chat, its letter A (`panel_key`, as the Git plugin's C
--- and H).
+local MIGRATION = "droid-migration"
+
+zeron.tab(MIGRATION, function(tab: any): Node
+	return ledger.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
+
+-- The panel's empty page: Migration and Automations, in the order of
+-- Factory's right pane launcher (`rightPaneV2Launcher.progress` then
+-- `.automations`, R:562799), after Zeron's own rows: Migration only on a
+-- Ledger lead's chat (`mi`, R:906816), Automations on any lead's; their
+-- letters M and A (`panel_key`, as the Git plugin's C and H).
 zeron.place {
 	at = "hook:panel.empty",
 	after = function(): Node
@@ -142,12 +155,23 @@ zeron.place {
 		local function lead(): boolean
 			return automations.sessions_of(teams(), session.id) ~= nil
 		end
+		local function ledgered(): boolean
+			return ledger.offered(teams(), session.id)
+		end
 		local function open()
 			panel.open_tab {
 				kind = PANE,
 				title = zeron.s("automations.pane.tab"),
 				icon = "clock-circle",
 				data = { chat = session.id, key = `{PANE}:{session.id}` },
+			}
+		end
+		local function open_migration()
+			panel.open_tab {
+				kind = MIGRATION,
+				title = zeron.s("progress.tab"),
+				icon = "checklist",
+				data = { chat = session.id, key = `{MIGRATION}:{session.id}` },
 			}
 		end
 		local key = zeron.live("panel_key")
@@ -159,14 +183,24 @@ zeron.place {
 				return
 			end
 			seen = k.n
-			if string.upper(tostring(k.key or "")) == "A" and lead() then
+			local letter = string.upper(tostring(k.key or ""))
+			if letter == "A" and lead() then
 				ui.after(0, open)
+			elseif letter == "M" and ledgered() then
+				ui.after(0, open_migration)
 			end
 		end)
 		return ui.show(lead, ui.column {
 			id = "droid-empty-rows",
 			w_full = true,
 			gap = "$zeron.list.gap",
+			ui.show(ledgered, PanelHome.Choice {
+				id = "droid-open-migration",
+				icon = "checklist",
+				label = zeron.t("progress.tab") :: any,
+				key = "M",
+				on_click = open_migration,
+			}),
 			PanelHome.Choice {
 				id = "droid-open-automations",
 				icon = "clock-circle",

@@ -10,7 +10,9 @@
 --                         its working states; the app reads them again every
 --                         30 seconds and as the window comes to the front)
 --                         and returns a function reading them: `{ { id,
---                         chat?, title?, agents, state, sessions } }`, most
+--                         chat?, title?, agents, state, sessions, ledger }
+--                         }` (`ledger`: on the Ledger, its Migration tab
+--                         offered), most
 --                         recently active first (`state` "question" |
 --                         "approval" | "working" | "idle"; no `title`:
 --                         untitled; `sessions` the lead's and every agent's
@@ -46,6 +48,20 @@
 --                         diagram laid out, auto_flow.luau draws it). An
 --                         automation row aimed at one carries `listener`,
 --                         its session.
+--
+--   droid.progress(workstream)  in a build function: `workstream` as for
+--                         `listeners` (a Ledger workstream's row `id`). Keeps
+--                         its progress report read while the node shows (the
+--                         Migration tab: every 15 s from its shared folder,
+--                         and published again every 30 s for the clock) and
+--                         returns a function reading it: nil until listed,
+--                         else `{ state ("ready" | "unavailable" | "loading" |
+--                         "unreadable" | "missing"), key (what to draw again
+--                         on), working, documents = { { kind ("promise" |
+--                         "plan"), path, name, extension } }, file? (the
+--                         report's chip, unreadable), report? }`; the report
+--                         as apps/zgx/src/plugins/droid/progress_bridge.rs
+--                         says. Words: `locales/` (`progress.*`).
 --
 --   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
 --                         nothing now) in the chat's turn's working word's
@@ -255,57 +271,77 @@ return function(id: string): any
 		end
 	end
 
-	-- How many nodes show each workstream's listeners; the host told
-	-- (`droid_watch_listeners`) only as one goes from none to some and back,
-	-- as `session(chat)` is.
-	local per_team: { [string]: number } = {}
-	local told_team: { [string]: boolean } = {}
-	local asking_team: { [string]: boolean } = {}
-	local function tell_team(team: string)
-		asking_team[team] = nil
-		local now = (per_team[team] or 0) > 0
-		if now ~= (told_team[team] == true) then
-			told_team[team] = if now then true else nil
-			ui.invoke(`{prefix}.droid_watch_listeners`, { workstream = team, on = now })
+	-- What a node shows of a workstream (its listeners, its Migration tab):
+	-- how many nodes show each, the host told (`action`, `{ workstream, on
+	-- }`) only as one goes from none to some and back, as `session(chat)`
+	-- is. Gives the function that holds `workstream` (a row's `id`, or a
+	-- function giving it, followed as it changes) for as long as the node
+	-- shows, and returns the workstream it reads now.
+	local function per_team(action: string): (workstream: string | () -> string?) -> () -> string?
+		local count: { [string]: number } = {}
+		local told: { [string]: boolean } = {}
+		local asking: { [string]: boolean } = {}
+		local function tell(team: string)
+			asking[team] = nil
+			local now = (count[team] or 0) > 0
+			if now ~= (told[team] == true) then
+				told[team] = if now then true else nil
+				ui.invoke(`{prefix}.{action}`, { workstream = team, on = now })
+			end
+			if not now then
+				count[team] = nil
+			end
 		end
-		if not now then
-			per_team[team] = nil
+		local function shown(team: string?, by: number)
+			if team == nil or team == "" then
+				return
+			end
+			count[team] = (count[team] or 0) + by
+			if not asking[team] then
+				asking[team] = true
+				ui.after(0, function()
+					tell(team)
+				end)
+			end
 		end
-	end
-	local function team_shown(team: string?, by: number)
-		if team == nil or team == "" then
-			return
-		end
-		per_team[team] = (per_team[team] or 0) + by
-		if not asking_team[team] then
-			asking_team[team] = true
-			ui.after(0, function()
-				tell_team(team)
+		return function(workstream: string | () -> string?): () -> string?
+			local current: string? = nil
+			if type(workstream) == "function" then
+				ui.effect(function()
+					local now = (workstream :: () -> string?)()
+					if now ~= current then
+						shown(current, -1)
+						current = now
+						shown(current, 1)
+					end
+				end)
+			else
+				current = workstream :: string
+				shown(current, 1)
+			end
+			pcall(ui.on_cleanup, function()
+				shown(current, -1)
+				current = nil
 			end)
+			return function(): string?
+				return if type(workstream) == "function" then (workstream :: () -> string?)() else workstream :: string
+			end
 		end
 	end
+
+	local listening = per_team("droid_watch_listeners")
 	function M.listeners(workstream: string | () -> string?): () -> any
-		local current: string? = nil
-		if type(workstream) == "function" then
-			ui.effect(function()
-				local now = (workstream :: () -> string?)()
-				if now ~= current then
-					team_shown(current, -1)
-					current = now
-					team_shown(current, 1)
-				end
-			end)
-		else
-			current = workstream :: string
-			team_shown(current, 1)
-		end
-		pcall(ui.on_cleanup, function()
-			team_shown(current, -1)
-			current = nil
-		end)
+		local team = listening(workstream)
 		return function(): any
-			local team = if type(workstream) == "function" then (workstream :: () -> string?)() else workstream
-			return ((heard:get() or {}).listeners or {})[team or ""] or {}
+			return ((heard:get() or {}).listeners or {})[team() or ""] or {}
+		end
+	end
+
+	local reporting = per_team("droid_watch_progress")
+	function M.progress(workstream: string | () -> string?): () -> any
+		local team = reporting(workstream)
+		return function(): any
+			return ((heard:get() or {}).progress or {})[team() or ""]
 		end
 	end
 
