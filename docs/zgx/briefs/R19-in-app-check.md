@@ -93,3 +93,14 @@ Evidence: `.claude/skills/verify-droid-harness/evidence/20261116T033140Z-r19-run
 - E. B9: PASS, seen in E2: "Running 1", `ping -n 600 127.0.0.1`, 27s, a stop control; Stop removed the row and ended the process (E4, the checker's word). No pid on the row (row 132).
 - Seen by the checker, not followed up: after the first retry send the window showed the Sentry triage chat once; `r19_say.ts say` added a message without starting a turn.
 
+
+### Run 3 (2026-11-16, about 03:58 to 04:35 UTC, Haiku 5.5 at high effort), checked by session 19
+
+Evidence: `.claude/skills/verify-droid-harness/evidence/20261116T035808Z-r19-run3/` (C) and `20261116T041926Z-r19-run3-d/` (D's rerun) in the worktree. Session 19 looked at 03-c-retry-poll4, 03-c-after-retries and 11-fresh-06.
+
+- C. Retry line: PASS (03-c-retry-poll4: "Retrying the model request (attempt 1)…" under the prompt; 03-c-after-retries: "answered after the retries"). The line is faint on the wallpaper: a look note for the user.
+- D. Compacting line: PASS on the rerun (11-fresh-06: "Compressing session history. The session will continue automatically when done." with its spinner, under the reply in a worker chat; the inspector found it from 2 s to 20 s and not from 23 s). The first try was BLOCKED: `daemon.compact_session` never sets the compacting state (it runs only while idle, `streamingJsonRpcExecRunner.ts` handleCompactSession); only Droid's own compaction does (`AgentLoop.ts` runCompaction). serve.ts now has `SERVE_COMPACT_EVERY_TURN=1`: the compaction limit at 50 tokens (`compactionTokenLimitPerModel`, which `getCompactionTokenLimitForModel` reads; not for a mission orchestrator) and each summary held 20 s. Session 19 confirmed it headlessly first.
+- Seen by the checker, not followed up: the sidebar's New chat opened with a draft left from an earlier run ("Create an automation…"), sent on Return; "Open listener agent" opened a chat on a session other than the seeded listener, whose sends ended "harness stream ended without Done"; after a compaction, COMPACT_SLOW messages stopped reaching the model (the old trigger, since removed).
+- Every test process stopped by pid; the user's Droid daemon (17128) alive; `-Check` passed. The installed Daemon stays closed until the user reopens it.
+
+**Round result:** every item passes. Bugs found and fixed: the GitHub mark (`f605c71a`), Zeron's transcript crash on a waiting prompt's status line (`05ac6593`, upstream has it too), the launch script's `-Check`. Open: "Open listener agent" landing on the wrong session (not yet looked into).
