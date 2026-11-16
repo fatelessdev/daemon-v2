@@ -28,19 +28,37 @@
 -- offered on the Droid chats it shows (ui/screens/plugins/menus.luau
 -- `first`).
 --
+-- And Rewind (B15b, rewind.luau): Factory's button among the person's
+-- messages' hover actions, its modal, and once a rewind has made its chat,
+-- that chat opened with the message's words put in its composer (`LZd`:
+-- the draft) as its node is drawn, so they land in its own draft.
+--
 -- One dialog at a time, drawn by the node whose chat it is.
 
 return function(zeron: any, droid: any)
 	local CreateSkill = require("./create_skill")(zeron, droid)
 	local Breakdown = require("./context_breakdown")(zeron, droid)
+	local Rewind = require("./rewind")(zeron, droid)
 
-	-- The dialog open: nil | { kind ("create_skill" | "breakdown"), chat,
-	-- text?, n (each asked anew) }.
+	-- The dialog open: nil | { kind ("create_skill" | "breakdown" |
+	-- "rewind"), chat, text?, points?, message?, n (each asked anew) }.
 	local dialog = ui.state("droid.session.dialog", nil :: any)
 	local asked = 0
-	local function ask_dialog(kind: string, chat: string, text: string?)
+	local function ask_dialog(kind: string, chat: string, text: string?, more: { points: { any }?, message: string? }?)
 		asked += 1
-		dialog:set({ kind = kind, chat = chat, text = text, n = asked })
+		dialog:set({ kind = kind, chat = chat, text = text, points = more and more.points, message = more and more.message, n = asked })
+	end
+
+	-- A rewind's new chat and the words for its composer, until its node
+	-- is drawn.
+	local drafts = ui.state("droid.rewind.drafts", {} :: { [string]: string })
+	local function rewound(chat: string, words: string)
+		if words ~= "" then
+			local all = table.clone(drafts:peek())
+			all[chat] = words
+			drafts:set(all)
+		end
+		zeron.open({ session = chat })
 	end
 
 	-- Each event acted on once, by any node; and, for each chat, the newest
@@ -125,6 +143,8 @@ return function(zeron: any, droid: any)
 		local open = opened(d.n)
 		if d.kind == "create_skill" then
 			return CreateSkill { chat = d.chat, text = d.text or "", open = open }
+		elseif d.kind == "rewind" then
+			return Rewind.Dialog { chat = d.chat, points = d.points or {}, message = d.message, open = open, done = rewound }
 		end
 		return Breakdown { chat = d.chat, open = open }
 	end)
@@ -160,6 +180,24 @@ return function(zeron: any, droid: any)
 	end
 
 	zeron.place {
+		at = Rewind.AT,
+		after = function(): Node
+			local session = zeron.context("session")
+			local message = zeron.context("message")
+			if not session or type(session.id) ~= "string" or not message or type(message.id) ~= "string" then
+				return ui.div {}
+			end
+			return Rewind.Button {
+				chat = session.id,
+				message = message.id,
+				ask = function(chat: string, points: { any }, message: string)
+					ask_dialog("rewind", chat, nil, { points = points, message = message })
+				end,
+			}
+		end,
+	}
+
+	zeron.place {
 		at = "hook:chat.transcript",
 		before = function(): Node
 			local session = zeron.context("session")
@@ -168,6 +206,25 @@ return function(zeron: any, droid: any)
 			end
 			local chat: string = session.id
 			local read = droid.session(chat)
+			-- (A rewind's words, once, into this chat's composer: after
+			-- the build, as the page has moved to it.)
+			ui.effect(function()
+				if drafts:get()[chat] == nil then
+					return
+				end
+				-- (Taken in the callback: a state this effect reads, set
+				-- in it, would run it again and drop the callback.)
+				ui.after(0, function()
+					local all = table.clone(drafts:peek())
+					local words = all[chat]
+					if words == nil then
+						return
+					end
+					all[chat] = nil
+					drafts:set(all)
+					zeron.compose(words)
+				end)
+			end)
 			ui.effect(function()
 				local now = read()
 				local chats = droid.droid_chats()

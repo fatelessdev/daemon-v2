@@ -951,6 +951,17 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
 /// Daemon's: this device and every chat known, archived ones too, as the engine sent them (plugins/droid/bridge.rs).
 pub(crate) fn with_chats<R>(f: impl FnOnce(Option<&str>, &Json) -> R) -> R { SESSIONS.with(|s| f(s.here.borrow().as_deref(), &s.chats.borrow())) }
 
+/// Daemon's: chat `from`'s pin given to chat `to`, in its place, if `from` is pinned (a Droid rewind's fork, plugins/droid/session_actions_bridge.rs), through the sidebar's own queue (`want`).
+pub(crate) fn move_pin(from: &str, to: &str) {
+    SESSIONS.with(|s| {
+        let mut wanted = s.expected.borrow().clone();
+        // (`to` is a chat just made: pinned nowhere yet.)
+        let Some(at) = wanted.pinned.iter().position(|p| p == from) else { return };
+        wanted.pinned[at] = to.to_owned();
+        s.want(wanted);
+    })
+}
+
 /// Daemon's: every project's spaces as the engine sent them (`{ id, deviceId, path, … }`): where a Droid session opened in a chat is placed (plugins/droid/automations_bridge.rs).
 pub(crate) fn with_spaces<R>(f: impl FnOnce(&Json) -> R) -> R { SESSIONS.with(|s| f(&s.spaces.borrow())) }
 
@@ -2297,6 +2308,13 @@ mod tests {
         assert_eq!(unix_seconds("2026-10-31T21:27:23.486Z"), Some(1_793_482_043));
         assert_eq!(unix_seconds("2026-10-31T22:27:23+01:00"), Some(1_793_482_043));
         assert_eq!(unix_seconds("nonsense"), None);
+    }
+
+    /// Daemon's `move_pin`: the pin given to another chat, in its place.
+    #[test]
+    fn a_pin_moved_to_another_chat_keeps_its_place() {
+        let out = changes(&places(&["a", "b", "c"], &[]), &places(&["a", "x", "c"], &[]));
+        assert_eq!(out, vec![json!({ "action": "unpin", "sessionId": "b" }), json!({ "action": "pin", "sessionId": "x", "after": "a", "before": "c" })]);
     }
 
     #[test]

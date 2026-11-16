@@ -14,6 +14,11 @@
 //!   kept: Factory neither archives it nor moves its pin), the fork loaded,
 //!   in Spec mode, its skills listed, then Factory's first message sent there
 //!   (`addUserMessage`); answered `{ chat }` for the plugin to open.
+//! - `rewind { chat, message }`: the desktop app's `LZd` (R:867180-867215,
+//!   rewind.rs): the session rewound to just before the message into a fork
+//!   titled as the chat, a chat made on the fork, the pin moved to it, the
+//!   source archived with `force`; answered `{ chat }` for the plugin to open
+//!   with the message's words in its composer.
 //!
 //! And what a taken app command comes to (`Taken`): `/compress`, `/handoff`
 //! and `/create-skill` run by the Droid driver (crates/harness/src/droid/
@@ -23,8 +28,9 @@ use serde_json::{Value as Json, json};
 use zeron_proto::droid_session::AppCommand;
 
 /// The actions a plugin may ask through `session_act` (5.24's list; a
-/// folder change needs its chat and waits in the backlog, user Q11).
-const ACTIONS: &[&str] = &["rewindPoints", "rewind", "contextBreakdown", "fork", "skills", "pauseLoop", "resumeLoop", "stopLoop"];
+/// folder change needs its chat and waits in the backlog, user Q11; a
+/// rewind is `rewind`'s, which makes its chat).
+const ACTIONS: &[&str] = &["rewindPoints", "contextBreakdown", "fork", "skills", "pauseLoop", "resumeLoop", "stopLoop"];
 
 /// A session op a plugin asked.
 #[derive(Debug, PartialEq)]
@@ -32,6 +38,9 @@ pub enum Op {
     Act { chat: String, action: Json },
     Breakdown { chat: String },
     CreateSkill { chat: String, description: String },
+    /// Daemon (B15b): `rewind { chat, message }`, the desktop app's `LZd`
+    /// (rewind.rs, session_actions_bridge.rs `rewind_chat`).
+    Rewind { chat: String, message: String },
 }
 
 /// What `droid_call`'s `op` asks of a chat's session, if it's one of these.
@@ -55,6 +64,11 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             let description = asked["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
             let description = description.ok_or("Describe the workflow you want to capture (one sentence is enough).")?;
             Ok(Op::CreateSkill { chat, description: description.to_owned() })
+        }),
+        "rewind" => chat().and_then(|chat| {
+            // (`fWd`'s Rewind is disabled with no message picked.)
+            let message = asked["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).ok_or("Which message?")?;
+            Ok(Op::Rewind { chat, message: message.to_owned() })
         }),
         _ => return None,
     })
@@ -133,6 +147,9 @@ mod tests {
         assert!(act(json!({ "kind": "queueMessage", "text": "x" })).is_err(), "a message goes through the composer");
         assert!(act(json!({ "kind": "compact", "handoff": false })).is_err(), "the commands are the driver's");
         assert!(act(json!({ "kind": "takeAppCommand", "seq": 1 })).is_err(), "taken by the window only");
+        assert!(act(json!({ "kind": "rewind", "messageId": "m", "forkTitle": "t" })).is_err(), "`rewind` makes its chat");
+        assert_eq!(call("rewind", &json!({ "chat": "c", "message": " m-1 " })).unwrap(), Ok(Op::Rewind { chat: "c".into(), message: "m-1".into() }));
+        assert!(call("rewind", &json!({ "chat": "c", "message": "" })).unwrap().is_err());
         assert!(call("context_breakdown", &json!({})).unwrap().is_err());
         assert_eq!(call("context_breakdown", &json!({ "chat": "c" })).unwrap(), Ok(Op::Breakdown { chat: "c".into() }));
         assert_eq!(

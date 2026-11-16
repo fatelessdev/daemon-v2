@@ -53,6 +53,7 @@ impl Bridge {
                 act(&target, &DroidSessionAction::ContextBreakdown).await.map(|b| context_breakdown::shaped(&b))
             }
             Op::CreateSkill { chat, description } => create_skill_chat(&chat, &description).await.map(|new| json!({ "chat": new })),
+            Op::Rewind { chat, message } => rewind_chat(&chat, &message).await.map(|new| json!({ "chat": new })),
         }
     }
 
@@ -123,5 +124,27 @@ async fn create_skill_chat(chat: &str, description: &str) -> Result<String, Stri
     let home = device.is_none().then(|| std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()).flatten();
     let text = create_skill::first_message(description, home.as_deref(), &skills);
     act(&fork, &DroidSessionAction::StartSkillCreation { text }).await?;
+    Ok(new)
+}
+
+/// `LZd`'s steps (R:867180-867215) for chat `chat` and the person's message
+/// `message` (Droid's id for it): the new chat's id. The session rewound to
+/// just before it, files left as they are (`executeRewind`, `filesToRestore`
+/// and `filesToDelete` empty), into a fork titled as the chat (`Z8e`
+/// records that title: the rename); a chat made on the fork with the
+/// source's folder and config, the source archived with `force` (Factory's
+/// `{ force: true, suppressToast: true }`); then a pinned source's pin moved
+/// to it (`togglePin(newSessionId, true)`, the source unpinned as GPUI's
+/// `execute_droid_rewind` does), through the sidebar's own queue. The draft
+/// and the opening are the plugin's (rewind.luau).
+async fn rewind_chat(chat: &str, message: &str) -> Result<String, String> {
+    let (source, target) = chat_and_target(chat)?;
+    let title = super::rewind::fork_title(&source);
+    let rewound = act(&target, &DroidSessionAction::Rewind { message_id: message.to_string(), fork_title: title.clone() }).await?;
+    let fork = rewound["newSessionId"].as_str().filter(|s| !s.is_empty()).ok_or("Droid made no session")?.to_string();
+    let new = crate::sessions::new_id();
+    let config = source["config"].clone();
+    make(&NewChat { source: &source, config, session: &fork, device: target.device.as_deref(), title: Some(&title), archive_source: true }, &new).await?;
+    crate::sessions::move_pin(chat, &new);
     Ok(new)
 }

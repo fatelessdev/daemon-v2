@@ -39,7 +39,9 @@
 --                         (the new chat, to open), "create_skill" `{ text }`
 --                         (its dialog, to open); `continues` `{ chat, title
 --                         }`, the chat a handoff's chat continues, until its
---                         session works (session_commands.luau)
+--                         session works (session_commands.luau); `rewind`
+--                         `{ idle }` where Rewind is offered, `idle` whether
+--                         Droid is idle (rewind.luau)
 --
 --   droid.droid_chats()   the chats `session(chat)` reads with something
 --                         heard (Droid chats with a session), in a build
@@ -47,7 +49,7 @@
 --
 --   droid.session_act(chat, action)  one of the engine's session actions
 --                         on chat `chat`'s session (`action` a
---                         `DroidSessionAction`: "rewindPoints", "rewind",
+--                         `DroidSessionAction`: "rewindPoints",
 --                         "contextBreakdown", "fork", "skills",
 --                         "pauseLoop", "resumeLoop", "stopLoop"): a promise
 --                         of what the engine answered
@@ -65,6 +67,11 @@
 --                         chat's session forked, a chat made on the fork and
 --                         skill creation started there; a promise of `{
 --                         chat }`, the new chat, or the failure's message
+--   droid.rewind(chat, message)  Rewind's modal confirmed (`LZd`): the
+--                         chat's session rewound to just before `message`
+--                         (Droid's id) into a fork, a chat made on it, the
+--                         pin moved there, the old chat archived; a promise
+--                         of `{ chat }`, the new chat (rewind.luau)
 --
 --   droid.listeners(workstream)  in a build function: `workstream` a
 --                         workstream row's `id` (its lead's session), or a
@@ -561,6 +568,10 @@ return function(id: string): any
 
 	function M.create_skill(chat: string, description: string): any
 		return ask("create_skill", { chat = chat, description = description })
+	end
+
+	function M.rewind(chat: string, message: string): any
+		return ask("rewind", { chat = chat, message = message })
 	end
 
 	return M

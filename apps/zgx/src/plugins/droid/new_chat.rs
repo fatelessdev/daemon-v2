@@ -9,7 +9,7 @@
 //! session (on the source's device when that isn't this one); renamed when
 //! titled; and the source archived with `force` when asked (rewind's,
 //! `LZd` step 5). Opening it and its draft are the plugin's (`zeron.open`,
-//! `zeron.compose`); moving the pin is rewind's (B15b).
+//! `zeron.compose`); moving the pin is rewind's (sessions.rs `move_pin`).
 
 use serde_json::{Value as Json, json};
 

@@ -12,6 +12,8 @@
 //! for a Droid chat whose session has said something: `status` its line
 //! (`StatusLine`, Factory's active-session status, R:878660-878705) as
 //! `{ key, attempt?, spins }`, worded by the plugin from its `locales/`.
+//! Daemon: and `rewind = { idle }` where Rewind is offered (rewind.rs,
+//! Factory's `nb`), `idle` whether Droid's working state is idle.
 //! Room is left for the queue's loops and the returned draft (findings 5.16).
 //!
 //! And what the plugin says of a chat in its turn's working word's place
@@ -112,6 +114,9 @@ struct Watched<W> {
     /// Daemon: what the plugin is told of the chat's app commands, newest
     /// last, each with its own `id` (session_actions.rs `Taken::Event`).
     events: Vec<Json>,
+    /// Daemon: whether the chat is offered Rewind (rewind.rs `offered`,
+    /// Factory's `nb`), as of the window's chats.
+    rewind: bool,
 }
 
 /// The chats plugins show, each watched once (`W`, the watch; `E`, what the
@@ -165,10 +170,12 @@ impl<W, E> Sessions<W, E> {
                 state: None,
                 taken: 0,
                 events: Vec::new(),
+                rewind: false,
             });
             w.plugins.insert(plugin.to_string());
             if new {
                 w.target = target_of(chats, here, chat);
+                w.rewind = super::rewind::offered(chats, chat);
                 out.tries.extend(self.try_for(chat));
             }
             return out;
@@ -191,6 +198,15 @@ impl<W, E> Sessions<W, E> {
     /// new watch when the session id changes.
     pub fn chats_read(&mut self, here: Option<&str>, chats: &Json) -> Moved<W> {
         let mut out = Moved::default();
+        // (Daemon: Rewind offered as the chat now is, Mission mode or a
+        // parent set since.)
+        for (chat, w) in &mut self.chats {
+            let offered = super::rewind::offered(chats, chat);
+            if w.rewind != offered {
+                w.rewind = offered;
+                out.publish |= w.target.is_some() && w.state.is_some();
+            }
+        }
         let moved: Vec<String> = self
             .chats
             .iter()
@@ -345,6 +361,11 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     if let Some(from) = continues {
         e.insert("continues".into(), from.clone());
     }
+    // Daemon: Rewind offered, and whether Droid is idle, which opening it
+    // asks (`nA` R:875786-875796: `workingState !== Idle`).
+    if w.rewind {
+        e.insert("rewind".into(), json!({ "idle": state.working_state == "idle" }));
+    }
     Some(Json::Object(e))
 }
 
@@ -466,13 +487,30 @@ mod tests {
         let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
         assert_eq!(s.started("droid", t.ticket, "w"), None);
         assert!(s.heard("droid", t.ticket, &frame("thinking", None)), "its first frame publishes the chat");
-        assert_eq!(s.published(), json!({ "droid": {} }));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }));
         assert!(s.heard("droid", t.ticket, &frame("compacting_conversation", None)));
-        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compacting", "spins": true } } }));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false } } }));
         assert!(!s.heard("droid", t.ticket, &frame("compacting_conversation", None)), "the same line: nothing moved");
         assert!(!s.heard("droid", t.ticket, &json!({ "garbled": true, "workingState": 3 })), "a bad frame is skipped");
         assert!(!s.heard("droid", t.ticket + 7, &frame("idle", None)), "another try's frame is stale");
         assert_eq!(StatusLine::Compacting.text(), "Compressing session history. The session will continue automatically when done.");
+    }
+
+    /// Daemon (B15b): Rewind offered as Factory's `nb`, with whether Droid
+    /// is idle (`nA`'s guard), following the chat's row.
+    #[test]
+    fn rewind_is_offered_with_droids_working_state() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        s.heard("droid", t.ticket, &frame("idle", None));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }));
+        assert!(s.heard("droid", t.ticket, &frame("executing_tool", None)));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }));
+        // (In Mission mode since: not offered.)
+        let mut c = chats("here");
+        c[0]["config"]["modelOptions"] = json!({ "missionMode": "on" });
+        assert!(s.chats_read(Some("here"), &c).publish);
+        assert_eq!(s.published(), json!({ "droid": {} }));
     }
 
     #[test]
@@ -480,9 +518,9 @@ mod tests {
         let mut s = S::default();
         let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
         s.heard("droid", t.ticket, &frame("thinking", Some(3)));
-        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "retrying", "attempt": 3, "spins": false } } }));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "retrying", "attempt": 3, "spins": false }, "rewind": { "idle": false } } }));
         assert!(s.heard("droid", t.ticket, &frame("idle", Some(3))), "idle: the retry is over");
-        assert_eq!(s.published(), json!({ "droid": {} }));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }));
     }
 
     #[test]
@@ -514,7 +552,7 @@ mod tests {
         assert_eq!(s.ended("droid", t.ticket), (true, Some("w")));
         assert_eq!(
             s.published(),
-            json!({ "droid": { "status": { "key": "compacting", "spins": true } } }),
+            json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false } } }),
             "kept through the end, as GPUI keeps it"
         );
         let again = s.again("droid", t.ticket).expect("tried again");
@@ -570,13 +608,13 @@ mod tests {
             f
         };
         s.heard("droid", t.ticket, &with(json!({ "seq": 1, "name": "compress", "running": true })));
-        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compressing", "spins": true } } }));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compressing", "spins": true }, "rewind": { "idle": true } } }));
         assert_eq!(s.to_take("droid"), None, "still summarizing");
         s.heard("droid", t.ticket, &with(json!({ "seq": 1, "name": "compress", "removed": 3 })));
         assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 1)));
         assert_eq!(s.to_take("droid"), None, "taken once");
         assert!(s.event("droid", json!({ "kind": "compressed", "removed": 3 })));
-        assert_eq!(s.published(), json!({ "droid": { "events": [{ "kind": "compressed", "removed": 3, "id": 1 }] } }));
+        assert_eq!(s.published(), json!({ "droid": { "events": [{ "kind": "compressed", "removed": 3, "id": 1 }], "rewind": { "idle": true } } }));
         for _ in 0..10 {
             s.event("droid", json!({ "kind": "x" }));
         }
@@ -590,10 +628,10 @@ mod tests {
         let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
         s.continue_from("droid", json!({ "chat": "src", "title": "Parser" }));
         s.heard("droid", t.ticket, &frame("idle", None));
-        assert_eq!(s.published(), json!({ "droid": { "continues": { "chat": "src", "title": "Parser" } } }));
+        assert_eq!(s.published(), json!({ "droid": { "continues": { "chat": "src", "title": "Parser" }, "rewind": { "idle": true } } }));
         assert!(s.heard("droid", t.ticket, &frame("thinking", None)));
-        assert_eq!(s.published(), json!({ "droid": {} }), "working: it has messages now");
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }), "working: it has messages now");
         s.heard("droid", t.ticket, &frame("idle", None));
-        assert_eq!(s.published(), json!({ "droid": {} }), "and the note doesn't come back");
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }), "and the note doesn't come back");
     }
 }

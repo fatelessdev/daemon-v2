@@ -1446,3 +1446,89 @@ fn session_commands_act_once_and_open_their_dialogs() {
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
+
+/// Rewind (B15b, rewind.luau): Factory's button among a person's message's
+/// hover actions only where the proxy offers it (`pAl`, `nb`), not on a
+/// reply's; pressed while Droid works, Factory's toast (`nA`); idle, the
+/// modal at its confirm step for that message (`fWd`: the message's
+/// preview, Cancel and Rewind, no Back), the person's messages asked of the
+/// proxy with the mirror's prefix taken off the message's id; a failure
+/// toasted with the modal kept; Rewind then opens the new chat, whose node
+/// puts the message's words in its composer (`LZd`).
+#[test]
+fn rewind_offers_factorys_button_and_modal() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_rewind_fixture.luau", move |host| {
+        for name in ["zeron.open", "zeron.compose.insert"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+        let asks = heard.clone();
+        let rewinds = Rc::new(RefCell::new(0));
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            let asked = value_json(&asked);
+            asks.borrow_mut().push(("droid_call".into(), asked.to_string()));
+            let answer = match super::call(&asked, |p| p == "droid") {
+                Ok(super::Asked::SessionOp(super::session_actions::Op::Act { action, .. })) if action["kind"] == "rewindPoints" => Ok(json!([
+                    { "messageId": "u2", "text": "Second question" },
+                    { "messageId": "u1", "text": "First question\n\nwith   lines" },
+                ])),
+                Ok(super::Asked::SessionOp(super::session_actions::Op::Rewind { .. })) => {
+                    *rewinds.borrow_mut() += 1;
+                    if *rewinds.borrow() == 1 { Err("boom".to_string()) } else { Ok(json!({ "chat": "c-fork" })) }
+                }
+                Ok(other) => Err(format!("{other:?}")),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|v| json_value(&v)) }
+        });
+    });
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+    let button = "role:button \"Rewind conversation to this message\"";
+    let calls = |window: &Told| said(window, "droid_call").iter().map(|c| serde_json::from_str::<serde_json::Value>(c).unwrap()).collect::<Vec<_>>();
+
+    // Not offered: no button, even on a person's message.
+    publish(&app, json!({ "sessions": { "chat-a": {}, "c-fork": {} } }));
+    app.hover("\"Second question\"");
+    assert!(app.wait_until(|a| a.tree().contains("Sep 8, 4:12 PM")) && app.find(button).is_none(), "{}", app.tree());
+
+    // Offered: on a person's message, beside Copy; never on a reply.
+    publish(&app, json!({ "sessions": { "chat-a": { "rewind": { "idle": false } }, "c-fork": {} } }));
+    app.hover("\"An answer.\"");
+    assert!(app.find(button).is_none(), "a reply has none: {}", app.tree());
+    app.hover("\"First question\"");
+    assert!(app.wait_until(|a| a.find(button).is_some()), "{}
+{:?}", app.tree(), told.borrow());
+
+    // Droid working: Factory's toast, nothing asked or opened.
+    app.click(button);
+    assert_eq!(toasts(&told), ["Rewind is only available while Droid is idle."]);
+    assert!(calls(&window).is_empty() && app.find("droid-rewind").is_none());
+
+    // Idle: the modal at its confirm step for that message.
+    publish(&app, json!({ "sessions": { "chat-a": { "rewind": { "idle": true } }, "c-fork": {} } }));
+    app.hover("\"First question\"");
+    app.click(button);
+    assert!(app.wait_until(|a| a.find("droid-rewind").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("Rewind Conversation") && tree.contains("Are you sure you want to rewind to this message?"), "{tree}");
+    assert!(tree.contains("First question with lines") && tree.contains("Cancel") && !tree.contains("Back"), "{tree}");
+    assert_eq!((&calls(&window)[0]["op"], &calls(&window)[0]["chat"], &calls(&window)[0]["action"]), (&json!("session_act"), &json!("chat-a"), &json!({ "kind": "rewindPoints" })));
+
+    // A failure: toasted, the modal kept.
+    app.click("role:button \"Rewind\"");
+    assert!(app.wait_until(|_| toasts(&told).len() == 2), "{:?}", told.borrow());
+    assert_eq!(toasts(&told)[1], "Failed to rewind conversation: boom");
+    assert!(app.find("droid-rewind").is_some(), "{}", app.tree());
+    assert_eq!((&calls(&window)[1]["op"], &calls(&window)[1]["message"]), (&json!("rewind"), &json!("u1")), "Droid's id, the mirror's prefix off");
+
+    // Then through: the new chat opened, the message's words in its composer.
+    app.click("role:button \"Rewind\"");
+    assert!(app.wait_until(|_| !said(&window, "zeron.compose.insert").is_empty()), "{:?}", window.borrow());
+    assert_eq!(said(&window, "zeron.open"), [json!({ "session": "c-fork" }).to_string()]);
+    assert_eq!(said(&window, "zeron.compose.insert"), [json!("First question\n\nwith   lines").to_string()]);
+    assert!(app.wait_until(|a| a.find("droid-rewind").is_none()), "closed: {}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}

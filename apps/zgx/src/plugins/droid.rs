@@ -67,6 +67,7 @@ mod new_chat;
 mod page_tests;
 mod progress;
 mod progress_bridge;
+mod rewind;
 mod session_actions;
 mod session_actions_bridge;
 mod session_watch;

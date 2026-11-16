@@ -82,5 +82,18 @@
       "mcp_servers": "MCP servers",
       "custom_agents": "Custom agents"
     }
+  },
+  "rewind": {
+    "button": "Rewind conversation to this message",
+    "only_when_idle": "Rewind is only available while Droid is idle.",
+    "title": "Rewind Conversation",
+    "pick": "Pick a message to rewind to. The conversation is restored to just before it.",
+    "none": "No messages to rewind to yet.",
+    "cancel": "Cancel",
+    "sure": "Are you sure you want to rewind to this message? Changed files will not be reverted.",
+    "back": "Back",
+    "rewind": "Rewind",
+    "rewinding": "Rewinding…",
+    "failed": "Failed to rewind conversation"
   }
 }
