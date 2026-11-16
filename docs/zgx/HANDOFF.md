@@ -88,6 +88,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/zgx-droid-spec-review.md` | Where the zgx pieces a spec review build calls are (the 5.23 agent's notes, reviewed) | From 5.23's keep-file |
 | `findings/5.20-ledger-progress-on-zgx.md` | The Ledger's progress report as a Migration tab (B12's source) | Research |
 | `briefs/README.md` | How a brief is handed over; **"Every brief": the rules every subagent follows** | The planning session |
+| `briefs/B15-session-actions.md` | B15 session actions in three parts (a: proxy actions and commands, context dialog; b: rewind; c: copy as Markdown, search, folder trust) | The planning session |
 | `briefs/B14-spec-review.md` | B14 spec review in three parts (a: rules, proxy, question, card; b: the Plan tab; c: comments), with the user's session 22 answers | The planning session |
 | `briefs/B13-engine-accepts-only-its-daemon.md` | B13 (the user's yes, session 17): after its first check the engine still checks that 37643's daemon is the one it spawned, and closes a stray | The planning session |
 | `briefs/B6-in-app-check.md` | The in-app check's method and evidence rules (run 1 of B5/B6); the template for the round's final check | The planning session |
