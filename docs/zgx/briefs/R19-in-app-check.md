@@ -54,6 +54,13 @@ Same rules, paths, start and end as above, a new evidence folder `<UTC stamp>-r1
 - **D. B7, compacting:** `bun r19_say.ts <port> <lead> say COMPACT_SLOW note`, wait for its reply in the lead's chat, then `bun r19_say.ts <port> <lead> compact` in the background. While it runs (up to 30 s) the lead's chat shows "Compressing session history. The session will continue automatically when done." in the turn's working word's place. Capture and quote it. If the line never shows, say so (BLOCKED, with what the chat showed).
 - **E. B9, a background process in the task list:** in the lead's chat send `BACKGROUND_PROCESS now`. Droid starts `ping -n 600 127.0.0.1` in the background. Zeron's task list (the tasks or processes control in the chat's composer area or title bar; find it with `find "ping"` or `find "Background"`) shows the process with its command or label and pid. Capture it. Stop it from there if the list offers a stop control; say whether the row goes. At the end, stop the ping process by the pid the list showed, if it's still running (it's yours).
 
+## Run 3: B7's two lines again (session 19)
+
+After run 2: Zeron's `ds/transcript.luau` threw on the waiting line (fixed, `05ac6593`), and `COMPACT_SLOW` never matched Droid's summary request (fixed in `serve.ts`: it now holds Droid's next "Please summarize the following conversation" request 30 s after a `COMPACT_SLOW` message). zgx rebuilt. Same rules, paths, start and end; evidence folder `<UTC stamp>-r19-run3`. Use `S\shot-screen.ps1` for every capture. Send messages from the lead's chat composer (run 2 found `r19_say.ts say` adds a message without starting a turn); use `r19_say.ts ... compact` only for the compaction.
+
+- **C. A model retry:** in the lead's chat send `MODEL_RETRY now`. Within about 10 s the line under the prompt reads "Retrying the model request (attempt 1)..." then attempt 2 (each about 8 s), then the reply "answered after the retries" arrives and the line goes. Capture at least two attempt numbers; quote the tree; confirm no error toast.
+- **D. Compacting:** in the lead's chat send `COMPACT_SLOW note` and wait for its reply. Then run `bun r19_say.ts <port> <lead> compact` in the background. While it runs (about 30 s) the lead's chat shows "Compressing session history. The session will continue automatically when done." Capture and quote it.
+
 ## Result
 
 ### Run 1 (2026-11-16, about 03:00 to 03:25 UTC, Haiku 5.5 at high effort), checked by session 19
@@ -74,3 +81,15 @@ Evidence: `.claude/skills/verify-droid-harness/evidence/20261116T030449Z-r19-in-
 - 10 B7, B9: BLOCKED: serve.ts has no trigger for compacting, a model retry or a background process.
 
 **Bugs:** the GitHub mark in a plugin (`ui.svg { src = "assets/icons/github-mark.svg" }` doesn't resolve; the reference's way round is `ui.svg { code = … }`), to fix. The launch script's `-Check` threw on its first log line (`$keeperOff` overwrote `$KeeperOff`, PowerShell names ignore case; the port check ran before it on every line): fixed by session 19 in both on-disk copies (`$sawKeeperOff`).
+
+### Run 2 (2026-11-16, about 03:31 to 03:53 UTC, Haiku 5.5 at high effort), checked by session 19
+
+Evidence: `.claude/skills/verify-droid-harness/evidence/20261116T033140Z-r19-run2/` in the worktree. Session 19 looked at A2, B4 and E2.
+
+- A. GitHub mark: PASS (A2: the mark beside GitHub on the card; B4: the mark on the integrations slab).
+- B. Tooltips: PASS (B4: the integrations tooltip, "Connected integrations: GitHub, Sentry"; the checker quotes TRIAGE's and SIGNALS' words too). The TRIAGE tooltip draws at the pane's top left, away from its stage (the checker's note; not seen by session 19).
+- C. Retry line: FAIL, Zeron's bug: Droid retried (9 scripted 503s in serve.ts's wire log), but zgx threw `ds	ranscript.luau:491: attempt to call a nil value` (E2 shows the toast): `waiting_line` calls `turn_line` before its `local function`. Fixed in `05ac6593` with a test that fails on the old file.
+- D. Compacting: BLOCKED: the compaction ran (`removedCount` 15) but at once; serve.ts's trigger looked for user text the summary request doesn't carry. Fixed in serve.ts.
+- E. B9: PASS, seen in E2: "Running 1", `ping -n 600 127.0.0.1`, 27s, a stop control; Stop removed the row and ended the process (E4, the checker's word). No pid on the row (row 132).
+- Seen by the checker, not followed up: after the first retry send the window showed the Sentry triage chat once; `r19_say.ts say` added a message without starting a turn.
+
