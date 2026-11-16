@@ -46,7 +46,7 @@ Stop zgx (its pid), its engine (only the one whose exe is the worktree's `target
 
 ### Run 1 (2026-11-16, about 03:00 to 03:25 UTC, Haiku 5.5 at high effort), checked by session 19
 
-Evidence: `.claude\skillserify-droid-harness\evidence61116T030449Z-r19-in-app\` in the worktree (`checks.md`, 00-16b). The user's Droid daemon (17128) was alive before and after; `-Check` passed (after the fix below); every test process was stopped by pid.
+Evidence: `.claude/skills/verify-droid-harness/evidence/20261116T030449Z-r19-in-app/` in the worktree (`checks.md`, 00-16b). The user's Droid daemon (17128) was alive before and after; `-Check` passed (after the fix below); every test process was stopped by pid.
 
 **Session 19 looked at 07, 08, 08b, 11, 13, 13b, 15 and 16b itself.**
 
