@@ -42,6 +42,18 @@ The round's one in-app check (memory `in-app-check-by-haiku`): a Haiku 5.5 subag
 
 Stop zgx (its pid), its engine (only the one whose exe is the worktree's `target\debug\zeron-engine.exe`), and `serve.ts` (its pid). Run `zgx-test.ps1 -Check` once more. Check with a process list that nothing you started is left and you stopped nothing else. Report: the table (item, result, one line of proof, screenshot names), every bug and how to reproduce it, what you were unsure of, processes started and stopped.
 
+## Run 2: what run 1 couldn't show (session 19)
+
+Same rules, paths, start and end as above, a new evidence folder `<UTC stamp>-r19-run2`. zgx was rebuilt with the GitHub mark fix (`f605c71a`). `serve.ts` now has three more prompts (its header lists them): `MODEL_RETRY`, `BACKGROUND_PROCESS`, `COMPACT_SLOW`. A helper `C:\Users\dashi\AppData\Local\Temp\claude\f43194e75fcb1a9f\cc01fe5a-4178-405e-936f-a122210a0081\scratchpad\r19_say.ts` sends a session a message (`bun <it> <port> <session> say <text>`) or compacts it (`... compact`). Run the seed and the wake as in run 1.
+
+**Screenshots of popovers and tooltips:** `S\shot.ps1` (PrintWindow) misses them. For items B and C use `S\shot-screen.ps1 <pid> <out.png>` (an on-screen capture), with the window in front (`front.ps1`) and nothing covering it.
+
+- **A. The GitHub mark:** Sentry sweep → Overview: the GitHub source has a mark beside it (zoom it); Dashboard: the integrations slab shows the GitHub mark.
+- **B. The flow's tooltips:** on Sentry sweep's Dashboard, hover TRIAGE, then SIGNALS, then the integrations slab, waiting 1.5 s after each hover before the capture. Each tooltip's words show in the capture; quote them (and any `find`/`tree` line that holds them). The integrations one lists "Connected integrations:" with GitHub and Sentry.
+- **C. B7, a model retry in the status line:** open the lead's chat. In its composer type `MODEL_RETRY now` and send (Enter). Within about 10 s, the line under the turn reads "Retrying the model request (attempt 1)..." then attempt 2, 3 (each about 8 s), and then the reply "answered after the retries" arrives and the line goes. Capture the line at least twice (two attempt numbers) and quote the tree.
+- **D. B7, compacting:** `bun r19_say.ts <port> <lead> say COMPACT_SLOW note`, wait for its reply in the lead's chat, then `bun r19_say.ts <port> <lead> compact` in the background. While it runs (up to 30 s) the lead's chat shows "Compressing session history. The session will continue automatically when done." in the turn's working word's place. Capture and quote it. If the line never shows, say so (BLOCKED, with what the chat showed).
+- **E. B9, a background process in the task list:** in the lead's chat send `BACKGROUND_PROCESS now`. Droid starts `ping -n 600 127.0.0.1` in the background. Zeron's task list (the tasks or processes control in the chat's composer area or title bar; find it with `find "ping"` or `find "Background"`) shows the process with its command or label and pid. Capture it. Stop it from there if the list offers a stop control; say whether the row goes. At the end, stop the ping process by the pid the list showed, if it's still running (it's yours).
+
 ## Result
 
 ### Run 1 (2026-11-16, about 03:00 to 03:25 UTC, Haiku 5.5 at high effort), checked by session 19
