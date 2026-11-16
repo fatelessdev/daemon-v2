@@ -15,10 +15,11 @@ use zgx_script::Value;
 
 use crate::auth::text;
 
-/// A menu's kind: one of Zeron's (`session`, `file`), or a plugin's
+/// A menu's kind: one of Zeron's (`session`, `file`; Daemon's `context`,
+/// a click on the composer's context ring), or a plugin's
 /// (`<plugin id>.<name>`).
 pub fn valid_kind(kind: &str) -> bool {
-    if kind == "session" || kind == "file" {
+    if kind == "session" || kind == "file" || kind == "context" {
         return true;
     }
     let Some((plugin, name)) = kind.split_once('.') else { return false };
@@ -73,7 +74,7 @@ mod tests {
 
     #[test]
     fn a_plugin_offers_menus_under_its_id_and_runs_only_its_own() {
-        for ok in ["session", "file", "git.commit", "git.commit.files", "my-plugin.row_menu"] {
+        for ok in ["session", "file", "context", "git.commit", "git.commit.files", "my-plugin.row_menu"] {
             assert!(valid_kind(ok), "{ok}");
         }
         for bad in ["", "git", ".commit", "Git.commit", "git.", "g.commit", "git.Commit", "git.c m"] {

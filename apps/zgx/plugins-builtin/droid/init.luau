@@ -25,6 +25,10 @@
 -- And Droid's status line (status_line.luau): compacting, or a model retry,
 -- said in a Droid chat's turn's working word's place.
 --
+-- A Droid chat's session commands (session_commands.luau): `/compress`,
+-- `/handoff` and `/create-skill` as they finish, and the context breakdown
+-- (context_breakdown.luau) a click on Zeron's context ring opens.
+--
 -- A spec's or mission proposal's review (plan_pane.luau): the chat panel's
 -- Plan tab, as the Factory desktop app's review panel.
 
@@ -44,6 +48,12 @@ local ledger = require("./ledger_pane")(zeron, droid, parts)
 -- Droid's status line in a Droid chat's turn's working word's place
 -- (status_line.luau; deviation 43).
 require("./status_line")(zeron, droid)
+
+-- What a Droid chat's typed `/compress`, `/handoff` and `/create-skill`
+-- come to (a toast, the new chat, the dialog), a handoff's continuation
+-- note, and the context breakdown a click on the ring opens
+-- (session_commands.luau; B15a).
+require("./session_commands")(zeron, droid)
 
 -- A row pressed opens its lead's chat, as the GPUI section's row does
 -- (crates/ui/src/shell/workstreams_section.rs `render_workstream_row`): the

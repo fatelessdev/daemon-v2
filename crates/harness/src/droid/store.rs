@@ -27,7 +27,7 @@ use std::{
 use serde_json::Value;
 use tokio::sync::watch as tokio_watch;
 use zeron_proto::droid_session::{
-    BackgroundProcess, DroidSessionSettings, DroidSessionState, HookExecution, LlmRetry,
+    AppCommand, BackgroundProcess, DroidSessionSettings, DroidSessionState, HookExecution, LlmRetry,
     QueuedMessage, ReturnedDraft, SessionLoop, Subagent, ToolActivity, ToolStep,
 };
 
@@ -882,6 +882,63 @@ static WATCHED: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
 /// watched again.
 static KEPT_PAUSED: std::sync::LazyLock<Mutex<HashMap<(u16, String), Vec<QueuedMessage>>>> =
     std::sync::LazyLock::new(Default::default);
+/// App commands' outcomes for sessions nobody watches yet, until they are.
+static HELD_COMMANDS: std::sync::LazyLock<Mutex<HashMap<(u16, String), AppCommand>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Each session's last app command number.
+static COMMAND_SEQ: std::sync::LazyLock<Mutex<HashMap<(u16, String), u64>>> = std::sync::LazyLock::new(Default::default);
+
+/// The next app command number for `session` on `port`.
+pub(super) fn next_command_seq(port: u16, session: &str) -> u64 {
+    let mut seqs = COMMAND_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = seqs.entry((port, session.to_owned())).or_default();
+    *seq += 1;
+    *seq
+}
+
+/// What an app command of `session`'s is doing or came to, in the state its
+/// watchers hear (`app_command`); held until it's watched when nobody is.
+pub(super) fn note_app_command(port: u16, session: &str, command: AppCommand) {
+    let key = (port, session.to_owned());
+    let registry = registry();
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    match watched.get_mut(&key) {
+        Some(entry) => {
+            entry.store.state.app_command = Some(command);
+            entry.tx.send_replace(entry.store.state().clone());
+        }
+        None => {
+            HELD_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, command);
+        }
+    }
+}
+
+/// App command `seq`'s outcome, once: none while it runs, once taken, or
+/// when a later command stands in its place.
+pub fn take_app_command(port: u16, session: &str, seq: u64) -> Option<AppCommand> {
+    let key = (port, session.to_owned());
+    let registry = registry();
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = |held: &mut Option<AppCommand>| {
+        held.as_ref().filter(|c| c.seq == seq && !c.running)?;
+        held.take()
+    };
+    if let Some(entry) = watched.get_mut(&key) {
+        let found = taken(&mut entry.store.state.app_command);
+        if found.is_some() {
+            entry.tx.send_replace(entry.store.state().clone());
+        }
+        return found;
+    }
+    let mut held = HELD_COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut one = held.remove(&key);
+    let found = taken(&mut one);
+    if let Some(left) = one {
+        held.insert(key, left);
+    }
+    found
+}
+
 /// The ports whose connection a feeder already follows.
 static FED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
@@ -904,6 +961,9 @@ pub async fn watch(
             let mut store = Store::new(session);
             if let Some(paused) = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
                 store.state.queued_messages = paused;
+            }
+            if let Some(command) = HELD_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
+                store.state.app_command = Some(command);
             }
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
@@ -2140,5 +2200,20 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         apply(&registry(), port, &state_note("idle"));
         assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
+    }
+
+    #[test]
+    fn an_app_commands_outcome_is_taken_once_when_it_has_finished() {
+        let (port, session) = (9, "app-command-held");
+        let seq = next_command_seq(port, session);
+        assert_eq!(next_command_seq(port, session), seq + 1, "each command its own number");
+        let running = AppCommand { seq, name: "compress".into(), running: true, ..Default::default() };
+        note_app_command(port, session, running);
+        assert_eq!(take_app_command(port, session, seq), None, "still summarizing");
+        let done = AppCommand { seq, name: "compress".into(), removed: Some(4), ..Default::default() };
+        note_app_command(port, session, done.clone());
+        assert_eq!(take_app_command(port, session, seq + 1), None, "another number");
+        assert_eq!(take_app_command(port, session, seq), Some(done));
+        assert_eq!(take_app_command(port, session, seq), None, "taken once");
     }
 }

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use zeron_proto::{
     AgentEvent, DoneStatus,
-    mission::{MissionUpdate, WorkerActivity, WorkerModel},
+    mission::{MissionState, MissionUpdate, ProgressLogEntry, WorkerActivity, WorkerModel},
 };
 
 use super::normalize::{Normalizer, string};
@@ -92,16 +92,46 @@ pub(super) struct Mission {
     /// Each workstream agent's latest messages, and the step last named
     /// from them ([`super::activity`]).
     recent: HashMap<String, (super::activity::Recent, Option<String>)>,
+    /// The mission's state as Droid last said it, and whether its progress
+    /// log says it was accepted or its run started: what the desktop app
+    /// reads for `tA` (R:875570-875578, `Wtu`/`Ktu` R:874378-874385).
+    state: Option<MissionState>,
+    begun: bool,
+}
+
+/// A progress log naming the mission accepted or its run started (`Cnu`,
+/// R:881560, over `Ktu`).
+fn begun(log: &[ProgressLogEntry]) -> bool {
+    log.iter().any(|entry| {
+        matches!(entry, ProgressLogEntry::MissionAccepted { .. } | ProgressLogEntry::MissionRunStarted { .. })
+    })
 }
 
 impl Mission {
     /// `load_session`'s mission snapshot, when the session has one.
     pub fn loaded(&mut self, loaded: &Value) -> Option<AgentEvent> {
-        let snapshot = parse(loaded.get("mission").filter(|m| m.is_object())?)?;
+        let snapshot: zeron_proto::mission::MissionSnapshot =
+            parse(loaded.get("mission").filter(|m| m.is_object())?)?;
         self.known = true;
+        self.state = Some(snapshot.state);
+        self.begun = begun(&snapshot.progress_log);
         Some(update(MissionUpdate::Snapshot {
             snapshot: Box::new(snapshot),
         }))
+    }
+
+    /// Whether the session's mission holds `/create-skill` back: begun
+    /// (`tA`: its state in `Wtu` {Initializing, Running, Paused,
+    /// OrchestratorTurn, Completed}, or its log says so) and not paused
+    /// (`Am = tA && !C0`, R:875576-875578), as the desktop app's `J1`
+    /// unmounts the command then (R:876335-876342).
+    pub fn holds_skill_creation(&self) -> bool {
+        use MissionState::*;
+        let begun = self.begun
+            || self
+                .state
+                .is_some_and(|s| matches!(s, Initializing | Running | Paused | OrchestratorTurn | Completed));
+        begun && self.state != Some(Paused)
     }
 
     /// The session is a mission orchestrator from now on.
@@ -115,8 +145,10 @@ impl Mission {
         let events = match string(n, "type") {
             "mission_state_changed" => {
                 self.known = true;
+                let state = parse(&n["state"])?;
+                self.state = Some(state);
                 vec![update(MissionUpdate::State {
-                    state: parse(&n["state"])?,
+                    state,
                     updated_at: n["updatedAt"].as_str().map(str::to_owned),
                 })]
             }
@@ -128,9 +160,9 @@ impl Mission {
             }
             "mission_progress_entry" => {
                 self.known = true;
-                vec![update(MissionUpdate::ProgressLog {
-                    progress_log: parse(&n["progressLog"])?,
-                })]
+                let progress_log: Vec<ProgressLogEntry> = parse(&n["progressLog"])?;
+                self.begun = begun(&progress_log);
+                vec![update(MissionUpdate::ProgressLog { progress_log })]
             }
             "mission_heartbeat" => vec![],
             "mission_worker_started" => {
@@ -405,5 +437,37 @@ mod tests {
             matches!(&events[..], [AgentEvent::Mission { update: MissionUpdate::TokenUsage { session_id, usage } }]
             if session_id == "o" && usage.output_tokens == 2.0)
         );
+    }
+
+    #[test]
+    fn a_begun_mission_holds_skill_creation_back_unless_paused() {
+        let state = |mission: &mut Mission, state: &str| {
+            mission.notification("o", &json!({"type": "mission_state_changed", "state": state}));
+        };
+        let mut mission = Mission::default();
+        assert!(!mission.holds_skill_creation(), "no mission");
+        state(&mut mission, "planning");
+        assert!(!mission.holds_skill_creation(), "planning is not in Wtu");
+        state(&mut mission, "running");
+        assert!(mission.holds_skill_creation());
+        state(&mut mission, "paused");
+        assert!(!mission.holds_skill_creation(), "Am = tA && !C0");
+        state(&mut mission, "completed");
+        assert!(mission.holds_skill_creation(), "Completed is in Wtu");
+
+        // The log alone begins it (`Cnu`), while the state says nothing of it.
+        let mut mission = Mission::default();
+        state(&mut mission, "awaiting_input");
+        let log = json!({"type": "mission_progress_entry", "progressLog": [
+            {"type": "mission_accepted", "timestamp": "t", "title": "Ship"}]});
+        mission.notification("o", &log);
+        assert!(mission.holds_skill_creation());
+
+        // As a load's snapshot says.
+        let mut mission = Mission::default();
+        mission.loaded(&json!({"mission": {"state": "paused", "progressLog": []}}));
+        assert!(!mission.holds_skill_creation());
+        mission.loaded(&json!({"mission": {"state": "orchestrator_turn", "progressLog": []}}));
+        assert!(mission.holds_skill_creation());
     }
 }

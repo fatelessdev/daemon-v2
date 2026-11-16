@@ -1276,6 +1276,12 @@ local function Composer(): Node
 				end
 				return { tokens = s.context_tokens, window = s.context_window }
 			end,
+			-- Daemon: a click on the ring runs a plugin's "context" item for
+			-- the chat (the Droid plugin's breakdown, B15a).
+			context_click = function(): (() -> ())?
+				local s = open()
+				return if s then require("@app/screens/plugins/menus").first("context", { id = s.id }) else nil
+			end,
 			-- A new chat stands over its wallpaper (Settings → Appearance):
 			-- the footer's chips take their backing.
 			over_art = function(): boolean

@@ -21,6 +21,7 @@
 pub mod automation_prompts;
 pub mod automations;
 mod activity;
+mod app_commands;
 mod catalog;
 mod commands;
 mod daemon;
@@ -292,6 +293,12 @@ pub async fn compact_session_on(
     instructions: Option<&str>,
     handoff: bool,
 ) -> Result<serde_json::Value, HarnessError> {
+    store::call(port, "daemon.compact_session", compact_params(session, instructions, handoff)).await
+}
+
+/// `compact_session`'s params (`IPs` R:83456-83460: `{ sessionId,
+/// customInstructions?, mode?: "handoff" }`).
+pub(super) fn compact_params(session: &str, instructions: Option<&str>, handoff: bool) -> serde_json::Value {
     let mut params = json!({"sessionId": session});
     if let Some(instructions) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
         params["customInstructions"] = json!(instructions);
@@ -299,7 +306,36 @@ pub async fn compact_session_on(
     if handoff {
         params["mode"] = json!("handoff");
     }
-    store::call(port, "daemon.compact_session", params).await
+    params
+}
+
+/// What app command `seq` of `session` came to, taken once (the window that
+/// takes it acts on it: a toast, a new chat, a dialog).
+pub fn take_app_command(session: &str, seq: u64) -> Option<zeron_proto::droid_session::AppCommand> {
+    store::take_app_command(daemon_client::port(&Default::default()), session, seq)
+}
+
+/// `/create-skill`'s fork made ready as the desktop app's `HZd` readies it
+/// (R:867461-867505, steps 3-5): loaded (`loadSession`), put in Spec mode
+/// (`updateSessionSettings`, `interactionMode: Spec`), and its skills listed
+/// (`listSkills`): their files, for the first message.
+pub async fn prepare_skill_creation(session: &str) -> Result<Vec<String>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let connection = daemon_client::Connection::shared(port).await?;
+    connection
+        .load_session(session)
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))?;
+    store::call(port, "daemon.update_session_settings", json!({"sessionId": session, "interactionMode": "spec"})).await?;
+    skill_files_on(port, session).await
+}
+
+/// `/create-skill`'s fork sent `text` as the person's message (`HZd` step
+/// 6, `addUserMessage`), once [`prepare_skill_creation`] has loaded it.
+pub async fn start_skill_creation(session: &str, text: &str) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let message = json!({"sessionId": session, "messageId": uuid::Uuid::new_v4().to_string(), "text": text});
+    store::call(port, "daemon.add_user_message", message).await.map(drop)
 }
 
 /// Whether Droid trusts the folder `path` (`daemon.check_folder_trust`):

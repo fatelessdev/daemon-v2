@@ -25,11 +25,46 @@
 --                         every 2 s while it fails) and returns a function
 --                         reading what it says: nil for a chat that isn't
 --                         Droid's, has no session yet or hasn't been heard,
---                         else `{ status? }`, `status` Droid's status line
---                         (Factory's active-session status): `{ key
---                         ("compacting" | "retrying"), attempt? (the
---                         retry's), spins }`, worded from `locales/`
---                         (`status_line.<key>`)
+--                         else `{ status?, events?, continues? }`, `status`
+--                         Droid's status line (Factory's active-session
+--                         status): `{ key ("compacting" | "compressing" |
+--                         "retrying"), attempt? (the retry's), spins }`,
+--                         worded from `locales/` (`status_line.<key>`;
+--                         "compressing": a typed `/compress` or `/handoff`
+--                         at work); `events` what the chat's typed commands
+--                         came to, the last few, each `{ id (rising across
+--                         chats), kind }`: "compressed" `{ removed }`,
+--                         "failed" `{ name ("compress" | "handoff" |
+--                         "create-skill"), error }`, "handoff" `{ chat }`
+--                         (the new chat, to open), "create_skill" `{ text }`
+--                         (its dialog, to open); `continues` `{ chat, title
+--                         }`, the chat a handoff's chat continues, until its
+--                         session works (session_commands.luau)
+--
+--   droid.droid_chats()   the chats `session(chat)` reads with something
+--                         heard (Droid chats with a session), in a build
+--                         function: as they change
+--
+--   droid.session_act(chat, action)  one of the engine's session actions
+--                         on chat `chat`'s session (`action` a
+--                         `DroidSessionAction`: "rewindPoints", "rewind",
+--                         "contextBreakdown", "fork", "skills",
+--                         "pauseLoop", "resumeLoop", "stopLoop"): a promise
+--                         of what the engine answered
+--   droid.context_breakdown(chat)  a promise of the chat's context
+--                         breakdown, shaped (apps/zgx/src/plugins/droid/
+--                         context_breakdown.rs): `{ model, summary = { used,
+--                         budget, percent }, bar = { { key, share } },
+--                         free_share?, legend = { { name, key, tokens,
+--                         percent } }, free = { tokens, percent }, tabs = {
+--                         { id ("skills" | "mcp_servers" | "custom_agents"),
+--                         more, groups = { { group? ("user" | "project" |
+--                         "automation"), rows = { { name, tokens, tools?,
+--                         index } } } } } } }`, numbers already worded
+--   droid.create_skill(chat, description)  `/create-skill`'s Start: the
+--                         chat's session forked, a chat made on the fork and
+--                         skill creation started there; a promise of `{
+--                         chat }`, the new chat, or the failure's message
 --
 --   droid.listeners(workstream)  in a build function: `workstream` a
 --                         workstream row's `id` (its lead's session), or a
@@ -505,6 +540,27 @@ return function(id: string): any
 
 	function M.folder(title: string?): any
 		return ask("folder", { title = title or "" })
+	end
+
+	function M.droid_chats(): { string }
+		local out: { string } = {}
+		for chat in (heard:get() or {}).sessions or {} do
+			table.insert(out, chat)
+		end
+		table.sort(out)
+		return out
+	end
+
+	function M.session_act(chat: string, action: { [string]: any }): any
+		return ask("session_act", { chat = chat, action = action })
+	end
+
+	function M.context_breakdown(chat: string): any
+		return ask("context_breakdown", { chat = chat })
+	end
+
+	function M.create_skill(chat: string, description: string): any
+		return ask("create_skill", { chat = chat, description = description })
 	end
 
 	return M

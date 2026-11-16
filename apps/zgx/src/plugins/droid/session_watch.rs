@@ -106,6 +106,12 @@ struct Watched<W> {
     watch: Option<W>,
     ticket: Option<u64>,
     state: Option<DroidSessionState>,
+    /// Daemon: the last app command whose outcome was taken (or is being
+    /// taken), so each is taken once (session_actions.rs).
+    taken: u64,
+    /// Daemon: what the plugin is told of the chat's app commands, newest
+    /// last, each with its own `id` (session_actions.rs `Taken::Event`).
+    events: Vec<Json>,
 }
 
 /// The chats plugins show, each watched once (`W`, the watch; `E`, what the
@@ -115,11 +121,20 @@ pub struct Sessions<W, E> {
     tickets: u64,
     words: Words,
     pub following: Vec<E>,
+    /// Daemon: each handoff's new chat and the chat it continues (`{ chat,
+    /// title }`), for the window's life, as GPUI's `droid_handoffs` and
+    /// Factory's route state (`compressedFromSessionId`, R:874909): Droid's
+    /// daemon never says a session's `parent` (findings 5.24, Handoff).
+    continues: BTreeMap<String, Json>,
+    events: u64,
 }
+
+/// At most this many of a chat's events are kept for the plugin.
+const EVENTS: usize = 8;
 
 impl<W, E> Default for Sessions<W, E> {
     fn default() -> Self {
-        Self { chats: BTreeMap::new(), tickets: 0, words: Words::default(), following: Vec::new() }
+        Self { chats: BTreeMap::new(), tickets: 0, words: Words::default(), following: Vec::new(), continues: BTreeMap::new(), events: 0 }
     }
 }
 
@@ -148,6 +163,8 @@ impl<W, E> Sessions<W, E> {
                 watch: None,
                 ticket: None,
                 state: None,
+                taken: 0,
+                events: Vec::new(),
             });
             w.plugins.insert(plugin.to_string());
             if new {
@@ -186,6 +203,7 @@ impl<W, E> Sessions<W, E> {
             w.target = target_of(chats, here, &chat);
             w.state = None;
             w.ticket = None;
+            w.taken = 0;
             out.let_go.extend(w.watch.take());
             out.tries.extend(self.try_for(&chat));
         }
@@ -210,9 +228,41 @@ impl<W, E> Sessions<W, E> {
     pub fn heard(&mut self, chat: &str, ticket: u64, frame: &Json) -> bool {
         let Some(w) = self.chats.get_mut(chat).filter(|w| w.ticket == Some(ticket)) else { return false };
         let Ok(state) = serde_json::from_value::<DroidSessionState>(frame.clone()) else { return false };
-        let was = entry(w);
+        let was = entry(w, self.continues.get(chat));
+        // (Working, it is getting messages: Factory's note shows only on an
+        // empty session, R:880199-880214.)
+        if !state.working_state.is_empty() && state.working() {
+            self.continues.remove(chat);
+        }
         w.state = Some(state);
-        entry(w) != was
+        entry(w, self.continues.get(chat)) != was
+    }
+
+    /// Daemon: chat `chat`'s finished app command not taken yet, marked as
+    /// being taken: where to take it from, and its number.
+    pub fn to_take(&mut self, chat: &str) -> Option<(Target, u64)> {
+        let w = self.chats.get_mut(chat)?;
+        let command = w.state.as_ref()?.app_command.as_ref().filter(|c| !c.running && c.seq > w.taken)?;
+        w.taken = command.seq;
+        Some((w.target.clone()?, command.seq))
+    }
+
+    /// Daemon: `event` told to the plugins showing chat `chat` (`id` added,
+    /// the oldest dropped past `EVENTS`): whether what's published moved.
+    pub fn event(&mut self, chat: &str, mut event: Json) -> bool {
+        let Some(w) = self.chats.get_mut(chat) else { return false };
+        self.events += 1;
+        event["id"] = json!(self.events);
+        w.events.push(event);
+        if w.events.len() > EVENTS {
+            w.events.remove(0);
+        }
+        entry(w, self.continues.get(chat)).is_some()
+    }
+
+    /// Daemon: handoff chat `chat` continues `from` (`{ chat, title }`).
+    pub fn continue_from(&mut self, chat: &str, from: Json) {
+        self.continues.insert(chat.to_string(), from);
     }
 
     /// Try `ticket` failed or ended: whether it's tried again after
@@ -240,7 +290,7 @@ impl<W, E> Sessions<W, E> {
     pub fn published(&self) -> Json {
         let mut out = Map::new();
         for (chat, w) in &self.chats {
-            if let Some(e) = entry(w) {
+            if let Some(e) = entry(w, self.continues.get(chat)) {
                 out.insert(chat.clone(), e);
             }
         }
@@ -275,13 +325,25 @@ impl<W, E> Sessions<W, E> {
 }
 
 /// What a shown chat publishes: nothing for a chat that isn't Droid's or
-/// whose session hasn't said anything; else `{ status? }`.
-fn entry<W>(w: &Watched<W>) -> Option<Json> {
+/// whose session hasn't said anything; else `{ status?, events?,
+/// continues? }`. Daemon: while `/compress` or `/handoff` summarizes, the
+/// status is `compressing` with its spinner (deviation 43; the plugin words
+/// it Factory's `droidStatusIndicator.compacting`).
+fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     w.target.as_ref()?;
     let state = w.state.as_ref()?;
     let mut e = Map::new();
-    if let Some(line) = StatusLine::of(state) {
+    let compressing = state.app_command.as_ref().is_some_and(|c| c.running && (c.name == "compress" || c.name == "handoff"));
+    if compressing {
+        e.insert("status".into(), json!({ "key": "compressing", "spins": true }));
+    } else if let Some(line) = StatusLine::of(state) {
         e.insert("status".into(), status(&line));
+    }
+    if !w.events.is_empty() {
+        e.insert("events".into(), json!(w.events));
+    }
+    if let Some(from) = continues {
+        e.insert("continues".into(), from.clone());
     }
     Some(Json::Object(e))
 }
@@ -497,5 +559,41 @@ mod tests {
         assert_eq!(word_of(&json!({ "text": "  ", "spinner": true })), None);
         assert_eq!(word_of(&json!({ "text": null })), None);
         assert_eq!(word_of(&json!({ "text": "Hi", "spinner": true })), Some(json!({ "text": "Hi", "spinner": true })));
+    }
+    #[test]
+    fn an_app_command_compresses_then_is_taken_once_and_told() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        let with = |command: Json| {
+            let mut f = frame("idle", None);
+            f["appCommand"] = command;
+            f
+        };
+        s.heard("droid", t.ticket, &with(json!({ "seq": 1, "name": "compress", "running": true })));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compressing", "spins": true } } }));
+        assert_eq!(s.to_take("droid"), None, "still summarizing");
+        s.heard("droid", t.ticket, &with(json!({ "seq": 1, "name": "compress", "removed": 3 })));
+        assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 1)));
+        assert_eq!(s.to_take("droid"), None, "taken once");
+        assert!(s.event("droid", json!({ "kind": "compressed", "removed": 3 })));
+        assert_eq!(s.published(), json!({ "droid": { "events": [{ "kind": "compressed", "removed": 3, "id": 1 }] } }));
+        for _ in 0..10 {
+            s.event("droid", json!({ "kind": "x" }));
+        }
+        assert_eq!(s.published()["droid"]["events"].as_array().unwrap().len(), EVENTS);
+        assert!(!s.event("gone", json!({ "kind": "x" })), "a chat nobody shows");
+    }
+
+    #[test]
+    fn a_handoffs_chat_says_what_it_continues_until_it_works() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        s.continue_from("droid", json!({ "chat": "src", "title": "Parser" }));
+        s.heard("droid", t.ticket, &frame("idle", None));
+        assert_eq!(s.published(), json!({ "droid": { "continues": { "chat": "src", "title": "Parser" } } }));
+        assert!(s.heard("droid", t.ticket, &frame("thinking", None)));
+        assert_eq!(s.published(), json!({ "droid": {} }), "working: it has messages now");
+        s.heard("droid", t.ticket, &frame("idle", None));
+        assert_eq!(s.published(), json!({ "droid": {} }), "and the note doesn't come back");
     }
 }

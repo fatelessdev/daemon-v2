@@ -165,6 +165,9 @@ export type Props = {
 	-- one has none), and hovering or focusing it opens a card saying the
 	-- numbers, as Zeron's does (crates/ui/src/context_usage.rs).
 	usage: (() -> Usage?)?,
+	-- Daemon: what a click on the ring does, read as it's clicked (nil:
+	-- nothing; the Droid plugin's context breakdown, B15a).
+	context_click: (() -> (() -> ())?)?,
 	-- The footer stands over a wallpaper (a new chat's art): the pill's glass
 	-- continues under it as a tray, the chips on it rather than on the art,
 	-- easing in and out as the art comes and goes. Without, it stays bare.
@@ -740,7 +743,7 @@ end
 -- chips beside it are. Given what the context holds, it opens the card
 -- above (below, with the menus below) as the pointer rests on it or the
 -- keys reach it.
-local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: () -> string): Node
+local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: () -> string, click: (() -> (() -> ())?)?): Node
 	local function fraction(): number
 		if usage then
 			return context_usage.fraction(usage()) or 0
@@ -760,6 +763,14 @@ local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: (
 			tooltip = if usage then context_usage.Card { usage = usage } else nil,
 			tooltip_placement = if at then { side = at, align = "end", offset = 8 } else nil,
 			tooltip_delay = 150,
+			on_click = if click
+				then function()
+					local go = click()
+					if go then
+						go()
+					end
+				end
+				else nil,
 			context_usage.Ring { fraction = fraction },
 		}
 	end
@@ -2261,7 +2272,7 @@ return ui.component(function(props: Props): Node
 					then ui.show(function(): boolean
 						local u = (props.usage :: () -> Usage?)()
 						return u ~= nil and u.window ~= nil and u.window > 0
-					end, ring(0, props.usage, side))
+					end, ring(0, props.usage, side, props.context_click))
 					elseif props.context then ring(props.context, nil, side)
 					else nil,
 			},

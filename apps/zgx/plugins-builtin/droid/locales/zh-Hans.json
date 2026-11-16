@@ -25,5 +25,62 @@
   },
   "plan": {
     "untitled": "Specification"
+  },
+  "status_line": {
+    "compressing": "Compressing history..."
+  },
+  "session_commands": {
+    "compressed": "{n, plural, =0 {Nothing to compress yet} one {Compressed # message into a summary} other {Compressed # messages into a summary}}",
+    "compress_failed": "Failed to compress session",
+    "handoff_failed": "Failed to hand off session",
+    "continues": "This session is a continuation from a compressed session:"
+  },
+  "create_skill": {
+    "title": "Create Skill",
+    "description": "Turn a workflow you repeat into a reusable skill that Droid can invoke later.",
+    "how": {
+      "fork": "Forks this conversation into a skill-creation session. Your current session stays intact.",
+      "review": "Droid reviews related context, like your local session history and the repository, to capture variations and edge cases.",
+      "save": "You review the proposed skill (name, description, instructions) and choose where to save it: project or personal."
+    },
+    "field_label": "Workflow to capture",
+    "field_helper": "Write 1–2 sentences: what it does and when to use it (keywords a user might say). Steps and checklists belong in the skill itself.",
+    "field_placeholder": "e.g. Investigate a production error from logs and stack traces. Use when the user reports an incident or exception.",
+    "examples_label": "Examples",
+    "examples": {
+      "commit_messages": "Generate descriptive commit messages from git diffs. Use when the user asks for help writing commit messages or reviewing staged changes.",
+      "failing_ci": "Triage and fix a failing CI workflow. Use when CI is failing and the user wants help getting tests and builds green.",
+      "npm_upgrade": "Safely upgrade an npm dependency in a TypeScript project. Use when upgrading packages or resolving type errors after an upgrade.",
+      "production_error": "Investigate a production error from logs and stack traces. Use when the user reports an incident, an exception, or elevated error rates."
+    },
+    "use": "Use",
+    "use_example": "Use example: {example}",
+    "cancel": "Cancel",
+    "start": "Start skill creation",
+    "starting": "Starting...",
+    "empty_error": "Describe the workflow you want to capture (one sentence is enough).",
+    "generic_error": "Failed to start skill creation. Please try again."
+  },
+  "context": {
+    "title": "Context Usage",
+    "loading": "Loading context breakdown...",
+    "failed": "Failed to load context breakdown.",
+    "usage_summary": "{used}/{budget} tokens ({percent}) · compaction at {budget}",
+    "tokens_with_percent": "{tokens} tokens ({percent})",
+    "tokens": "{tokens} tokens",
+    "tools_and_tokens": "{tools} tools, {tokens} tokens",
+    "free_space": "Free Space",
+    "show_more": "Show {count} more",
+    "show_less": "Show less",
+    "group": {
+      "user": "User",
+      "project": "Project",
+      "automation": "Automation"
+    },
+    "tab": {
+      "skills": "Skills",
+      "mcp_servers": "MCP servers",
+      "custom_agents": "Custom agents"
+    }
   }
 }

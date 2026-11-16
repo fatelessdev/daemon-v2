@@ -1354,3 +1354,95 @@ fn the_plan_tabs_comments_mark_the_text_selected_and_go_with_the_answer() {
     assert!(app.wait_until(|_| !said(&window, "focus").is_empty()), "the composer takes the keys: {:?}", window.borrow());
     ok(&app, &told, "sent back");
 }
+
+
+/// A Droid chat's typed commands as they finish (plugins-builtin/droid/
+/// session_commands.luau): each event the proxy publishes on a chat acted on
+/// once (a toast in deviation 43's or Factory's words, the handoff's chat
+/// opened, `/create-skill`'s dialog with its text), none of those published
+/// before the plugin first heard the chat; a handoff's chat says what it
+/// continues; and the context breakdown offered on the Droid chats shown,
+/// a click on the ring running it (a menu call), drawn as the proxy shapes
+/// it (`context_breakdown::shaped`).
+#[test]
+fn session_commands_act_once_and_open_their_dialogs() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_status_line_fixture.luau", move |host| {
+        for name in ["zeron.open", "plugin.droid.droid_turn_word"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+        let asks = heard.clone();
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            let asked = value_json(&asked);
+            asks.borrow_mut().push(("droid_call".into(), asked.to_string()));
+            let skills: Vec<serde_json::Value> = (1..=7).map(|n| json!({ "name": format!("skill-{n}"), "location": "personal", "tokens": n * 100 })).collect();
+            let answer = match super::call(&asked, |p| p == "droid") {
+                Ok(super::Asked::SessionOp(super::session_actions::Op::Breakdown { .. })) => Ok(super::context_breakdown::shaped(&json!({
+                    "modelDisplayName": "Opus", "contextBudget": 200000, "usedTokens": 50000, "freeTokens": 150000,
+                    "categories": [{ "name": "System prompt", "tokens": 20000, "colorKey": "systemPrompt" }, { "name": "Messages", "tokens": 30000, "colorKey": "messages" }],
+                    "skills": skills,
+                    "mcpServers": [{ "name": "github", "toolCount": 12, "tokens": 4000 }],
+                    "droids": [],
+                }))),
+                Ok(super::Asked::SessionOp(super::session_actions::Op::CreateSkill { .. })) => Ok(json!({ "chat": "c-skill" })),
+                Ok(other) => Err(format!("{other:?}")),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|v| json_value(&v)) }
+        });
+    });
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+
+    // Heard first with an event already there (told before a reload): kept.
+    publish(&app, json!({ "sessions": { "chat-a": { "events": [{ "id": 1, "kind": "compressed", "removed": 9 }] }, "chat-b": {} } }));
+    assert!(toasts(&told).is_empty(), "{:?}", told.borrow());
+
+    // Then each new one, once.
+    let events = json!([
+        { "id": 1, "kind": "compressed", "removed": 9 },
+        { "id": 2, "kind": "compressed", "removed": 3 },
+        { "id": 3, "kind": "compressed", "removed": 0 },
+        { "id": 4, "kind": "failed", "name": "handoff", "error": "boom" },
+        { "id": 5, "kind": "handoff", "chat": "c-new" },
+    ]);
+    publish(&app, json!({ "sessions": { "chat-a": { "events": events }, "chat-b": {} } }));
+    publish(&app, json!({ "sessions": { "chat-a": { "events": events, "status": { "key": "compressing", "spins": true } }, "chat-b": {} } }));
+    assert_eq!(toasts(&told), ["Compressed 3 messages into a summary", "Nothing to compress yet", "Failed to hand off session: boom"]);
+    assert_eq!(said(&window, "zeron.open"), [json!({ "session": "c-new" }).to_string()]);
+
+    // A handoff's chat: Factory's note, its link opening the source.
+    publish(&app, json!({ "sessions": { "chat-a": { "events": events }, "chat-b": { "continues": { "chat": "chat-a", "title": "Parser" } } } }));
+    let tree = app.tree();
+    assert!(tree.contains("This session is a continuation from a compressed session:") && tree.contains("Parser"), "{tree}");
+
+    // `/create-skill`: its dialog, the text trimmed; Start opens the new chat.
+    let mut more = events.as_array().unwrap().clone();
+    more.push(json!({ "id": 6, "kind": "create_skill", "text": "  Triage CI  " }));
+    publish(&app, json!({ "sessions": { "chat-a": { "events": more }, "chat-b": {} } }));
+    assert!(app.wait_until(|a| a.find("droid-create-skill").is_some()), "{}", app.tree());
+    assert!(app.tree().contains("Workflow to capture"), "{}", app.tree());
+    app.click("role:button \"Start skill creation\"");
+    assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 2), "{:?}", window.borrow());
+    let asked: serde_json::Value = serde_json::from_str(&said(&window, "droid_call")[0]).unwrap();
+    assert_eq!((&asked["op"], &asked["chat"], &asked["description"]), (&json!("create_skill"), &json!("chat-a"), &json!("Triage CI")));
+    assert_eq!(said(&window, "zeron.open")[1], json!({ "session": "c-skill" }).to_string());
+    assert!(app.wait_until(|a| a.find("droid-create-skill").is_none()), "closed: {}", app.tree());
+
+    // The breakdown: offered on the Droid chats shown; run on chat-a.
+    let menus: Vec<serde_json::Value> = said(&told, "menus").iter().map(|m| serde_json::from_str(m).unwrap()).collect();
+    let last = menus.last().cloned().unwrap_or_default();
+    assert_eq!((&last[0]["kind"], &last[0]["id"], &last[0]["only"]), (&json!("context"), &json!("breakdown"), &json!(["chat-a", "chat-b"])), "{menus:?}");
+    app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m1", "kind": "menu", "item": "breakdown", "args": { "id": "chat-a" } }])));
+    assert!(app.wait_until(|a| a.find("droid-context-breakdown").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("CONTEXT USAGE") && tree.contains("50K/200K tokens (25.0%) · compaction at 200K"), "{tree}");
+    assert!(tree.contains("Free Space") && tree.contains("150K tokens (75.0%)") && tree.contains("MCP servers"), "{tree}");
+    assert!(tree.contains("skill-7") && tree.contains("skill-3") && !tree.contains("skill-2\"") && tree.contains("Show 2 more"), "the fold: {tree}");
+    app.click("droid-context-fold");
+    assert!(app.wait_until(|a| a.tree().contains("Show less")), "{}", app.tree());
+    assert!(app.tree().contains("skill-1"), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}

@@ -10,9 +10,11 @@ use zeron_proto::SlashCommand;
 
 use super::normalize::string;
 
-/// The `/` entries for a `list_commands` and a `list_skills` answer:
-/// custom commands first, then skills, as the app groups them.
-pub(super) fn slash_commands(commands: &Value, skills: &Value) -> Vec<SlashCommand> {
+/// The `/` entries for a `list_commands` and a `list_skills` answer, after
+/// the app's own (`app`, [`super::app_commands::rows`]): custom commands
+/// first, then skills, as the app groups them, none named as one of the
+/// app's in any case (`zOo`, R:848611-848651).
+pub(super) fn slash_commands(commands: &Value, skills: &Value, app: Vec<SlashCommand>) -> Vec<SlashCommand> {
     let custom = commands["commands"]
         .as_array()
         .into_iter()
@@ -44,9 +46,11 @@ pub(super) fn slash_commands(commands: &Value, skills: &Value) -> Vec<SlashComma
                 input_hint: None,
             })
         });
-    let mut entries: Vec<SlashCommand> = Vec::new();
+    let mut entries: Vec<SlashCommand> = app;
+    let own = entries.len();
     for entry in custom.chain(skills) {
-        if !entries.iter().any(|e| e.name == entry.name) {
+        let theirs = entries[..own].iter().any(|e| e.name.eq_ignore_ascii_case(&entry.name));
+        if !theirs && !entries.iter().any(|e| e.name == entry.name) {
             entries.push(entry);
         }
     }
@@ -69,9 +73,17 @@ mod tests {
             {"name": "off", "description": "Disabled", "enabled": false},
             {"name": "review-pr", "description": "Same name as a command"},
         ]});
-        let entries = slash_commands(&commands, &skills);
+        let entries = slash_commands(&commands, &skills, Vec::new());
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["review-pr", "wiki"]);
         assert_eq!(entries[0].input_hint.as_deref(), Some("<number>"));
+    }
+
+    #[test]
+    fn the_apps_own_come_first_and_keep_their_names() {
+        let commands = json!({"commands": [{"name": "Compress", "description": "Mine"}, {"name": "deploy"}]});
+        let entries = slash_commands(&commands, &json!({}), super::super::app_commands::rows(true));
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["compress", "handoff", "create-skill", "deploy"]);
     }
 }

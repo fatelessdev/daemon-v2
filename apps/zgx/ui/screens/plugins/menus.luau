@@ -12,6 +12,10 @@
 -- (it needs "ui.add"); choosing it runs `run(context)` in the plugin.
 -- Items show under their plugin's name, so you can tell whose they are.
 -- An item with `only` (session ids) shows on those rows alone.
+--
+-- Daemon: kind "context" (context { id }, the open chat) takes a click on
+-- the composer's context ring: the first such item for the chat runs
+-- (`M.first`); the Droid plugin's context breakdown (B15a).
 
 local M = {}
 
@@ -40,6 +44,19 @@ function M.entries(kind: string, context: { [string]: any }): { any }
 		end
 	end
 	return out
+end
+
+-- Daemon: the first of `kind`'s items for `context`, as what runs it, or
+-- nil when there's none.
+function M.first(kind: string, context: { [string]: any }): (() -> ())?
+	for _, item in M.items:get() do
+		if item.kind == kind and (item.only == nil or table.find(item.only, context.id) ~= nil) then
+			return function()
+				ui.invoke("plugins.menu", { plugin = item.plugin, id = item.id, context = context })
+			end
+		end
+	end
+	return nil
 end
 
 -- `entries` with `kind`'s items added at its end, after a separator.

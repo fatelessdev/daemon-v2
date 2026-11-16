@@ -59,6 +59,37 @@ pub struct DroidSessionState {
     /// desktop app's Subagents panel lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
+    /// The last of Factory's app commands a run took in place of a message
+    /// (`/compress`, `/handoff`, `/create-skill`), while it runs and until
+    /// a window takes what it came to ([`DroidSessionAction::TakeAppCommand`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_command: Option<AppCommand>,
+}
+
+/// One of Factory's app commands a Droid run took (the desktop app runs them
+/// itself: `S3`, `ly`, `J1`, R:876173-876342), and what it came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCommand {
+    /// Counts up per session, so a window takes each outcome once.
+    pub seq: u64,
+    /// `compress`, `handoff` or `create-skill`.
+    pub name: String,
+    /// Still on its way (Droid summarizing).
+    #[serde(default)]
+    pub running: bool,
+    /// The text after the command: `/create-skill`'s workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What a compaction answered: how many messages it replaced, and the
+    /// handoff's new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session: Option<String>,
+    /// Why it failed, as Droid said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A subagent a session started: its invocation summary
@@ -422,6 +453,18 @@ pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DroidSessionAction {
+    /// What app command `seq` came to, taken once ([`AppCommand`]; null
+    /// when it still runs, was taken, or a later one stands).
+    #[serde(rename_all = "camelCase")]
+    TakeAppCommand { seq: u64 },
+    /// `/create-skill`'s fork made ready as the desktop app readies it
+    /// (`HZd`, R:867461-867505, steps 3-5): loaded, put in Spec mode, its
+    /// skills listed. Answers the skills' files.
+    PrepareSkillCreation,
+    /// `/create-skill`'s ready fork sent `text` as the person's message
+    /// (`HZd` step 6, `add_user_message`). Answers `{}`.
+    #[serde(rename_all = "camelCase")]
+    StartSkillCreation { text: String },
     /// The new session a spec's approval made for this client to start, once
     /// (`spec_handoff_session_created`). Answers `SpecHandoff` or null.
     TakeSpecHandoff,

@@ -82,6 +82,10 @@ enum Pending {
     Commands,
     /// `list_skills`, for the same popup.
     Skills,
+    /// One of Factory's app commands sent as Droid's `compact_session`
+    /// ([`Runner::app_command`]): its number, and whether it opened the turn
+    /// its answer ends.
+    AppCommand { seq: u64, name: &'static str, opened: bool },
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -155,6 +159,8 @@ pub(super) struct Runner {
     /// The session's custom commands and skills, as last listed.
     commands: Value,
     skills: Value,
+    /// Whether the `/` list last sent offered `/create-skill`.
+    advertised_skill_creation: bool,
     /// Droid's daemon let the session go (idle too long, its process ended,
     /// closed): the run ends, and the next message loads it again, as the
     /// desktop app reloads a session "on next interaction".
@@ -242,6 +248,7 @@ impl Runner {
             children: HashMap::new(),
             commands: Value::Null,
             skills: Value::Null,
+            advertised_skill_creation: true,
             unloaded: false,
             reported_model: None,
         }
@@ -602,10 +609,14 @@ impl Runner {
         let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
         let message_id = self.request.env.get(super::MESSAGE_ID_ENV).cloned();
-        let opener = self.submit(&prompt, &attachments, message_id)?;
-        self.begin();
-        self.opener = Some(opener);
-        self.first = true;
+        if let Some(command) = super::app_commands::parse(&prompt, self.skill_creation()) {
+            self.app_command(command).await?;
+        } else {
+            let opener = self.submit(&prompt, &attachments, message_id)?;
+            self.begin();
+            self.opener = Some(opener);
+            self.first = true;
+        }
         for frame in backlog {
             self.frame(frame).await?;
         }
@@ -617,7 +628,7 @@ impl Runner {
             tokio::select! {
                 frame = self.host.next() => self.frame(frame?).await?,
                 steer = steering.recv(), if open => match steer {
-                    Some(steer) => self.steer(steer)?,
+                    Some(steer) => self.steer(steer).await?,
                     None => open = false,
                 },
                 _ = self.turn.stop_requested() => self.stop(),
@@ -698,17 +709,106 @@ impl Runner {
         self.emit(AgentEvent::Mission { update }).await
     }
 
-    async fn advertise_commands(&self) -> Result<(), HarnessError> {
+    async fn advertise_commands(&mut self) -> Result<(), HarnessError> {
+        let skill_creation = self.skill_creation();
+        self.advertised_skill_creation = skill_creation;
         self.emit(AgentEvent::AvailableCommands {
-            commands: super::commands::slash_commands(&self.commands, &self.skills),
+            commands: super::commands::slash_commands(
+                &self.commands,
+                &self.skills,
+                super::app_commands::rows(skill_creation),
+            ),
         })
         .await
     }
 
+    /// Whether `/create-skill` is offered: not while the session's mission
+    /// holds it ([`Mission::holds_skill_creation`]).
+    fn skill_creation(&self) -> bool {
+        !self.mission.holds_skill_creation()
+    }
+
+    /// One of Factory's app commands in place of a message
+    /// ([`super::app_commands`]; the user, 2026-11-16: "run by the engine").
+    /// `/compress` and `/handoff` are Droid's `compact_session` on this run's
+    /// own connection (no 30 s cap: a summary takes longer), as the desktop
+    /// app's `S3` and `ly` call `compactSession(session, instructions)` and
+    /// `compactSession(session, instructions, "handoff")` (R:876173-876232),
+    /// with no idle check of their own (Droid refuses during a turn).
+    /// `/create-skill` asks Droid nothing: the window opens its dialog with
+    /// the text (`J1`, R:876335-876342). What each comes to goes to the
+    /// session store, for the window to take
+    /// ([`super::store::take_app_command`]). An idle session's command is a
+    /// turn of its own, so the chat shows it working until it ends.
+    async fn app_command(&mut self, command: super::app_commands::AppCommand) -> Result<(), HarnessError> {
+        use super::app_commands::AppCommand;
+        let port = super::daemon_client::port(&self.request.env);
+        let seq = super::store::next_command_seq(port, &self.session);
+        let opened = !self.active;
+        if opened {
+            self.begin();
+        }
+        let mut noted = zeron_proto::droid_session::AppCommand {
+            seq,
+            name: command.name().to_owned(),
+            running: true,
+            ..Default::default()
+        };
+        match command {
+            AppCommand::CreateSkill(text) => {
+                noted.running = false;
+                noted.text = text;
+                super::store::note_app_command(port, &self.session, noted);
+                if opened {
+                    self.end(DoneStatus::Completed).await?;
+                }
+            }
+            AppCommand::Compress(instructions) | AppCommand::Handoff(instructions) => {
+                let handoff = noted.name == "handoff";
+                let params = super::compact_params(&self.session, instructions.as_deref(), handoff);
+                let id = self.client.request("daemon.compact_session", params)?;
+                self.pending.insert(id, Pending::AppCommand { seq, name: if handoff { "handoff" } else { "compress" }, opened });
+                super::store::note_app_command(port, &self.session, noted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Droid answered an app command's `compact_session`: how many messages
+    /// the summary replaced and, for a handoff, its new session; or why not.
+    async fn app_command_done(
+        &mut self,
+        seq: u64,
+        name: &str,
+        opened: bool,
+        result: Result<Value, Failure>,
+    ) -> Result<(), HarnessError> {
+        let port = super::daemon_client::port(&self.request.env);
+        let mut noted = zeron_proto::droid_session::AppCommand {
+            seq,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        match result {
+            Ok(answer) => {
+                noted.removed = answer["removedCount"].as_u64();
+                noted.new_session = answer["newSessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            Err(failure) => noted.error = Some(failure.message),
+        }
+        super::store::note_app_command(port, &self.session, noted);
+        if opened && self.active {
+            self.end(DoneStatus::Completed).await?;
+        }
+        Ok(())
+    }
+
+    /// Prompts and app commands Droid has yet to answer: the run waits for
+    /// them before it ends.
     fn pending_prompts(&self) -> usize {
         self.pending
             .values()
-            .filter(|p| matches!(p, Pending::Prompt))
+            .filter(|p| matches!(p, Pending::Prompt | Pending::AppCommand { .. }))
             .count()
     }
 
@@ -750,7 +850,7 @@ impl Runner {
         Ok(())
     }
 
-    fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
+    async fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
         // Settings apply on the live session before the prompt they came
         // with: Droid handles requests in order.
         if let Some(next) = steer.config {
@@ -779,6 +879,17 @@ impl Runner {
             // A new turn of a chat still in plan mode plans again.
             self.left_plan = false;
             self.update_settings()?;
+        }
+        if let Some(command) = super::app_commands::parse(&steer.prompt, self.skill_creation()) {
+            // Taken here, so delivered: the engine closes the reply at this
+            // boundary and retires the steer, as Droid's echo would have it.
+            let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
+            self.emit(AgentEvent::Steered {
+                assistant_message_id: Some(old),
+                next_assistant_message_id: Some(self.assistant.clone()),
+            })
+            .await?;
+            return self.app_command(command).await;
         }
         let id = self.submit(&steer.prompt, &steer.attachments, steer.message_id)?;
         self.deliveries.insert(id.clone());
@@ -1096,6 +1207,11 @@ impl Runner {
             }
             (Pending::Commands | Pending::Skills, Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing commands: {}", failure.message);
+                // The app's own rows stand without Droid's.
+                self.advertise_commands().await?;
+            }
+            (Pending::AppCommand { seq, name, opened }, result) => {
+                self.app_command_done(seq, name, opened, result).await?;
             }
             (Pending::Agents(sent), Ok(listing)) => {
                 for (agent, title) in super::daemon_client::lead_agents(&listing, &self.session) {
@@ -1223,6 +1339,10 @@ impl Runner {
         if let Some(events) = self.mission.notification(&self.session, n) {
             for event in events {
                 self.emit(event).await?;
+            }
+            // The mission took `/create-skill` away or gave it back.
+            if self.skill_creation() != self.advertised_skill_creation {
+                self.advertise_commands().await?;
             }
             // Usage also measures the context, below.
             if string(n, "type") != "session_token_usage_changed" {
@@ -1878,5 +1998,97 @@ mod background_tests {
         assert_eq!(killed["processId"], "tool-1");
         assert_eq!(Some(&killed["sessionId"]), session.as_ref());
         run.abort();
+    }
+    /// A fake daemon that opens a session and answers `compact_session`
+    /// with `compacted`, telling each call it hears.
+    async fn compacting_daemon(compacted: Value) -> (u16, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (calls_tx, calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.initialize_session" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}})]
+                }
+                "daemon.compact_session" => vec![json!({"type": "response", "id": frame["id"], "result": compacted.clone()})],
+                _ => vec![],
+            }
+        })
+        .await;
+        (port, calls)
+    }
+
+    /// Run `prompt` to its end on the daemon at `port`: what it emitted.
+    async fn run_to_end(port: u16, prompt: &str) -> Vec<AgentEvent> {
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut asked = request(None);
+        asked.prompt = prompt.into();
+        asked.env.insert("ZERON_DROID_DAEMON_PORT".into(), port.to_string());
+        let mut runner = Runner::new(host, tx, asked);
+        let (steer, mut steering) = mpsc::channel(1);
+        drop(steer);
+        tokio::time::timeout(WAIT, runner.run(&mut steering)).await.unwrap().unwrap();
+        drop(runner);
+        let mut events = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_typed_compress_is_droids_compaction_not_a_message() {
+        let (port, mut calls) = compacting_daemon(json!({"newSessionId": null, "removedCount": 5})).await;
+        let events = run_to_end(port, "/compress keep the API notes").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message"), "never sent to Droid as a message");
+        let (_, compact) = heard.iter().find(|(m, _)| m == "daemon.compact_session").unwrap();
+        assert_eq!(compact["customInstructions"], "keep the API notes", "S3: compactSession(session, instructions)");
+        assert!(compact.get("mode").is_none());
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })),
+            "the turn it opened ends with Droid's answer"
+        );
+        let commands = events.iter().find_map(|e| match e {
+            AgentEvent::AvailableCommands { commands } => Some(commands.clone()),
+            _ => None,
+        });
+        assert!(commands.is_none_or(|c| c[0].name == "compress"));
+        let session = session.as_str().unwrap();
+        let taken = super::super::store::take_app_command(port, session, 1).expect("noted for the window");
+        assert_eq!((taken.name.as_str(), taken.removed, taken.running), ("compress", Some(5), false));
+    }
+
+    #[tokio::test]
+    async fn a_typed_handoff_asks_for_a_new_session_and_create_skill_asks_droid_nothing() {
+        let (port, mut calls) = compacting_daemon(json!({"newSessionId": "s-new", "removedCount": 9})).await;
+        run_to_end(port, "/handoff").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        let (_, compact) = heard.iter().find(|(m, _)| m == "daemon.compact_session").unwrap();
+        assert_eq!(compact["mode"], "handoff", "ly: compactSession(session, instructions, \"handoff\")");
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!((taken.name.as_str(), taken.new_session.as_deref()), ("handoff", Some("s-new")));
+
+        let (port, mut calls) = compacting_daemon(json!({})).await;
+        let events = run_to_end(port, "/create-skill  Triage CI ").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message" || m == "daemon.compact_session"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!((taken.name.as_str(), taken.text.as_deref()), ("create-skill", Some("Triage CI")), "J1's trimmed args");
     }
 }

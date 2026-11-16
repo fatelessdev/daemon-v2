@@ -120,10 +120,12 @@ impl Bridge {
         });
     }
 
-    fn droid_session_heard(&self, chat: &str, ticket: u64, frame: &Json) {
+    fn droid_session_heard(self: &Rc<Self>, chat: &str, ticket: u64, frame: &Json) {
         if self.droid.borrow_mut().sessions.heard(chat, ticket, frame) {
             self.droid_publish();
         }
+        // Daemon: an app command the driver ran, finished (session_actions.rs).
+        self.droid_take_app_command(chat);
     }
 
     fn droid_session_ended(self: &Rc<Self>, chat: &str, ticket: u64, why: &str) {

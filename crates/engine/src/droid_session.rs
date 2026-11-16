@@ -56,6 +56,21 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
     }
     let Params { session_id, action } = zeron_rpc::parse_params(params)?;
     let done = match action {
+        DroidSessionAction::TakeAppCommand { seq } => {
+            let taken = zeron_harness::droid::take_app_command(&session_id, seq);
+            // A compaction in place left the session idle with no
+            // working-state broadcast, as `Compact` below.
+            if taken.as_ref().is_some_and(|c| c.name == "compress" && c.error.is_none()) {
+                crate::droid_mirror::nudge(&session_id);
+            }
+            Ok(taken.map(|taken| serde_json::to_value(taken).unwrap_or_default()).unwrap_or(serde_json::Value::Null))
+        }
+        DroidSessionAction::PrepareSkillCreation => zeron_harness::droid::prepare_skill_creation(&session_id)
+            .await
+            .map(|files| serde_json::json!(files)),
+        DroidSessionAction::StartSkillCreation { text } => zeron_harness::droid::start_skill_creation(&session_id, &text)
+            .await
+            .map(|()| serde_json::json!({})),
         DroidSessionAction::ChangeDirectory { .. } => {
             return Err(RpcError::BadParams("changing a session's folder needs its chat".into()));
         }

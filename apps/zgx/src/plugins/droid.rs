@@ -37,9 +37,14 @@
 //! while shown (progress_bridge.rs); each row says whether its workstream is
 //! on the Ledger (`ledger`).
 //!
+//! And a chat's session actions (session_actions.rs): `session_act`, the
+//! context breakdown, `/create-skill`'s fork, and each app command the Droid
+//! driver ran (`/compress`, `/handoff`, `/create-skill`) taken once from the
+//! chat's session state and told to the plugin as `sessions[chat].events`,
+//! with a handoff's new chat's `continues`.
+//!
 //! Next, not wired yet: `missions` (`ListMissions`), the session state's
-//! loops and returned draft, and the session actions (`DroidSessionAction`,
-//! `LaunchDroidWorkstream`).
+//! loops and returned draft, and `LaunchDroidWorkstream`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -51,14 +56,19 @@ use super::github::Retry;
 mod automations;
 mod automations_bridge;
 mod bridge;
+mod context_breakdown;
+mod create_skill;
 mod ledger;
 mod listener_flow;
 mod listeners;
 mod listeners_bridge;
+mod new_chat;
 #[cfg(test)]
 mod page_tests;
 mod progress;
 mod progress_bridge;
+mod session_actions;
+mod session_actions_bridge;
 mod session_watch;
 mod session_watch_bridge;
 mod shared_folder;
@@ -86,10 +96,12 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // for a plugin that may also see your files.
         Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
         Some("folder") => Ok(Asked::Folder { title: asked["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Choose a Folder").to_string() }),
-        // Daemon: a spec's or mission's review (spec.rs).
-        Some(op) => match spec::call(op, asked) {
-            Some(review) => review.map(Asked::Review),
-            None => automations::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())),
+        // Daemon: a spec's or mission's review (spec.rs), a chat's session
+        // actions (session_actions.rs).
+        Some(op) => match (spec::call(op, asked), session_actions::call(op, asked)) {
+            (Some(review), _) => review.map(Asked::Review),
+            (None, Some(session)) => session.map(Asked::SessionOp),
+            (None, None) => automations::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())),
         },
         None => Err(UNKNOWN.into()),
     }
@@ -128,6 +140,9 @@ pub enum Asked {
     /// A spec's or mission proposal's review answered, saved or its file
     /// opened (spec.rs, spec_bridge.rs).
     Review(spec::Op),
+    /// Daemon: one of a chat's session actions (session_actions.rs,
+    /// session_actions_bridge.rs).
+    SessionOp(session_actions::Op),
 }
 
 /// How an engine call's answer reaches the plugin.

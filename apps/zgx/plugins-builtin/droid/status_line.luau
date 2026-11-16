@@ -3,7 +3,9 @@
 -- reply, worded and ordered as the Factory desktop app's active-session
 -- status (renderer R:878660-878705; the proxy decides it,
 -- crates/proto/src/droid_status_line.rs): compacting the conversation, with
--- its spinner, then a model retry while the session works. Factory draws it
+-- its spinner, then a model retry while the session works; and a typed
+-- `/compress` or `/handoff` at work ("Compressing history...", Factory's
+-- `droidStatusIndicator.compacting` I:13092, with its spinner). Factory draws it
 -- as a line over the composer; here it stands in the turn's working word's
 -- place for as long as it applies, as the GPUI app had it replace its
 -- strip's word (crates/ui/src/shell.rs 13237-13245): the user's placement,
@@ -31,6 +33,10 @@ return function(zeron: any, droid: any)
 		end
 		if status.key == "compacting" then
 			return { text = zeron.s("status_line.compacting"), spinner = status.spins == true }
+		elseif status.key == "compressing" then
+			-- (A typed `/compress` or `/handoff` at work: Factory's
+			-- `droidStatusIndicator.compacting`, its spinner beside.)
+			return { text = zeron.s("status_line.compressing"), spinner = status.spins == true }
 		elseif status.key == "retrying" then
 			return { text = zeron.s("status_line.retrying", { attempt = status.attempt or 1 }), spinner = status.spins == true }
 		end
