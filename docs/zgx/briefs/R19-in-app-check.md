@@ -44,4 +44,21 @@ Stop zgx (its pid), its engine (only the one whose exe is the worktree's `target
 
 ## Result
 
-(Filled by the planning session after checking the evidence.)
+### Run 1 (2026-11-16, about 03:00 to 03:25 UTC, Haiku 5.5 at high effort), checked by session 19
+
+Evidence: `.claude\skillserify-droid-harness\evidence61116T030449Z-r19-in-app\` in the worktree (`checks.md`, 00-16b). The user's Droid daemon (17128) was alive before and after; `-Check` passed (after the fix below); every test process was stopped by pid.
+
+**Session 19 looked at 07, 08, 08b, 11, 13, 13b, 15 and 16b itself.**
+
+- 1 B10: PARTIAL. A wallpaper was chosen in the test data folder (the switch hides while none is, `appearance.luau` ~640); art on Home (01d) and behind the lead's chat (05, and every chat screenshot after); the switch reads on. Off and on again not done: the row sits below the 820 px window and the inspector can't scroll it.
+- 2 Workstreams row: PASS (02). The second "Release train" row (0 agents) is a chat a previous run left in the test data folder, whose lead isn't on this run's Droid: a chat-only row, as designed.
+- 3 Panel's empty page: PASS, seen in 07: Migration M above Automations A.
+- 4 B12 Migration tab: PASS, seen in 08 and 08b: title, chips promise.md and plan.md, the meter, History (Branch cut, Checks started), Now with "Updated 13 minutes ago", "Checks running", **most checks pass** in bold and "the plan" as plain words, Active "Run the checks" opening to its description and two agents, "Agent unavailable" dimmed, Up next. The checker's FAIL on "Agent 7dd3f4db" instead of "Builder" is the seed's fault: Droid ignores `title` at `initialize_session` (only automations get one, `droid-request-handler.ts` ~6380), so the agent has no title and Factory's roster name applies ("Agent" + first 8, R:902237-902243). Pressing the agent opens its chat (08c).
+- 5 Letter M: PASS in part: on a new tab's home, key m opened Migration (09b); closing the tab first wasn't found.
+- 6 B11 Listener card: PASS, seen in 11, with one bug: the card shows Listener / Sentry triage, the description, Data sources GitHub daemon-v2 and Sentry web, Open listener agent; **the GitHub mark is blank** (Sentry's bell draws). "Open listener agent" opens Sentry triage as its own chat (12), not inside the lead's.
+- 7 B11 flow: PASS in part, seen in 13b: the flow draws above the stats with TRIAGE, SIGNALS, AGENTS, PRS and the bell on the integrations slab (no GitHub mark there either); Triage opens Sentry triage's chat (13 is that chat). Hover tooltips not proven. The faces are near black on the raised surface: a look choice for the user.
+- 8 Bug A: PASS, seen in 15: no "Create with Droid" dialog over the lead's Automations tab. Observation: Continue in chat appends the draft to text already in the new chat's composer (14a; `zeron.compose.insert` inserts, Zeron's own behaviour).
+- 9 Bug E: PASS, seen in 16b: "No visual output available" and "Run the automation to generate a visual" in readable text.
+- 10 B7, B9: BLOCKED: serve.ts has no trigger for compacting, a model retry or a background process.
+
+**Bugs:** the GitHub mark in a plugin (`ui.svg { src = "assets/icons/github-mark.svg" }` doesn't resolve; the reference's way round is `ui.svg { code = … }`), to fix. The launch script's `-Check` threw on its first log line (`$keeperOff` overwrote `$KeeperOff`, PowerShell names ignore case; the port check ran before it on every line): fixed by session 19 in both on-disk copies (`$sawKeeperOff`).
