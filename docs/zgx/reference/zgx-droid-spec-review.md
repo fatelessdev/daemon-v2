@@ -1,7 +1,7 @@
 ---
 title: zgx pieces a spec review build calls (5.23)
 kind: builder's notes (not a finding)
-checked: 4add396917c019404e9b28147f9d0c111e3af1d9
+checked: bc6cc5be18a368f404d235126b6a80ff7a59b969
 sources:
   - apps/zgx/src/chat.rs
   - apps/zgx/ui/ds/activity.luau
@@ -29,6 +29,21 @@ sources:
   - apps/zgx/ui/screens/chat/review_open.luau
   - apps/zgx/ui/screens/chat/session.luau
   - apps/zgx/ui/screens/chat/lane_tab.luau
+  - apps/zgx/plugins-builtin/droid/plan_pane.luau
+  - apps/zgx/plugins-builtin/droid/plan_bar.luau
+  - apps/zgx/plugins-builtin/droid/locales/en.json
+  - apps/zgx/plugins-sdk/zeron.luau
+  - apps/zgx/src/plugins/mod.rs
+  - apps/zgx/src/plugins/surfaces.rs
+  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/ui/screens/plugins/init.luau
+  - apps/zgx/ui/screens/panel/plugin_tab_close.luau
+  - apps/zgx/src/plugins/droid/page_tests.rs
+  - apps/zgx/ui/droid_plan_fixture.luau
+  - crates/engine/src/droid_review.rs
+  - crates/engine/src/rpc.rs
+  - crates/engine/src/sessions.rs
+  - crates/rpc/src/lib.rs
 ---
 
 Where things are, for the spec review build (design in `docs/zgx/findings/5.23-spec-review-on-zgx.md` §4).
@@ -109,3 +124,74 @@ Where things are, for the spec review build (design in `docs/zgx/findings/5.23-s
 - Words: `ds.review_card.*` in `ui/locales` (merged with `tools/i18n.py`; on Windows run it with an `fcntl` stub, because the tool imports it). Watch out: `merge` with `--locales <plugin>` still rewrites `ui/ds/locale_en.luau` from the plugin's catalog, which empties it. Run `tools/i18n.py fallback` afterwards.
 - Luau trap: a statement that starts with `(` (for example `(require :: any)(…)`) straight after another line is "Ambiguous syntax", and it stops the whole panel from loading. Assign to a local first.
 - H5: `store.luau` `escape_chat(id, running, ask?)` and `escape()` do nothing for an ask of kind `"review"`. `lane_tab.luau` passes `session.ask`.
+
+Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md`, which covers the same topic. All paths are relative to the worktree root.
+
+## The Plan tab (plugin side)
+
+- `apps/zgx/plugins-builtin/droid/plan_pane.luau`: `require("./plan_pane")(zeron, droid)` returns:
+  - `KIND` ("droid-plan");
+  - `data(chat, tool, kind, title, pending)`: the tab's data, key `plan:<chat>`;
+  - `Tab(tab)`: the body that `zeron.tab` registers;
+  - `opener()`: a node of nothing at `hook:chat.transcript` that calls `panel.open_tab{…, replace = true}` once for each request.
+  - Wired in `init.luau` (look for `plan_pane`).
+- **Where the pane's state lives.** A tab's data is static while it is mounted, so the state sits in a plugin-level table, `reviews`, keyed `<chat>:<tool>`. Each entry's `ui.state`s are named `droid.plan.<n>.*` (snap, submitting, failed, level, choice, comments). `<n>` is a counter, so a cleared review never finds its old states again. `close()` drops the entry.
+- **B14c hooks in here.** `r.comments` (a `ui.state` of `{ {anchor, body} }`) is what `submit` sends and what both bars read (reject is disabled for a mission with no comments; Retry is disabled with none). B14c fills it from the selection menu and the comment UI. Nothing else in the pane needs to change.
+- `submit(choice)` is Plu's `m`:
+  - Approve calls `droid.review.answer(chat, request, {level, new_chat}, comments)`.
+  - Cancel with comments takes two steps: `answer(…, {outcome="cancel"}, {})`, then `failed=true`, then `droid.review.retry(chat, plan, comments)`, so the failure bar's "Sending feedback…" shows the way Factory's u/l flow does.
+  - The combined `with_message` path in `spec.rs`'s `answer` is not used by the pane.
+  - `HANDOFF_FAILED` (spec.rs's English constant) is matched to raise the toast.
+- `apps/zgx/plugins-builtin/droid/plan_bar.luau`: `require("./plan_bar")(zeron)` returns:
+  - `effective(chosen, offered)` and `next_level(now, offered)`;
+  - `Approval{review, submit}` and `Failure{review, retry}`.
+  - The `review` table they take: kind, levels, handoff, savings, default_level, plus the states level, choice, submitting, comments.
+  - Ids: droid-plan-autonomy, -reject, -approve, -approval, -failure, -retry.
+  - The New chat menu is `ui.menu(Menu.panel{…})` anchored on the approve button. A test reaches its row with the target `"\"New chat\""`.
+- Words live under `plan.*` in `locales/en.json`. zh-Hans falls back to them.
+
+## H6: closing and replacing a plugin's tab
+
+- SDK (`apps/zgx/plugins-sdk/zeron.luau`, in the panel context):
+  - `open_tab{…, replace?}`;
+  - `close_tab{key}`, which invokes `plugin.<id>.close_tab {session|page, key}`.
+- After editing the SDK, copy it byte-for-byte into every plugin under `plugins-builtin/*` and `plugins-dev/*`. A test in examples_tests checks the copies.
+- Host side:
+  - the `plugin.{id}.close_tab` action in `apps/zgx/src/plugins/mod.rs` (line ~2423);
+  - `fn close_tab`, line ~2484: needs "panel.tabs" and refuses another plugin's page;
+  - `surfaces::close_tab`, line ~69;
+  - `"close_tab"` in `grants.rs` OWN_ACTIONS;
+  - the request `panel_tab_close`, then `ui/screens/plugins/init.luau` (line ~221), then `Panel.close_plugin_tab`.
+- Panel side, in `ui/screens/panel/init.luau`:
+  - `open_plugin_tab` (line ~588): with `replace`, the found tab is closed and opened afresh when its data differs.
+  - `close_plugin_tab` (line ~606).
+  - The logic for both sits in the new `ui/screens/panel/plugin_tab_close.luau`: `differs`, and `close`, which uses the shown panel's closer when the tab is the one shown.
+  - `init.luau` has a v2 copy, so re-bless with `ZERON_V2_BLESS=1 cargo test --bin zeron-zgx zeron_v2_is_in_step`.
+
+## Row 140: an answered call's input, read from the run journal
+
+- Engine:
+  - `crates/engine/src/droid_review.rs`: `input_of(ToolCall)` maps ExitSpecMode and ProposeMission to `{kind, plan, title?}`; `read(journal, doc, tool)`; `serve` checks the host the way ReadToolOutput does.
+  - Hooks: `mod droid_review;` in lib.rs; `SessionsEngine::run_journal()` in sessions.rs (line ~749).
+  - `methods::READ_REVIEW_INPUT` = "ReadReviewInput", in `crates/rpc/src/lib.rs` (line ~302). It is on the forwardable list and dispatched in `crates/engine/src/rpc.rs` (lines ~2661 and ~6197). It is not on the agent allow-list.
+- zgx proxy:
+  - `spec.rs`: `Op::Input`, `input_params(chat, tool, host)`, `input_read(answer)`.
+  - `spec_bridge.rs` (line ~99): calls the engine with `crate::chat::host_of(&chat)`.
+- Plugin: `droid.review.input(chat, tool)`, which sends op `review_input`.
+- Card (outside the plugin):
+  - `ui/screens/chat/review_open.luau` caches the reads and serves them through the handler `input(tool, got)`.
+  - `ui/ds/review_card.luau` asks once a card is answered (`On.input`, optional), then shows the title and opens the tab read-only.
+
+## Tests
+
+- `apps/zgx/src/plugins/droid/page_tests.rs`, test `the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does`, uses the fixture `ui/droid_plan_fixture.luau`.
+  - The fixture's modes: spec, mission, answered and transcript.
+  - It plays `plugin.droid.droid_call` by op.
+  - `page_in` also registers `droid_watch_reviews`, `droid_watch_session` (needed by the plugin's other nodes at `hook:chat.transcript`) and `close_tab`.
+  - The fixture's host only hears `close_tab`; it doesn't carry it out. So after a close, the test publishes the next request and then moves `droid_plan_fixture.mount` on, which mounts the tab afresh the way the opener's `open_tab` would. Tabs still mounted after their close read their call's input once their review leaves; that's the designed read-only path.
+- Pitfalls:
+  - A `@ds/button` `tooltip` takes a string or a node, never a function. For live words, use `Tooltip { function() … end }` (`ui/ds/tooltip.luau`). For a tooltip shown only sometimes, swap the button in a `ui.presence`, as the mission's reject does.
+  - A Python edit that writes `\0` puts a real NUL into a Luau file. Git then shows the file as binary, and `require` of the module returns a boolean.
+- v2: `ui/screens/panel/init.luau`'s H6 hooks weren't brought over to `ui/templates/zeron-v2/` (a v3-only change, as B14a's card-opener hook). Under v2, `close_tab` does nothing and `replace` is ignored; `plugins/init.luau` checks for `Panel.close_plugin_tab` before calling it.
+- `crates/engine/src/droid_review.rs` has 3 unit tests. `spec.rs` has `an_answered_calls_input_is_read_from_its_host`. `surfaces.rs` has `a_tab_is_closed_by_its_key`.
+- The TestApp API source lives in the cargo git checkout: `~/.cargo/git/checkouts/zgx-*/d391ea7/crates/zgx-script/src/testing.rs`. It has `find`, `target`, `click`, `wait_until`, `tree`, and `host.set_state`. Target syntax is documented at line ~570.

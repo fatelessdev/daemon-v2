@@ -43,7 +43,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-16 (session 22, after the reset): B14a is committed in the worktree (`4add3969`). ONE builder is running**, an Opus 5.5 subagent on B14b (the Plan tab, H6, and the journal read for answered cards, row 140), editing the worktree directly, committing nothing. If session 22 dies, check the worktree's `git status` for its partial work and hand the rest to a new builder from the brief. Then B14c, B15a to B15c, one at a time. (B14a's builder ran in its own worktree by mistake, `.claude/worktrees/agent-a2e76eba1ccf9128e`, branch `b14a-zgx-spec-review`, already fast-forwarded in; the harness has it locked: remove it and the branch once unlocked.)
+**As of 2026-11-16 (session 22): B14a (`4add3969`) and B14b (`bc6cc5be`) are committed in the worktree. ONE builder is running**, an Opus 5.5 subagent on B14c (comments, the composer focus call, pictures in the plan), editing the worktree directly, committing nothing. If session 22 dies, check the worktree's `git status` and hand the rest to a new builder from the brief. Then B15a to B15c. (B14a's builder left `.claude/worktrees/agent-a2e76eba1ccf9128e`, branch `b14a-zgx-spec-review`, already merged; remove both once the harness unlocks it.)
 
 ## How the user wants the work done
 

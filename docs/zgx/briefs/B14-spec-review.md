@@ -52,4 +52,5 @@ What you built, file by file; which upstream files and how many lines; the tests
 ## Status
 
 - B14a: built by an Opus builder, reviewed, tests rerun by the planning session (plugins::droid 96, i18n_tests 4, spec 20), committed `4add3969` (session 22). Its open points: row 140 (answered in B14b); `chat::tests::a_reload_moves_nothing` failed once under load in the full run, passes alone.
-- B14b: started session 22.
+- B14b: built by an Opus builder (two real bugs found by its tests and fixed: a NUL byte in `review_open.luau`, a function tooltip in `plan_bar.luau`), reviewed, tests rerun by the planning session (plugins::droid 98, i18n_tests 4, surfaces 6), committed `bc6cc5be`. Open: `with_message` in `spec.rs` is now called only by its unit test (delete or keep in B14c); under the v2 template `close_tab` does nothing (row 139).
+- B14c: started session 22.
