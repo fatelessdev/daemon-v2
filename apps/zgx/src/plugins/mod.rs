@@ -3344,6 +3344,17 @@ impl Bridge {
                 }
             }
         });
+        // Daemon (row 142): the composer given the keys, as Factory's review
+        // panel gives them back once a spec is sent back (`Plu`
+        // R:900984-900987).
+        host.action("zeron.compose.focus", {
+            let me = me.clone();
+            move |_| {
+                if let Some(b) = me.upgrade() {
+                    b.request("compose_focus", "", Value::Nil);
+                }
+            }
+        });
     }
 }
 

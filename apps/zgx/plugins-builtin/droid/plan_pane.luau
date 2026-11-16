@@ -16,6 +16,10 @@
 --   off while the plan is blank), and "Close spec review".
 -- - The plan through `@ds/markdown`, every block laid out (unwindowed);
 --   "No spec content." when blank. Read-only (deviation 84: no editor).
+--   Its comments (plan_comments.luau): text selected gets "Add comment",
+--   each comment a card under the paragraph it marks. Its pictures
+--   (plan_pictures.luau): a web address shown as it is, a file read through
+--   Droid's daemon (`IWd`, row 143).
 -- - The foot (plan_bar.luau): the approval bar while the review waits on
 --   the person or an answer is on its way, or the failure bar while a
 --   sent-back review's comments are unsent.
@@ -27,7 +31,8 @@
 --   the comments, then the comments as a message of their own; if that
 --   fails, the failure bar keeps them for Retry, which sends only the
 --   message. Done, the review is cleared and the tab closes (H6,
---   `panel.close_tab`), as Close does (R:900958-900980). A failure is only
+--   `panel.close_tab`), as Close does (R:900958-900980); a review sent
+--   back gives the composer the keys (R:900984-900987, row 142). A failure is only
 --   logged and the tab stays; a new chat that couldn't start closes it and
 --   says "Failed to continue the spec in a new chat" (`kVd` settles either
 --   way, `E0` R:876600).
@@ -44,6 +49,8 @@ local Text = require("@ds/text")
 local Icon = require("@ds/icon")
 local IconButton = require("@ds/icon_button").IconButton
 local Markdown = require("@ds/markdown")
+local Comments = require("./plan_comments")
+local Pictures = require("./plan_pictures")
 
 -- The proxy's word for a new chat that couldn't start (spec.rs
 -- `HANDOFF_FAILED`): matched, then said in the locale's words.
@@ -52,6 +59,8 @@ local HANDOFF_FAILED = "Failed to continue the spec in a new chat"
 return function(zeron: any, droid: any)
 	local M = {}
 	local bar = require("./plan_bar")(zeron)
+	local comments_of = Comments(zeron)
+	local pictures_of = Pictures(zeron, droid)
 
 	M.KIND = "droid-plan"
 
@@ -76,9 +85,13 @@ return function(zeron: any, droid: any)
 		level: any,
 		-- `p`: the chat the approval went to ("current" | "new").
 		choice: any,
-		-- B14c's comments: `{ { anchor, body } }`.
+		-- Its comments (plan_comments.luau): `{ { id, anchor, body, from,
+		-- to } }`, what `submit` sends (the proxy reads `anchor` and `body`).
 		comments: any,
 		read: boolean,
+		-- Its number (its states' names), and its comments made so far.
+		n: number,
+		made: number?,
 	}
 	local reviews: { [string]: Review } = {}
 	-- (Each made afresh: a cleared review's states aren't found again.)
@@ -99,6 +112,7 @@ return function(zeron: any, droid: any)
 				choice = ui.state(`{name}.choice`, "current"),
 				comments = ui.state(`{name}.comments`, {} :: { any }),
 				read = false,
+				n = made,
 			}
 			reviews[key] = r
 		end
@@ -277,6 +291,10 @@ return function(zeron: any, droid: any)
 				if type(answer) == "table" and type(answer.chat) == "string" then
 					zeron.open({ session = answer.chat })
 				end
+				-- (`b`: sent back, the composer takes the keys.)
+				if cancel then
+					zeron.focus_composer()
+				end
 			end
 			local function failure(err: any)
 				r.submitting:set(false)
@@ -331,6 +349,13 @@ return function(zeron: any, droid: any)
 			end
 			return "none"
 		end
+		-- Comments allowed (`D`, R:540280): while either bar shows.
+		local comments = comments_of.new(r, function(): boolean
+			return foot() ~= "none"
+		end)
+		local pictures = pictures_of(chat)
+		local view = ui.ref()
+
 		local function bar_review(): any
 			local s = r.snap:peek() or {}
 			return {
@@ -354,6 +379,7 @@ return function(zeron: any, droid: any)
 			header(title, plan, kind, close),
 			ui.scroll {
 				id = "droid-plan-body",
+				ref = view,
 				w_full = true,
 				grow = 1,
 				min_h = 0,
@@ -370,7 +396,7 @@ return function(zeron: any, droid: any)
 						py = "$space.4",
 						if key == "blank"
 							then Text { zeron.t("plan.empty"), style = "body", tone = "tertiary" }
-							else Markdown { text = plan },
+							else comments.Body(Markdown { text = plan, marks = comments.marks, pictures = pictures, group = `plan:{r.key}` }, view),
 					}
 				end, { w_full = true }),
 			},

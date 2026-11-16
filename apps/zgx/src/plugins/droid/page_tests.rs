@@ -1043,8 +1043,9 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     let window: Told = Told::default();
     let heard = window.clone();
     let (mut app, told) = page_in("droid_plan_fixture.luau", move |host| {
-        let (open, asked) = (heard.clone(), heard.clone());
+        let (open, asked, focus) = (heard.clone(), heard.clone(), heard.clone());
         host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
+        host.action("zeron.compose.focus", move |v: Value| focus.borrow_mut().push(("focus".into(), v.to_json())));
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             asked.borrow_mut().push(("droid_call".into(), v.to_string()));
@@ -1127,6 +1128,8 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     let asked = answers(&window);
     assert_eq!((&asked[1]["request"], &asked[1]["outcome"], &asked[1]["comments"]), (&json!("r3"), &json!("cancel"), &json!([])));
     assert!(app.wait_until(|_| closed(&told).len() == 2), "{:?}", told.borrow());
+    // (`Plu`: sent back, the composer takes the keys, R:900984-900987.)
+    assert_eq!(said(&window, "focus").len(), 1, "{:?}", window.borrow());
     ok(&app, &told, "sent back");
 
     // A new chat that couldn't start: said, and the tab closed.
@@ -1200,4 +1203,154 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     publish(&app, fresh("r10"));
     assert!(app.wait_until(|_| parsed(&told, "open_tab").len() == 2), "{:?}", told.borrow());
     ok(&app, &told, "opened");
+}
+
+/// The Plan tab's comments (plan_comments.luau), as Factory's spec reviewer
+/// (`Qco`, R:435560-436060) in Zeron's form (layout B): text selected in the
+/// plan (the host lending where its ends are, src/selection_ends.rs, H3)
+/// shows "Add comment"; it opens a draft under the paragraph, Escape drops
+/// it, Enter saves it as a card under the paragraph (the words marked,
+/// `@ds/markdown`'s marks, H4); a card's Delete takes it away; an approval
+/// carries the comments; a sent-back review sends them as a message of
+/// their own and gives the composer the keys (row 142). And the plan's
+/// pictures (row 143): a file read through the proxy, asked again after a
+/// connection that failed, a web address never read.
+#[test]
+fn the_plan_tabs_comments_mark_the_text_selected_and_go_with_the_answer() {
+    use std::cell::Cell;
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let failed_once = Rc::new(Cell::new(false));
+    let (mut app, told) = page_in("droid_plan_fixture.luau", move |host| {
+        let (focus, asked, failed_once, fetched) = (heard.clone(), heard.clone(), failed_once.clone(), heard.clone());
+        host.action("zeron.compose.focus", move |v: Value| focus.borrow_mut().push(("focus".into(), v.to_json())));
+        // (The network as a test has it: none, a picture from the web
+        // answered 404 at once.)
+        host.fetcher(move |request: zgx_script::Request| {
+            fetched.borrow_mut().push(("fetch".into(), request.url.clone()));
+            async move { Ok(zgx_script::Response { status: 404, headers: Vec::new(), body: Vec::new() }) }
+        });
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match v["op"].as_str() {
+                // (The first read's connection fails; the next is answered.)
+                Some("review_picture") if !failed_once.replace(true) => Err("connection closed".to_string()),
+                Some("review_picture") => Ok(json!({ "error": "ENOENT" })),
+                _ => Ok(serde_json::Value::Null),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+    });
+    crate::selection_ends::install(&app.host, app.ui.downgrade(), app.handle.clone());
+    let ok = |app: &TestApp, told: &Told, at: &str| {
+        assert_eq!(app.error(), None, "{at}");
+        assert!(said(told, "problem").is_empty(), "{at}: {:?}", told.borrow());
+    };
+    let calls = |window: &Told, op: &str| -> Vec<serde_json::Value> {
+        said(window, "droid_call").iter().map(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()).filter(|a| a["op"] == op).collect()
+    };
+    let spec = |request: &str, plan: &str| {
+        json!({ "reviews": { "c-spec": {
+            "kind": "spec", "plan": plan, "title": "Ship the parser", "request": request, "tool": "t-1",
+            "levels": ["off", "low", "medium"], "handoff": false, "default_level": "medium",
+        } } })
+    };
+    // A press let go after dragging across run `id`'s words, as a person
+    // selects them.
+    let select = |app: &mut TestApp, id: &str| {
+        app.frames(5);
+        let node = app.handle.find(id).unwrap_or_else(|| panic!("no run {id}: {}", app.tree()));
+        let b = app.ui.scene.borrow().bounds(node);
+        zgx_script::driver::drag_between(&mut app.ui, (b.x + 1., b.y + b.height / 2.), (b.x + b.width - 1., b.y + b.height / 2.));
+        app.frames(10);
+    };
+    let typed = |app: &mut TestApp, text: &str| {
+        app.ui.dispatch(zgx::input::InputEvent::Text(text.into()));
+        app.frames(5);
+    };
+    ok(&app, &told, "mounted");
+
+    publish(&app, spec("r1", "# The plan\n\nBuild the parser first."));
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    // Each run of the plan's words is named for the selection (H4).
+    assert!(app.handle.find("droid-plan-1:1.1").is_some() && app.handle.find("droid-plan-1:2.1").is_some(), "{}", app.tree());
+
+    // Selected: "Add comment"; Escape drops the draft.
+    select(&mut app, "droid-plan-1:2.1");
+    assert!(app.wait_until(|a| a.find("droid-plan-add-comment").is_some()), "the bar over the selection: {}", app.tree());
+    app.click("droid-plan-add-comment");
+    assert!(app.wait_until(|a| a.find("droid-plan-draft-save").is_some()), "the draft: {}", app.tree());
+    assert!(app.find("droid-plan-add-comment").is_none(), "no bar while drafting: {}", app.tree());
+    app.key(zgx::input::Key::Escape);
+    assert!(app.wait_until(|a| a.find("droid-plan-draft-save").is_none()), "{}", app.tree());
+
+    // Again; Enter saves it as a card under the paragraph.
+    select(&mut app, "droid-plan-1:2.1");
+    assert!(app.wait_until(|a| a.find("droid-plan-add-comment").is_some()), "{}", app.tree());
+    app.click("droid-plan-add-comment");
+    assert!(app.wait_until(|a| a.find("droid-plan-draft-save").is_some()), "{}", app.tree());
+    typed(&mut app, "Do it first");
+    app.key(zgx::input::Key::Enter);
+    assert!(app.wait_until(|a| a.find("droid-plan-comment-c1").is_some()), "the card: {}", app.tree());
+    assert!(app.find("droid-plan-draft-save").is_none(), "{}", app.tree());
+    let card = app.bounds("droid-plan-comment-c1");
+    let words = app.ui.scene.borrow().bounds(app.handle.find("droid-plan-1:2.1").expect("the run, named still"));
+    assert!(card.y >= words.y + words.height - 1., "under the paragraph: {card:?} {words:?}");
+
+    // A second, deleted.
+    select(&mut app, "droid-plan-1:1.1");
+    assert!(app.wait_until(|a| a.find("droid-plan-add-comment").is_some()), "{}", app.tree());
+    app.click("droid-plan-add-comment");
+    assert!(app.wait_until(|a| a.find("droid-plan-draft-save").is_some()), "{}", app.tree());
+    typed(&mut app, "Rename");
+    app.click("droid-plan-draft-save");
+    assert!(app.wait_until(|a| a.find("droid-plan-comment-c2").is_some()), "{}", app.tree());
+    app.hover("droid-plan-comment-c2");
+    // (Its Delete fades in, 120 ms.)
+    app.frames(15);
+    assert!(app.opacity("droid-plan-comment-delete-c2") > 0.99, "shown under the pointer");
+    app.click("droid-plan-comment-delete-c2");
+    assert!(app.wait_until(|a| a.find("droid-plan-comment-c2").is_none()), "{}", app.tree());
+    ok(&app, &told, "commented");
+
+    // Approved, the comment goes with the answer.
+    app.click("droid-plan-approve");
+    assert!(app.wait_until(|_| calls(&window, "review_answer").len() == 1), "{:?}", window.borrow());
+    let comments = &calls(&window, "review_answer")[0]["comments"];
+    assert_eq!(comments.as_array().map(Vec::len), Some(1), "{comments}");
+    assert_eq!((&comments[0]["anchor"], &comments[0]["body"]), (&json!("Build the parser first."), &json!("Do it first")), "{comments}");
+    assert!(said(&window, "focus").is_empty(), "approved: the composer keeps what it had");
+    ok(&app, &told, "approved");
+
+    // The next review, with a picture of a file and one from the web: sent
+    // back with a comment, the comment goes as a message of its own, and
+    // the composer takes the keys.
+    let plan = "Steps.\n\n![Shot](file:///C:/repo/docs/shot%20one.png)\n\n![Web](https://example.com/a.png)";
+    publish(&app, spec("r2", plan));
+    app.host.set_state("droid_plan_fixture.mount", Value::from("1")).unwrap();
+    app.frames(5);
+    assert!(app.wait_until(|a| a.find("droid-plan-approval").is_some()), "{}", app.tree());
+    assert!(app.wait_until(|_| calls(&window, "review_picture").len() == 2), "read again after the connection failed: {:?}", window.borrow());
+    let pictures = calls(&window, "review_picture");
+    assert!(pictures.iter().all(|p| p["chat"] == "c-spec" && p["path"] == "C:/repo/docs/shot one.png"), "{pictures:?}");
+    app.frames(20);
+    assert_eq!(calls(&window, "review_picture").len(), 2, "Droid's answer isn't asked again, nor the web's: {:?}", window.borrow());
+    assert_eq!(said(&window, "fetch"), vec!["https://example.com/a.png".to_string()], "the web's drawn as it is: {:?}", window.borrow());
+
+    select(&mut app, "droid-plan-2:1.1");
+    assert!(app.wait_until(|a| a.find("droid-plan-add-comment").is_some()), "{}", app.tree());
+    app.click("droid-plan-add-comment");
+    assert!(app.wait_until(|a| a.find("droid-plan-draft-save").is_some()), "{}", app.tree());
+    typed(&mut app, "More steps");
+    app.keys("cmd+Enter");
+    assert!(app.wait_until(|a| a.find("droid-plan-comment-c1").is_some()), "{}", app.tree());
+    app.click("droid-plan-reject");
+    assert!(app.wait_until(|_| !calls(&window, "review_retry").is_empty()), "{:?} {}", window.borrow(), app.tree());
+    let answered = calls(&window, "review_answer");
+    assert_eq!((&answered[1]["outcome"], &answered[1]["comments"]), (&json!("cancel"), &json!([])), "{answered:?}");
+    let retried = &calls(&window, "review_retry")[0];
+    assert_eq!((&retried["comments"][0]["anchor"], &retried["comments"][0]["body"]), (&json!("Steps."), &json!("More steps")), "{retried}");
+    assert!(app.wait_until(|_| !said(&window, "focus").is_empty()), "the composer takes the keys: {:?}", window.borrow());
+    ok(&app, &told, "sent back");
 }

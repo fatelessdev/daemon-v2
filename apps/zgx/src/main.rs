@@ -65,6 +65,8 @@ mod projects;
 mod relaunch;
 mod session_home;
 mod sessions;
+// Daemon (H3): the selection with its ends, lent to the Droid plugin.
+mod selection_ends;
 mod settings;
 #[cfg(target_os = "macos")]
 mod system_sound;
@@ -1031,6 +1033,7 @@ fn serve_with(
             None => view,
         }
     }));
+    selection_ends::install(&host, cx.ui.downgrade(), handle.clone());
     let devtools = if inspect {
         let session = zgx_script::inspect::Session::new(
             &cx.ui,

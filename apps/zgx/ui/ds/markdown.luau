@@ -49,6 +49,8 @@ local Math = require("@self/math")
 -- ```mermaid fences drawn as their diagrams (ds/mermaid).
 local Mermaid = require("@self/mermaid")
 local MarkdownFind = require("@self/markdown_find")
+-- Daemon (H4): standing marks (ds/markdown_marks).
+local MarkdownMarks = require("@self/markdown_marks")
 local locale = require("@self/locale")
 local look = require("@self/look")
 
@@ -129,6 +131,10 @@ export type Props = {
 	small: boolean?,
 	-- Its words' ink, where not the primary (a thought's, in the secondary).
 	ink: string?,
+	-- Daemon (H4): standing marks over its words, each run of words named
+	-- for the selection to say where it is (ds/markdown_marks). Not with
+	-- `find` or `window`.
+	marks: MarkdownMarks.Marks?,
 }
 export type FindAt = { key: string, block: number, k: number }
 export type Find = {
@@ -300,6 +306,8 @@ type Ctx = {
 	find: { q: string, cur: number, n: number }?,
 	-- Set a step smaller (Props' `small`).
 	small: boolean?,
+	-- Daemon (H4): the block being built's marks (ds/markdown_marks).
+	marks: MarkdownMarks.Building?,
 	-- The whole text now: a ```mermaid fence reads its end to know whether
 	-- it's still being written (ds/mermaid).
 	source: (() -> string)?,
@@ -653,6 +661,19 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		end
 	end
 	local inline = ui.theme.get("zeron.prose.code.inline")
+	-- (Daemon, H4: the run named, and its marks washed.)
+	local mark = MarkdownMarks.run(if ctx then ctx.marks else nil)
+	local mark_at = { at = 0 }
+	if mark then
+		props.id = mark.id
+	end
+	local function put(span: { [any]: any })
+		if mark then
+			MarkdownMarks.put(props, span, mark, mark_at)
+		else
+			table.insert(props, ui.span(span))
+		end
+	end
 	-- A find's matches in the paragraph's words, numbered on from the
 	-- block's count so far; each span cut where one starts or ends.
 	local f = if ctx then ctx.find else nil
@@ -684,7 +705,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 					span.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
 				end
 			end
-			table.insert(props, ui.span(span))
+			put(span)
 			return
 		end
 		-- Cut where a fading chunk starts and ends; its words' colour fading.
@@ -695,12 +716,12 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				if c then
 					piece.color = veil_color(veil, span.color or props.color, c)
 				end
-				table.insert(props, ui.span(piece))
+				put(piece)
 			end)
 			return
 		end
 		if #marks == 0 or span[1] ~= text then
-			table.insert(props, ui.span(span))
+			put(span)
 			return
 		end
 		local at = from
@@ -710,19 +731,19 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				if s > at then
 					local before = table.clone(span)
 					before[1] = string.sub(text, at - from + 1, s - from)
-					table.insert(props, ui.span(before))
+					put(before)
 				end
 				local hit = table.clone(span)
 				hit[1] = string.sub(text, s - from + 1, e - from + 1)
 				hit.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
-				table.insert(props, ui.span(hit))
+				put(hit)
 				at = e + 1
 			end
 		end
 		if at <= to then
 			local rest = table.clone(span)
 			rest[1] = string.sub(text, at - from + 1)
-			table.insert(props, ui.span(rest))
+			put(rest)
 		end
 	end
 	for _, run in list do
@@ -830,7 +851,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		end
 		if r.img then
 			pos += #MarkdownFind.PICTURE
-			table.insert(props, ui.span(span))
+			put(span)
 		else
 			emit(span, r.x)
 		end
@@ -867,6 +888,12 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?)
 	local asked = if ctx then ctx.link_chip else nil
 	if not asked then
 		return runs_now(list, style, ctx)
+	end
+	-- (Daemon, H4: built again, the run keeps its name.)
+	if ctx and ctx.marks then
+		local pinned = table.clone(ctx)
+		pinned.marks = MarkdownMarks.pin(ctx.marks)
+		ctx = pinned
 	end
 	local targets: { string } = {}
 	for _, r in list do
@@ -1056,7 +1083,7 @@ local fit = ui.persist("markdown_code_fit", false)
 type CodeFind = { q: string, from: number, cur: number }
 -- (`veil`, `fading`: what of it is still fading in, as it's written.)
 type CodeVeil = { veil: Veil, fading: { VeilChunk } }
-local function code_text(text: string, lang: string, wrap: boolean?, find: CodeFind?, veil: CodeVeil?): Node
+local function code_text(text: string, lang: string, wrap: boolean?, find: CodeFind?, veil: CodeVeil?, mark: MarkdownMarks.Run?): Node
 	local props: { [any]: any } = {
 		wrap = wrap,
 		font = "$font.mono",
@@ -1072,7 +1099,19 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 	local base = if find then find.from else 0
 	local cur = if find then find.cur else 0
 	local fading = if veil then veil.fading else {}
-	if Syntax.highlighter(lang) == nil and #marks == 0 and #fading == 0 then
+	-- (Daemon, H4: the run named, and its marks washed.)
+	local mark_at = { at = 0 }
+	if mark then
+		props.id = mark.id
+	end
+	local function put(span: { [any]: any })
+		if mark then
+			MarkdownMarks.put(props, span, mark, mark_at)
+		else
+			table.insert(props, ui.span(span))
+		end
+	end
+	if Syntax.highlighter(lang) == nil and #marks == 0 and #fading == 0 and not (mark and #mark.ranges > 0) then
 		props[1] = text
 		return ui.text(props)
 	end
@@ -1086,9 +1125,9 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 			local s, e = math.max(m[1], from), math.min(m[2], to)
 			if s <= e then
 				if s > at then
-					table.insert(props, ui.span { string.sub(t, at - from + 1, s - from), color = color, literal = true })
+					put({ string.sub(t, at - from + 1, s - from), color = color, literal = true })
 				end
-				table.insert(props, ui.span {
+				put({
 					string.sub(t, s - from + 1, e - from + 1),
 					color = color,
 					literal = true,
@@ -1098,7 +1137,7 @@ local function code_text(text: string, lang: string, wrap: boolean?, find: CodeF
 			end
 		end
 		if at <= to then
-			table.insert(props, ui.span { string.sub(t, at - from + 1), color = color, literal = true })
+			put({ string.sub(t, at - from + 1), color = color, literal = true })
 		end
 	end
 	-- And where what's fading starts or ends, its colour fading.
@@ -1138,7 +1177,7 @@ end
 -- quiet panel.
 -- (`class` and `provide`: what plugins place it by, and read where they
 -- do; `block` gives them.)
-local CodeBlock = ui.component(function(props: { lang: string, text: string, class: string?, provide: { [string]: any }?, find: CodeFind?, veil: CodeVeil? }): Node
+local CodeBlock = ui.component(function(props: { lang: string, text: string, class: string?, provide: { [string]: any }?, find: CodeFind?, veil: CodeVeil?, mark: MarkdownMarks.Run? }): Node
 	local copied = ui.use_state(false)
 	local stop: (() -> ())? = nil
 	local text = code_shown(props.text)
@@ -1220,13 +1259,13 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 			return fit:get()
 		end, function(fitted: boolean): Node
 			if fitted then
-				return ui.column { w_full = true, min_w = 0, code_text(text, props.lang, true, props.find, props.veil) }
+				return ui.column { w_full = true, min_w = 0, code_text(text, props.lang, true, props.find, props.veil, props.mark) }
 			end
 			return ui.scroll_x {
 				w_full = true,
 				fade_x = { 16, 32 },
 				fade_overflow = true,
-				code_text(text, props.lang, nil, props.find, props.veil),
+				code_text(text, props.lang, nil, props.find, props.veil, props.mark),
 			}
 		end, { w_full = true, min_w = 0 }),
 	}
@@ -1506,6 +1545,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?): Node
 				text = b.text,
 				find = find,
 				veil = code_veil,
+				mark = MarkdownMarks.run(if ctx then ctx.marks else nil),
 				class = if lang ~= "" then `md-code lang-{lang}` else "md-code",
 			},
 		}
@@ -1813,6 +1853,9 @@ return function(props: Props): Node
 	end
 	-- Its words' ink, where the caller sets it (a thought's secondary).
 	local ink = props.ink
+	-- (Daemon, H4: standing marks, each top-level block built again as
+	-- those over it change.)
+	local marks = props.marks
 	local column: { [any]: any } = { w_full = true, min_w = 0, gap = if props.small then "$space.3" else "$space.4" }
 	-- A block, in a box its tracker is told of (when there is one).
 	local track = props.track
@@ -1882,6 +1925,14 @@ return function(props: Props): Node
 		return `|0:0|{q}`
 	end
 	local function top(b: MarkdownBlock, n: number): Node
+		if marks then
+			return boxed(MarkdownMarks.block(marks, n, function(m: MarkdownMarks.Building): Node
+				local mine: Ctx = if ctx then table.clone(ctx) else { tasks = {} }
+				mine.marks = m
+				veil_at(n)
+				return block(b, ink, mine)
+			end, { mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil }))
+		end
 		if not find then
 			veil_at(n)
 			return boxed(block(b, ink,ctx))
@@ -2197,7 +2248,7 @@ return function(props: Props): Node
 		if ctx and ctx.task then
 			number_tasks(list, ctx.tasks)
 		end
-		if find then
+		if find or marks then
 			local out: { Node } = {}
 			for i, b in list do
 				table.insert(out, top(b, i))

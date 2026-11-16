@@ -167,11 +167,12 @@
 --   droid.review          a review answered or its spec kept; promises:
 --     .answer(chat, request, choice, comments)  `choice` { outcome } (Droid's;
 --                         "cancel" sends it back) or { level?, new_chat? }
---                         (approve); `comments` { { anchor, body } }. { ok },
---                         { chat } (a new chat: go to it), { feedback_failed }
---                         (sent back, its comments not delivered), or
---                         "Failed to continue the spec in a new chat"
---     .retry(chat, plan, comments)  the comments sent again: { ok } or {
+--                         (approve); `comments` { { anchor, body } }, sent
+--                         with an approval only. { ok }, { chat } (a new
+--                         chat: go to it), or "Failed to continue the spec in
+--                         a new chat"
+--     .retry(chat, plan, comments)  the comments sent as a message of their
+--                         own (a sent-back review's): { ok } or {
 --                         feedback_failed }
 --     .save(kind, plan, name?)  the save dialog: { path } or nil
 --     .file(where, how)   a saved spec (`where` { path? , ref? }, a card's
@@ -181,6 +182,10 @@
 --     .input(chat, tool)  what an answered call asked, read from the chat's
 --                         host's run journal: { kind, plan, title? }, or nil
 --                         when it isn't kept (row 140)
+--     .picture(chat, path)  a picture the plan names, read through Droid's
+--                         daemon and kept as a file: { src }, or { error }
+--                         when Droid couldn't read it; a failure is a
+--                         connection's (row 143)
 --   droid.folder(title?)  a promise of the folder chosen in the window's
 --                         folder dialog (its path), or nil ("files" too)
 --   and the rules a form asks as it types, answered now (no promise; `{
@@ -486,6 +491,9 @@ return function(id: string): any
 		end,
 		input = function(chat: string, tool: string): any
 			return ask("review_input", { chat = chat, tool = tool })
+		end,
+		picture = function(chat: string, path: string): any
+			return ask("review_picture", { chat = chat, path = path })
 		end,
 	}
 

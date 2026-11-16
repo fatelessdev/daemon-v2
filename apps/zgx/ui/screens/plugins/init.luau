@@ -192,6 +192,10 @@ local function run(r: any)
 		end
 	elseif r.kind == "compose" and type(r.value) == "string" then
 		chat.store.insert(string.sub(r.value, 1, 20000))
+	elseif r.kind == "compose_focus" then
+		-- Daemon (row 142): the composer given the keys (the host checked
+		-- "compose"), as Factory's review panel does after a spec is sent back.
+		ChatShared.focus:add(1)
 	elseif r.kind == "compose_comment" and type(r.value) == "table" and type(r.title) == "string" then
 		-- A plugin's review comment on a file or a diff (the host checked
 		-- "compose"): a comment chip on the session's draft, as the files

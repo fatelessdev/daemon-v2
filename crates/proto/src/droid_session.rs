@@ -503,6 +503,13 @@ pub enum DroidSessionAction {
     /// `delete`).
     #[serde(rename_all = "camelCase")]
     RemoveQueued { request_id: String },
+    /// A file in the session's folder, its bytes in base64
+    /// (`get_workspace_file_content`, `encoding: "base64"`), as the desktop
+    /// app reads a picture a spec names (`IWd`, R:859185). Answers
+    /// `{content, mimeType?}`, or `{failed}` with what Droid said when it
+    /// answered with an error (a connection that failed is an error).
+    #[serde(rename_all = "camelCase")]
+    WorkspaceFile { file_path: String },
 }
 
 /// A message of the person's a session can rewind to.

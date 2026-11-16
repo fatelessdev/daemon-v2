@@ -125,6 +125,9 @@ pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, 
                 .await
                 .map(|()| serde_json::json!({}))
         }
+        DroidSessionAction::WorkspaceFile { file_path } => {
+            zeron_harness::droid::workspace_file(&session_id, &file_path).await
+        }
         DroidSessionAction::RemoveQueued { request_id } => {
             zeron_harness::droid::remove_queued(&session_id, &request_id)
                 .await

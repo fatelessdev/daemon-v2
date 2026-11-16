@@ -66,10 +66,20 @@ pub const SHARED_WRITE: &[(&str, &str)] = &[("sidebar.filter", "zeron.sidebar.fi
 /// filter.
 const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
 
+/// Daemon (H3): the capability lending the selection, the "droid"
+/// permission's.
+pub const SELECTION: &str = "daemon.selection";
+
 /// The app's actions plugins may call, by the capability each needs.
 pub const ACTIONS: &[(&str, &str)] = &[
     ("zeron.open", "zeron.navigate"),
     ("zeron.compose.insert", "zeron.compose"),
+    // Daemon (142): the composer given the keys (`Plu` R:900984-900987).
+    ("zeron.compose.focus", "zeron.compose"),
+    // Daemon (H3): the selection with its ends, and ending it
+    // (src/selection_ends.rs), for the Plan tab's comments.
+    ("daemon.selection", SELECTION),
+    ("clear_selection", SELECTION),
 ];
 
 /// Screens no plugin may replace, whatever it was allowed: allowing
@@ -238,7 +248,7 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
             "github" | "github.write" => {}
             // Daemon's Droid, lent by proxy: the host checks it on each ask
             // (plugins/droid.rs).
-            "droid" => {}
+            "droid" => out.push(named(SELECTION)),
             // Links go where Zeron opens links; the host checks each.
             "links.open" => {}
             // The programs its manifest names: the host checks each run

@@ -15,6 +15,7 @@
     "models.read",
     "models.set",
     "web",
-    "files"
+    "files",
+    "network"
   ]
 }

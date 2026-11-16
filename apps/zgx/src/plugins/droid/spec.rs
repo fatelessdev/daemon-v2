@@ -14,11 +14,12 @@
 //! The ops (`droid_call`), each answered `{ ok }` unless said:
 //! - `review_answer { chat, request, outcome?, level?, new_chat?, comments }`:
 //!   `outcome` Droid's (`cancel` sends it back), else approved at `level`
-//!   in this chat or a new one (`approval_outcome`). A new chat answers `{
-//!   chat }`; a sent-back review whose comments weren't delivered, `{
-//!   feedback_failed = true }`.
-//! - `review_retry { chat, plan, comments }`: the comments sent again, alone
-//!   (Factory's Retry never answers twice).
+//!   in this chat or a new one (`approval_outcome`), an approval's comments
+//!   with it, a sent-back review's never. A new chat answers `{ chat }`.
+//! - `review_retry { chat, plan, comments }`: the comments sent as a message
+//!   of their own (a sent-back review's, after its answer; Factory's Retry
+//!   never answers twice); `{ feedback_failed = true }` when they weren't
+//!   delivered.
 //! - `review_save { kind, plan, name? }`: the save dialog (deviation 87),
 //!   `{ path }` or null.
 //! - `review_file { path?, ref?, how }` (`how` "open", "reveal", "download"
@@ -31,6 +32,12 @@
 //!   (`ReadReviewInput`, row 140): an answered card's title, and the plan
 //!   its Plan tab shows read-only (Factory's card always has the input,
 //!   `Wjn`/`Etl` R:408085-408570). Null when the journal doesn't keep it.
+//! - `review_picture { chat, path }`: a picture the plan names, read
+//!   through Droid's daemon from the chat's session (`IWd`'s
+//!   `getWorkspaceFileContent`, R:859185, row 143) and kept as a file:
+//!   `{ src }` (the file), `{ error }` when Droid answered that it can't be
+//!   read; a connection that failed is an error, which the Plan tab asks
+//!   again (`vWd`, `xWd`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -64,6 +71,7 @@ pub enum Op {
     Save { kind: Kind, plan: String, name: Option<String> },
     File { path: Option<String>, blob: Option<String>, how: How },
     Input { chat: String, tool: String },
+    Picture { chat: String, path: String },
 }
 
 /// What the person chose.
@@ -127,6 +135,10 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             let (path, blob) = (text(asked, "path"), text(asked, "ref"));
             if path.is_none() && blob.is_none() { Err("Which file?".into()) } else { Ok(Op::File { path, blob, how }) }
         }
+        "review_picture" => (|| {
+            let chat = chat()?;
+            Ok(Op::Picture { chat, path: text(asked, "path").ok_or("Which picture?")? })
+        })(),
         "review_input" => (|| {
             let chat = chat()?;
             Ok(Op::Input { chat, tool: text(asked, "tool").ok_or("Which call?")? })
@@ -175,16 +187,15 @@ pub fn feedback(plan: &str, comments: &[(String, String)]) -> String {
 pub struct Answer {
     /// `QueueCommand`'s params: the answer to Droid's question.
     pub respond: Json,
-    /// The feedback sent as a message after it (a review sent back with
-    /// comments), and the level and handoff of an approval.
-    pub message: Option<String>,
+    /// The outcome sent, and an approved spec's level.
     pub outcome: String,
     pub level: Option<Autonomy>,
 }
 
 /// Chat `chat`'s review answered with `choice`: a mission is approved only
-/// once (`ProceedOnce` unless `Cancel`); a sent-back review's comments go
-/// as a message, not with the answer; an approval's go with it.
+/// once (`ProceedOnce` unless `Cancel`); an approval's comments go with it,
+/// a sent-back review's never (the Plan tab sends them as a message of
+/// their own, `review_retry`, as `Plu`'s `m` does, R:900975-900978).
 pub fn answer(review: &Review, chat: &str, choice: &Choice, feedback: &str) -> Answer {
     let (outcome, level) = match choice {
         Choice::Outcome(outcome) => (outcome.clone(), None),
@@ -195,19 +206,17 @@ pub fn answer(review: &Review, chat: &str, choice: &Choice, feedback: &str) -> A
     };
     let outcome = if review.kind == Kind::Mission && outcome != CANCEL { PROCEED_ONCE.to_owned() } else { outcome };
     let sent_back = outcome == CANCEL;
-    let with_message = sent_back && !feedback.is_empty();
     let mut answers = Vec::new();
     // (No label for the outcome: no answer, which Droid's driver reads as a
     // cancel, `Choices::answer`.)
     if let Some((label, _)) = review.options.iter().find(|(_, value)| *value == outcome) {
         answers.push(json!({ "questionId": review.question, "labels": [label] }));
-        if !with_message && !feedback.is_empty() {
+        if !sent_back && !feedback.is_empty() {
             answers.push(json!({ "questionId": format!("{}:comment", review.question), "labels": [feedback] }));
         }
     }
     Answer {
         respond: json!({ "chatId": chat, "command": { "kind": "respondInput", "requestId": review.request, "answers": answers } }),
-        message: with_message.then(|| feedback.to_owned()),
         level: (review.kind == Kind::Spec && !sent_back).then_some(level).flatten(),
         outcome,
     }
@@ -220,6 +229,54 @@ pub fn session_action(chats: &Json, here: Option<&str>, chat: &str, action: Json
     let mut params = target.params();
     params["action"] = action;
     Some(params)
+}
+
+/// The session action reading picture `path` (`getWorkspaceFileContent`).
+pub fn workspace_file(path: &str) -> Json {
+    json!({ "kind": "workspaceFile", "filePath": path })
+}
+
+/// Where the pictures a plan names are kept once read.
+pub fn pictures_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("zeron-zgx-plan-pictures")
+}
+
+/// What reading picture `path` answered (`workspaceFile`'s `{ content,
+/// mimeType? }` or `{ failed }`), kept in `dir` as a file named by its
+/// bytes: `{ src }`, else `{ error }` (Droid couldn't read it; as Factory,
+/// not asked again).
+pub fn picture_kept(answer: &Json, path: &str, dir: &std::path::Path) -> Json {
+    use base64::Engine as _;
+    use std::hash::{Hash, Hasher};
+    if let Some(failed) = answer["failed"].as_str() {
+        return json!({ "error": failed });
+    }
+    let bytes = match answer["content"].as_str().map(|c| base64::engine::general_purpose::STANDARD.decode(c)) {
+        Some(Ok(bytes)) if !bytes.is_empty() => bytes,
+        Some(Err(e)) => return json!({ "error": e.to_string() }),
+        _ => return json!({ "error": "The file is empty" }),
+    };
+    let ext = match answer["mimeType"].as_str().unwrap_or_default() {
+        "image/png" => "png".to_string(),
+        "image/jpeg" => "jpg".to_string(),
+        "image/gif" => "gif".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/svg+xml" => "svg".to_string(),
+        _ => std::path::Path::new(path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| "bin".to_string()),
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let file = dir.join(format!("{:016x}.{ext}", hasher.finish()));
+    if !file.exists() {
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&file, &bytes)) {
+            return json!({ "error": e.to_string() });
+        }
+    }
+    json!({ "src": file.to_string_lossy() })
 }
 
 /// The message a sent-back review's feedback goes as (`daemon.add_user_message`).
@@ -364,6 +421,8 @@ mod tests {
         assert_eq!(call("review_save", &json!({ "kind": "mission", "plan": "p" })), Some(Ok(Op::Save { kind: Kind::Mission, plan: "p".into(), name: None })));
         assert_eq!(call("review_input", &json!({ "chat": "c", "tool": "t1" })), Some(Ok(Op::Input { chat: "c".into(), tool: "t1".into() })));
         assert_eq!(call("review_input", &json!({ "chat": "c" })), Some(Err("Which call?".into())));
+        assert_eq!(call("review_picture", &json!({ "chat": "c", "path": "docs/a.png" })), Some(Ok(Op::Picture { chat: "c".into(), path: "docs/a.png".into() })));
+        assert_eq!(call("review_picture", &json!({ "chat": "c" })), Some(Err("Which picture?".into())));
         assert_eq!(call("workstreams", &json!({})), None);
     }
 
@@ -379,7 +438,7 @@ mod tests {
     fn an_approval_answers_its_outcome_with_the_comments() {
         let r = review(Kind::Spec, SPEC);
         let a = answer(&r, "c", &Choice::Approve { level: Some(Autonomy::High), new_chat: false }, "> Step (@line:2)\nwhy");
-        assert_eq!((a.outcome.as_str(), a.level, a.message), ("proceed_auto_run_medium", Some(Autonomy::Medium), None));
+        assert_eq!((a.outcome.as_str(), a.level), ("proceed_auto_run_medium", Some(Autonomy::Medium)));
         assert_eq!(
             a.respond,
             json!({ "chatId": "c", "command": { "kind": "respondInput", "requestId": "r1", "answers": [
@@ -394,13 +453,11 @@ mod tests {
     }
 
     #[test]
-    fn a_sent_back_review_answers_cancel_then_its_comments_as_a_message() {
+    fn a_sent_back_review_answers_cancel_without_its_comments() {
         let r = review(Kind::Spec, SPEC);
         let a = answer(&r, "c", &Choice::Outcome(CANCEL.into()), "fix it");
-        assert_eq!((a.outcome.as_str(), a.level, a.message.as_deref()), ("cancel", None, Some("fix it")));
+        assert_eq!((a.outcome.as_str(), a.level), ("cancel", None));
         assert_eq!(a.respond["command"]["answers"], json!([{ "questionId": "q1", "labels": ["L cancel"] }]));
-        // With nothing to say, no message.
-        assert_eq!(answer(&r, "c", &Choice::Outcome(CANCEL.into()), "").message, None);
     }
 
     #[test]
@@ -411,7 +468,23 @@ mod tests {
         assert_eq!(a.respond["command"]["answers"][1], json!({ "questionId": "q1:comment", "labels": ["ok"] }));
         let a = answer(&r, "c", &Choice::Approve { level: Some(Autonomy::High), new_chat: true }, "");
         assert_eq!(a.outcome, "proceed_once");
-        assert_eq!(answer(&r, "c", &Choice::Outcome(CANCEL.into()), "no").message.as_deref(), Some("no"));
+        assert_eq!(answer(&r, "c", &Choice::Outcome(CANCEL.into()), "no").respond["command"]["answers"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_picture_read_is_kept_as_a_file_or_says_why_not() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("zgx-plan-pictures-{}", std::process::id()));
+        let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG fake");
+        let kept = picture_kept(&json!({ "content": png, "mimeType": "image/png" }), "a/b.PNG", &dir);
+        let src = kept["src"].as_str().expect("kept").to_string();
+        assert!(src.ends_with(".png"), "{src}");
+        assert_eq!(std::fs::read(&src).unwrap(), b"\x89PNG fake");
+        // The same bytes, the same file.
+        assert_eq!(picture_kept(&json!({ "content": png }), "x.png", &dir)["src"], json!(src));
+        assert_eq!(picture_kept(&json!({ "failed": "ENOENT" }), "x.png", &dir), json!({ "error": "ENOENT" }));
+        assert_eq!(workspace_file("x.png"), json!({ "kind": "workspaceFile", "filePath": "x.png" }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

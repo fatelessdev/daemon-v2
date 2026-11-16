@@ -94,6 +94,13 @@ impl Bridge {
                     }
                 }
             }
+            // (Row 143: through the chat's Droid session, `IWd`; an error
+            // is a connection that failed, which the Plan tab asks again.)
+            Op::Picture { chat, path } => {
+                let params = crate::sessions::with_chats(|here, chats| spec::session_action(chats, here, &chat, spec::workspace_file(&path))).ok_or("No Droid session")?;
+                let answer = call(spec::DROID_SESSION_ACTION, params).await?;
+                Ok(spec::picture_kept(&answer, &path, &spec::pictures_dir()))
+            }
             // (Row 140: the journal of the chat's host; nothing when it
             // doesn't keep the call.)
             Op::Input { chat, tool } => {
@@ -121,15 +128,13 @@ async fn saved_file(blob: &str) -> Result<String, String> {
     droid_spec::saved_file(reply["text"].as_str().unwrap_or_default()).ok_or_else(|| "That file isn't there any more".to_string())
 }
 
-/// Chat `chat`'s review answered (`Plu`'s `m`), then a sent-back review's
-/// feedback sent, or an approved spec's new chat started.
+/// Chat `chat`'s review answered (`Plu`'s `m`), then an approved spec's new
+/// chat started. (A sent-back review's feedback is the Plan tab's own
+/// `review_retry`, as `Plu` sends it apart, R:900975-900978.)
 async fn answer(review: &droid_spec::Review, chat: &str, choice: &spec::Choice, comments: &[(String, String)]) -> Result<Json, String> {
     let feedback = spec::feedback(&review.plan, comments);
     let a = spec::answer(review, chat, choice, &feedback);
     call(super::automations::QUEUE_COMMAND, a.respond).await?;
-    if let Some(message) = &a.message {
-        return Ok(send_feedback(chat, message).await);
-    }
     match a.level {
         Some(level) if droid_spec::is_new_session(&a.outcome) => handoff(chat, level).await.map(|new| json!({ "chat": new })).map_err(|why| {
             eprintln!("zeron-zgx: plugins: an approved spec's chat wasn't started: {why}");

@@ -73,6 +73,7 @@
 --       what arrives: { from = { id, name }, data, at }      ("devices")
 --   zeron.open(route)    "home", { session = id }, { settings = page } ("navigate")
 --   zeron.compose(text)  text into the message box, for you to send   ("compose")
+--   zeron.focus_composer()  the message box given the keys (Daemon)    ("compose")
 --   zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }
 --                        a review comment chip on a session's draft, sent as
 --                        Zeron's review comments block (file:line, the note,
@@ -1357,6 +1358,12 @@ return function(id: string): any
 
 	function M.compose(text: string)
 		ui.invoke("zeron.compose.insert", text)
+	end
+
+	-- Daemon (row 142): the message box given the keys, as Factory's review
+	-- panel gives them back once a spec is sent back (`Plu` R:900984-900987).
+	function M.focus_composer()
+		ui.invoke("zeron.compose.focus", nil)
 	end
 
 	-- A review comment on a file or a diff, as a chip on a session's draft

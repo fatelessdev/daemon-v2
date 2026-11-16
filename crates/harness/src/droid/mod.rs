@@ -323,6 +323,20 @@ pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, Harne
     .await
 }
 
+/// A file in a session's folder as base64, as the desktop app reads a
+/// picture a spec names (`IWd`'s `getWorkspaceFileContent`, R:859185):
+/// `{content, mimeType?}`, or `{failed}` with Droid's words when it answered
+/// with an error, which the app doesn't ask again (`vWd` retries only a
+/// connection that failed, the `Err` here).
+pub async fn workspace_file(session: &str, path: &str) -> Result<serde_json::Value, HarnessError> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    let asked = json!({"sessionId": session, "filePath": path, "encoding": "base64"});
+    Ok(match connection.call("daemon.get_workspace_file_content", asked).await? {
+        Ok(file) => json!({"content": file["content"], "mimeType": file["mimeType"]}),
+        Err(failure) => json!({"failed": failure.message}),
+    })
+}
+
 /// `/cwd`: move a session to another folder, as the desktop app does
 /// (`Ftu`: `change_working_directory`). Answers the folder Droid resolved.
 pub async fn change_working_directory(session: &str, directory: &str) -> Result<String, HarnessError> {

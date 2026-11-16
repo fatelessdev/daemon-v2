@@ -214,6 +214,7 @@ Zeron draws that row on your settings page: "Use as wallpaper", and while it's o
 |---|---|---|
 | `zeron.open("home" \| { session = id } \| { settings = page })` | open a page | `navigate` |
 | `zeron.compose(text)` | text into the message box | `compose` |
+| `zeron.focus_composer()` | the message box given the keys (Daemon) | `compose` |
 | `zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }` | a review comment on a file or a diff, as a chip on a chat's draft (below) | `compose` |
 | `zeron.composed()` | in a build: your comments still on a draft, by `key`: `{ session, hovered }` | `compose` |
 | `zeron.toast(text)` | a short note at the window's foot | (always) |

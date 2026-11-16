@@ -367,6 +367,19 @@
         "tooltip": "Autonomy: High (allow all commands)"
       }
     },
-    "handoff_failed": "Failed to continue the spec in a new chat"
+    "handoff_failed": "Failed to continue the spec in a new chat",
+    "comment": {
+      "label": "Comment",
+      "placeholder": "Leave a comment...",
+      "cancel": "Cancel comment",
+      "cancel_tip": "Cancel comment (Esc)",
+      "save": "Save comment",
+      "save_tip": "Save comment (Enter)",
+      "delete": "Delete comment",
+      "edit": "Edit comment",
+      "add": "Add comment",
+      "add_tip": "Leave a comment on the selected text",
+      "you": "You"
+    }
   }
 }
