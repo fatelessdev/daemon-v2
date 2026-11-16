@@ -43,6 +43,8 @@ Also in B14b (the user, session 22, row 140): an engine call that reads an `Exit
 
 **H3** (the selection with block and character offsets lent to the Droid plugin), **H4** (standing marks on `@ds/markdown`: accent wash, underline, a click on a mark gives its id), the "Add comment" bar over a selection (message-plus, acts on click; no Bold/Italic/Code, deviation 84), and **each comment as Zeron's `CommentCard` under the paragraph it marks** (draft as `InlineComposer`'s look with Factory's words and keys: Enter saves, Escape cancels, ⌘Enter too; body edited in place; Delete), every comment its own card. Feedback text and line numbers from R1. Row: rewrites 83 for zgx (cards under the paragraph, every comment a card).
 
+Also in B14c (the user, session 22, on B14b's rows): **142** a small SDK call for a plugin to focus the composer, used after a spec is sent back (`Plu` R:900981-900986); **143** pictures in the plan loaded as Factory's `QPo`/`IWd` (R:859185-859440): a web address drawn as is, a file path read through Droid's daemon (`getWorkspaceFileContent`, base64) once near the viewport, retried after 1 s doubling to 15 s, with loading and error states. Close both rows. Row 141 (tab strip kept) stays, now decided by the user.
+
 ## Report (each part)
 
 What you built, file by file; which upstream files and how many lines; the tests run and their counts; deviation rows added; anything you couldn't trace to Factory or the decisions (stop and say it rather than guess); the keep-file's path.
