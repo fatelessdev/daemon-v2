@@ -303,6 +303,10 @@ local function run(r: any)
 		local to = r.value
 		if to == "home" then
 			route.new_chat(nil)
+		elseif type(to) == "table" and type(to.session) == "string" and type(to.beside) == "string" then
+			-- (Daemon: a Droid lead's agent, from its roster: beside the
+			-- lead, screens/shell/agent_split.)
+			require("@app/screens/shell/agent_split").open(to.session, to.beside, to.add == true)
 		elseif type(to) == "table" and type(to.session) == "string" then
 			route.open_session(to.session)
 		elseif type(to) == "table" and type(to.settings) == "string" and to.settings ~= "account" then

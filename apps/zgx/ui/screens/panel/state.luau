@@ -15,6 +15,8 @@
 -- `key`: the session's ("chat:<id>"), a project's with none open, or a
 -- plugin's page's ("page:<plugin>/<id>": a page has a panel of its own).
 
+local sessions = require("@account/sessions")
+
 local M = {}
 
 export type Kind = "files" | "terminal" | "plugin" | "browser" | "side_chat" | "subagent"
@@ -60,6 +62,21 @@ local EMPTY: Session = { tabs = {}, visited = {} }
 -- same, with what needs no folder.
 M.NO_PROJECT = "no-project"
 
+-- Daemon (H1, findings 5.22 Q1): a Droid workstream agent's chat (a child
+-- chat of kind "agent") shows its lead's panel, the roster with it, as
+-- Factory's right pane belongs to the lead's page (`xdu` R:903709, `Cko`
+-- R:903909).
+local function lead_of(id: string): string
+	for parent, list in (sessions.now:get().children or {}) :: any do
+		for _, c in list do
+			if c.id == id then
+				return if c.child_kind == "agent" then parent else id
+			end
+		end
+	end
+	return id
+end
+
 -- Which session's tabs: its id's, or its project's; a plugin's page's,
 -- on one (`page`: `{ plugin, id }`).
 function M.key(session: any, project: any, page: any?): string?
@@ -67,9 +84,9 @@ function M.key(session: any, project: any, page: any?): string?
 		return `page:{page.plugin}/{page.id}`
 	end
 	if type(session) == "string" then
-		return `chat:{session}`
+		return `chat:{lead_of(session)}`
 	elseif type(session) == "table" and session.id then
-		return `chat:{session.id}`
+		return `chat:{lead_of(session.id)}`
 	elseif type(project) == "string" then
 		return `project:{project}`
 	elseif type(project) == "table" and project.id then

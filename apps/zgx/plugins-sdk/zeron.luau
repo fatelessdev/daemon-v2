@@ -72,6 +72,8 @@
 --   zeron.on_message(function(message) end)
 --       what arrives: { from = { id, name }, data, at }      ("devices")
 --   zeron.open(route)    "home", { session = id }, { settings = page } ("navigate")
+--                        (Daemon: { session, beside = lead, add? }, a Droid
+--                        lead's agent split beside it: screens/shell/agent_split)
 --   zeron.compose(text, { replace?, session? })
 --                        text into the message box, for you to send: after
 --                        what's there, or in place of its words (`replace =

@@ -350,7 +350,11 @@ return function(zeron: any, droid: any)
 			return out
 		end
 
-		local function open(session: string)
+		-- An agent's child chat opened in a split pane beside the lead's chat
+		-- and focused; another's click swaps that pane, a shift-click adds a
+		-- second (the user's Q1, findings 5.22; Zeron's
+		-- screens/shell/agent_split; row 174). Keys swap, as a click.
+		local function open(session: string, add: boolean?)
 			local ws = workstream()
 			if not ws then
 				return
@@ -358,7 +362,7 @@ return function(zeron: any, droid: any)
 			selected:set(session)
 			droid.roster_open(ws, session):after(function(answer: any)
 				if type(answer) == "table" and type(answer.chat) == "string" then
-					zeron.open({ session = answer.chat })
+					zeron.open({ session = answer.chat, beside = props.chat, add = add == true })
 				end
 			end, function(err: any)
 				local why = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
@@ -535,7 +539,8 @@ return function(zeron: any, droid: any)
 									return selected:get() == session
 								end,
 								on_open = function()
-									open(session)
+									local held = (ui :: any).modifiers
+									open(session, held ~= nil and held.shift:peek() == true)
 								end,
 								on_filter = function(listener: string)
 									if props.chat then

@@ -1404,6 +1404,33 @@ ui.command {
 		publish()
 	end,
 }
+-- Daemon: Tidy the tests as a Droid workstream's lead, with two agents'
+-- child chats (src/agent_split_tests.rs); each opened from the roster as
+-- the Droid plugin opens it (screens/shell/agent_split), or added beside
+-- (a shift-click).
+ui.command {
+	id = "droid_agents",
+	title = "Tidy the tests leads two Droid agents",
+	run = function()
+		local kids = (model :: any).children or {}
+		kids.a3 = kids.a3 or {}
+		table.insert(kids.a3, { id = "g1", parent = "a3", title = "Scout the roster", device = "mac", updated = NOW - 30, created = NOW - HOUR, agent = "droid", child_kind = "agent" })
+		table.insert(kids.a3, { id = "g2", parent = "a3", title = "Map the routes", device = "mac", updated = NOW - 35, created = NOW - HOUR, agent = "droid", child_kind = "agent" })
+		;(model :: any).children = kids
+		publish()
+	end,
+}
+for _, g in { "g1", "g2" } do
+	for _, add in { false, true } do
+		ui.command {
+			id = `{if add then "add" else "open"}_agent_{g}`,
+			title = `The roster opens {g}`,
+			run = function()
+				require("@app/screens/shell/agent_split").open(g, "a3", add)
+			end,
+		}
+	end
+end
 -- Atlas crowded: six more sessions under its three, older than them
 -- ("Atlas 1" the newest), so it shows its first five and "Show 4 more".
 ui.command {

@@ -224,7 +224,7 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     app.frames(5);
     let opens = asked(&told, "roster_open");
     assert_eq!(opens.last().map(|o| (o["workstream"].clone(), o["session"].clone())), Some((json!("lead"), json!("a2"))), "{opens:?}");
-    assert!(app.wait_until(|_| said(&told, "open").last() == Some(&json!({ "session": "c-a2" }))), "{:?}", told.borrow());
+    assert!(app.wait_until(|_| said(&told, "open").last() == Some(&json!({ "session": "c-a2", "beside": "c-lead", "add": false }))), "{:?}", told.borrow());
     app.keys("ArrowDown");
     app.frames(5);
     assert_eq!(asked(&told, "roster_open").last().unwrap()["session"], "a1", "Down: the next row");

@@ -358,6 +358,15 @@ local known = steady(function(): { [string]: boolean }?
 	for _, c in now.archived or {} do
 		out[c.id] = true
 	end
+	-- (Daemon: a Droid lead's agents' chats, child chats its roster splits
+	-- beside it: screens/shell/agent_split.)
+	for _, list in (now.children or {}) :: any do
+		for _, c in list do
+			if c.child_kind == "agent" then
+				out[c.id] = true
+			end
+		end
+	end
 	return out
 end)
 

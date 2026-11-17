@@ -1,0 +1,87 @@
+//! Daemon: a Droid workstream's agent opened from its lead's roster
+//! (ui/screens/shell/agent_split.luau, the user's Q1 in findings 5.22): its
+//! chat in a split pane beside the lead's, focused, the lead's panel beside
+//! it (ui/screens/panel/state.luau `M.key`, H1); another agent's click
+//! swaps that pane, a shift-click adds one, an agent already in the split
+//! is focused. Mounted headless on the shell's fixture, as split_tests.
+
+use std::path::PathBuf;
+
+use zgx_script::{ScriptHost, testing::TestApp};
+
+fn ui() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+}
+
+/// The panes showing, by session id, left to right (none for a chat alone).
+fn panes(app: &mut TestApp) -> Vec<String> {
+    let tree = full_tree(app);
+    let mut ids: Vec<(f32, String)> = tree
+        .lines()
+        .filter_map(|l| {
+            let id = l.split_whitespace().find_map(|w| w.strip_prefix("#split-pane-"))?.to_owned();
+            let at = l.split_whitespace().find(|w| w.contains(',') && w.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-'))?;
+            Some((at.split_once(',')?.0.parse().ok()?, id))
+        })
+        .collect();
+    ids.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if ids.len() < 2 {
+        return Vec::new();
+    }
+    ids.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The whole interface, a node a line.
+fn full_tree(app: &mut TestApp) -> String {
+    app.ui.prepare_frame();
+    let opts = zgx_script::driver::TreeOptions { depth: None, budget: usize::MAX, all: false };
+    let (lines, hidden) = zgx_script::driver::tree_lines(&app.ui, &app.handle, None, &opts);
+    zgx_script::driver::tree_lines_text(&lines, hidden)
+}
+
+fn route(app: &TestApp) -> Option<String> {
+    let path = app.host.states().into_iter().find(|(n, _)| n.ends_with("shell_route_path")).map(|(_, v)| match v {
+        zgx_script::Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    })?;
+    path.strip_prefix("/session/").map(str::to_owned)
+}
+
+fn run(app: &mut TestApp, command: &str) {
+    assert!(app.host.run_command(command), "no command {command}");
+    app.frames(30);
+}
+
+#[test]
+fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
+    let storage = std::env::temp_dir().join(format!("zgx-agent-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&storage);
+    std::fs::create_dir_all(&storage).unwrap();
+    let fixture = ui().join("shell_fixture.luau");
+    let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, fixture).storage(storage));
+    app.ui.scene.borrow_mut().resize(1400., 860.);
+    app.frames(30);
+    run(&mut app, "droid_agents");
+    app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
+    app.frames(20);
+    // The lead's panel holds a file.
+    run(&mut app, "fixture.open_file");
+    assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "no file tab on the lead's panel:\n{}", app.tree());
+
+    // A click: the agent beside the lead, focused, the lead's panel with it.
+    run(&mut app, "open_agent_g1");
+    assert_eq!(panes(&mut app), ["a3", "g1"]);
+    assert_eq!(route(&app).as_deref(), Some("g1"));
+    assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "the agent's pane shows a panel of its own:\n{}", app.tree());
+
+    // Another agent's click swaps that pane; a shift-click adds one.
+    run(&mut app, "open_agent_g2");
+    assert_eq!(panes(&mut app), ["a3", "g2"]);
+    assert_eq!(route(&app).as_deref(), Some("g2"));
+    run(&mut app, "add_agent_g1");
+    assert_eq!(panes(&mut app), ["a3", "g2", "g1"]);
+    // One already in the split is focused, nothing moved.
+    run(&mut app, "open_agent_g2");
+    assert_eq!(panes(&mut app), ["a3", "g2", "g1"]);
+    assert_eq!(route(&app).as_deref(), Some("g2"));
+}
