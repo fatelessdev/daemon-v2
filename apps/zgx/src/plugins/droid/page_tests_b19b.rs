@@ -43,7 +43,9 @@ fn dashboard(w: f32, h: f32) -> (TestApp, Told) {
             other => json_value(&json!({ "error": format!("{other:?}") })),
         });
         host.action("zeron.open", |_: Value| {});
+        let called = heard.clone();
         host.async_action("plugin.droid.droid_call", move |v: Value| {
+            called.borrow_mut().push(("droid_call".into(), v.to_json()));
             let answer = match super::call(&value_json(&v), |p| p == "droid" || p == "files") {
                 Ok(super::Asked::Session { .. }) => Ok(json!({ "chat": "c-9" })),
                 Ok(super::Asked::Engine { answer: super::Answer::History(_), .. }) => {
@@ -130,4 +132,86 @@ fn the_flows_triage_tooltip_sits_above_its_stage_in_a_window() {
     // Above it: the text, then the panel's bottom padding, then 6 points.
     let gap = stage.y - (tip.y + tip.height);
     assert!((6. ..=6. + 9.).contains(&gap), "just above the stage: {at}");
+}
+
+/// The Triage tip's text (`nodeDetails`).
+const TRIAGE_SAYS: &str = "\"Polls connected integrations and generates signals.\"";
+const TRIAGE_LABEL: &str = "droid-pane-flow >> \"TRIAGE\"";
+const TRIAGE: &str = "role:button \"Triage\"";
+
+/// The tip showing, the node its text is (one tooltip: the same node all
+/// along), and where.
+fn tip_showing(app: &mut TestApp) -> Option<(zgx::scene::NodeId, zgx::scene::Rect)> {
+    let node = app.find(TRIAGE_SAYS)?;
+    app.shown(TRIAGE_SAYS).then(|| (node, app.bounds(TRIAGE_SAYS)))
+}
+
+/// Rest the pointer away from the flow until no tip shows.
+fn rest_away(app: &mut TestApp) {
+    app.hover("role:tab \"Dashboard\"");
+    assert!(app.wait_until(|a| tip_showing(a).is_none()), "the tip goes: {}", app.tree());
+}
+
+/// The label is part of its stage (B19f, the user's choice of Factory's way):
+/// resting on Triage's label is resting on Triage, so the one tip shows
+/// where the footprint's does, anchored to the stage's own box (Factory's
+/// `vcc` `::before`, "Extends the hit target over labels and badges without
+/// moving the tooltip anchor", R:564928-564929).
+#[test]
+fn resting_on_the_triage_label_shows_the_stages_tip_where_the_footprint_does() {
+    let (mut app, _told) = dashboard(1240., 820.);
+    app.hover(TRIAGE);
+    assert!(app.wait_until(|a| tip_showing(a).is_some()), "{}", app.tree());
+    let (_, from_footprint) = tip_showing(&mut app).unwrap();
+    rest_away(&mut app);
+    app.hover(TRIAGE_LABEL);
+    assert!(app.wait_until(|a| tip_showing(a).is_some()), "{}", app.tree());
+    let (_, from_label) = tip_showing(&mut app).unwrap();
+    let stage = app.bounds(TRIAGE);
+    assert!(
+        (from_label.x - from_footprint.x).abs() < 0.5 && (from_label.y - from_footprint.y).abs() < 0.5,
+        "the label's tip {from_label:?} where the footprint's is {from_footprint:?}, Triage {stage:?}"
+    );
+}
+
+/// While Triage's tip shows, its label is hidden, as the tip covers it, and
+/// back once the pointer leaves (`[data-node-label-group] { opacity: 0;
+/// visibility: hidden }` on `:hover`, R:564991-565033).
+#[test]
+fn the_triage_label_hides_while_its_tip_shows() {
+    let (mut app, _told) = dashboard(1240., 820.);
+    assert!(app.shown(TRIAGE_LABEL), "the label shows at rest: {}", app.tree());
+    for target in [TRIAGE, TRIAGE_LABEL] {
+        app.hover(target);
+        assert!(app.wait_until(|a| tip_showing(a).is_some()), "{target}: {}", app.tree());
+        assert!(!app.shown(TRIAGE_LABEL), "{target}: the label hidden under the tip: {}", app.tree());
+        rest_away(&mut app);
+        assert!(app.wait_until(|a| a.shown(TRIAGE_LABEL)), "{target}: the label back: {}", app.tree());
+    }
+}
+
+/// One tooltip: moving from Triage's label to its tower keeps the tip that
+/// shows (the same one, never closed between, in the same place), since the
+/// pointer never left the stage; and both still open the listener agent
+/// (`onOpenListener`, R:566156-566163).
+#[test]
+fn moving_from_the_triage_label_to_its_tower_keeps_the_one_tip() {
+    let (mut app, told) = dashboard(1240., 820.);
+    app.hover(TRIAGE_LABEL);
+    assert!(app.wait_until(|a| tip_showing(a).is_some()), "{}", app.tree());
+    let (node, at) = tip_showing(&mut app).unwrap();
+    let footprint = app.bounds(TRIAGE);
+    zgx_script::driver::hover_at(&mut app.ui, (footprint.x + footprint.width / 2., footprint.y + footprint.height / 2.));
+    for frame in 0..30 {
+        app.frame();
+        let now = tip_showing(&mut app);
+        assert_eq!(now.map(|(n, _)| n), Some(node), "frame {frame}: the same tip, still showing: {}", app.tree());
+        let (_, now) = now.unwrap();
+        assert!((now.x - at.x).abs() < 0.5 && (now.y - at.y).abs() < 0.5, "frame {frame}: {now:?} moved from {at:?}");
+    }
+    let opened = |told: &Told| said(told, "droid_call").iter().filter(|c| c.contains("automation_open_session")).count();
+    app.click(TRIAGE_LABEL);
+    assert!(app.wait_until(|_| opened(&told) == 1), "the label opens the listener agent: {:?}", told.borrow());
+    app.click(TRIAGE);
+    assert!(app.wait_until(|_| opened(&told) == 2), "the tower opens it: {:?}", told.borrow());
 }

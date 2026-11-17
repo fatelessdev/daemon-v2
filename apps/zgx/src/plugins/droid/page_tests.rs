@@ -687,11 +687,12 @@ fn the_automations_tab_draws_a_listeners_card_and_flow() {
     }
     app.frames(20);
     // Resting on Triage: what it does (`nodeDetails`), beside the stage, not
-    // at the pane's corner (R26 item 24).
+    // at the pane's corner (R26 item 24). Its label is part of the stage
+    // (B19f): the tip sits by the stage's footprint, over the label.
     app.hover("droid-pane-flow >> \"TRIAGE\"");
     let says = "\"Polls connected integrations and generates signals.\"";
     assert!(app.wait_until(|a| a.find(says).is_some()), "{}", app.tree());
-    let (stage, tip) = (app.bounds("droid-pane-flow >> \"TRIAGE\""), app.bounds(says));
+    let (stage, tip) = (app.bounds("role:button \"Triage\""), app.bounds(says));
     let beside = tip.x < stage.x + stage.width && tip.x + tip.width > stage.x && (tip.y + tip.height <= stage.y + 1.0 || tip.y >= stage.y + stage.height - 1.0);
     assert!(beside, "Triage {stage:?}, its tooltip {tip:?}, the flow {:?}", app.bounds("droid-pane-flow"));
     app.click("role:button \"Triage\"");

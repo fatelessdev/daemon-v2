@@ -76,6 +76,94 @@ return function(zeron: any, _droid: any, P: any)
 		return table.concat(lines, "\n")
 	end
 
+	-- A stage, as Factory's flow node (`vcc`, R:564915-565033): its footprint
+	-- is the one hover, tooltip and click, and its label lies in it. The
+	-- footprint's own box anchors the tooltip; a clear box over the label and
+	-- footprint together takes the pointer for it ("Extends the hit target
+	-- over labels and badges without moving the tooltip anchor", R:564928;
+	-- its size `$hitX`..`$hitHeight`, R:565640-565792), so hovering or
+	-- clicking the label is hovering or clicking the stage, and moving from
+	-- the label to the tower keeps the one tooltip. The label hides while the
+	-- stage is hovered or focused from the keyboard, as the tip covers it
+	-- (`:hover`, `:focus-visible`, `[data-node-label-group] { opacity: 0;
+	-- visibility: hidden }`, R:564991-565033).
+	local Stage = ui.component(function(props: any): Node
+		local node, says, open = props.node, props.says, props.open
+		local hit = node.hit or {}
+		local word = zeron.s(`listener.flow.stage.{node.stage}.label`)
+		local hovered = ui.use_state(false)
+		-- Focus that came while the pointer was off the stage is the
+		-- keyboard's: zgx shows the tip then (compose_tooltip.rs), and Factory
+		-- hides the label (`:focus-visible`).
+		local keyed = ui.use_state(false)
+		local cursor = if node.opens then "pointer" else nil
+		local parts: { Node } = {}
+		local box = node.label
+		if box then
+			-- In the footprint's own points.
+			local x, y = math.min(0, box.x - hit.x), math.min(0, box.y - hit.y)
+			local right = math.max(hit.w, box.x - hit.x + box.w)
+			local bottom = math.max(hit.h, box.y - hit.y + box.h)
+			table.insert(parts, ui.div {
+				absolute = true,
+				left = x,
+				top = y,
+				w = right - x,
+				h = bottom - y,
+				cursor = cursor,
+			})
+			table.insert(parts, ui.row {
+				class = "droid-flow-label",
+				absolute = true,
+				left = box.x - hit.x,
+				top = box.y - hit.y,
+				w = box.w,
+				h = box.h,
+				items = "center",
+				justify = "center",
+				rounded = "$radius.sm",
+				border = 1,
+				border_color = "$border",
+				bg = "$surface.raised",
+				pointer_events = "none",
+				opacity = function(): number
+					return if hovered:get() or keyed:get() then 0 else 1
+				end,
+				ui.text {
+					string.upper(word),
+					text_size = "$font.size.xs",
+					line_height = "$font.line.xs",
+					weight = "$font.weight.medium",
+					color = if node.opens then "$text.primary" else "$text.secondary",
+				},
+			})
+		end
+		return ui.div {
+			class = `droid-flow-stage droid-flow-{node.stage}`,
+			absolute = true,
+			left = hit.x,
+			top = hit.y,
+			w = hit.w,
+			h = hit.h,
+			tooltip = says,
+			role = if node.opens then "button" else nil,
+			label = if node.opens then word else nil,
+			focusable = node.opens == true,
+			cursor = cursor,
+			on_click = if node.opens then open else nil,
+			on_hover = function(inside: boolean)
+				hovered:set(inside)
+			end,
+			on_focus = function()
+				keyed:set(not hovered:get())
+			end,
+			on_blur = function()
+				keyed:set(false)
+			end,
+			table.unpack(parts),
+		}
+	end)
+
 	function Flow.View(listener: any, session: string): Node
 		local flow = listener.flow or {}
 		local width, height = flow.width or 0, flow.height or 320
@@ -135,52 +223,9 @@ return function(zeron: any, _droid: any, P: any)
 				Flow.glyph(m.glyph, m.size),
 			})
 		end
-		-- Each stage's footprint (its hover and click), then its label box.
+		-- Each stage: its footprint, its label in it.
 		for _, node in flow.nodes or {} do
-			local says = tip(flow, node.stage)
-			local hit = node.hit or {}
-			local word = zeron.s(`listener.flow.stage.{node.stage}.label`)
-			table.insert(layers, ui.div {
-				class = `droid-flow-stage droid-flow-{node.stage}`,
-				absolute = true,
-				left = hit.x,
-				top = hit.y,
-				w = hit.w,
-				h = hit.h,
-				tooltip = says,
-				role = if node.opens then "button" else nil,
-				label = if node.opens then word else nil,
-				focusable = node.opens == true,
-				cursor = if node.opens then "pointer" else nil,
-				on_click = if node.opens then open else nil,
-			})
-			local box = node.label
-			if box then
-				table.insert(layers, ui.row {
-					absolute = true,
-					left = box.x,
-					top = box.y,
-					w = box.w,
-					h = box.h,
-					items = "center",
-					justify = "center",
-					rounded = "$radius.sm",
-					border = 1,
-					border_color = "$border",
-					bg = "$surface.raised",
-					tooltip = says,
-					cursor = if node.opens then "pointer" else nil,
-					hover = if node.opens then { bg = "$hover" } else nil,
-					on_click = if node.opens then open else nil,
-					ui.text {
-						string.upper(word),
-						text_size = "$font.size.xs",
-						line_height = "$font.line.xs",
-						weight = "$font.weight.medium",
-						color = if node.opens then "$text.primary" else "$text.secondary",
-					},
-				})
-			end
+			table.insert(layers, Stage { node = node, says = tip(flow, node.stage), open = open })
 		end
 
 		return Surface {
