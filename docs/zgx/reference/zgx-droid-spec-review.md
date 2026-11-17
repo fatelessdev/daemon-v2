@@ -264,3 +264,12 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b'
 - The quote is `trim(s.text)`, the host's selected text (`plan_comments.luau:303`, kept as `anchor` at :317); the marked words come from the same selection's `anchor`/`focus` offsets (:301-302, `src/selection_ends.rs:28-57`), so the washed words are always the quote.
 - Droid is told `> {anchor, whitespace collapsed} (@line:N)
 {body}` (`droid_spec.rs` `feedback` :121-130, `line_number` :112). Nothing is cut. (R26's clipped-looking quote was the checker's drag starting mid-letter.)
+
+## An answered card's state, read back (B18e)
+
+- A Droid chat's tool part keeps no result (`crates/doc/src/parts.rs`, the `ToolResult` fold), so the row's state (`droid_spec.rs` `row`) for an errored review call is Failed, even for Droid's refusal.
+- `ReadReviewInput` (`crates/engine/src/droid_review.rs` `read`) also answers `result: { output?, isError }` from `RunJournal::tool_exchange`, once the call has one.
+- The proxy's `input_read` (`src/plugins/droid/spec.rs`) adds `state`, from `droid_spec::answered_state` (the same `spec_state` / `mission_state` rules).
+- `row` marks an answered call whose part has no `output` with `no_result = true`. Only then does the card (`ui/ds/review_card.luau` `standing`) use `input.state` in place of the row's, once read.
+- Refusals: a sent-back spec's result is `EXIT_SPEC_MODE_REJECTED` with isError (`droid/src/core/ToolExecutor.ts` ~1550; the journal holds it as `Error: Plan not approved…`, seen headless) → "Changes requested"; a sent-back proposal's is "Tool execution cancelled by user" → "changes requested" (deviation 138).
+- Tests: `page_tests::a_sent_back_reviews_card_reads_changes_requested_from_its_journal` (fixture `ui/review_card_fixture.luau`: the card with stubbed handlers), `spec::tests::an_answered_calls_input_is_read_from_its_host`, `droid_spec::tests::a_review_row_carries_…`, engine `droid_review::tests::an_answered_call_gives_its_result_too`; headless `wider/r26_engine.rs` item 7 checks the first card's result.

@@ -28,7 +28,7 @@ Part of the zgx move's notes (`docs/zgx/HANDOFF.md`). `checked` is the worktree 
 - That branch must call `self.turn.note_wake()` (`lib.rs` `TurnControl::note_wake`, upstream's "the runtime started a turn nobody sent"; Claude's driver and muse do it). Without it the engine's parked gate (`engine/src/sessions.rs`, the `turn.woke()` arm and "parked session: post-turn input request auto-declined") drops `SessionStarted` and auto-declines the turn's questions, so a second spec review was cancelled at once.
 - Test: `session.rs` `background_tests::a_turn_droid_starts_on_its_own_tells_the_host_it_woke`.
 
-## The first review card reads "Failed" (open, not fixed)
+## The first review card read "Failed" (fixed by B18e, `28a0aba9`: the result read on demand)
 
 - Not item 7. A Droid chat's transcript (`engine/src/droid_transcript.rs`) is Droid's thread (`harness/src/droid/thread.rs` `result`), folded with the doc's `fold_event_into_parts`, which never keeps a tool's output (`crates/doc/src/parts.rs`, the `ToolResult` fold: "Tool OUTPUTS never enter the doc") nor its input (`sanitize_tool_call`).
 - zgx's card (`apps/zgx/src/droid_spec.rs` `row`) reads `part["output"]` for Droid's refusal; it is never there, and the refused call has `isError`, so `spec_state` gives Failed. The same holds for a mission proposal sent back.

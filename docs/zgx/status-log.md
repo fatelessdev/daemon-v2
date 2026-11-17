@@ -117,3 +117,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 27: B18d committed on the zgx branch (`b67154b3`, the snapshot sweep keeps on-disk snapshots 60 s after start); keep-file merged as reference/zgx-plugin-snapshots.md.
 - 2026-11-17, session 27: B16a committed on the zgx branch (`56356959`, shared folder rules and reader in the proxy); keep-file merged as reference/zgx-droid-shared-files.md.
 - 2026-11-17, session 27: B18a committed on the zgx branch (`39677086`: note_wake for Droid's wake turns, a chat's own / list, deviation 163); keep-file merged as reference/zgx-droid-commands-and-wakes.md; B18a-handoff deleted. The Failed card's fix waits on the user.
+- 2026-11-17, session 27: B18e committed on the zgx branch (`28a0aba9`, the spec card's state from the journal's result); all of R26's failures fixed.
