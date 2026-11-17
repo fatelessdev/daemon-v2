@@ -32,6 +32,18 @@ impl Offer {
     /// Everything offered.
     pub const ALL: Offer = Offer { skill_creation: true, rewind: true };
 
+    /// What a chat with run `options` is offered: `/create-skill` unless its
+    /// mission holds it (`skill_held`); `/rewind-conversation` not in a
+    /// mission, Droid 1.0's or a Missions 2.0 lead's (the chat's option, or
+    /// Droid's tag: `lead`), nor in a child chat as the engine stamps it.
+    pub fn of(options: &serde_json::Map<String, serde_json::Value>, lead: bool, skill_held: bool) -> Offer {
+        use zeron_proto::mission::{child_chat, mission_mode, mission_v2};
+        Offer {
+            skill_creation: !skill_held,
+            rewind: !(mission_mode(options) || mission_v2(options) || lead || child_chat(options)),
+        }
+    }
+
     fn offers(self, name: &str) -> bool {
         match name {
             "create-skill" => self.skill_creation,

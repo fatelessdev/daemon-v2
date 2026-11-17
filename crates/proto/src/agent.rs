@@ -1226,8 +1226,9 @@ pub enum AgentEvent {
         output_tokens: u64,
     },
     /// The agent advertised (or changed) its slash-command set — ACP
-    /// `available_commands_update`. The engine caches the latest list per
-    /// harness for the composer's `/` popup; never persisted to docs.
+    /// `available_commands_update`. Never persisted to docs, and no engine
+    /// code keeps it: the `/` popup asks `ListCommands` (Daemon: the Droid
+    /// driver keeps its runs' last list per session for that).
     #[serde(rename_all = "camelCase")]
     AvailableCommands {
         commands: Vec<SlashCommand>,

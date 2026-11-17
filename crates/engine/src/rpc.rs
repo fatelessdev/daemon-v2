@@ -3541,6 +3541,7 @@ impl RpcService for EngineRpc {
                     path: Option<String>,
                 }
                 let p: Params = parse_params(params)?;
+                let chat = p.chat_id.clone();
                 let root = self
                     .catalog_root(&FileSearchParams {
                         query: String::new(),
@@ -3549,11 +3550,17 @@ impl RpcService for EngineRpc {
                         path: p.path,
                     })
                     .await?;
-                let commands = self
-                    .registry
-                    .discover_commands(p.harness, &root)
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                let commands = match chat {
+                    // Daemon: the chat's own list (its session, and its run
+                    // options stamped as dispatch stamps them).
+                    Some(chat) => {
+                        let chat = self.workspace.chat(&chat).ok().flatten();
+                        let chat = crate::chat_commands::for_chat(chat.as_ref(), p.harness);
+                        self.registry.discover_chat_commands(p.harness, &root, chat).await
+                    }
+                    None => self.registry.discover_commands(p.harness, &root).await,
+                }
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&commands)
             }
             methods::QUEUE_COMMAND => {

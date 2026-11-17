@@ -276,6 +276,27 @@ impl HarnessRegistry {
         })?
     }
 
+    /// Daemon: [`Self::discover_commands`] for one chat
+    /// ([`zeron_harness::Harness::chat_commands`]).
+    pub async fn discover_chat_commands(
+        &self,
+        id: HarnessId,
+        cwd: &Path,
+        chat: zeron_harness::ChatCommands,
+    ) -> Result<Vec<zeron_proto::SlashCommand>, HarnessError> {
+        let cwd = cwd.to_owned();
+        let lease = self.execution_lease(id).await;
+        let harness = self.resolve(id)?;
+        tokio::spawn(async move {
+            let _lease = lease;
+            harness.chat_commands(&cwd, &chat).await
+        })
+        .await
+        .map_err(|error| {
+            HarnessError::Protocol(format!("command discovery task failed: {error}"))
+        })?
+    }
+
     pub async fn discover_skills(
         &self,
         id: HarnessId,

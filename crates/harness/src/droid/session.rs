@@ -745,10 +745,9 @@ impl Runner {
     async fn advertise_commands(&mut self) -> Result<(), HarnessError> {
         let offer = self.offer();
         self.advertised = offer;
-        self.emit(AgentEvent::AvailableCommands {
-            commands: super::commands::slash_commands(&self.commands, &self.skills, super::app_commands::rows(offer)),
-        })
-        .await
+        let commands = super::commands::slash_commands(&self.commands, &self.skills, super::app_commands::rows(offer));
+        super::chat_commands::advertised(super::daemon_client::port(&self.request.env), &self.session, &commands);
+        self.emit(AgentEvent::AvailableCommands { commands }).await
     }
 
     /// The `/` list sent again when what it offers has changed.
@@ -766,12 +765,11 @@ impl Runner {
     /// R:875760, as the window's Rewind button:
     /// apps/zgx/src/plugins/droid/rewind.rs `offered`).
     fn offer(&self) -> super::app_commands::Offer {
-        super::app_commands::Offer {
-            skill_creation: !self.mission.holds_skill_creation(),
-            rewind: !(self.mission_mode()
-                || self.lead()
-                || zeron_proto::mission::child_chat(&self.request.model_options)),
-        }
+        super::app_commands::Offer::of(
+            &self.request.model_options,
+            self.lead(),
+            self.mission.holds_skill_creation(),
+        )
     }
 
     /// One of Factory's app commands in place of a message
@@ -1452,7 +1450,12 @@ impl Runner {
                     self.turn
                         .set_background(n["backgroundWork"].as_u64().unwrap_or(0) as usize);
                 } else if !self.active {
-                    // A wake: Droid resumed on its own (background work ended).
+                    // A wake: Droid resumed on its own (background work
+                    // ended, or a message the run didn't send, such as the
+                    // Plan tab's comments). The host hears it as the wake it
+                    // is ([`TurnControl::note_wake`]), so a parked run takes
+                    // the turn, its questions included (R26 item 7).
+                    self.turn.note_wake();
                     self.begin();
                     self.assistant = uuid::Uuid::new_v4().to_string();
                     self.started().await?;
@@ -2237,5 +2240,25 @@ mod background_tests {
         let error = run.open(&mut Vec::new()).await.unwrap_err();
         assert!(error.to_string().contains("Unable to verify folder trust. Please try again."), "{error}");
         assert!(!calls_heard(&mut calls).iter().any(|(m, _)| m == "daemon.initialize_session"), "nothing goes on");
+    }
+
+    /// A turn Droid starts on its own (a message the run didn't send, such
+    /// as the Plan tab's comments after Keep iterating) is a wake: the host
+    /// hears it, so a parked run takes the turn's question to the person
+    /// (R26 item 7) instead of declining it as post-turn noise.
+    #[tokio::test]
+    async fn a_turn_droid_starts_on_its_own_tells_the_host_it_woke() {
+        let port = fake_daemon(|_| vec![]).await;
+        let (mut runner, mut events) = runner(port, None).await;
+        runner.session = "s-1".into();
+        let turn = runner.turn.clone();
+        let woke = tokio::spawn(async move { turn.woke().await });
+        let working = json!({"type": "droid_working_state_changed", "newState": "streaming_assistant_message"});
+        runner.notification(&working).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), woke)
+            .await
+            .expect("note_wake: the host's turn.woke() resolves")
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Ok(AgentEvent::SessionStarted { .. }))));
     }
 }

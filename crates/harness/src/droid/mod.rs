@@ -23,6 +23,7 @@ pub mod automations;
 mod activity;
 mod app_commands;
 mod catalog;
+mod chat_commands;
 mod commands;
 mod daemon;
 mod daemon_client;
@@ -803,7 +804,7 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::json;
 use tokio::sync::mpsc;
 use zeron_proto::{
-    AccessMode, AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode,
+    AccessMode, AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SlashCommand, SteeringMode,
 };
 
 use crate::{Harness, HarnessError, RunControls};
@@ -1019,6 +1020,14 @@ impl Harness for DroidHarness {
     }
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(self.model_catalog(false).await?.models)
+    }
+    /// A new chat's `/` (no chat yet): all of Factory's own rows.
+    async fn commands_for(&self, _cwd: &Path) -> Result<Vec<SlashCommand>, HarnessError> {
+        Ok(app_commands::rows(app_commands::Offer::ALL))
+    }
+    /// One chat's `/`: its session's list ([`chat_commands`]).
+    async fn chat_commands(&self, _cwd: &Path, chat: &crate::ChatCommands) -> Result<Vec<SlashCommand>, HarnessError> {
+        Ok(chat_commands::for_chat(daemon_client::port(&Default::default()), chat).await)
     }
     /// Droid's settings decide its custom (BYOK) models: editing them
     /// refreshes the catalog.
