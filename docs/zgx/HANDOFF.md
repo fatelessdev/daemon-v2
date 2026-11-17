@@ -6,7 +6,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-17 ~16:00 IST, session 28 (an Opus planning session). B19's brief is written (`briefs/B19-r27-fixes.md`) and four Opus 5.5 high builders run in the zgx worktree: B19a, B19b, B19c, B19d (nothing committed yet). B19e (notes c, d, e) waits for them. If this session is gone, the builders died with it: check the worktree's uncommitted diff and the keep-files in `briefs/keep/`, then restart the unfinished parts from the brief.**
+> **State as of 2026-11-17 ~16:45 IST, session 28 (an Opus planning session). B19 (`briefs/B19-r27-fixes.md`): b committed `9aa0d31a` (test only, no bug), c done (capture helpers now in the worktree's `.claude/skills/verify-droid-harness/zgx/`), d committed `b58e084e` (review cards out of the fold). Running: B19a (skill-creation chat) and B19f (the flow label is part of its stage, the user's choice A). B19e waits. If this session is gone, the builders died with it: check the worktree's uncommitted diff and `briefs/keep/`, then restart the unfinished parts from the brief.**
 >
 > - **Session 27 in one paragraph.** Every R26 failure is fixed and committed on the zgx branch: B18a `39677086` (Droid's wake turns reach the host; a chat's own `/` list, deviation 163), B18c `ad916aee` (an unavailable agent's tooltip; the R26 seed fixed), B18d `b67154b3` (the engine keeps plugin snapshots 60 s after start, the user's pick; no upstream report), B18e `28a0aba9` (a sent-back review's card reads "Changes requested" from its journal's result, the user's pick). B16a `56356959` (the Shared files tab's rules and reader in the proxy, deviation 162). Briefs `briefs/B16-shared-folder.md` and `briefs/B17-roster.md` written. New rule from the user: **no mockup unless there is a real choice to ask** (memory `ui-choices-as-zgx-mockups` narrowed); the Agents tab's and the explorer's looks were decided by the user's standing rules (`decisions.md`). **R27, the Haiku in-app check, ran on `28a0aba9` and its result is checked** (`briefs/R27-in-app-check.md` "Result"): most of B18's fixes are seen working; open are item 15 (FAIL), 24, 8 and 11 (to recheck), 16 to 18 (blocked) and notes (a) to (f). Session 26's story is in `status-log.md`.
 >
@@ -66,7 +66,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17 ~16:00 IST, session 28:** four Opus builders run on B19 (a: skill-creation chat empty; b: the flow tooltip's place; c: the capture tool, moved to the skill's `zgx/` folder, may launch a test zgx through `scripts/zgx-test.ps1` only if the installed Daemon is closed; d: review cards out of Zeron's tool fold). Each writes `docs/zgx/briefs/keep/B19<x>-keep.md` and does not commit; the planning session reviews and commits. The R26 seed `wider/r26_seed.ts` (git-ignored, in the worktree) is reused by R28.
+**As of 2026-11-17 ~16:45 IST, session 28:** two Opus builders run: B19a and B19f. Done: B19b, B19c, B19d (keep-files in `briefs/keep/` to merge into `reference/` at the end). R28's Paths must use the new helpers' folder `.claude/skills/verify-droid-harness/zgx/` (its README), not the old scratchpad; B19d's compact split (a work group before and after a card) is to be told to the user.
 
 
 ## How the user wants the work done
