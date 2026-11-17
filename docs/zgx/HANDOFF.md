@@ -57,7 +57,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17, end of session 29: no builder runs.** B20b committed (`06165ca2`). **B20a stopped on the user's word at about 70%**: all three bugs (B1, B2, B5) fixed in code, uncommitted in the zgx worktree; B2/B5's engine test red then green; B1's page test red/green and the wider zgx, harness and GPUI runs still owed. Restart from `briefs/B20a-handoff.md` (its exact commands), with its keep-file draft `briefs/keep/B20a-keep.md`; **ask the user before committing**: B20a reads an answered card from the chat's Droid session first and the run journal second, where the user chose the journal in session 22 (row 140); session-first is Factory's source (`Wjn` R:408508, `ktl` R:408483) and is what fixes B2 and B5.
+**As of 2026-11-17, end of session 29: no builder runs.** B20b committed (`06165ca2`). **B20a stopped on the user's word at about 70%**: all three bugs (B1, B2, B5) fixed in code, uncommitted in the zgx worktree; B2/B5's engine test red then green; B1's page test red/green and the wider zgx, harness and GPUI runs still owed. Restart from `briefs/B20a-handoff.md` (its exact commands), with its keep-file draft `briefs/keep/B20a-keep.md`; **the user said yes (session 29, `decisions.md`)** to B20a reading an answered card from the chat's Droid session first and the run journal second, where the user chose the journal in session 22 (row 140); session-first is Factory's source (`Wjn` R:408508, `ktl` R:408483) and is what fixes B2 and B5.
 
 
 ## How the user wants the work done
