@@ -38,3 +38,29 @@ Items 2, 13, 14, 19, 20, 22, 25, 26 are not re-checked.
 ## Report
 
 As R26's End: the table (item, PASS/FAIL/BLOCKED, one line of proof, screenshot names), each bug with how to reproduce it, what you were unsure of, processes started and stopped, and the pid on 37643 before and after (it may be empty; leave it so). Write `checks.md` in the evidence folder. Stuck → `SendMessage` to `main` with the question and end your turn.
+
+## Result (2026-11-17, session 29; checked by the planning session)
+
+Evidence: the zgx worktree's `.claude/skills/verify-droid-harness/evidence/20261117T085639Z-r28-in-app/` (`checks.md`, shots). Launch `-Check` PASS at start and end; 37643 held by the user's droid 23592 before and after. The planning session looked at shots 08b, 11e, 24a and nd2 itself; the rest are the checker's word plus its quoted tree lines.
+
+| Item | Result | Proof / note |
+|---|---|---|
+| 1 (e) | PASS | the seeded Spec desk is one row ("2 matches"); older "Spec desk" and "[skill-creation]" chats from R26/R27 are listed too (expected) (01) |
+| 3 | PASS | side chat `/rew` "No matching commands"; Spec desk lists compress, handoff, create-skill, rewind-conversation and Droid's commands; menu captured (03a, 03b) |
+| 4, 5, 6 | PASS | one Approve Spec; Escape leaves the review waiting; comment saved |
+| 7 | PASS, seen | "Changes requested" and the revised "Awaiting review" cards stand **outside the fold** (B19d) (07, 08b checked) |
+| 8 (c) | **FAIL (one part)** | "Approved" card out of the fold, `DONE {"approved":true` reply, and **the Plan switch off, chip "High Autonomy"** (note c PASS, 08d). But no Download / Default App / File Explorer buttons, though the result carries a `filePath` (08b checked): bug B1 |
+| 9 | BLOCKED | the approved card reopens the Plan tab; no screenshot |
+| 10 (c) | PASS | New chat opens with "Implement the following plan:"; Spec desk stayed in Plan afterwards (its chip "Autonomy Plan" in nd2) |
+| 11 | **FAIL** | Mission Plan tab right; after Approve Mission and `DONE {"accepted":true`, the "Propose Mission" row still reads "awaiting approval" and won't reopen (11e checked): bug B2. No tooltip on the disabled Request changes: bug B3 |
+| 17, 12 | PASS | rewind hover button and dialog; "Compressed 16 messages into a summary" |
+| 15 (a) | PASS | Start off while empty; the new skill-creation chat has its first message drawn and a reply (B19a fixed). The Use buttons' locked state wasn't seen (too fast; the page test covers it) |
+| 16, 18 | PASS | row menu by right-click: Copy as Markdown and its toast; Pin; rewind to "SPEC_REVIEW again" |
+| d | PASS | typing lands before, during and after the composer's Cut/Copy/Paste menu and after a click (nd2 checked): R27's note d doesn't reproduce |
+| 21 | PASS | both assignment tooltips captured |
+| 23 | capture | Dashboard flow drawn |
+| 24 | PASS | Triage's tip centred above its tower, its label hidden, its faces and edges lit against Agents' (24a checked); back at rest on a blank hover. Signals' cursor not gradable |
+
+Bugs to brief next (not built): **B1** an approved spec card lost its saved-file buttons (the result's `filePath` doesn't reach `review_card.luau` `saved_file`; check `card_block`'s row against `droid_spec::row`); **B2** a mission proposal answered after a reload keeps "awaiting approval"; **B3** no tooltip on the disabled "Request changes"; **B4** clicking Spec desk's row after "Start skill creation" redraws an empty Create Skill dialog over it (R26 bug A's family); **B5** in a chat made by `/rewind-conversation` the spec cards read "Untitled specification · Failed / Not reviewed" (nd2 checked: the rebuilt history has no journal results). Look notes for the user: the `/` menu's descriptions overlap; a saved comment draws as a bordered input box; Signals' tip covers the AGENTS label; rewind hover icons faint. Unsure: raw `<system-reminder>` text in the rewind pick list and in Copy as Markdown; "Sending..." stays under the create-skill message on Spec desk.
+
+**Process slip:** at End the checker stopped four `zeron-engine.exe` processes from the worktree's `target\debug` by path (3420, 4928, 18804, 23628), not only the one its launch started; the others were most likely leftover test engines (R26 saw several). Nothing else was running from that exe.
