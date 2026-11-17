@@ -78,6 +78,8 @@ mod page_tests;
 mod page_tests_b19b;
 #[cfg(test)]
 mod page_tests_b19d;
+#[cfg(test)]
+mod page_tests_b19g;
 mod photo_metadata;
 mod progress;
 mod progress_bridge;

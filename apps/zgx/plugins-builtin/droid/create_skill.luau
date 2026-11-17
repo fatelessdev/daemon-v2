@@ -4,7 +4,8 @@
 -- three lines (`ydc`), the workflow to capture (its helper under it, or the
 -- error in its place), the examples each with Use (`bdc`), then Cancel and
 -- Start skill creation. Start is off while the field is empty and spins
--- "Starting..." while it starts; ⌘/Ctrl+Enter in the field starts it, as
+-- "Starting..." while it starts, the examples' Use off with it (`Cdc`
+-- R:568382-568395, `disabled: d`); ⌘/Ctrl+Enter in the field starts it, as
 -- Factory's `onKeyDown`. Start asks the proxy (`droid.create_skill`: the
 -- session forked, a chat made on the fork, skill creation started there,
 -- `HZd`) and opens the new chat; a failure says the error's message, else
@@ -98,6 +99,10 @@ return function(zeron: any, droid: any)
 					tone = "secondary",
 					size = "sm",
 					label = zeron.s("create_skill.use_example", { example = text }),
+					-- Off while it starts, as Factory's (`disabled: d`).
+					disabled = function(): boolean
+						return busy:get()
+					end,
 					on_click = function()
 						description:set(text)
 					end,

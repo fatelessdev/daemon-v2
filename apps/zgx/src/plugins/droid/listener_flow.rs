@@ -332,9 +332,14 @@ fn points(list: &[Point]) -> Json {
 ///   colour; `connectors`: the dashed lines between stages (`occ`), 1.5 wide;
 /// - `nodes`, in Factory's order, each `{ stage (`Xqn`'s id), opens, draw =
 ///   [{ op ("fill" | "stroke"), tone ("top" | "left" | "right" | "wall" |
-///   "outline" | "slot"), points }] (in painting order), hit = { x, y, w, h }
+///   "outline" | "slot"), part, points }] (in painting order), hit = { x, y, w, h }
 ///   (its footprint, its tooltip's and its click's), label? = { x, y, w, h }
-///   (the towers' and cabinets' label boxes) }`. `opens`: the stage takes a
+///   (the towers' and cabinets' label boxes) }`. `part`: which of Factory's
+///   marked parts the op is, as its hover look treats them (`vcc`,
+///   R:564991-565033): "face" (`data-node-face`, brightened), "edge" and
+///   "level" (`data-node-edge`, `data-node-level`: stroked brighter, 1.5
+///   wide), "wall_edge" (a cabinet wall's own stroke, brightened with it),
+///   "rim" and "slot" (`data-cabinet-rim`, `-slot`: unchanged). `opens`: the stage takes a
 ///   click on zgx: Triage alone, the listener agent opened; Factory's
 ///   Agents and PRs filter tabs zgx doesn't have yet, so they're left
 ///   unselectable, as Factory leaves a stage whose handler isn't given
@@ -376,30 +381,35 @@ pub fn shapes(sources: &[super::listeners::DataSource]) -> Json {
         .iter()
         .map(|node| {
             let mut draw: Vec<Json> = Vec::new();
-            let mut op = |op: &str, tone: &str, list: Vec<Point>| draw.push(json!({ "op": op, "tone": tone, "points": points(&list) }));
+            let mut op = |op: &str, tone: &str, part: &str, list: Vec<Point>| {
+                draw.push(json!({ "op": op, "tone": tone, "part": part, "points": points(&list) }))
+            };
             match node.shape {
                 Shape::Source | Shape::Tower => {
-                    op("fill", "top", at(node.top()));
-                    op("fill", "left", at(node.left()));
-                    op("fill", "right", at(node.right()));
-                    for edge in node.edges().into_iter().chain(node.levels()) {
-                        op("stroke", "outline", at(edge));
+                    op("fill", "top", "face", at(node.top()));
+                    op("fill", "left", "face", at(node.left()));
+                    op("fill", "right", "face", at(node.right()));
+                    for edge in node.edges() {
+                        op("stroke", "outline", "edge", at(edge));
+                    }
+                    for level in node.levels() {
+                        op("stroke", "outline", "level", at(level));
                     }
                 }
                 Shape::Cabinet => {
                     for rim in node.rim() {
-                        op("stroke", "outline", at(rim));
+                        op("stroke", "outline", "rim", at(rim));
                     }
-                    op("fill", "top", at(node.top()));
+                    op("fill", "top", "face", at(node.top()));
                     for (from, to) in node.slots() {
-                        op("stroke", "slot", at(vec![from, to]));
+                        op("stroke", "slot", "slot", at(vec![from, to]));
                     }
                     for wall in node.walls() {
                         let wall = at(wall);
                         let mut outline = wall.clone();
                         outline.push(wall[0]);
-                        op("fill", "wall", wall);
-                        op("stroke", "slot", outline);
+                        op("fill", "wall", "face", wall);
+                        op("stroke", "slot", "wall_edge", outline);
                     }
                 }
             }
@@ -467,6 +477,16 @@ mod tests {
         assert_eq!(nodes[1]["draw"][0]["tone"], "top");
         assert_eq!(nodes[1]["draw"].as_array().unwrap().len(), 3 + 3 + 3);
         assert_eq!(nodes[2]["draw"][0]["op"], "stroke");
+        // Each op says which of Factory's parts it is, for the hover look
+        // (`data-node-face`, `-edge`, `-level`, `data-cabinet-rim`, `-slot`;
+        // a wall's outline is its face's own stroke).
+        let parts = |n: usize| -> Vec<&str> { nodes[n]["draw"].as_array().unwrap().iter().map(|d| d["part"].as_str().unwrap()).collect() };
+        assert_eq!(parts(1), ["face", "face", "face", "edge", "edge", "edge", "level", "level", "level"]);
+        assert_eq!(parts(0), ["face", "face", "face", "edge", "edge", "edge"]);
+        assert_eq!(
+            parts(2),
+            ["rim", "rim", "face", "slot", "slot", "slot", "slot", "slot", "face", "wall_edge", "face", "wall_edge"]
+        );
         assert_eq!(flow["connectors"].as_array().unwrap().len(), 4);
         // Marks: one a source key, at most four; GitHub's own glyph, a bell for the rest.
         let glyphs: Vec<&str> = flow["marks"].as_array().unwrap().iter().map(|m| m["glyph"].as_str().unwrap()).collect();

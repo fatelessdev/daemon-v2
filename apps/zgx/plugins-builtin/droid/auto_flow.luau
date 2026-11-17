@@ -12,7 +12,9 @@
 -- zgx doesn't have yet, so they take no click, as Factory leaves a stage
 -- whose handler isn't given (`selectableNodeIds`, R:566156-566163;
 -- deviation 126). Labels: Triage and Agents are the pane's own words for
--- `intake` and `worker` (`nodeLabels`, R:566164-566179).
+-- `intake` and `worker` (`nodeLabels`, R:566164-566179). A hovered or
+-- keyboard-focused stage is lit as Factory's (`vcc`, below `LIFT`), at
+-- once and back at once: the canvas has no 100 ms ease-out.
 --
 --   Flow.View(listener, session)  `listener` as droid.listeners() gives it,
 --                                 `session` its session (Triage opens it)
@@ -37,6 +39,96 @@ local TONES: { [string]: any } = {
 	outline = "$border.strong",
 	slot = "$border",
 }
+
+-- A hovered or keyboard-focused stage's look, Factory's (`vcc`,
+-- R:564991-565033): its faces `brightness(1.18)` (a wall's own stroke with
+-- it), its edges and rings stroked 1.5 wide in the outline mixed 58%
+-- toward the heading text, the slab's marks brightened too; the cabinet's
+-- rim and slots as they are. Factory's faces are opaque; Daemon's are ink
+-- over glass, where the filter itself wouldn't show, so a lit face is drawn
+-- to look 1.18 times as bright as it does at rest against the pane's
+-- backdrop: the theme's `background` made opaque with `surface.raised`
+-- over it (option B, docs/zgx/decisions.md, session 29).
+local LIFT = 1.18
+local EDGE_LIT_WIDTH = 1.5
+local EDGE_MIX = 0.58
+
+-- A `#rrggbb[aa]` colour's channels, 0 to 1.
+local function channels(hex: string): (number, number, number, number)
+	local function at(i: number): number
+		return (tonumber(string.sub(hex, i, i + 1), 16) or 0) / 255
+	end
+	return at(2), at(4), at(6), if #hex >= 9 then at(8) else 1
+end
+
+-- Its channels' mean (the flow's colours are greys) and its alpha.
+local function grey(hex: string): (number, number)
+	local r, g, b, a = channels(hex)
+	return (r + g + b) / 3, a
+end
+
+local function to_hex(r: number, g: number, b: number, a: number): string
+	local function byte(x: number): number
+		return math.clamp(math.floor(x * 255 + 0.5), 0, 255)
+	end
+	return string.format("#%02x%02x%02x%02x", byte(r), byte(g), byte(b), byte(a))
+end
+
+-- A theme token's value now, as `#rrggbbaa` (or `#rrggbb`).
+local function token(name: string): string
+	local v = ui.theme.get(name)
+	return if type(v) == "string" then v else "#808080ff"
+end
+
+-- A tone's colour now.
+local function tone_hex(tone: any): string
+	if type(tone) == "table" then
+		return ink.hex(tone)
+	end
+	return token(string.sub(tone, 2))
+end
+
+-- Ink `g` at alpha `a` as seen over `under` (greys, 0 to 1).
+local function over(under: number, g: number, a: number): number
+	return under + a * (g - under)
+end
+
+-- The ink that shows `want` over `under`: white at the alpha that lifts it
+-- there, or black at the one that darkens it.
+local function ink_for(want: number, under: number): string
+	if want >= under then
+		return to_hex(1, 1, 1, if under >= 1 then 0 else (want - under) / (1 - under))
+	end
+	return to_hex(0, 0, 0, if under <= 0 then 0 else (under - want) / under)
+end
+
+-- The pane's backdrop as seen (a grey, 0 to 1).
+local function backdrop(): number
+	local b = grey(token("background"))
+	local r, a = grey(token("surface.raised"))
+	return over(b, r, a)
+end
+
+-- `color` lit over `under`: its ink, and how it then looks.
+local function brightened(color: string, under: number): (string, number)
+	local g, a = grey(color)
+	local want = math.min(1, over(under, g, a) * LIFT)
+	return ink_for(want, under), want
+end
+
+-- `color-mix(in srgb, a p%, b)`, premultiplied as CSS mixes.
+local function mix(a_hex: string, b_hex: string, p: number): string
+	local r1, g1, b1, a1 = channels(a_hex)
+	local r2, g2, b2, a2 = channels(b_hex)
+	local alpha = a1 * p + a2 * (1 - p)
+	if alpha <= 0 then
+		return to_hex(0, 0, 0, 0)
+	end
+	local function ch(x: number, y: number): number
+		return (x * a1 * p + y * a2 * (1 - p)) / alpha
+	end
+	return to_hex(ch(r1, r2), ch(g1, g2), ch(b1, b2), alpha)
+end
 
 return function(zeron: any, _droid: any, P: any)
 	local Flow = {}
@@ -86,9 +178,12 @@ return function(zeron: any, _droid: any, P: any)
 	-- the label to the tower keeps the one tooltip. The label hides while the
 	-- stage is hovered or focused from the keyboard, as the tip covers it
 	-- (`:hover`, `:focus-visible`, `[data-node-label-group] { opacity: 0;
-	-- visibility: hidden }`, R:564991-565033).
+	-- visibility: hidden }`, R:564991-565033). While hovered or focused from
+	-- the keyboard it is lit (`props.light`), and a stage that takes no click
+	-- shows the `help` cursor (`$interactive ? "pointer" : "help"`,
+	-- R:564925).
 	local Stage = ui.component(function(props: any): Node
-		local node, says, open = props.node, props.says, props.open
+		local node, says, open, light = props.node, props.says, props.open, props.light
 		local hit = node.hit or {}
 		local word = zeron.s(`listener.flow.stage.{node.stage}.label`)
 		local hovered = ui.use_state(false)
@@ -96,7 +191,7 @@ return function(zeron: any, _droid: any, P: any)
 		-- keyboard's: zgx shows the tip then (compose_tooltip.rs), and Factory
 		-- hides the label (`:focus-visible`).
 		local keyed = ui.use_state(false)
-		local cursor = if node.opens then "pointer" else nil
+		local cursor = if node.opens then "pointer" else "help"
 		local parts: { Node } = {}
 		local box = node.label
 		if box then
@@ -153,28 +248,82 @@ return function(zeron: any, _droid: any, P: any)
 			on_click = if node.opens then open else nil,
 			on_hover = function(inside: boolean)
 				hovered:set(inside)
+				light(node.stage, inside or keyed:peek())
 			end,
 			on_focus = function()
-				keyed:set(not hovered:get())
+				keyed:set(not hovered:peek())
+				light(node.stage, true)
 			end,
 			on_blur = function()
 				keyed:set(false)
+				light(node.stage, hovered:peek())
 			end,
 			table.unpack(parts),
 		}
 	end)
 
-	function Flow.View(listener: any, session: string): Node
+	-- A stage's ops on the canvas, lit or at rest (the parts as the proxy
+	-- marks them: listener_flow.rs `shapes`).
+	local function paint(c: any, node: any, lit: boolean)
+		local under = if lit then backdrop() else 0
+		local edge = if lit then mix(token("border.strong"), token("text.primary"), EDGE_MIX) else nil
+		for _, d in node.draw or {} do
+			local tone = TONES[d.tone] or "$border"
+			local width = 1
+			if lit and (d.part == "face" or d.part == "wall_edge") then
+				tone = brightened(tone_hex(tone), under)
+			elseif lit and (d.part == "edge" or d.part == "level") then
+				tone, width = edge, EDGE_LIT_WIDTH
+			elseif type(tone) == "table" then
+				tone = ink.hex(tone)
+			end
+			if d.op == "fill" then
+				c:fill(path(d.points, true), tone)
+			else
+				c:stroke(path(d.points, false), tone, width)
+			end
+		end
+	end
+
+	-- The slab's marks lit: `brightness(1.18)` on the mark as seen on the
+	-- slab's top face at rest, drawn over that face lit
+	-- (`[data-node-source-marks]`, R:564991-565033; `saturate(1.12)` does
+	-- nothing to a grey).
+	local function marks_lit(): any
+		local g, a = grey(tone_hex(TONES.top))
+		local top = over(backdrop(), g, a)
+		local mg, ma = grey(token("text.secondary"))
+		local want = math.min(1, over(top, mg, ma) * LIFT)
+		return ui.raw(ink_for(want, math.min(1, top * LIFT)), "the source marks lit over their lit face")
+	end
+
+	-- The diagram: the lit stages (`lit`, by stage) drawn last, as Factory
+	-- lifts a hovered node over its neighbours (`z-index: 8`,
+	-- R:~564900-564911).
+	local FlowView = ui.component(function(props: any): Node
+		local listener, session = props.listener, props.session
 		local flow = listener.flow or {}
 		local width, height = flow.width or 0, flow.height or 320
+		local lit = ui.use_state({} :: { [string]: boolean })
+		local function light(stage: string, on: boolean)
+			local now = lit:peek()
+			if (now[stage] == true) == on then
+				return
+			end
+			local next = table.clone(now)
+			next[stage] = if on then true else nil
+			lit:set(next)
+		end
 		local function open()
 			P.go_to_session(session, listener.title or listener.name)
 		end
 
 		local function draw(c: any, w: number, h: number)
+			local on = lit:get()
+			ui.theme.current:get()
 			c:clip(ui.path():rect(0, 0, w, h))
 			-- The floor, then the dashed lines between stages, then each stage
-			-- in Factory's order, its faces and edges as listed.
+			-- in Factory's order, its faces and edges as listed, a lit one last.
 			local grid = ink.hex({ token = "border", alpha = 0.14 })
 			for _, line in flow.grid or {} do
 				c:line(line[1][1], line[1][2], line[2][1], line[2][2], grid, 0.75)
@@ -183,18 +332,16 @@ return function(zeron: any, _droid: any, P: any)
 			for _, line in flow.connectors or {} do
 				c:line(line[1][1], line[1][2], line[2][1], line[2][2], link, 1.5, { dash = { 9, 6 } })
 			end
+			local last: { any } = {}
 			for _, node in flow.nodes or {} do
-				for _, d in node.draw or {} do
-					local tone = TONES[d.tone] or "$border"
-					if type(tone) == "table" then
-						tone = ink.hex(tone)
-					end
-					if d.op == "fill" then
-						c:fill(path(d.points, true), tone)
-					else
-						c:stroke(path(d.points, false), tone, 1)
-					end
+				if on[node.stage] then
+					table.insert(last, node)
+				else
+					paint(c, node, false)
 				end
+			end
+			for _, node in last do
+				paint(c, node, true)
 			end
 			c:restore()
 		end
@@ -219,13 +366,15 @@ return function(zeron: any, _droid: any, P: any)
 				w = m.size,
 				h = m.size,
 				pointer_events = "none",
-				color = "$text.secondary",
+				color = function(): any
+					return if lit:get().integrations then marks_lit() else "$text.secondary"
+				end,
 				Flow.glyph(m.glyph, m.size),
 			})
 		end
 		-- Each stage: its footprint, its label in it.
 		for _, node in flow.nodes or {} do
-			table.insert(layers, Stage { node = node, says = tip(flow, node.stage), open = open })
+			table.insert(layers, Stage { node = node, says = tip(flow, node.stage), open = open, light = light })
 		end
 
 		return Surface {
@@ -251,6 +400,10 @@ return function(zeron: any, _droid: any, P: any)
 				},
 			},
 		}
+	end)
+
+	function Flow.View(listener: any, session: string): Node
+		return FlowView { listener = listener, session = session }
 	end
 
 	return Flow
