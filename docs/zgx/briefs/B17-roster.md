@@ -52,3 +52,4 @@ The files changed and why, each behaviour's Factory line or the user's answer, d
 - 2026-11-17, session 27: brief written. Nothing started.
 - 2026-11-17, session 31: **B17a committed** `6b3cf909` (the roster's Rust side: rules, proxy, bridge, engine frames; rows 24, 48, 59, 99 noted, 166 added). Notes in `reference/zgx-droid-roster.md`. Next: B17b, starting with the `droid.roster(workstream)` SDK wrapper.
 - 2026-11-17, session 32: **B17b committed** `f1e1ec3c` (the Agents tab; rows 169 to 171, 126 updated). Notes in `reference/zgx-droid-roster.md` ("B17b, the Agents tab"). B17d started: `apps/zgx/src/droid_agent_group.rs` (rules from GPUI `agent_group.rs`, reading zgx parts; a thread-local `Peers` the bridge is to fill) written, not yet wired into `chat.rs` nor tested. Next: B17c, or finish B17d first.
+- 2026-11-17, session 32: **B17d committed** `92463991` (row 172; test `a_leads_agent_tools_fold_as_factorys_runs`). Next: B17c.

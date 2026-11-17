@@ -1,7 +1,7 @@
 ---
 title: zgx Droid proxy, the roster (B17a)
 kind: builder's notes (not a finding)
-checked: f1e1ec3c
+checked: 92463991
 sources:
   - apps/zgx/plugins-builtin/droid/agents_tab.luau
   - apps/zgx/plugins-builtin/droid/droid.luau
@@ -57,10 +57,16 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - `waiting` counts live requests only (`xYd`): a listing-only wait shows its line (row 166) but no badge.
 - Not drawn headless: a click-opened ContextMenu is a popup window (the Idle window's menu); the page test sets the window through the store instead.
 
-## Left (B17c, B17d)
+## B17d, the lead's agent folds (committed `92463991`)
+
+- Rules: `apps/zgx/src/droid_agent_group.rs` (`tool`, `folds`, `run_class`, `summary`, `row`; `set_peers` fills a thread-local `Peers`). A call counts only when its input names `sessionId` (keeps Claude Code's `SendMessage` out).
+- Hooks in `src/chat.rs`: `blocks_of` splits where `run_class` differs (and a thought ends a run); the line is `summary(group, streaming)` else `group_summary`; the block's `open` field is true when it folds; `tool_row`'s `unknown` arm uses `row`.
+- `ds/transcript.luau` passes `open` to `ds/activity.luau`, whose `open()` is `live() or open`.
+- Names: `Proxy::peers` (listed agents by `agent_name`, leads by `lead_chat`'s title, else "orchestrator"), set in `bridge.rs` `droid_publish`. A built row keeps its name until its part changes (row 172).
+
+## Left (B17c)
 
 - B17c: the split, H1 to H4, the attention card and activity line (`card`, `line`; hide the line while the Agents tab shows: H3).
-- B17d: `apps/zgx/src/droid_agent_group.rs` exists (rules), uncommitted; wire 5.11's four hooks in `chat.rs` and fill `Peers` from the proxy (needs a `roster_proxy.rs` `agent_names`-style map and a call in `bridge.rs` `droid_publish`).
 
 ## Tests
 

@@ -6,7 +6,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-17, session 32 (in progress). B17b (the Agents tab) is committed on the zgx branch (`f1e1ec3c`). B17d is started: its rules file `apps/zgx/src/droid_agent_group.rs` is written but uncommitted, not wired into `chat.rs` and not tested. Next: finish B17d ("Do next" step 1), then B17c.**
+> **State as of 2026-11-17, session 32 (in progress). B17b (the Agents tab, `f1e1ec3c`) and B17d (the lead's agent folds, `92463991`) are committed on the zgx branch. Next: B17c ("Do next" step 1).**
 >
 > - **Session 28 in one paragraph.** Wrote `briefs/B19-r27-fixes.md` from R27 and ran its parts on Opus builders. B19a: the empty skill-creation chat was the debug engine overflowing its 2 MiB worker stack (also R26's "plugins unloaded"); fixed per action, then for the whole engine with 8 MiB workers (the user's pick). B19b: no bug, R27 misread a tooltip's corner; a window-layout test added. B19c: popups are zgx's own windows, hidden under a topmost main window and closed by the real cursor; the helpers fixed and moved to the worktree's `.claude/skills/verify-droid-harness/zgx/`. B19d: review cards stand outside Zeron's tool fold (hook H7 in `chat.rs`, the user's decision). B19f: the flow label is part of its stage (the user chose Factory's way from a mockup, https://claude.ai/artifact/SCUhefSD4DmrNqXjguj2hg). The user left the builders' small Factory gaps to the planning session (decided in `decisions.md`: build the flow's hover look and the create-skill examples lock as B19g; keep Zeron's tooltip delay, row 164; no `userMessageSource`, row 165). Session 27's story is in `status-log.md`.
 >
@@ -22,8 +22,8 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 - **The user: "read the handoff and continue the work ... until 5h usage hit 90%, then write the handoff".** Built by the session itself, no subagents.
 - **B17b committed** `f1e1ec3c`: the Agents tab (`plugins-builtin/droid/agents_tab.luau`), the SDK wrapper (`droid.roster`, `droid.roster_open`), the home row (letter G, first of Droid's rows), the waiting badge on the tab's chip, the flow's Agents click with the listener filter (row 126's held part closed for Agents). A hook in Zeron's `ui/screens/panel/init.luau`: the chip provides `plugin_tab`, its end slot has `class = "panel-tab-end"` (v2 guard re-blessed). Rows 169 (tab, letter, badge), 170 (Zeron's row; the automation mark's tooltip-and-click in place of Factory's hover card), 171 (a typed letter only focuses the composer). Test: `page_tests_b17b` (real proxy); `page_tests.rs`'s flow test changed on purpose (Agents now clicks). zgx `plugins::droid i18n_tests plugins::grants` 202 passed. Notes: `reference/zgx-droid-roster.md`, "B17b, the Agents tab".
-- **B17d started, uncommitted:** `apps/zgx/src/droid_agent_group.rs` (GPUI `agent_group.rs`'s rules over zgx parts: `tool`, `folds`, `summary`, `row`; a thread-local `Peers` for names). Not in `main.rs`'s mods yet.
-- **Not seen in the app:** B16b, B17a, B17b, B21.
+- **B17d committed** `92463991`: a lead's agent tool runs fold as Factory's. Rules in `apps/zgx/src/droid_agent_group.rs` (from GPUI `agent_group.rs`); four hooks in `src/chat.rs` (`blocks_of`'s split by `run_class`, the line from `summary`, a block field `open`, `tool_row`'s `unknown` arm from `row`); two ds hooks (`ds/transcript.luau` passes `open`, `ds/activity.luau` takes an `open` prop: open while live or `open`); names from `Proxy::peers` (roster_proxy.rs), set by `bridge.rs`'s `droid_publish`. Row 172 (a lone, unfolded call is a one-call group with Zeron's line; a built row keeps its name until its part changes). Test `chat::tests::a_leads_agent_tools_fold_as_factorys_runs`; zgx `chat:: plugins::droid` 275 passed. No v2 copies of the ds files.
+- **Not seen in the app:** B16b, B17a, B17b, B17d, B21.
 
 ## Session 31 (2026-11-17; Opus) — read this first
 
@@ -35,8 +35,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-1. **Agents: finish B17d, then B17c** (`briefs/B17-roster.md`; built by the session itself or an Opus 5.5 builder at high effort). B17b is done.
-   - **B17d, the lead's agent folds** (5.11): add `mod droid_agent_group;` to `apps/zgx/src/main.rs`; the four hooks in `src/chat.rs`: (1) `blocks_of`'s split (`:4881`, today `is_agent(head) != is_agent(part)`) also splits where `droid_agent_group::run_class` differs; (2) the line (`:4843`): `droid_agent_group::summary(group, streaming)` when it folds, else `group_summary`; (3) open by default: Factory's fold starts open, zgx's `ds/activity.luau` opens a group only while `live` (`:850-856`), so add a block field (say `open`) read by `ds/transcript.luau:695` into an Activity prop and used in `open()` beside `live()` (two Zeron ds hooks; don't set `live`, it also drives the working row); (4) `tool_row` (`:5577`, the `unknown` arm): `droid_agent_group::row(part)` gives verb, target and preview. Names: add a `Proxy` method building `Peers` (listed agents' names via `agent_name`, each lead under its title or "orchestrator") and call `droid_agent_group::set_peers` from `bridge.rs`'s `droid_publish`. A part's result is `output` (not `__TOOL_RESULT_PENDING__`), failure `isError`. One test: the rules' table (a property or one test over runs), plus one `blocks_of` test. Deviation row only if something departs (cached rows keep an old name until the part changes: say so if it shows).
+1. **Agents: B17c** (`briefs/B17-roster.md`; built by the session itself or an Opus 5.5 builder at high effort). B17b and B17d are done.
    - **B17c, agents as child chats** (hooks H1 to H4 in Zeron's Luau): a roster click opens the agent's chat in a split pane beside the lead's (Q1; today `agents_tab.luau` `open` calls `zeron.open`), H1 keeps the lead's panel on every pane of the workstream, H2 (dock half only), H3 (panel on show; then hide the lead's activity line while the Agents tab shows), H4 (placeholders), the attention card and activity line at `#chat-composer` from the roster's `card`/`line`. Deviation rows for the split and the dock. Re-bless the v2 guard if a Zeron file with a v2 copy is touched.
    - **Learned in sessions 31 and 32:** `zeron.context(...)` works only while a place is built; double clicks on `on_press`; no `navigation` role; ids unique on a page; a node placed `after`/`before` a target is its sibling and doesn't see the target's provides (place inside it, by a child's class); `ui.scroll_y` doesn't exist (`ui.scroll`); `@ds/badge` is a module (`Badge.Badge`, `Badge.Count`); a click-opened ContextMenu is a popup window, not drawn headless. Page tests: copy `page_tests_b17b.rs` (it drives the real roster proxy: `chats_read`, `read_answered`, `roster.started`, `roster_heard`).
 2. **Then the rest of what's researched:** B16c (the open file), B16d (adding and downloading), B16e (file links), all in `briefs/B16-shared-folder.md`.
@@ -71,7 +70,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17, session 32: none runs.** Session 32 built and committed B17b itself and started B17d (rules file only, uncommitted).
+**As of 2026-11-17, session 32: none runs.** Session 32 built and committed B17b and B17d itself.
 
 
 ## How the user wants the work done
