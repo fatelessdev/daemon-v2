@@ -1679,11 +1679,12 @@ fn a_sent_back_reviews_card_reads_changes_requested_from_its_journal() {
     let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, &entry));
     app.frames(5);
     fn show(app: &TestApp, n: f64, name: &str, output: &str) {
-        // The tool part as a Droid chat's doc has it: resolved, failed, no output.
-        let part = json!({ "kind": "tool", "id": "t1", "resolved": true, "isError": true, "call": { "kind": "unknown", "name": name } });
+        let is_error = !output.starts_with('{');
+        // The tool part as a Droid chat's doc has it: resolved, no output.
+        let part = json!({ "kind": "tool", "id": "t1", "resolved": true, "isError": is_error, "call": { "kind": "unknown", "name": name } });
         let review = crate::droid_spec::row(&part).unwrap();
         let kind = if name == "ExitSpecMode" { "spec" } else { "mission" };
-        let answer = json!({ "kind": kind, "plan": "# Plan", "title": "Release checklist", "result": { "output": output, "isError": true } });
+        let answer = json!({ "kind": kind, "plan": "# Plan", "title": "Release checklist", "result": { "output": output, "isError": is_error } });
         app.host.shared("review_card.review", Value::Nil).set(review);
         app.host.shared("review_card.input", Value::Nil).set(json_value(&super::spec::input_read(&answer)));
         app.host.shared("review_card.n", Value::Num(0.)).set(Value::Num(n));
@@ -1699,4 +1700,10 @@ fn a_sent_back_reviews_card_reads_changes_requested_from_its_journal() {
     // A call that failed on its own still reads Failed.
     show(&app, 3., "ExitSpecMode", "Error: something broke");
     assert!(app.wait_until(|a| a.tree().contains("\"Failed\"")), "{}", app.tree());
+    // B20a (R28's B1): an approved spec's file, named only in its result,
+    // has the card's file buttons (`ktl`'s `filePath`, R:408483).
+    show(&app, 4., "ExitSpecMode", r#"{"approved":true,"message":"Spec mode exited.","filePath":"C:\\specs\\release-checklist.md"}"#);
+    assert!(app.wait_until(|a| a.tree().contains("\"Approved\"")), "{}", app.tree());
+    let tree = app.tree();
+    assert!(["\"Download\"", "\"Default App\"", "\"File Explorer\""].iter().all(|b| tree.contains(b)), "{tree}");
 }

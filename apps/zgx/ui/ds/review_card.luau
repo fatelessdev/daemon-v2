@@ -38,8 +38,9 @@ local M = {}
 -- What the chat page lends a card: its `ask` (session.ask), whether it
 -- runs, the review opened (`pending`: answerable, else read-only), and a
 -- saved spec's file opened (`how`: "open", "reveal", "download"), and what
--- an answered call asked (`{ kind, plan, title?, state? }`, or nil, `state`
--- the one its result reads), told to `got`.
+-- an answered call asked (`{ kind, plan, title?, state?, saved_file? }`, or
+-- nil, `state` the one its result reads, `saved_file` an approved spec's),
+-- told to `got`.
 export type On = {
 	ask: () -> any,
 	running: () -> boolean,
@@ -164,12 +165,17 @@ local function spec_card(now: () -> any, on: On): Node
 		local s, a = standing(id, review(), on, input())
 		return s ~= "loading" and (a ~= nil or has_plan(input()))
 	end
+	-- An approved spec's saved file: the row's, else what its call gave
+	-- (`input.saved_file`, `ktl`'s `filePath`, R:408483), as a Droid chat's
+	-- part keeps no result (B20a).
 	local function saved(): { path: string?, ref: string? }?
 		local r = review()
-		if state() ~= "accepted" or (r.saved_file == nil and r.output_ref == nil) then
+		local got = input()
+		local path = r.saved_file or (if type(got) == "table" and type(got.saved_file) == "string" then got.saved_file else nil)
+		if state() ~= "accepted" or (path == nil and r.output_ref == nil) then
 			return nil
 		end
-		return { path = r.saved_file, ref = r.output_ref }
+		return { path = path, ref = r.output_ref }
 	end
 	local function act(how: string): () -> ()
 		return function()

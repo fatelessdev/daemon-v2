@@ -57,6 +57,15 @@ pub struct Piece {
     pub parts: Vec<MessagePart>,
 }
 
+/// A call as the session's messages hold it ([`Thread::call`]): its tool's
+/// name, its input, and once it came its result (`isError`, output).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub input: Value,
+    pub result: Option<(bool, Option<String>)>,
+}
+
 /// One session's messages.
 #[derive(Debug, Clone, Default)]
 pub struct Thread {
@@ -459,6 +468,18 @@ impl Thread {
     /// A person's image by its part's id: (media type, base64 data).
     pub fn image(&self, part: &str) -> Option<&(String, String)> {
         self.images.get(part)
+    }
+
+    /// A call by its tool use id, as the session's messages hold it: what
+    /// the desktop app's transcript card reads (`Wjn`'s `input`, `result`,
+    /// `isError`, R:408508).
+    pub fn call(&self, id: &str) -> Option<Call> {
+        let (name, input) = self.calls.get(id)?;
+        let result = match self.results.get(id) {
+            Some(AgentEvent::ToolResult { is_error, output, .. }) => Some((*is_error, output.clone())),
+            _ => None,
+        };
+        Some(Call { name: name.clone(), input: input.clone(), result })
     }
 
     /// The turn holding the last message was stopped.

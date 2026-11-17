@@ -273,6 +273,12 @@ pub fn thread_image(session: &str, part: &str) -> Option<(String, String)> {
     store::thread_image(daemon_client::port(&Default::default()), session, part)
 }
 
+/// A call in a watched session, by its tool use id: its name, input and
+/// result as the session's messages hold them.
+pub fn thread_call(session: &str, tool: &str) -> Option<thread::Call> {
+    store::thread_call(daemon_client::port(&Default::default()), session, tool)
+}
+
 /// What a watched session's conversation draws now.
 pub fn thread_view(session: &str) -> Option<store::ThreadView> {
     store::thread_view(daemon_client::port(&Default::default()), session)

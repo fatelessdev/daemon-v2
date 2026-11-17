@@ -28,12 +28,14 @@
 //!   (`ref`) when the summary lost it; "path" answers `{ path }`, "download"
 //!   `{ path }` (where it went) or null.
 //! - `review_input { chat, tool }`: what an answered call asked, `{ kind,
-//!   plan, title?, state? }`, read from the run journal of the chat's host
-//!   (`ReadReviewInput`, row 140): an answered card's title, and the plan
-//!   its Plan tab shows read-only (Factory's card always has the input,
-//!   `Wjn`/`Etl` R:408085-408570); `state`, the card state its result reads
-//!   (`droid_spec::answered_state`), for a card whose part keeps no result
-//!   (B18e). Null when the journal doesn't keep it.
+//!   plan, title?, state?, saved_file? }`, read on the chat's host from its
+//!   Droid session, else its run journal (`ReadReviewInput`, row 140): an
+//!   answered card's title, and the plan its Plan tab shows read-only
+//!   (Factory's card always has the input, `Wjn`/`Etl` R:408085-408570);
+//!   `state`, the card state its result reads (`droid_spec::answered_state`),
+//!   for a card whose part keeps no result (B18e); `saved_file`, an approved
+//!   spec's file (`ktl`'s `filePath`), for its file buttons (B20a). Null when
+//!   neither keeps it.
 //! - `review_picture { chat, path }`: a picture the plan names, read
 //!   through Droid's daemon from the chat's session (`IWd`'s
 //!   `getWorkspaceFileContent`, R:859185, row 143) and kept as a file:
@@ -160,8 +162,8 @@ pub fn input_params(chat: &str, tool: &str, host: Option<String>) -> Json {
 }
 
 /// What `ReadReviewInput` answered, as the plugin reads it: `{ kind, plan,
-/// title?, state? }` with a plan, else null; `state` once the call has a
-/// result.
+/// title?, state?, saved_file? }` with a plan, else null; `state` once the
+/// call has a result, `saved_file` an approved spec's.
 pub fn input_read(answer: &Json) -> Json {
     match answer["plan"].as_str() {
         Some(plan) if !plan.trim().is_empty() => {
@@ -172,6 +174,11 @@ pub fn input_read(answer: &Json) -> Json {
             }
             if let Some(state) = droid_spec::answered_state(kind, &answer["result"]) {
                 out["state"] = json!(state.wire());
+            }
+            // An approved spec's saved file (`ktl`'s `filePath`, R:408483),
+            // for the card's file buttons (B20a).
+            if let Some(path) = answer["result"]["output"].as_str().filter(|_| kind == Kind::Spec).and_then(droid_spec::saved_file) {
+                out["saved_file"] = json!(path);
             }
             out
         }

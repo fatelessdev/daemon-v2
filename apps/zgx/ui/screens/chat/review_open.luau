@@ -6,9 +6,11 @@
 -- as Factory's card opens its review panel (`onOpenSpecReview`, pending or
 -- read-only); and a saved spec's file, through the Droid plugin's proxy
 -- (apps/zgx/src/plugins/droid/spec.rs `review_file`); and what an answered
--- call asked (its plan and title), read from the run journal of the chat's
--- host through the same proxy (`review_input`, row 140), for the card's
--- title and its read-only Plan tab, as Factory's card always has them.
+-- call asked (its plan and title) and gave (its state, an approved spec's
+-- file), read on the chat's host (its Droid session, else its run journal)
+-- through the same proxy (`review_input`, row 140), for the card's title,
+-- state and file buttons and its read-only Plan tab, as Factory's card
+-- always has them.
 --
 -- The panel can't be required from here (it requires the chat screens):
 -- it lends its `open_plugin_tab` (`M.opener`), as it lends the lanes theirs.
@@ -20,7 +22,7 @@ local M = {}
 M.opener = nil :: ((session: any, tab: { [string]: any }) -> ())?
 
 -- What each answered call asked, by `<chat>:<tool>`: `{ kind, plan,
--- title?, state? }` (`state`, the card state its result reads), false when its host doesn't keep it (an answered call's input
+-- title?, state?, saved_file? }` (`state`, the card state its result reads), false when its host doesn't keep it (an answered call's input
 -- never changes), and who waits while it's read.
 local inputs: { [string]: any } = {}
 local waiting: { [string]: { (any) -> () } } = {}

@@ -1095,6 +1095,13 @@ pub fn thread_image(port: u16, session: &str, part: &str) -> Option<(String, Str
     watched.get(&(port, session.to_owned()))?.store.thread.image(part).cloned()
 }
 
+/// A call in a watched session, by its tool use id ([`super::thread::Thread::call`]).
+pub fn thread_call(port: u16, session: &str, tool: &str) -> Option<super::thread::Call> {
+    let registry = registry();
+    let watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    watched.get(&(port, session.to_owned()))?.store.thread.call(tool)
+}
+
 /// What `session`'s conversation draws now, while it's watched.
 pub fn thread_view(port: u16, session: &str) -> Option<ThreadView> {
     let registry = registry();
