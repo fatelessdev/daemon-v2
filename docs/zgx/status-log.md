@@ -123,3 +123,5 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 27 (end): HANDOFF rewritten for session 28: R27's follow-ups as B19a-c and R28, note (b) to ask the user, then B16b and B17a.
 - 2026-11-17, session 27 (end): the user answered R27 note (b): review cards come out of Zeron's tool fold, as Factory (decisions.md; B19d in HANDOFF).
 - 2026-11-17, session 28: B19 brief written (`briefs/B19-r27-fixes.md`, parts a to e from R27); builders started on a, b, c, d.
+- 2026-11-17, session 28: B19b committed on zgx (`9aa0d31a`, test only; item 24 was a misread by the checker).
+- 2026-11-17, session 28: B19c done (capture helpers fixed and moved to the skill's zgx/ folder); B19d committed (`b58e084e`, review cards out of the tool fold). B19b's two Factory differences on the flow label put to the user with a mockup (https://claude.ai/artifact/SCUhefSD4DmrNqXjguj2hg).
