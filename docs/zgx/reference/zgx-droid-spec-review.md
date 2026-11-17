@@ -57,6 +57,8 @@ sources:
   - apps/zgx/src/plugins/droid/page_tests_b19d.rs
   - crates/engine/src/droid_sync.rs
   - crates/proto/src/mission.rs
+  - crates/harness/src/droid/thread.rs
+  - crates/harness/src/droid/store.rs
 ---
 
 Where things are, for the spec review build (design in `docs/zgx/findings/5.23-spec-review-on-zgx.md` §4).
@@ -277,6 +279,17 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b'
 - `row` marks an answered call whose part has no `output` with `no_result = true`. Only then does the card (`ui/ds/review_card.luau` `standing`) use `input.state` in place of the row's, once read.
 - Refusals: a sent-back spec's result is `EXIT_SPEC_MODE_REJECTED` with isError (`droid/src/core/ToolExecutor.ts` ~1550; the journal holds it as `Error: Plan not approved…`, seen headless) → "Changes requested"; a sent-back proposal's is "Tool execution cancelled by user" → "changes requested" (deviation 138).
 - Tests: `page_tests::a_sent_back_reviews_card_reads_changes_requested_from_its_journal` (fixture `ui/review_card_fixture.luau`: the card with stubbed handlers), `spec::tests::an_answered_calls_input_is_read_from_its_host`, `droid_spec::tests::a_review_row_carries_…`, engine `droid_review::tests::an_answered_call_gives_its_result_too`; headless `wider/r26_engine.rs` item 7 checks the first card's result.
+
+## An answered card's input and result, read from its session first (B20a, `1544db79`)
+
+- **Every review row is `no_result`:** no tool part keeps a result except a command's tail (`crates/doc/src/parts.rs`, the `ToolResult` fold ~629-653), so the row's own `saved_file` / `output_ref` (`droid_spec.rs` `row` ~405-413) never fill for a Droid chat. The card's state, title, plan and saved file all come from `ReadReviewInput`.
+- **`ReadReviewInput`** (`crates/engine/src/droid_review.rs` `read(journal, doc, tool, session)`) reads the chat's Droid session first, the run journal (`tool_exchange`) second; the user chose that order in session 29 (row 140). `serve` finds the session with `droid_transcript::session_of(&chat)` and `zeron_harness::droid::thread_call(session, tool)`.
+- **The session's call:** `Thread::call(id)` (`crates/harness/src/droid/thread.rs`) gives `Call { name, input, result: Option<(is_error, output)> }` from the Thread's `calls` (every `tool_use`, from `load_session` messages and `tool_call` notifications) and `results` (output capped at `normalize::OUTPUT_CAP`, 16 KiB). Reached by `store::thread_call(port, session, tool)` / `droid::thread_call(session, tool)`, beside `thread_image`, and only while the host's store holds the session (watched, or among its 20 cached); otherwise the journal.
+- **Why the journal alone failed (R28 B2, B5):** a forked chat (`/rewind-conversation`, create-skill's chat) has no journal; and for a call made before the run that answers it (a proposal waiting across a reload, a seeded session) the driver re-announces the call without a name (`crates/harness/src/droid/normalize.rs` `tool_result` ~197-221), so the journal's latest `ToolCall` for the id is `{kind: unknown, name: ""}` and `tool_exchange` (reading backwards) returns it.
+- **The saved file (R28 B1):** the proxy's `input_read` (`src/plugins/droid/spec.rs`) answers `{ kind, plan, title?, state?, saved_file? }`, `saved_file` being `droid_spec::saved_file` of a spec's result (`ktl`'s non-blank `filePath` with `approved: true`). `review_card.luau` `saved()` takes the row's `saved_file`, else `input.saved_file`; the buttons show only when the state is `accepted`.
+- **Factory:** `Wjn` R:408508 takes `{input, result, isError}` of the call from the session's messages; `ktl` R:408483 reads `approved`, `filePath`; `Prt` R:395911 the file actions (Daemon's buttons: deviation 89).
+- **Left open:** the row's `saved_file` / `output_ref` and the proxy's `review_file` `ref` path (`spec_bridge.rs`, `FetchToolBlob`) are now dead for Droid chats; the driver still journals nameless re-announced calls, which also shadow the real call for `ReadToolOutput`.
+- **Tests:** engine `droid_review::tests::an_answered_call_is_read_from_its_session_whatever_the_journal_holds` (a `Thread` loaded from Droid's message JSON; a fork with no journal; a journal holding the real call then the nameless one); `page_tests::a_sent_back_reviews_card_reads_changes_requested_from_its_journal` case 4 (an approved spec whose result names its file shows Download / Default App / File Explorer; the fixture's platform isn't macOS).
 
 ## H7: a review's card stands outside the tool fold (B19d, `b58e084e`)
 

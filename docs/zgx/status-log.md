@@ -132,3 +132,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 29: B19e committed on zgx (`e3ec9bf9`: a chat's Plan switch and level follow Droid after an approval, one ⌘K row per Droid session; note d did not reproduce headless). B19 done; keep-files merged; HANDOFF rewritten for R28.
 - 2026-11-17, session 29: R28 run and checked: B19a, d, e, f, g seen working; FAIL items 8 (no saved-file buttons, B1) and 11 (mission row stays awaiting, B2); bugs B3 to B5 found. testing-policy reworked (mutation testing dropped) and merged into workstream-parity.
 - 2026-11-17, session 29: B20b committed on zgx (`06165ca2`, R28 B3 and B4). B20a stopped on the user's word at ~70% with `briefs/B20a-handoff.md` (code uncommitted in the worktree).
+- 2026-11-17, session 29: B20a committed on zgx (`1544db79`, R28 B1, B2, B5) after B1's red/green and the wider runs; keep-file merged into reference/; B20 done.
