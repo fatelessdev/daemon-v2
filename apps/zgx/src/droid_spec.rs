@@ -8,7 +8,9 @@
 //! open chat waits on ([`waiting`], H1), which the composer then leaves
 //! alone (`ask.kind = "review"`) and the Droid proxy publishes
 //! (plugins/droid/spec.rs); `tool_row` gives an `ExitSpecMode` or
-//! `ProposeMission` row its card ([`row`], H2).
+//! `ProposeMission` row its card ([`row`], H2); `blocks_of` and
+//! `compact_blocks` keep that call out of any group of tools
+//! ([`stands_alone`], H7).
 //!
 //! What zgx's transcript can't say, and how the card reads without it:
 //! - A tool's input never reaches the doc (crates/engine `render_parts`,
@@ -347,6 +349,20 @@ fn mission_state(text: &str, has_plan: bool, call: CallState) -> CardState {
             None => CardState::AwaitingReview,
         }
     }
+}
+
+/// Whether `part` is a review's call (`ExitSpecMode`, `ProposeMission`), which
+/// stands in the reply as a card of its own, never inside a group of tools
+/// or its fold (H7, chat.rs `blocks_of` and `compact_blocks`). Factory's
+/// `Cdo` (R:441159) sorts both as "other": `J1l` (R:441255-441308) folds only
+/// exploration and connector calls, an other call ends the fold and stands
+/// alone (R:441302), and `I1l` (`y1l` R:440190) draws these two as their card
+/// alone, full width (R:440759-440770).
+pub fn stands_alone(part: &Json) -> bool {
+    let call = &part["call"];
+    part["kind"].as_str() == Some("tool")
+        && call["kind"].as_str() == Some("unknown")
+        && call["name"].as_str().and_then(Kind::of_tool).is_some()
 }
 
 /// A review's tool row's `review` field (H2): `{ kind, state, title?,

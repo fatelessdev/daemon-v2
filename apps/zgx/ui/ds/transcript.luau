@@ -49,6 +49,7 @@ local Lightbox = require("@self/lightbox")
 local ReplyPicture = require("@self/reply_picture")
 local Visual = require("@self/visual")
 local Activity = require("@self/activity")
+local ReviewCard = require("@self/review_card")
 local status = require("@self/status")
 local Working = require("@self/working")
 local Mark = require("@self/mark")
@@ -208,9 +209,11 @@ export type Draft = { id: string, text: string, part: string?, part_text: string
 -- it is open while the reply is written).
 -- In a compact transcript, a reply's work is one group ("work") holding
 -- its own blocks, opened.
+-- Daemon: a Droid review's call is a "card" of its own (its one tool row
+-- in `tools`), in no group (src/chat.rs `card_block`, H7).
 export type Block = {
 	id: string,
-	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images",
+	kind: "text" | "tools" | "work" | "card" | "visual" | "display_failed" | "images",
 	text: string?,
 	-- Pictures an agent showed (`show_image`, a generated image), one after
 	-- another: each a path on the chat's host and its name (ds/reply_picture).
@@ -663,7 +666,18 @@ end
 local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?): Node
 	local shown = ui.computed(list)
 	return ui.each(shown, function(b: Block, _i: number, brow: State<Block>): Node
-		if b.kind == "tools" or b.kind == "work" then
+		-- Daemon: a Droid review's card, standing alone as Factory's does
+		-- (`I1l`, R:440759-440770), never in a fold (H7). Where no card is
+		-- drawn (a lane, no `review`), its row, as any tool's.
+		if b.kind == "card" and view and view.review then
+			return ReviewCard.Card {
+				tool = function(): any
+					return (brow:get().tools or {})[1]
+				end,
+				on = view.review,
+			}
+		end
+		if b.kind == "tools" or b.kind == "work" or b.kind == "card" then
 			return Activity {
 				key = `{m.id}:{b.id}`,
 				open_subagent = if view then view.open_subagent else nil,

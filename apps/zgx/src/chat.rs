@@ -3928,10 +3928,14 @@ const LIVE_ROWS_MOST: usize = 16;
 /// A part a last group's change may be made from alone: a call that isn't a
 /// display's nor a subagent's, nor cut short (`with_host`), or a thought
 /// with words. Each is a row of the group and of `tools`, in its place.
+/// (Daemon: nor a Droid review's, a card in no group: H7.)
 fn plain_part(p: &Json) -> bool {
     match p["kind"].as_str() {
         Some("tool") => {
-            !display_tool(p) && !is_agent(p) && p["outputTruncated"].as_bool() != Some(true)
+            !display_tool(p)
+                && !is_agent(p)
+                && !crate::droid_spec::stands_alone(p)
+                && p["outputTruncated"].as_bool() != Some(true)
         }
         Some("reasoning") => !p["text"].as_str().unwrap_or_default().trim().is_empty(),
         _ => false,
@@ -4867,6 +4871,12 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
                     out.push(failed);
                 }
             }
+            // Daemon: a Droid review's call is a card of its own where it
+            // sat, in no group (droid_spec.rs `stands_alone`, H7).
+            Some("tool") if crate::droid_spec::stands_alone(part) => {
+                flush(&mut out, &mut group, group_last);
+                out.extend(card_block(part));
+            }
             Some("tool") => {
                 if group.first().is_some_and(|head| is_agent(head) != is_agent(part)) {
                     flush(&mut out, &mut group, group_last);
@@ -4921,6 +4931,8 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
 /// 42s" once done; then the reply, the run of text it ends on, shown. While
 /// it streams there is no reply yet: everything rides the group. Inside the
 /// group, opened, the reply's ordinary blocks. Nil when it did no work.
+/// (Daemon: a Droid review's card stays out of the fold, where it sat, and
+/// parts the work into a group before it and one after: H7.)
 fn compact_blocks(entry: &Json) -> Option<Value> {
     let parts = entry["parts"].as_array()?;
     let streaming = entry["status"].as_str() == Some("streaming");
@@ -4940,8 +4952,11 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             start
         })
     };
+    // Daemon: a Droid review's call is no work either: its card stands where
+    // it sat, out of the fold (droid_spec.rs `stands_alone`, H7).
+    let card = |p: &Json| crate::droid_spec::stands_alone(p);
     // (A display tool is no work: its output shows in the reply.)
-    let worked_tool = |p: &Json| p["kind"].as_str() == Some("tool") && !display_tool(p);
+    let worked_tool = |p: &Json| p["kind"].as_str() == Some("tool") && !display_tool(p) && !card(p);
     let is_work = |ix: usize, p: &Json| {
         worked_tool(p) || thought(p) || (said(p) && reply_start.is_none_or(|start| ix < start))
     };
@@ -4949,27 +4964,53 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
     if tools.is_empty() {
         return None;
     }
-    let work_parts: Vec<&Json> =
-        parts.iter().enumerate().filter(|(ix, p)| is_work(*ix, p)).map(|(_, p)| p).collect();
+    // Daemon (H7): the work, parted by the review cards among it; each run
+    // that did something (a tool, a thought) folds into a group of its own
+    // where the first of it was, so the work before a card and after it
+    // keep their places. With no card, one run: Zeron's one group.
+    let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
+    for (ix, p) in parts.iter().enumerate() {
+        if card(p) {
+            runs.push(Vec::new());
+        } else if is_work(ix, p) {
+            runs.last_mut().into_iter().for_each(|run| run.push(ix));
+        }
+    }
+    runs.retain(|run| run.iter().any(|&ix| worked_tool(&parts[ix]) || thought(&parts[ix])));
     let worked = (!streaming)
         .then(|| entry["durationMs"].as_f64())
         .flatten()
         .filter(|ms| *ms > 0.)
         .map(|ms| ((ms / 1000.) as i64).max(1));
-    let line = match worked {
-        Some(secs) => format!("Worked for {}", elapsed(secs)),
-        None => group_summary(&tools),
-    };
-    let work = Value::record([
-        ("id", Value::from("work")),
-        ("kind", Value::from("work")),
-        ("summary", Value::from(line.as_str())),
-        ("live", Value::Bool(streaming)),
-        ("tools", Value::List(tools.iter().filter_map(|p| tool(p)).collect::<Vec<_>>().into())),
-        ("blocks", blocks_of(&work_parts, streaming)),
-    ]);
+    let mut run_of: Vec<Option<usize>> = vec![None; parts.len()];
+    let mut works: Vec<Value> = Vec::new();
+    for (k, run) in runs.iter().enumerate() {
+        run.iter().for_each(|&ix| run_of[ix] = Some(k));
+        let last = k + 1 == runs.len();
+        let run_parts: Vec<&Json> = run.iter().map(|&ix| &parts[ix]).collect();
+        let run_tools: Vec<&Json> = run_parts.iter().copied().filter(|p| worked_tool(p) || thought(p)).collect();
+        // ("Worked for" over the reply, on its last run; each other run says
+        // what it did, as a group of tools does.)
+        let line = match worked {
+            Some(secs) if last => format!("Worked for {}", elapsed(secs)),
+            _ => group_summary(&run_tools),
+        };
+        // Open while it is what the reply is writing: no card after it.
+        let tail = run.last().is_some_and(|&end| !parts[end + 1..].iter().any(card));
+        let live = streaming && last && tail;
+        let first = run_parts.first().and_then(|p| p["id"].as_str()).unwrap_or_default();
+        let id = if k == 0 { "work".to_owned() } else { format!("work:{first}") };
+        works.push(Value::record([
+            ("id", Value::from(id.as_str())),
+            ("kind", Value::from("work")),
+            ("summary", Value::from(line.as_str())),
+            ("live", Value::Bool(live)),
+            ("tools", Value::List(run_tools.iter().filter_map(|p| tool(p)).collect::<Vec<_>>().into())),
+            ("blocks", blocks_of(&run_parts, live)),
+        ]));
+    }
     let mut out: Vec<Value> = Vec::new();
-    let mut placed = false;
+    let mut placed = vec![false; works.len()];
     let mut pictures: Vec<&Json> = Vec::new();
     for (ix, part) in parts.iter().enumerate() {
         if part["kind"].as_str() == Some("image") {
@@ -4980,10 +5021,14 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             continue;
         }
         out.extend(images_block(&mut pictures));
-        if is_work(ix, part) {
-            if !placed {
-                out.push(work.clone());
-                placed = true;
+        if card(part) {
+            out.extend(card_block(part));
+            continue;
+        }
+        if let Some(k) = run_of[ix] {
+            if !placed[k] {
+                out.push(works[k].clone());
+                placed[k] = true;
             }
             continue;
         }
@@ -5011,6 +5056,19 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
     }
     out.extend(images_block(&mut pictures));
     Some(Value::List(out.into()))
+}
+
+/// Daemon: a Droid review's call (droid_spec.rs `stands_alone`, H7) as a
+/// block of its own, `card`: its tool row, whose `review` ds/transcript
+/// draws as the card (ds/review_card), outside any group and its fold.
+fn card_block(part: &Json) -> Option<Value> {
+    let row = tool(part)?;
+    let id = part["id"].as_str().unwrap_or_default();
+    Some(Value::record([
+        ("id", Value::from(format!("c:{id}").as_str())),
+        ("kind", Value::from("card")),
+        ("tools", Value::List(Rc::from([row]))),
+    ]))
 }
 
 /// Tools whose output is what they show (a picture, a visual): drawn as
