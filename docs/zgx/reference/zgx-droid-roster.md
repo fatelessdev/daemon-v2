@@ -1,0 +1,61 @@
+---
+title: zgx Droid proxy, the roster (B17a)
+kind: builder's notes (not a finding)
+checked: bfd881862e8ebe3d8a7dbae49eaadb29b17bc738
+sources:
+  - apps/zgx/src/plugins/droid/roster.rs
+  - apps/zgx/src/plugins/droid/roster_proxy.rs
+  - apps/zgx/src/plugins/droid/roster_bridge.rs
+  - apps/zgx/src/plugins/droid/lead_cards.rs
+  - apps/zgx/src/plugins/droid.rs
+  - apps/zgx/src/plugins/droid/bridge.rs
+  - apps/zgx/src/plugins/droid/automations_bridge.rs
+  - apps/zgx/src/plugins/droid/session_watch.rs
+  - apps/zgx/src/plugins/grants.rs
+  - crates/engine/src/droid_roster.rs
+  - crates/engine/src/rpc.rs
+---
+
+Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a built (Rust only, no UI; committed `6b3cf909`) and what B17b to B17d call. Factory's lines behind each rule are in the code comments and `references/re/factory-map.md` (the Roster rows); 5.22 has the research.
+
+## Where each piece is
+
+- `apps/zgx/src/plugins/droid/roster.rs`: the rules, pure. `agents(&Inputs)` (status `rLo`, name R:902240, since R:902247, Q8's `listed_wait`), `pending_spawns` (`aLo`), `sorted` (groups and sorts, `yYd`), `line` (`kYd`), `row` (the published row), `stamp_returned` (deviation 99). `Rosters<W>`: what the proxy keeps (shown workstreams, one `WatchMission` try each, the broadcast with `changedAtMs`, the unread marks `settle`/`open`, `focused`, `asking`).
+- `lead_cards.rs`: `card` (the attention card, `xYd`: live requests only) and `line` (the activity line, `IYd` minus the Agents tab being on show).
+- `roster_proxy.rs`: `impl Proxy`: `held`, `pace`, `roster_show`, `roster_heard`, `roster_settle`, `roster_published`, `roster_opening`, and `agent_name(session)` (B17d's accessor).
+- `roster_bridge.rs`: `droid_watch_roster`, the `WatchMission` tries (again after 2 s), the front/focus hook, `droid_roster_open`.
+- `bridge.rs`: `droid_held(was, on)` holds the broadcast watch, the chats and the listing re-read for a page or a roster; the re-read sleeps `pace()` (15 s while a roster shows, else 30 s); `droid_publish` settles the unread marks first.
+- `crates/engine/src/droid_roster.rs`: `WatchMission` with `{ chatId, roster: true }` sends `{ mission, spawns }` frames, only on change. Without `roster` it sends the plain `Option<MissionSnapshot>` the GPUI app reads (rpc.rs `WATCH_MISSION` arm).
+
+## What a plugin calls
+
+- `plugin.<id>.droid_watch_roster({ workstream, on })`: workstream = the lead's session id (a row's `id`). Count it per node, as `droid_watch_session`. Needs "droid". Listed in `grants.rs` `OWN_ACTIONS`.
+- `droid_call({ op = "roster_open", workstream, session })` → `{ chat }`: the agent's child chat under the lead's (`OpenDroidChild`, `kind = "agent"`, `targetDeviceId` when the lead's chat is on another device); clears its unread mark. A pending spawn's row (not listed) answers "not listed".
+- Not done (B17b's first step): `droid.luau`'s SDK wrapper, `droid.roster(workstream)`, counting nodes as `droid.files` and `droid.listeners` do (`per_team`) and reading `droid.roster[workstream]`.
+
+## What's published
+
+`plugin.<id>.droid.roster = { [workstream] = { ... } }`, one entry per workstream any plugin shows:
+
+- `state`: "loading" (no listing read answered yet), "failed" (answered, nothing ever listed), "ready".
+- `chat`: the lead's chat id, or nil.
+- `rows`: in group order (waiting_on_you, working, idle, archived), each group sorted as Factory sorts it. Each row: `{ session, name, status, line?, shimmer, since (Unix ms), unread, pending, order, pr? = { url, label }, listener? }`. `pending` true for a "New agent" row (its `session` is the tool call id until it has one; its `line` is "Starting" while in flight). `line` is already worded in English for the request texts ("Needs your approval", "Has N questions for you", the live summary, the step, "Working", "Starting"), and so is a pending row's `name` ("New agent"): B17b maps the fixed ones to its locale keys, or publishes keys instead.
+- `waiting`: how many agents have a live request (`xYd`): the Agents tab badge.
+- `card`: `{ session, name, summary, waiting }` or nil: the lead's attention card.
+- `line`: `{ working, live }` or nil: the lead's activity line. The plugin hides it while its Agents tab is on show (`agentsViewFocused`, only it knows).
+
+## Left to the plugin (B17b, B17c)
+
+- Search, the listener filter chip, the Idle window and the folds (Q5): one comparison each over `rows`.
+- Hiding the activity line while the Agents tab shows.
+- Deviation 126's held part (the flow's Agents click, the listener chip) closes with B17b.
+
+## Tests
+
+`roster.rs` (status/line/name, groups and sorts, spawns, names, unread), `lead_cards.rs` (card and line), `roster_proxy.rs` (one proxy test: watch, frames, broadcast, Q7 re-read, unread, open), `crates/engine/src/droid_roster.rs` (frames and dedupe).
+
+## Pitfalls
+
+- The engine's `roster: true` is opt-in: leave the plain `WatchMission` frames as they are, the GPUI app parses them as `Option<MissionSnapshot>`.
+- `asking` (the lead's chat waits on the person) comes from the `sessions` shared, read through `value_json` on each chats change, and only while a roster shows.
+- `bridge.rs` `droid_held(was, on)` holds the broadcast watch, the chats and the listing re-read while a page or a roster shows: a new watcher of either goes through it.

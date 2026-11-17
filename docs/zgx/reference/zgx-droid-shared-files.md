@@ -1,7 +1,7 @@
 ---
-title: zgx Droid proxy, the Shared files tab (B16a)
+title: zgx Droid, the Shared files tab (B16a proxy, B16b plugin)
 kind: builder's notes (not a finding)
-checked: 56356959
+checked: bfd881862e8ebe3d8a7dbae49eaadb29b17bc738
 sources:
   - apps/zgx/src/plugins/droid/files.rs
   - apps/zgx/src/plugins/droid/files_bridge.rs
@@ -14,6 +14,15 @@ sources:
   - apps/zgx/src/plugins/droid/automations_bridge.rs
   - apps/zgx/src/plugins/droid.rs
   - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/plugins-builtin/droid/files_tab.luau
+  - apps/zgx/plugins-builtin/droid/files_keys.luau
+  - apps/zgx/plugins-builtin/droid/files_link.luau
+  - apps/zgx/plugins-builtin/droid/droid.luau
+  - apps/zgx/plugins-builtin/droid/init.luau
+  - apps/zgx/ui/ds/data_table.luau
+  - apps/zgx/ui/ds/syntax/init.luau
+  - apps/zgx/ui/droid_files_fixture.luau
+  - apps/zgx/src/plugins/droid/page_tests_b16b.rs
 ---
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B16a built in the Droid proxy for the Shared files tab, for B16b to B16e. The Factory lines behind each rule are in the code comments; 5.25 (`findings/5.25-shared-folder-on-zgx.md`) has the research. `checked` is the worktree's HEAD; B16a's files were uncommitted then.
@@ -60,8 +69,31 @@ The full field list is `files_bridge.rs`'s module comment. In short: `key` (redr
 
 ## For the next parts
 
-- **B16b**: words for `kinds`/`sorts` keys are Factory's `missionFilesExplorer.kinds.*`, `.sort.*` (plugin locale). The keys (Q6) work over `rows` in order. View mode lives in `zeron.store` (Q11); pass it to `files_back`. **Q7 gap:** `ui/ds/syntax/init.luau` exports no extension list (`ALIASES` and highlighter ids are local; `M.languages()` gives ids and names only), so the plugin can't send what `M.language` knows without a way to list it. Settle how before building (an export in a Zeron ds file is an upstream edit: ask).
+- **B16b**: built (below).
 - **B16c**: the open file's bytes are in the proxy (`Folders::contents`); `doc.state == "binary"` carries `content_type` and `size`. Images through temp files and PDF/HTML in the web view are yours; `kind` says which. `reloading` drives "Reloading file…".
 - **B16d**: `shared_upload.rs` and `photo_metadata.rs` are here with their tests; `Files::reveal(workstream, folder, path)` is `m` (pendingReveal); `can_add` should also go false while an addition runs (`Ye`). Not built: transfers, `files_download`, `files_add`, `files_answer`, `files_cancel`, `files_dismiss`, zip, Downloads (Q14).
 - **B16e**: call `files_open_path` with the `<rest>` of a `…/spaces/<space>/docs/<rest>` link and open the tab.
-- Deviation rows still due from the later parts: Q2 (two file rows, B16b), Q5 (Zeron's words, B16b/c), row 81 narrowed (Q3, B16c), row 87 closed (Q14, B16d), row 88's width/folders closed and search rewritten (Q11, Q14, B16c). B16a added row 162 (Q8) and extended row 130 (the find and the tab are bounded too).
+- Deviation rows: B16b added 167 (Q2, the separate row, letter D) and 168 (Q5, the time words; the sort chip, the prose link chip), and updated 126 (Open skills built) and 134 (chips and folder links open the tab). Still due: Q5 for the file viewer (B16c), row 81 narrowed (Q3, B16c), row 87 closed (Q14, B16d), row 88's width/folders closed and search rewritten (Q11, Q14, B16c). B16a added row 162 (Q8) and extended row 130 (the find and the tab are bounded too).
+
+## The plugin's tab (B16b)
+
+| File | What's there |
+|---|---|
+| `plugins-builtin/droid/files_tab.luau` | `View { chat }`: the whole explorer. Toolbar (`droid-files-sort` and `-filter` menu buttons, `droid-files-view-list` / `-view-grid`, `droid-files-add` while the folder has a `space`), the path row `droid-files-path` (crumbs, `droid-files-parent`, "{n} results"), the list `droid-files-list` on `ds/data_table`, the grid `droid-files-grid` of `Surface` tiles, the body states, the footer `droid-files-capped`, the open-file stub `droid-files-open` with `droid-files-back` (B16c replaces the stub). `kept()` syncs the search and the active row with the proxy, ignoring its own echoes. Sends `files_languages` once, the first time a tab draws. |
+| `plugins-builtin/droid/files_keys.luau` | `Keys.list`, `Keys.grid`, `Keys.columns(width)`, `Keys.leaves_file` (for B16c): pure, 1-based, return `{move}`, `{toggle}`, `{open}`, `{parent}` or nil. |
+| `plugins-builtin/droid/files_link.luau` | `Link.KIND` ("droid-files"), `Link.tab(panel)` (key `droid-files:<chat>`), `Link.opener(panel)` → `{ path(ws, p), folder(ws, f) }`: asks `files_open_path` / `files_open_folder`, then opens the tab. |
+| `plugins-builtin/droid/droid.luau` | `droid.files(ws)` (watch while drawn, `droid_watch_files`), `droid.file(op, ws, fields)` (`files_<op>`), `droid.file_languages(exts)`. |
+| `plugins-builtin/droid/init.luau` | The tab kind; the panel home's "Shared files" row (`droid-open-files`, letter D) between Migration and Automations on any lead's chat; the Migration and Automations tab builders pass `panel = zeron.context("panel")` to their views. |
+| `ui/ds/data_table.luau` | Daemon props `row_props(r)` (fields merged into a row's box: `ref`, `bg`, `on_press`, `on_key`) and `wrap_row(r, node)`. |
+| `ui/ds/syntax/init.luau` | `M.extensions()`: every extension, alias and dotless whole name the highlighter knows, lowercase, sorted (Q7). |
+| `src/plugins/droid/page_tests_b16b.rs` | Headless page tests with the real `Proxy` behind the tab (`Play`, `pump`): the explorer end to end, and the home row plus Migration's chips. |
+
+What tripped B16b, for the next builder:
+
+- **A double click is `on_press`'s `e.clicks`** (2 on the second press), as `ds/org_list` reads it. `on_click`'s event carries no count.
+- **`zeron.context("panel")` reads nil inside a `ui.component`'s own build**: it only answers while a place builds (`zeron.tab`'s callback). Read it there and pass it down as a prop (`Link.opener(props.panel)`).
+- zgx has no `navigation` role (a script error names the allowed ones); the path row is a `group`.
+- A context menu wrapped round a grid tile must not be `w_full`, or each tile takes a line.
+- The tree hides a button's text when it equals its label: measure a row's indent by its icon (`page_tests_b16b.rs` `icon_x`).
+- `files_set` fields: `kind = ""` clears the filter (nil can't travel), `active = ""` is no row, `column` toggles as `Qic`. Toggle makes the folder active; entering a child leaves none; Parent makes the folder you left active; a crumb makes the child on the way active.
+- `files_add` and `files_download` are B16d's: until then "+" and the row menu's Download answer with the proxy's unknown-op error, shown as a toast.

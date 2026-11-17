@@ -50,3 +50,4 @@ The files changed and why, each behaviour's Factory line or the user's answer, d
 ## Status
 
 - 2026-11-17, session 27: brief written. **B16a committed** `56356959` (170 passed in `plugins::droid` + `i18n_tests`; deviation 162 added, 130 extended). Its keep-file is `reference/zgx-droid-shared-files.md`. Left for later parts: Q7's extension export (B16b), images/PDF/HTML bytes (B16c), transfers, zip, Downloads and `can_add` while adding (B16d), links (B16e); deviation rows for Q2, Q5, 81, 87, 88.
+- 2026-11-17, session 31: **B16b committed** `bfd88186` (session 30's builder stopped before its test; session 31 wrote `page_tests_b16b.rs`, fixed five Luau bugs it found, added rows 167 and 168, updated 126 and 134). Notes in `reference/zgx-droid-shared-files.md`. Next: B16c (the open file), B16d (additions, downloads, transfers), B16e (links).

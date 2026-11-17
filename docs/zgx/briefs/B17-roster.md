@@ -50,3 +50,4 @@ The files changed and why, each behaviour's Factory line or the user's answer, d
 ## Status
 
 - 2026-11-17, session 27: brief written. Nothing started.
+- 2026-11-17, session 31: **B17a committed** `6b3cf909` (the roster's Rust side: rules, proxy, bridge, engine frames; rows 24, 48, 59, 99 noted, 166 added). Notes in `reference/zgx-droid-roster.md`. Next: B17b, starting with the `droid.roster(workstream)` SDK wrapper.
