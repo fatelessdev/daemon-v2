@@ -46,8 +46,20 @@ pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_j
     .map_err(|e| RpcError::Failed(e.to_string()))
 }
 
-/// `DroidSessionAction`: one of the session's own actions.
+/// `DroidSessionAction`: one of the session's own actions, run on a task of
+/// its own (B19a), whose stack starts at the top of a runtime worker's. In a
+/// debug build `EngineRpc::handle`'s frame alone takes about 1.5 MiB of a
+/// worker's 2 MiB, and the actions reached 1.9 to 2 MiB under it: the
+/// deepest, `/create-skill`'s prepare (load, Spec mode, skills), overflowed
+/// the stack and the engine died, leaving the fork's chat empty (R26 and R27
+/// item 15). The task ends with the call when the call is dropped.
 pub(crate) async fn act(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run(params)))
+        .await
+        .map_err(|e| RpcError::Failed(format!("Droid session action stopped: {e}")))?
+}
+
+async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Params {
