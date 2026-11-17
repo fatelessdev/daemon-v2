@@ -19,6 +19,9 @@ sources:
   - apps/zgx/ui/droid_automations_pane_window_fixture.luau
   - apps/zgx/src/plugins/droid/page_tests_b19g.rs
   - apps/zgx/ui/chat_fixture.luau
+  - apps/zgx/plugins-builtin/droid/session_commands.luau
+  - apps/zgx/plugins-builtin/droid/plan_bar.luau
+  - apps/zgx/ui/droid_status_line_fixture.luau
 ---
 
 # zgx plugin UI reference
@@ -175,3 +178,21 @@ No Zeron or zgx change was needed for any of this. Paths under `~/.cargo/git/che
 
 - `ui/chat_fixture.luau` mounts with the Droid plugin the way `page_tests.rs` `page_in` mounts its fixtures (`lend_design_system`, `expose_surface`, `expose_own`, `locales::publish`, the `plugin.droid.*` actions, `set_plugins`); `run_command("go_s2")` opens chat s2. The proxy's events go in through `plugin.droid.droid` = `{ sessions = { s2 = { rewind = { idle = true }, events = [...] } } }`. A `/` pick is sent as a reference: the fixture's `calls` state reads `send:s2:[/review](zeron-invoke:…)`.
 - The editor's text menu (`src/editor_menu.rs`, `editor_menu.at`) is not installed there: neither `Key::ContextMenu` nor `driver::right_click_at` opens it, so anything about it needs a running zgx.
+
+## A dialog held in shared state outlives the node that draws it (B20b, `06165ca2`)
+
+- `ui.after` / `ui.every` timers live only as long as their owner (zgx-script `node.rs` ~6306, the comment over `"every"`/`"after"`). A dialog whose shared state (`ui.state(...)`) is cleared by a timer in the drawing component is never cleared when that component unmounts first. That happens when the dialog's own action opens another chat or page: the next time the place is shown, the dialog is drawn again, fresh and empty.
+- The fix is an `ui.on_cleanup` in the same `opened()` helper that clears the shared state when the dialog was shut (`not open:peek()`) and is still the same dialog. It is in `auto_dialogs.luau` `opened()` (R26 bug A) and `session_commands.luau` `opened(n)` (R28 B4, `/create-skill`'s Start). Any new plugin dialog kept in shared state needs it too.
+- Session-command events are not replayed: `session_commands.luau` `heard()` acts on each event id once (`seen`, `floor`). A dialog that comes back comes from the stale dialog state, not from an event.
+
+## A tooltip on a disabled ds Button (B20b)
+
+- The pattern of "A tooltip on a disabled node" above, now also in `plan_bar.luau` `reject()`: a `ui.row { shrink = 0, tooltip = ... }` wrapper around a `Button { pointer_events = "none", disabled = ... }`. ds `Button` passes `pointer_events` through to `ui.button` (`ui/ds/button.luau` ~104-110). A `tooltip` on the disabled Button itself never shows.
+- Factory: `HJl` (renderer R:539849-539897) wraps the reject button in `Gn { content, show = isMissingComment }`; the words are `chat.specReviewApprovalBar.addInlineCommentToRequestChanges`, in Daemon `plan.needs_comment`.
+
+## Headless test notes (B20b)
+
+- `ui.show(cond, node)` keeps its node mounted (it takes a Node, not a builder: zgx-script `node.rs` ~5766). To unmount and remount a subtree in a fixture, use `ui.presence(key, build)`.
+- `droid_status_line_fixture.luau`'s state `droid_status_line_fixture.away = "1"` takes chat-a's transcript down, as the window does when another chat is opened; `"0"` brings it back.
+- `TestApp::hover` hovers the target's centre by position, so it shows what a real pointer would (a disabled node's own tooltip does not show).
+- Builtin plugin Luau is read from disk at test time: a red check can set a Luau fix aside and rerun without rebuilding.
