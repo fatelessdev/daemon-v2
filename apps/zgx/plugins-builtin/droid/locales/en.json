@@ -526,6 +526,14 @@
     "untitled": "Untitled Session",
     "matches": "{n, plural, one {# match} other {# matches}}"
   },
+  "lead_cards": {
+    "needs_attention": "Needs your attention",
+    "waiting_count": "{count} waiting",
+    "view_agent": "View Agent",
+    "working": "{count, plural, one {# agent working} other {# agents working}}",
+    "view_agents": "View agents",
+    "as_of_last_check": "As of the last check of the agent list."
+  },
   "agents": {
     "tab": "Agents",
     "waiting_badge": "{count, plural, one {# agent waiting on you} other {# agents waiting on you}}",

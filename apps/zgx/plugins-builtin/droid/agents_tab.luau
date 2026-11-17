@@ -84,6 +84,21 @@ return function(zeron: any, droid: any)
 		}
 	end
 
+	-- An agent of workstream `ws` opened: its child chat under the lead's
+	-- chat `lead`, in a split pane beside it and focused; another's swaps
+	-- that pane, `add` (a shift-click) adds one (the user's Q1, findings
+	-- 5.22; Zeron's screens/shell/agent_split; row 174).
+	function M.open_agent(ws: string, session: string, lead: string?, add: boolean?)
+		droid.roster_open(ws, session):after(function(answer: any)
+			if type(answer) == "table" and type(answer.chat) == "string" then
+				zeron.open({ session = answer.chat, beside = lead, add = add == true })
+			end
+		end, function(err: any)
+			local why = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
+			zeron.toast(zeron.s("agents.open_failed", { err = why }))
+		end)
+	end
+
 	-- The workstream (its lead's session) whose lead is `chat`.
 	local function workstream_of(teams: () -> any, chat: () -> string?): () -> string?
 		return function(): string?
@@ -96,6 +111,7 @@ return function(zeron: any, droid: any)
 			return nil
 		end
 	end
+	M.workstream_of = workstream_of
 
 	-- A lead's kept folds and window: `{ order = { lead }, panes = { [lead]
 	-- = { folded = { [group] = bool }, window } } }`, the newest last.
@@ -350,24 +366,14 @@ return function(zeron: any, droid: any)
 			return out
 		end
 
-		-- An agent's child chat opened in a split pane beside the lead's chat
-		-- and focused; another's click swaps that pane, a shift-click adds a
-		-- second (the user's Q1, findings 5.22; Zeron's
-		-- screens/shell/agent_split; row 174). Keys swap, as a click.
+		-- (Keys swap the agent pane, as a click.)
 		local function open(session: string, add: boolean?)
 			local ws = workstream()
 			if not ws then
 				return
 			end
 			selected:set(session)
-			droid.roster_open(ws, session):after(function(answer: any)
-				if type(answer) == "table" and type(answer.chat) == "string" then
-					zeron.open({ session = answer.chat, beside = props.chat, add = add == true })
-				end
-			end, function(err: any)
-				local why = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
-				zeron.toast(zeron.s("agents.open_failed", { err = why }))
-			end)
+			M.open_agent(ws, session, props.chat, add)
 		end
 
 		-- Up, Down, Home and End move through the open groups' rows, each

@@ -173,6 +173,9 @@ end)
 -- the lead's chat panel, the count of agents waiting on you on its chip
 -- (Factory's Agents button's badge, `ehn` R:785178-785187).
 local Agents = automations.agents
+-- Its attention card and activity line over the lead's message box
+-- (lead_cards.luau, findings 5.11).
+require("./lead_cards")(zeron, droid, Agents)
 zeron.tab(Agents.KIND, function(tab: any): Node
 	return Agents.View { chat = if type(tab.data) == "table" then tab.data.chat else nil, panel = zeron.context("panel") }
 end)

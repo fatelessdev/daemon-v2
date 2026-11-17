@@ -30,6 +30,9 @@ return ui.column {
 	-- (The chat's panel, as screens/panel provides it to its tabs.)
 	provide = { session = "c-lead", panel = "fixture-panel" },
 	ui.row { id = "chips", gap = 8, chip("chip-agents", "droid-agents", "Agents"), chip("chip-files", "droid-files", "Shared files") },
+	-- (The lead's message box, as screens/chat/composer draws its frame: its
+	-- dock inside, the session provided.)
+	ui.div { id = "chat-composer", w = 420, provide = { session = "c-lead" }, ui.div { id = "chat-composer-dock", h = 40 } },
 	ui.column {
 		w = 420,
 		grow = 1,

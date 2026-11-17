@@ -179,6 +179,10 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert!(app.find(".droid-agents-waiting").is_some(), "one badge: {}", app.tree());
     let (chip, b) = (app.bounds("chip-agents"), app.bounds(".droid-agents-waiting"));
     assert!(b.x >= chip.x && b.x + b.width <= chip.x + chip.width + 1., "on the Agents chip: {chip:?} {b:?}");
+    // Over the lead's message box: the attention card for Tests (5.11), no
+    // activity line (none works).
+    assert!(app.find("#droid-attention-card >> role:button \"View Agent\"").is_some(), "the card: {}", app.tree());
+    assert!(app.find("#droid-activity-line").is_none(), "no line: {}", app.tree());
     ok(&app, &told, "listed");
 
     // The search: by name, case-blind; none matching says so.
@@ -232,5 +236,11 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     app.keys("h");
     app.frames(3);
     assert_eq!(said(&told, "focus_composer").len(), 1, "{:?}", told.borrow());
+    // The card's View Agent: Tests opened beside the lead, the Agents tab too.
+    let tabs = said(&told, "open_tab").len();
+    app.click("#droid-attention-card >> role:button \"View Agent\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "roster_open").last().unwrap()["session"], "a2", "View Agent");
+    assert_eq!(said(&told, "open_tab").len(), tabs + 1, "the Agents tab: {:?}", told.borrow());
     ok(&app, &told, "opened");
 }
