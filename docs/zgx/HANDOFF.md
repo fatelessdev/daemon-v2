@@ -29,7 +29,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-1. **B20, R28's bugs** (briefed and running, session 29): B1 to B5 in `briefs/R28-in-app-check.md` Result; diagnose each against Factory first.
+1. **Finish B20a** from `briefs/B20a-handoff.md` (B20b done). **B20, R28's bugs** (session 29): B1 to B5 in `briefs/R28-in-app-check.md` Result; diagnose each against Factory first.
 2. **B16b and B17a in parallel** (Opus 5.5 high, different files; B17a may touch `rpc.rs`, B18a is in). B16b also adds the highlighter's extension export (its brief). Then B16c, B16d, B17b, B17c, B17d, B16e. No mockups: their looks are decided (`decisions.md`, session 27). B19's parts may run beside them only where the files don't overlap; compare the briefs' file lists first.
 3. **Brief the workstream basics** (5.2's first pass: re-read Factory's code for each piece first, as 5.2 says): the New Workstream dialog, the setup steps in the composer's place, the lead's row menu, the hover-card roster.
 4. **Research still held until the user says so** (`research.md`, the R8 worklist in 5.1): missions and Mission Control, models and defaults, worktrees and branches, the PRs tab and workstream settings; the checks that need a running app (5.8, 5.2, 5.7, 5.6); the loops pill (5.16); R13.
@@ -57,7 +57,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17, session 29: B20a and B20b run** (Opus 5.5 high, in the zgx worktree from `c7c9de93`; brief `briefs/B20-r28-fixes.md`, the user's yes). Neither commits. If this session is gone: check the worktree's `git status` and the keep-files `briefs/keep/B20a-keep.md`, `B20b-keep.md`, then review, test and commit.
+**As of 2026-11-17, end of session 29: no builder runs.** B20b committed (`06165ca2`). **B20a stopped on the user's word at about 70%**: all three bugs (B1, B2, B5) fixed in code, uncommitted in the zgx worktree; B2/B5's engine test red then green; B1's page test red/green and the wider zgx, harness and GPUI runs still owed. Restart from `briefs/B20a-handoff.md` (its exact commands), with its keep-file draft `briefs/keep/B20a-keep.md`; review the deviation row 140 change against its Factory line before committing.
 
 
 ## How the user wants the work done
