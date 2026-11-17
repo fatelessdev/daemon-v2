@@ -166,6 +166,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 | `reference/zgx-droid-shared-files.md` | B16a: the Shared files tab's proxy side (rules, reader, asks, published shape) | From B16a's keep-file |
 | `reference/zgx-droid-commands-and-wakes.md` | B18a: wake turns and `note_wake`, the Failed card's cause, the `/` list from engine to driver (`Offer::of`), how to run the headless R26 checks | From B18a's keep-file |
 | `reference/zgx-test-launch.md` | B8: the engine's keeper guard and the test zgx launch script | From B8's keep-file |
+| `reference/zgx-in-app-capture.md` | B19c: how a test zgx's popups are windows of their own on Windows, why captures missed them, the capture helpers' home | From B19c's keep-file |
 | `reference/zgx-droid-listeners.md` | B11: the shared-folder reader (B12 builds on it), the listeners' published shape, the SDK call, the card and flow, canvas facts, the in-app check's steps | From B11's keep-file |
 | `reference/zgx-droid-ledger.md` | B12: the Ledger's rules, the proxy's `progress` shape, the Migration tab | From B12's keep-file |
 | `reference/fresh.ts` | Lists notes under `docs/zgx` whose sources changed since `checked` | — |

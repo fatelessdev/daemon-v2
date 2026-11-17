@@ -16,6 +16,7 @@ sources:
   - apps/zgx/ui/screens/plugins/init.luau
   - apps/zgx/src/plugins/examples_tests.rs
   - crates/engine/src/plugins/agents.rs
+  - apps/zgx/ui/droid_automations_pane_window_fixture.luau
 ---
 
 # zgx plugin UI reference
@@ -142,3 +143,19 @@ zgx's hit test returns no node over a disabled one (zgx crate `input.rs` ~3000, 
 
 - `page_tests.rs` `automations_page(models)`: the Automations page with a three-row list read (a setup, Broken, Nightly), the welcome skipped, rules answered by `Automations::filtered`, `zeron.open`/`zeron.compose.insert` and every `plugin.droid.agents` op heard in the third return (`("agents", op)`). Used by `the_automations_title_header_sorts_the_list` and `create_with_droid_with_no_model_keeps_the_dialog`.
 - Row order in a tree: the first index of each `"<name>"` in `app.tree()`.
+
+## Hover, focus and tooltips from a plugin (B19b, B19f; zgx d391ea7)
+
+No Zeron or zgx change was needed for any of this. Paths under `~/.cargo/git/checkouts/zgx-d8dd6e15d8b4009f/d391ea7/crates/`.
+
+- **Hover is an ancestor chain.** zgx keeps the hovered node and its ancestors; a node hears `PointerEnter`/`PointerLeave` only when it joins or leaves that chain (`zgx/src/input.rs` ~1820-1864). Moving between a node and its children tells the node nothing.
+- **`on_hover = function(inside)`** on any node (`zgx-script/src/lower.rs` 5683-5693). Keep it in `ui.use_state`, which errors outside a component's scope (`node.rs` 6265): wrap the piece in `ui.component`. Zeron's own use: `ui/ds/checkbox.luau` 113/167.
+- **No group-hover style:** `hover`/`active`/`focus`/`disabled` style only the node itself (`node.rs` 4507-4533). To change a child on its parent's hover, read the state in a reactive prop (`opacity = function() ... end`).
+- **No focus-visible flag for scripts:** `on_focus`/`on_blur` get nothing (`lower.rs` 5725-5734). A tooltip shows on keyboard focus only (`compose_tooltip.rs` `focus_visible_now`).
+- **Cursors:** `cursor = "help"` and the rest (`lower.rs` 9440-9476); `scene.cursor_for(id)` / `cursor_at(x, y)` read them in a test.
+- **A tooltip opens and closes with its anchor's own enter and leave** (`zgx/src/compose_tooltip.rs` ~395-450), so a child of the anchor, wherever drawn, keeps it open; it is placed against the anchor's own layout box. It shows 300 ms after the pointer rests (Windows: the system hover time), goes on leave, press or any key, and has no timeout.
+- **Placement:** above, centred, 6 points off by default (`compose_tooltip.rs` 59-63); `tooltip_placement = { side = "bottom", offset = 4 }` changes it (`node.rs` 4233). A text tip is a panel, max width 320, padding 9 / 6 above / 8 below (`compose_tooltip.rs` 209-225).
+- **Reading a tooltip's place:** in the inspector's tree and in `app.bounds("\"<tip text>\"")` the box is the tip's *text*, not its panel or its anchor. Compare the text's middle with the anchor's middle before calling a tip misplaced (R27 item 24 was such a misread).
+- **A child outside its parent's box is still hit** unless clipped (`zgx/src/scene.rs` `hit_test_walk` 6706-6830); opacity 0 and `pointer_events = "none"` are not hit. So a hit target widens without moving the tooltip by giving the anchor a clear absolute child over the extra area (Factory's `::before` trick; `auto_flow.luau` `Stage`).
+- **Popups are windows of their own on Windows** (menus, popovers, tooltips): see `zgx-in-app-capture.md`.
+- **Testing a pane where a real window puts it:** `ui/droid_automations_pane_window_fixture.luau` lays the Automations tab in a 480-point side panel at x 760, content from y 88, in a 1240 x 820 window (R27's, 1.25 DPI).

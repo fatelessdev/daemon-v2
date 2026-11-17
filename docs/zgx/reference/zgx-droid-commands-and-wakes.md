@@ -18,6 +18,10 @@ sources:
   - apps/zgx/src/droid_spec.rs
   - apps/zgx/ui/screens/chat/invocations.luau
   - .claude/skills/verify-droid-harness/wider/r26_engine.rs
+  - crates/engine/src/droid_session.rs
+  - apps/zeron/src/engine_commands.rs
+  - apps/zeron/src/background.rs
+  - crates/rpc/src/server.rs
 ---
 
 Part of the zgx move's notes (`docs/zgx/HANDOFF.md`). `checked` is the worktree commit the code was read against; B18a's own edits sit uncommitted on top of it.
@@ -51,3 +55,9 @@ Part of the zgx move's notes (`docs/zgx/HANDOFF.md`). `checked` is the worktree 
 - serve.ts needs a Droid build: the worktree has none; `DROID_EXECUTABLE=<main checkout>/droid/dist/droid.exe`.
 - A Droid chat's `WatchDocMessages` first frame is `{ reset: [entries…] }`; tool parts carry `call.name`, `isError`, `resolved`, no input or output.
 - Windows: `rich_composer_delivery`'s `projectless_catalogs…` needs `HOME` set (it reads `std::env::var("HOME")`); unrelated to Daemon.
+
+## The engine's stack, and measuring a call's (B19a)
+
+- **What overflowed (R26's "plugins unloaded", R27's empty skill-creation chat).** An IPC call runs `crates/rpc/src/server.rs` `handle_request` → `HeadlessRpc::handle` (`crates/engine/src/lib.rs`) → `EngineRpc::handle` (`crates/engine/src/rpc.rs`, the giant match). At opt-level 0 that match's poll frame alone is ~1.5 MiB; `DroidSessionAction` polling `droid_session::act` inside it reached ~2 MiB, past a Tokio worker's default 2 MiB, and the engine died with `STATUS_STACK_OVERFLOW`. The engine's stderr is `Stdio::null()` (`apps/zgx/src/engine/manager.rs`), so the signs are only zgx's "engine: connection ended (… 10054)" then "engine: started", a new `zeron-engine.log`, and Droid's "WebSocket closed abnormally" (1006). Cargo tests hide it: they run with `RUST_MIN_STACK=8388608`.
+- **The fixes.** `droid_session::act` runs the action on a task of its own (`AbortOnDropHandle` over `tokio::spawn`), so its stack starts at a worker's top (`06d05ba6`). And the engine's workers now get 8 MiB (`apps/zeron/src/engine_commands.rs` `engine_runtime`, used by `background.rs` and the headless engine; `6204792f`, the user's pick), which covers the Droid arms nobody measured.
+- **Measuring.** `r26_engine.rs` `measured(run)` paints 24 MiB below the current frame (one `MaybeUninit` array; a recursive per-page paint breaks on return addresses), runs `run`, finds the lowest changed byte. `Rig::served(method, params)` polls `rpc_service().handle` through `Handle::block_on` on a 32 MiB thread inside it, prints `stack <method> <kind>: N KiB`, and fails above `STACK_BUDGET` (2048 − 256 KiB). The test body runs on a 64 MiB thread with its own runtime (`B19A_WORKER_STACK` sets the workers' stack); a `#[tokio::test]` body would overflow for reasons the engine never meets.

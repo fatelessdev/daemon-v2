@@ -53,6 +53,8 @@ sources:
   - crates/proto/src/droid_session.rs
   - crates/engine/src/droid_session.rs
   - crates/harness/src/droid/mod.rs
+  - apps/zgx/ui/review_fold_fixture.luau
+  - apps/zgx/src/plugins/droid/page_tests_b19d.rs
 ---
 
 Where things are, for the spec review build (design in `docs/zgx/findings/5.23-spec-review-on-zgx.md` §4).
@@ -273,3 +275,12 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b'
 - `row` marks an answered call whose part has no `output` with `no_result = true`. Only then does the card (`ui/ds/review_card.luau` `standing`) use `input.state` in place of the row's, once read.
 - Refusals: a sent-back spec's result is `EXIT_SPEC_MODE_REJECTED` with isError (`droid/src/core/ToolExecutor.ts` ~1550; the journal holds it as `Error: Plan not approved…`, seen headless) → "Changes requested"; a sent-back proposal's is "Tool execution cancelled by user" → "changes requested" (deviation 138).
 - Tests: `page_tests::a_sent_back_reviews_card_reads_changes_requested_from_its_journal` (fixture `ui/review_card_fixture.luau`: the card with stubbed handlers), `spec::tests::an_answered_calls_input_is_read_from_its_host`, `droid_spec::tests::a_review_row_carries_…`, engine `droid_review::tests::an_answered_call_gives_its_result_too`; headless `wider/r26_engine.rs` item 7 checks the first card's result.
+
+## H7: a review's card stands outside the tool fold (B19d, `b58e084e`)
+
+- **Where a reply's tools are grouped:** the host, `src/chat.rs`. Full layout `blocks_of` (~4823): each run of tools/thoughts is one `"tools"` block, id `g:<first part>`, `live` only while it is the streaming reply's tail. Compact layout `compact_blocks` (~4936): `"work"` groups, "Worked for Ns" on the last. While a reply streams, `live_row_patched` patches its last group from "plain" parts (`plain_part` ~3931). `ui/ds/transcript.luau` `blocks_of` (~667) draws these as an `Activity` group whose rows are built only while open (`activity.luau` ~884), so a card drawn as a row is hidden.
+- **The hook:** `droid_spec::stands_alone(part)` (an `unknown` tool call named `ExitSpecMode` or `ProposeMission`). `chat.rs` calls it in `blocks_of` (flush the group, push `card_block(part)`), `compact_blocks` (the call isn't work; the work is cut into runs at each card) and `plain_part` (never patched into a live group). `card_block` is `{ id = "c:<part id>", kind = "card", tools = { <its row> } }`.
+- **Compact runs:** the first keeps id `"work"`, later ones `work:<first part id>`; the last says "Worked for Ns", the others their own `group_summary`; `live` only for the last run with no card after it; a run of words alone isn't folded.
+- **Drawing:** `transcript.luau` draws a `"card"` block with `view.review` (the main chat) as `ReviewCard.Card` full width at its place; without `review` (a side-panel lane) it falls back to an `Activity` group of its one row, so lanes still show the call inside a fold. `activity.luau`'s review branch (`row`, ~612) is now reached only there.
+- **Factory:** `Cdo` R:441159 classes calls; `J1l` R:441255-441308 folds only exploration, connector and thinking runs and pushes any other call on its own; `y1l` R:440190 = {ExitSpecMode, ProposeMission}, drawn as their card alone (R:440759-440770). Factory has no compact mode: splitting compact work before and after a card is Daemon's reading.
+- **Tests:** `src/plugins/droid/page_tests_b19d.rs` (spec and mission, full and compact, through `ui/review_fold_fixture.luau`; and block kinds and `live` from `crate::chat::message`). `crate::chat::built_whole` builds a streaming message without the live-row cache.

@@ -19,6 +19,8 @@ sources:
   - apps/zgx/plugins-builtin/droid/auto_page.luau
   - apps/zgx/plugins-builtin/droid/locales/en.json
   - apps/zgx/ui/droid_automations_pane_fixture.luau
+  - apps/zgx/src/plugins/droid/page_tests_b19b.rs
+  - apps/zgx/ui/droid_automations_pane_window_fixture.luau
 ---
 
 Written by B11's builders (2026-11-15). What a later builder needs from B11: the shared-folder reader (B12 builds the Ledger's reader on it), what the proxy publishes for listeners, the SDK call, the pane's card and flow, and what was found on the way.
@@ -94,3 +96,10 @@ No zgx was launched. To check in the app: open a lead's chat, press A on the pan
 - a listener with a `listeners/<slug>/listener.json` in the shared folder shows its config's name, description and sources within 60 s of the tab opening;
 - the GitHub mark draws in the card and on the slab: a plugin's `ui.svg { src = "assets/icons/github-mark.svg" }` resolving is unverified (if it doesn't, the mark is blank; `ui.svg { code = … }` is the way round it);
 - the faces read as a solid in light and dark (the surface tokens' choice), and the floor's grid is clipped to the diagram.
+
+## A stage is one hover target (B19b, B19f)
+
+- `auto_flow.luau` `Stage` (a `ui.component`): one `droid-flow-stage droid-flow-<stage>` div at the footprint (`hit`), carrying the tooltip, Triage's role/label/focus/click, and `on_hover`/`on_focus`/`on_blur`. Inside: a clear box over the union of the label box and the footprint (Factory's `$hitX/$hitY/$hitWidth/$hitHeight`, R:565640-565792), then the label row (`.droid-flow-label`, `pointer_events = "none"`), at opacity 0 while the stage is hovered or keyboard-focused (R:564991-565033). The label has no tooltip or click of its own; a click on it reaches the stage through the clear box. `:focus-visible` is approximated as focus that came while the pointer was off the stage.
+- Factory's tip anchors to the node's own box (`vcc` R:564928), side top, align center, `sideOffset: 2 * scale` (`zf` R:72526-72552, R:565654-565765). Its `delayDuration: 0` is not copied: zgx's hover delay stays (row 164).
+- **Selectors:** the stage `role:button "Triage"` (the others have no role: `.droid-flow-intake` etc.); the label `droid-pane-flow >> "TRIAGE"` or `.droid-flow-label`.
+- **Tests:** `page_tests_b19b.rs` `dashboard(w, h)` opens a listener's Dashboard in the window fixture (the flow lands at (772, 250) against R27's measured (774, 247)) and records `droid_call`; helpers `tip_showing`, `rest_away`; tests for the Triage tip's place, the label hiding, and label-to-tower moves keeping one tip. `page_tests.rs` `the_automations_tab_draws_a_listeners_card_and_flow` measures the tip against the footprint.
