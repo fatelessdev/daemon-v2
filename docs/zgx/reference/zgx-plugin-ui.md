@@ -31,10 +31,28 @@ Checked again at B12's commit (session 19): the droid plugin's files B4 to B12 a
 - `zeron.page{id,title,icon}` 528; `zeron.tab(kind, build)` 501; `zeron.place{at="hook:panel.empty", ...}` 387 (built inside a component of its own; what fails there draws nothing); `zeron.context("session"|"panel")` 226; `zeron.live(name)` 311 (e.g. `"panel_key"`).
 - `zeron.store(key, default)` 756 (persisted per plugin; host action `<prefix>.store_set`); `zeron.s(key)` 800 (a string) and `zeron.t(key)` 817 (reactive text) read `locales/<lang>.json`.
 - `zeron.models(harness)` 1240 answers `{ {id,label,description,efforts={strings},options} }` (engine shape: `crates/engine/src/plugins/agents.rs` 542-555); `zeron.set_default_model{harness,model,effort?}` 1256 (agents.rs 751-771 checks the model is the harness's). Both go through `ui.call("<prefix>.agents", {op,args,device})` (1190). On zgx's side `set_default_model` also sets the shared `plugins.new_chat_model`, which is what a new chat starts on (`apps/zgx/src/plugins/mod.rs` ~2152-2165).
-- `zeron.open(route)` 1333 invokes `zeron.open` (`"home"`, `{session=...}`, `{plugin=,page=}`; the `{plugin,page}` route hook is in `ui/screens/plugins/init.luau` 190-191); `zeron.compose(text)` 1349 invokes `zeron.compose.insert` (fills, never sends); `zeron.toast` 1380.
+- `zeron.open(route)` 1333 invokes `zeron.open` (`"home"`, `{session=...}`, `{plugin=,page=}`; the `{plugin,page}` route hook is in `ui/screens/plugins/init.luau` 190-191); `zeron.compose(text, {replace?, session?})` fills, never sends (Zeron 0.3.7's form: see "Composer drafts from a plugin" below); `zeron.toast` 1380.
 - Every place's build cost is reported with `ui.invoke("<prefix>.cost", ...)` (zeron.luau 355-366): a test host must hear it.
 - Manifest permissions (`zeron-plugin.json`): each SDK call names its own (`pages.add`, `panel.tabs`, `navigate`, `compose`, `models.read`, `models.set`, `web` for `ui.webview`, `files` for the folder dialog).
 - Panel-home entries and their key letters: `plugins-builtin/git/init.luau` 44-96; opening a panel tab: `git/repo.luau` 597-608 (`panel.open_tab{kind,title,icon,data}`).
+
+## Composer drafts from a plugin (Zeron 0.3.5-0.3.7; merged from the 0.3.7 merge's keep-file, checked at b5f41110)
+
+- `zeron.compose(text, { replace?, session? })` (`plugins-sdk/zeron.luau` `M.compose`): the plain string form appends on a line of its own to the shown chat's draft and gives the composer the keys (row 137 holds). Host: `apps/zgx/src/plugins/mod.rs` `compose()` (~486). **It drops `session = ""`** (~498, `.filter(|s| !s.is_empty())`; test `compose_takes_words_alone_or_with_replace_and_a_chat`), though upstream's SDK comments say `""` means a new chat's draft. Until upstream settles it no plugin can name a new chat's draft, so the Droid plugin's Continue in chat keeps its 0.15 s timer (`auto_dialogs.luau` `continue_in_chat`: `zeron.open("home")`, then `ui.after(0.15, zeron.compose(draft))`).
+- Window side: `ui/screens/plugins/init.luau` `run`, `r.kind == "compose"`, through `ChatShared.peek_text_of` / `set_draft_of`. A chat not shown keeps the words in `kept`; `ChatShared.show(key)` restores them when it opens.
+- `zeron.focus_composer()` (Daemon, row 142): its own request `compose_focus` (`ChatShared.focus:add(1)`). Keep it: `compose("")` would add a newline.
+- Reading drafts needs the "draft" permission: `zeron.draft()`, `draft_of(session)`, `drafts()`, and `take_draft` / `put_draft` / `swap_draft` / `drop_draft`. Host `mod.rs` `draft_of` (~527) and the "draft" request (~2509); window `shared.luau` `lift`, `lay`; grants in `grants.rs` OWN_ACTIONS / OWN_SHARED. The Droid plugin doesn't ask for it.
+- Focus on arrival: `ui/screens/chat/composer.luau` ~851-875 (`chat_composer_arrived`) gives the composer the keys a tick after the route moves to a session or home, so write a chat's draft then open it; no focus step needed. Rewind does exactly that (`session_commands.luau` `rewound`: `compose(words, {session = chat})`, then `open({session = chat})`).
+- Message hover actions: `ui/ds/transcript.luau` `strip` shows when `at or copy`; plugins add buttons through the `chat.message.actions` hook beside Copy (Rewind: `rewind.luau` `M.AT`).
+- Preview's blocked actions: `src/plugins/preview.rs` `BLOCKED` must name every action the code refuses to a preview (`refuse("…")`), or the refusal never fires (test `every_action_the_code_refuses_is_blocked`). A Droid action refused to a preview needs its row there.
+
+## A menu draws its anchor (from B18b)
+
+`ui.menu(Menu.panel { anchor = node, … })` and `ui.popover(…)` draw `node` in place (`ui/demos/menu.luau:77`, `ui/ds/file_viewer.luau:1472`). Never put the anchor in the tree as well, or it draws twice (R26 item 4's two stacked "Approve Spec"; `plan_bar.luau`, tested by counting `#droid-plan-approve` in `the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does`).
+
+## A tooltip on a disabled node (from B18c)
+
+zgx's hit test returns no node over a disabled one (zgx crate `input.rs` ~3000, `hover_event` ~1874), so a `tooltip` on a `disabled` node never shows. Put the tooltip on a wrapper and give the disabled child `pointer_events = "none"` (`ledger_pane.luau` `agent_row`, the form of Factory's `Gn` span around a disabled button).
 
 ## Raw elements (zgx-script `node.rs`)
 

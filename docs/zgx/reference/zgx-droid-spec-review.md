@@ -258,3 +258,9 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b'
 ## Gone
 
 - `spec.rs`'s `with_message` path (`Answer.message`): a cancel never carries the comments; the pane sends them with `review_retry`.
+
+## Where a comment's quote comes from (from B18b)
+
+- The quote is `trim(s.text)`, the host's selected text (`plan_comments.luau:303`, kept as `anchor` at :317); the marked words come from the same selection's `anchor`/`focus` offsets (:301-302, `src/selection_ends.rs:28-57`), so the washed words are always the quote.
+- Droid is told `> {anchor, whitespace collapsed} (@line:N)
+{body}` (`droid_spec.rs` `feedback` :121-130, `line_number` :112). Nothing is cut. (R26's clipped-looking quote was the checker's drag starting mid-letter.)
