@@ -31,7 +31,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-1. **R27's result** (if the checker has finished): read every screenshot and quoted inspector line yourself before believing a PASS (memory `in-app-check-by-haiku`), write the table into `briefs/R27-in-app-check.md` "Result", and brief fixes for what fails. Make sure the checker's processes are gone (serve.ts, the test zgx, the worktree's engine) and tell the user they may start Daemon again. If the session that started it is gone, read its evidence folder `.claude/skills/verify-droid-harness/evidence/*-r27-in-app/checks.md` in the worktree.
+1. **R27 ran** (`briefs/R27-in-app-check.md` "Result"): most fixes seen working (items 3, 4, 7, 10, 12, 19, 20, 21, 25). Open: **item 15 FAIL** (the skill-creation chat opens empty), item 24's tooltip placed at the pane's corner, item 8 and 11 to recheck by unfolding Zeron's tool group, 16 to 18 blocked by the inspector (no row menu; run 17 before 12), notes (a) to (f). Next: diagnose 15 and 24 (an Opus builder each, small), ask the user note (b) (review cards inside the folded tool group), fix the capture tool for popovers, then a short R28 on the open items. The installed Daemon may be started again.
 2. **B16b and B17a in parallel** (Opus 5.5 high, different files; B17a may now touch `rpc.rs`, B18a is in). B16b also adds the highlighter's extension export (its brief). Then B16c, B16d, B17b, B17c, B17d, B16e.
 3. **Brief the workstream basics** (5.2's first pass: re-read Factory's code for each piece first, as 5.2 says): the New Workstream dialog, the setup steps in the composer's place, the lead's row menu, the hover-card roster.
 4. **Research still held until the user says so** (`research.md`, the R8 worklist in 5.1): missions and Mission Control, models and defaults, worktrees and branches, the PRs tab and workstream settings; the checks that need a running app (5.8, 5.2, 5.7, 5.6); the loops pill (5.16); R13.
@@ -58,7 +58,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17 ~12:15 IST, session 27: no Opus builder is running; the zgx worktree is clean at `28a0aba9`.** The R27 checker (Haiku 5.5 high) is driving a test zgx: its serve.ts Droid, its test zgx and the worktree's engine are its own to stop. The installed Daemon was stopped by the planning session on the user's word (pids 15324, 16316) and stays closed until R27 ends. Nothing was listening on 37643 when the check started. Session 27's builders, all reviewed and committed: B18a, B18d, B16a, B18e (the planning session committed B18c itself).
+**As of 2026-11-17 ~12:15 IST, session 27: no Opus builder is running; the zgx worktree is clean at `28a0aba9`.** R27 finished at ~12:40 IST and stopped all its processes (checked). The installed Daemon was stopped for it on the user's word (pids 15324, 16316) and may be started again. Nothing was listening on 37643 when the check started. Session 27's builders, all reviewed and committed: B18a, B18d, B16a, B18e (the planning session committed B18c itself).
 
 
 ## How the user wants the work done
