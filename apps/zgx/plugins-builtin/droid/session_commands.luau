@@ -189,6 +189,17 @@ return function(zeron: any, droid: any)
 				end)
 			end
 		end)
+		-- (Shut and then taken down before that wait ran out, as when Start
+		-- skill creation opens its new chat and this chat's transcript goes
+		-- with it: forgotten now, or the chat brings it back empty when next
+		-- shown, R28 B4. Factory shuts its modal for good as it opens the
+		-- chat, `ap(!1)` R:875862. Only while it is still this one.)
+		ui.on_cleanup(function()
+			local d = dialog:peek()
+			if not open:peek() and d ~= nil and d.n == n then
+				dialog:set(nil)
+			end
+		end)
 		return open
 	end
 

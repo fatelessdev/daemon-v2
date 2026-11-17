@@ -32,12 +32,20 @@ local function chat(id: string): Node
 	}
 end
 
+-- `.away`, "1" while the window shows another chat than chat-a: its
+-- transcript taken down, as the chat page's goes when a chat is opened.
+local away = ui.state("droid_status_line_fixture.away", "0")
+
 return ui.column {
 	id = "root",
 	w_full = true,
 	h_full = true,
 	theme = "zeron-dark",
 	bg = "$zeron.window",
-	chat("chat-a"),
+	ui.presence(function(): string
+		return away:get()
+	end, function(key: string): Node
+		return if key == "1" then ui.div {} else chat("chat-a")
+	end, { w_full = true }),
 	chat("chat-b"),
 }

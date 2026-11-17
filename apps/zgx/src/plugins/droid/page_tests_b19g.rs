@@ -73,7 +73,8 @@ fn disabled(app: &mut TestApp, id: &str) -> bool {
 /// While Start runs, the examples' Use buttons are off, as Factory's `Cdc`
 /// has them (`disabled: d`, R:568382-568395), and a click on one changes
 /// nothing; Cancel stays live (deviation 152). Once the start answers, the
-/// new chat opens and the dialog closes.
+/// new chat opens and the dialog closes, for good: it isn't drawn again
+/// when the chat it was asked on is shown again (R28 B4).
 #[test]
 fn the_examples_are_locked_while_skill_creation_starts() {
     let (mut app, told, held) = page();
@@ -102,5 +103,14 @@ fn the_examples_are_locked_while_skill_creation_starts() {
     let tx = held.borrow_mut().take().unwrap();
     tx.send(json!({ "chat": "c-skill" })).unwrap();
     assert!(app.wait_until(|_| said(&told, "zeron.open").iter().any(|o| o.contains("c-skill"))), "{:?}", told.borrow());
-    assert!(app.wait_until(|a| a.find("droid-create-skill").is_none()), "closed: {}", app.tree());
+    // The window shows the new chat at once, chat-a's transcript gone while
+    // the dialog is still leaving; back on chat-a the dialog stays shut, as
+    // Factory's (`ap(!1)` before it opens the chat, R:875862), not drawn
+    // again empty (R28 B4).
+    app.host.set_state("droid_status_line_fixture.away", Value::from("1")).unwrap();
+    app.frames(5);
+    app.host.set_state("droid_status_line_fixture.away", Value::from("0")).unwrap();
+    app.frames(30);
+    assert!(app.find("foot-chat-a").is_some(), "chat-a shown again: {}", app.tree());
+    assert!(app.find("droid-create-skill").is_none(), "closed for good: {}", app.tree());
 }

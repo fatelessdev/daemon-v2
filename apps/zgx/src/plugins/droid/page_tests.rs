@@ -1181,6 +1181,10 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     }
     assert!(app.find("droid-plan-autonomy").is_none(), "{tree}");
     assert_eq!(tree.matches("#droid-plan-approve ").count(), 1, "{tree}");
+    // Off, it says why on hover (`HJl`'s `Gn`, R:539849-539897; R28 B3).
+    assert!(!tree.contains("Add an inline comment"), "{tree}");
+    app.hover("droid-plan-reject");
+    assert!(app.wait_until(|a| a.tree().contains("Add an inline comment to request changes")), "{}", app.tree());
     app.click("droid-plan-reject");
     app.frames(10);
     assert_eq!(answers(&window).len(), 3, "a mission sent back needs a comment: {:?}", window.borrow());

@@ -149,7 +149,11 @@ return function(zeron: any)
 				id = "droid-plan-reject",
 				tone = "secondary",
 				size = "sm",
-				tooltip = if waits then zeron.s("plan.needs_comment") else nil,
+				-- (While it waits it's off, and zgx's pointer finds no node
+				-- over a disabled one: it lets the pointer through to the
+				-- wrapper that says why, as a browser's disabled button does
+				-- to `Gn`'s span.)
+				pointer_events = if waits then "none" else nil,
 				disabled = function(): boolean
 					return review.submitting:get() or missing()
 				end,
@@ -162,11 +166,17 @@ return function(zeron: any)
 		if not mission then
 			return button(false)
 		end
-		-- (`Gn` shown only while it waits for one.)
+		-- (`HJl`, R:539849-539897: the button in `Gn`, its tooltip "Add an
+		-- inline comment to request changes" shown only while it waits for
+		-- one. The tooltip sits on a wrapper, as `Gn` wraps its trigger: on
+		-- the disabled button itself it never shows, R28 B3.)
 		return ui.presence(function(): string
 			return if missing() then "waits" else "ready"
 		end, function(key: string): Node
-			return button(key == "waits")
+			if key ~= "waits" then
+				return button(false)
+			end
+			return ui.row { shrink = 0, tooltip = zeron.s("plan.needs_comment"), button(true) }
 		end)
 	end
 
