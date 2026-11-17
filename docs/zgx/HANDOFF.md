@@ -6,7 +6,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-17 ~13:00 IST, end of session 27 (an Opus planning session). No builder or checker is running; the zgx worktree is clean at `28a0aba9`; the installed Daemon may run.**
+> **State as of 2026-11-17 ~16:00 IST, session 28 (an Opus planning session). B19's brief is written (`briefs/B19-r27-fixes.md`) and four Opus 5.5 high builders run in the zgx worktree: B19a, B19b, B19c, B19d (nothing committed yet). B19e (notes c, d, e) waits for them. If this session is gone, the builders died with it: check the worktree's uncommitted diff and the keep-files in `briefs/keep/`, then restart the unfinished parts from the brief.**
 >
 > - **Session 27 in one paragraph.** Every R26 failure is fixed and committed on the zgx branch: B18a `39677086` (Droid's wake turns reach the host; a chat's own `/` list, deviation 163), B18c `ad916aee` (an unavailable agent's tooltip; the R26 seed fixed), B18d `b67154b3` (the engine keeps plugin snapshots 60 s after start, the user's pick; no upstream report), B18e `28a0aba9` (a sent-back review's card reads "Changes requested" from its journal's result, the user's pick). B16a `56356959` (the Shared files tab's rules and reader in the proxy, deviation 162). Briefs `briefs/B16-shared-folder.md` and `briefs/B17-roster.md` written. New rule from the user: **no mockup unless there is a real choice to ask** (memory `ui-choices-as-zgx-mockups` narrowed); the Agents tab's and the explorer's looks were decided by the user's standing rules (`decisions.md`). **R27, the Haiku in-app check, ran on `28a0aba9` and its result is checked** (`briefs/R27-in-app-check.md` "Result"): most of B18's fixes are seen working; open are item 15 (FAIL), 24, 8 and 11 (to recheck), 16 to 18 (blocked) and notes (a) to (f). Session 26's story is in `status-log.md`.
 >
@@ -32,7 +32,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-1. **R27's follow-ups** (`briefs/R27-in-app-check.md` "Result" is the source; read it whole). Write one brief, `briefs/B19-r27-fixes.md`, and hand its parts to Opus 5.5 high builders (diagnose first, the `diagnosing-bugs` skill; a part that turns out to need the user's choice stops and asks):
+1. **R27's follow-ups: B19, brief written and a to d running (session 28).** Review and commit each part as it reports; then B19e. The parts as briefed (`briefs/B19-r27-fixes.md`; R27's "Result" is the source). Originally: write one brief and hand its parts to Opus 5.5 high builders (diagnose first, the `diagnosing-bugs` skill; a part that turns out to need the user's choice stops and asks):
    - **B19a, item 15 FAIL:** "Start skill creation" opens a chat titled "[skill-creation] Skill Creation", Plan chip on, transcript empty (shot 27). Find whether the first message is never sent or is sent and not drawn. Start points: B15a's `create_skill` proxy op and the chat-making helper `new_chat.rs` (`reference/zgx-droid-session-actions.md`); Factory's create-skill flow (`references/re/factory-map.md`, 5.24). Also check Factory's guard on an empty field: Daemon disables Start, so R26's "Describe the workflow…" line can't show; mirror Factory.
    - **B19b, item 24:** the tree puts the Dashboard flow's Triage tooltip at the pane's top left (761, 252), not beside the stage (shot 46), against B18c's headless page test. Find why a real window differs from the test (B11's flow, `reference/zgx-droid-listeners.md`; B18c's tooltip wrapper, `reference/zgx-plugin-ui.md`).
    - **B19c, the capture tool (note a):** `shot-screen.ps1` never captures popovers, menus or tooltips, though they are in the tree. Fix the tool (likely it captures the main window only, not zgx's popup windows) so R28 can see them.
@@ -66,7 +66,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17 ~13:00 IST, end of session 27: no Opus builder and no checker is running; the zgx worktree is clean at `28a0aba9`.** R27 finished at ~12:40 IST and stopped all its processes (checked: no zeron, bun or test droid left; nothing listening on 37643). The installed Daemon was stopped for R27 on the user's word (pids 15324, 16316) and may be started again; before R28, close it again only on the user's word. Session 27's builders, all reviewed and committed: B18a, B18d, B16a, B18e (the planning session committed B18c itself). The R26 seed `wider/r26_seed.ts` (git-ignored, in the worktree) is fixed; R27 used it and R28 reuses it.
+**As of 2026-11-17 ~16:00 IST, session 28:** four Opus builders run on B19 (a: skill-creation chat empty; b: the flow tooltip's place; c: the capture tool, moved to the skill's `zgx/` folder, may launch a test zgx through `scripts/zgx-test.ps1` only if the installed Daemon is closed; d: review cards out of Zeron's tool fold). Each writes `docs/zgx/briefs/keep/B19<x>-keep.md` and does not commit; the planning session reviews and commits. The R26 seed `wider/r26_seed.ts` (git-ignored, in the worktree) is reused by R28.
 
 
 ## How the user wants the work done
