@@ -7021,6 +7021,25 @@ mod tests {
         assert!(!app.ui.has_text_selection(), "a drag from the toggle selected text");
     }
 
+    /// Daemon: a Droid lead's agents and a mission's workers are the Agents
+    /// tab's to list (the user's Q2, findings 5.22): the composer's Running
+    /// tray and the panel's side chats keep every other child chat.
+    #[test]
+    fn the_tray_leaves_a_droid_leads_agents_to_the_roster() {
+        let entry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/chat_fixture.luau");
+        let mut app = zgx_script::testing::TestApp::new(|runtime| ScriptHost::new(runtime, entry));
+        app.frames(10);
+        app.host.run_command("go_s2");
+        app.frames(30);
+        app.host.run_command("child_chats");
+        app.frames(30);
+        let tree = app.tree();
+        assert!(tree.contains("audit the parser"), "the subagent child left the tray:\n{tree}");
+        for agent in ["Scout the roster", "Validate the milestone"] {
+            assert!(!tree.contains(agent), "{agent} is in the tray:\n{tree}");
+        }
+    }
+
     /// The interface as boxes, without node ids (a rebuild makes new
     /// ones): what a person sees move, appear or go.
     /// A tree line's box: its top and height.

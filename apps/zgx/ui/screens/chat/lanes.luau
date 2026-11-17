@@ -81,8 +81,23 @@ function M.badge(): number
 	return (c.running_subagents or 0) + (c.working_side_chats or 0)
 end
 
+-- Daemon: a Droid workstream's agent or mission worker (`child_kind`
+-- "agent" or "worker") is listed by the Droid plugin's Agents tab, the one
+-- list of a lead's agents (the user's Q2, findings 5.22; GPUI's
+-- harness/children.rs `lists_in_lanes`): not among the tray's tasks or the
+-- side chats.
+local function droids(c: any): boolean
+	return c.child_kind == "agent" or c.child_kind == "worker"
+end
+
 function M.side(id: string?): { sessions.Child }
-	return sessions.children(id)
+	local out = {}
+	for _, c in sessions.children(id) do
+		if not droids(c) then
+			table.insert(out, c)
+		end
+	end
+	return out
 end
 
 -- A transcript's subagents: each spawn chip that names its doc, once, in
@@ -152,7 +167,7 @@ function M.tasks(session: string?): { any }
 	end
 	-- (Oldest first, as subagents are spawned; at work, running; else how
 	-- it ended, a chat at rest done.)
-	local children = table.clone(sessions.children(session))
+	local children = M.side(session)
 	table.sort(children, function(a: any, b: any): boolean
 		return (a.created or 0) < (b.created or 0)
 	end)

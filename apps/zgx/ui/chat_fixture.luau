@@ -141,7 +141,8 @@ do
 	end
 	-- s2's child chats, as the host lists them: a subagent and a side chat a
 	-- Zeron chat started (through Zeron's tools: `child_kind`), working and
-	-- at rest, and a side chat the person started.
+	-- at rest, a side chat the person started, and a Droid workstream's
+	-- agent and mission worker (Daemon: left to the Agents tab).
 	ui.command {
 		id = "child_chats",
 		title = "s2 has child chats: two a Zeron chat started, one the person did",
@@ -152,6 +153,8 @@ do
 				{ id = "k3", parent = "s2", title = "my own side chat", device = "mac", updated = 30, created = 30 },
 				{ id = "k2", parent = "s2", title = "draft the release notes", device = "mac", updated = 20, created = 20, child_kind = "side" },
 				{ id = "k1", parent = "s2", title = "audit the parser", device = "mac", status = "working", updated = 10, created = 10, child_kind = "subagent" },
+				{ id = "k4", parent = "s2", title = "Scout the roster", device = "mac", status = "working", updated = 9, created = 9, child_kind = "agent" },
+				{ id = "k5", parent = "s2", title = "Validate the milestone", device = "mac", status = "working", updated = 8, created = 8, child_kind = "worker" },
 			}
 			now.children = children
 			sessions.now:set(now)
