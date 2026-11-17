@@ -970,7 +970,10 @@ M.Panel = ui.component(function(props: Props): Node
 							return token.file(Files.tab_file(id) or tab.path)
 						end),
 					}
-					else { panel = id },
+					-- Daemon: a plugin's tab says whose and which kind it is, so
+					-- that plugin can mark its own chip (Droid's Agents count, B17b,
+					-- placed before `.panel-tab-end`).
+					else { panel = id, plugin_tab = if tab.kind == "plugin" then `{tab.plugin}:{tab.plugin_kind}` else nil },
 				role = "tab",
 				label = title,
 				selected = is_active,
@@ -1062,6 +1065,9 @@ M.Panel = ui.component(function(props: Props): Node
 				-- Its end: × under the pointer; else a dot while unsaved, or
 				-- whether a side chat awaits a person or is at work.
 				ui.row {
+					-- Daemon: where a plugin marks its own tab's chip, inside it,
+					-- before its end (B17b: Droid's Agents count).
+					class = "panel-tab-end",
 					w = SLOT,
 					h = SLOT,
 					shrink = 0,

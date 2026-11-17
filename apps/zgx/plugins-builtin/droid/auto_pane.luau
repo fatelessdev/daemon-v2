@@ -43,10 +43,10 @@ local STATUSES = { "active", "paused" }
 
 -- An automation's listener: its badge, its session, and what opens its
 -- skills' folder (nil without one), or nothing.
-type Listener = () -> (any, string?, (() -> ())?)
+type Listener = () -> (any, string?, (() -> ())?, (() -> ())?)
 local STATUS_ICON: { [string]: any } = { active = "action-play", paused = "moon" }
 
-return function(zeron: any, droid: any, P: any, N: any, D: any, F: any)
+return function(zeron: any, droid: any, P: any, N: any, D: any, F: any, A: any)
 	local Link = require("./files_link")(zeron, droid)
 	-- The sessions the workstream led from `chat` holds (nil: not a lead's).
 	local function sessions_of(rows: any, chat: string?): { string }?
@@ -177,7 +177,7 @@ return function(zeron: any, droid: any, P: any, N: any, D: any, F: any)
 	end
 
 	-- Shown while `listener` has a badge, drawn again as it changes.
-	local function with_listener(listener: Listener, build: (badge: any, session: string, skills: (() -> ())?) -> Node): Node
+	local function with_listener(listener: Listener, build: (badge: any, session: string, skills: (() -> ())?, agents: (() -> ())?) -> Node): Node
 		return ui.show(
 			function(): boolean
 				return listener_key(listener) ~= ""
@@ -185,11 +185,11 @@ return function(zeron: any, droid: any, P: any, N: any, D: any, F: any)
 			ui.presence(function(): string
 				return listener_key(listener)
 			end, function(_key: string): Node
-				local badge, session, skills = listener()
+				local badge, session, skills, agents = listener()
 				if badge == nil or session == nil then
 					return ui.div {}
 				end
-				return build(badge, session, skills)
+				return build(badge, session, skills, agents)
 			end, { w_full = true })
 		)
 	end
@@ -584,7 +584,15 @@ return function(zeron: any, droid: any, P: any, N: any, D: any, F: any)
 						open.folder(workstream, folder)
 					end
 					else nil
-				return badge, session, skills
+				-- (The flow's Agents: the Agents tab, this listener's agents
+				-- only, `onSelectAgents`, R:883707.)
+				local panel = props.panel
+				local agents = if panel
+					then function()
+						A.tab(panel, session)
+					end
+					else nil
+				return badge, session, skills, agents
 			end
 		end
 		local query = ui.use_state("")

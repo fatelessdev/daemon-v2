@@ -33,7 +33,9 @@ return function(zeron: any, droid: any): any
 	local detail = require("./auto_detail")(zeron, droid, P, N, V, E)
 	local G = require("./auto_gallery")(zeron, droid, P, N)
 	local F = require("./auto_flow")(zeron, droid, P)
-	local Pane = require("./auto_pane")(zeron, droid, P, N, D, F)
+	-- (A workstream's Agents tab: the flow's Agents stage opens it.)
+	local A = require("./agents_tab")(zeron, droid)
+	local Pane = require("./auto_pane")(zeron, droid, P, N, D, F, A)
 
 	local Page = ui.component(function(_props: any): Node
 		local read = droid.automations()
@@ -119,6 +121,7 @@ return function(zeron: any, droid: any): any
 		Page = Page,
 		Pane = Pane.View,
 		sessions_of = Pane.sessions_of,
+		agents = A,
 		nav = N,
 		-- (The small shared pieces: the Workstreams page opens a chat and
 		-- says a failure as these pages do.)

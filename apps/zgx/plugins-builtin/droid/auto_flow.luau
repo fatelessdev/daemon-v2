@@ -11,13 +11,16 @@
 -- opens the listener agent (`onOpenListener`); Agents and PRs filter tabs
 -- zgx doesn't have yet, so they take no click, as Factory leaves a stage
 -- whose handler isn't given (`selectableNodeIds`, R:566156-566163;
--- deviation 126). Labels: Triage and Agents are the pane's own words for
+-- deviation 126). Agents opens the workstream's Agents tab on this
+-- listener's agents (`onSelectAgents`, R:883707; B17b). Labels: Triage and Agents are the pane's own words for
 -- `intake` and `worker` (`nodeLabels`, R:566164-566179). A hovered or
 -- keyboard-focused stage is lit as Factory's (`vcc`, below `LIFT`), at
 -- once and back at once: the canvas has no 100 ms ease-out.
 --
---   Flow.View(listener, session)  `listener` as droid.listeners() gives it,
---                                 `session` its session (Triage opens it)
+--   Flow.View(listener, session, skills?, agents?)  `listener` as
+--                                 droid.listeners() gives it, `session` its
+--                                 session (Triage opens it), `agents` what
+--                                 the Agents stage opens
 --   Flow.glyph(name, size)        a source's mark: GitHub's, else the bell
 --                                 (deviation 82), in the ink around it
 
@@ -301,7 +304,7 @@ return function(zeron: any, _droid: any, P: any)
 	-- lifts a hovered node over its neighbours (`z-index: 8`,
 	-- R:~564900-564911).
 	local FlowView = ui.component(function(props: any): Node
-		local listener, session = props.listener, props.session
+		local listener, session, agents = props.listener, props.session, props.agents
 		local flow = listener.flow or {}
 		local width, height = flow.width or 0, flow.height or 320
 		local lit = ui.use_state({} :: { [string]: boolean })
@@ -374,7 +377,14 @@ return function(zeron: any, _droid: any, P: any)
 		end
 		-- Each stage: its footprint, its label in it.
 		for _, node in flow.nodes or {} do
-			table.insert(layers, Stage { node = node, says = tip(flow, node.stage), open = open, light = light })
+			-- (Agents opens the Agents tab; a stage the proxy marks `opens`
+			-- with nothing to open stays still.)
+			local opener = if node.stage == "worker" then agents else open
+			local stage = if opener then node else table.clone(node)
+			if not opener then
+				stage.opens = false
+			end
+			table.insert(layers, Stage { node = stage, says = tip(flow, node.stage), open = opener or function() end, light = light })
 		end
 
 		return Surface {
@@ -402,8 +412,8 @@ return function(zeron: any, _droid: any, P: any)
 		}
 	end)
 
-	function Flow.View(listener: any, session: string): Node
-		return FlowView { listener = listener, session = session }
+	function Flow.View(listener: any, session: string, _skills: (() -> ())?, agents: (() -> ())?): Node
+		return FlowView { listener = listener, session = session, agents = agents }
 	end
 
 	return Flow

@@ -525,5 +525,47 @@
     "section": "In Sessions",
     "untitled": "Untitled Session",
     "matches": "{n, plural, one {# match} other {# matches}}"
+  },
+  "agents": {
+    "tab": "Agents",
+    "waiting_badge": "{count, plural, one {# agent waiting on you} other {# agents waiting on you}}",
+    "search": "Search agents…",
+    "no_matching": "No agents match your search",
+    "loading": "Loading agents…",
+    "could_not_load": "Could not load agents",
+    "empty_title": "No agents yet",
+    "empty_description": "Agents show up here as the orchestrator delegates work.",
+    "group": {
+      "waiting_on_you": "Waiting on you",
+      "working": "Working",
+      "idle": "Idle",
+      "archived": "Archived"
+    },
+    "new_agent": "New agent",
+    "fallback_name": "Agent {id}",
+    "line": {
+      "starting": "Starting",
+      "working": "Working",
+      "needs_approval": "Needs your approval",
+      "questions": "{count, plural, one {Has # question for you} other {Has # questions for you}}"
+    },
+    "last_activity": "Last activity: {window}",
+    "windows": {
+      "all": "All",
+      "1h": "1 hour",
+      "4h": "4 hours",
+      "8h": "8 hours",
+      "1d": "1 day",
+      "2d": "2 days",
+      "7d": "7 days"
+    },
+    "waiting": "Waiting for your response",
+    "unread": "Unread messages",
+    "open_pr": "Open pull request {label}",
+    "filter_agents": "Show only this automation's agents",
+    "automation_named": "Automation {name}",
+    "untitled_automation": "Untitled automation",
+    "clear_filter": "Clear automation filter {name}",
+    "open_failed": "Couldn't open the agent: {err}"
   }
 }

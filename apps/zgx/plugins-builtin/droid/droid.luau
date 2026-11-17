@@ -129,6 +129,16 @@
 --                         a promise of nil, the change published
 --   droid.file_languages(extensions)  the highlighter's extensions, once
 --
+--   droid.roster(workstream)  in a build function: `workstream` as for
+--                         `listeners`. Keeps its roster read while the node
+--                         shows and returns a function reading it: nil until
+--                         published, else `{ state ("loading" | "failed" |
+--                         "ready"), chat (the lead's), rows, waiting, card,
+--                         line }` (docs/zgx/reference/zgx-droid-roster.md,
+--                         "What's published")
+--   droid.roster_open(workstream, session)  an agent's row pressed: a
+--                         promise of { chat }, its child chat under the lead's
+--
 --   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
 --                         nothing now) in the chat's turn's working word's
 --                         place, for as long as this plugin shows the chat
@@ -451,6 +461,17 @@ return function(id: string): any
 		end
 	end
 
+	-- A workstream's roster, kept while a node shows it (B17a: the listing
+	-- read every 15 s, the lead's `WatchMission` held, apps/zgx/src/plugins/
+	-- droid/roster_bridge.rs).
+	local rostering = per_team("droid_watch_roster")
+	function M.roster(workstream: string | () -> string?): () -> any
+		local team = rostering(workstream)
+		return function(): any
+			return ((heard:get() or {}).roster or {})[team() or ""]
+		end
+	end
+
 	function M.turn_word(chat: string, line: { text: string, spinner: boolean? }?)
 		ui.invoke(`{prefix}.droid_turn_word`, {
 			chat = chat,
@@ -591,6 +612,13 @@ return function(id: string): any
 		asked.workstream = workstream
 		return ask(`files_{op}`, asked)
 	end
+	-- A roster's agent opened (`$ru`'s click): a promise of { chat }, its
+	-- child chat under the lead's (made the first time), its unread mark
+	-- cleared; "not listed" for a "New agent" row.
+	function M.roster_open(workstream: string, session: string): any
+		return ask("roster_open", { workstream = workstream, session = session })
+	end
+
 	-- The highlighter's extensions, sent once (5.25 Q7: what is Code).
 	function M.file_languages(extensions: { string }): any
 		return ask("files_languages", { extensions = extensions })

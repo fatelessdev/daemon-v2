@@ -169,6 +169,24 @@ zeron.tab(Link.KIND, function(tab: any): Node
 	return shared_files.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
 
+-- A workstream's Agents tab, its roster (agents_tab.luau, B17b): a tab in
+-- the lead's chat panel, the count of agents waiting on you on its chip
+-- (Factory's Agents button's badge, `ehn` R:785178-785187).
+local Agents = automations.agents
+zeron.tab(Agents.KIND, function(tab: any): Node
+	return Agents.View { chat = if type(tab.data) == "table" then tab.data.chat else nil, panel = zeron.context("panel") }
+end)
+zeron.place {
+	at = ".panel-tab-end",
+	before = function(): Node
+		if zeron.read("plugin_tab") ~= `droid:{Agents.KIND}` then
+			return ui.div {}
+		end
+		local panel = zeron.context("panel")
+		return Agents.Badge(if panel then panel.session else nil)
+	end,
+}
+
 -- A spec's or mission proposal's review in the chat panel's Plan tab
 -- (plan_pane.luau, plan_bar.luau): opened as the chat's review comes, and
 -- from its card in the chat (ui/ds/review_card.luau,
@@ -233,12 +251,27 @@ zeron.place {
 				ui.after(0, function()
 					Link.tab(panel)
 				end)
+			elseif letter == "G" and lead() then
+				ui.after(0, function()
+					Agents.tab(panel)
+				end)
 			end
 		end)
 		return ui.show(lead, ui.column {
 			id = "droid-empty-rows",
 			w_full = true,
 			gap = "$zeron.list.gap",
+			-- (Agents first: the roster is the workstream pane's own tab,
+			-- Factory's Agents button beside the launcher, `ehn`.)
+			PanelHome.Choice {
+				id = "droid-open-agents",
+				icon = "bot",
+				label = zeron.t("agents.tab") :: any,
+				key = "G",
+				on_click = function()
+					Agents.tab(panel)
+				end,
+			},
 			ui.show(ledgered, PanelHome.Choice {
 				id = "droid-open-migration",
 				icon = "checklist",

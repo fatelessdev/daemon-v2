@@ -421,7 +421,7 @@ pub fn shapes(sources: &[super::listeners::DataSource]) -> Json {
             });
             json!({
                 "stage": node.stage.key(),
-                "opens": node.stage == Stage::Intake,
+                "opens": matches!(node.stage, Stage::Intake | Stage::Worker),
                 "draw": draw,
                 "hit": { "x": n(corner.x), "y": n(corner.y), "w": n(node.width * scale), "h": n((node.depth + node.extrusion) * scale) },
                 "label": label,
@@ -467,9 +467,9 @@ mod tests {
         let nodes = flow["nodes"].as_array().unwrap();
         let stages: Vec<&str> = nodes.iter().map(|n| n["stage"].as_str().unwrap()).collect();
         assert_eq!(stages, ["integrations", "intake", "signals", "worker", "prs"]);
-        // Only Triage opens on zgx (deviation 126).
+        // Triage and Agents open on zgx; PRs waits for its tab (deviation 126).
         let opens: Vec<bool> = nodes.iter().map(|n| n["opens"].as_bool().unwrap()).collect();
-        assert_eq!(opens, [false, true, false, false, false]);
+        assert_eq!(opens, [false, true, false, true, false]);
         // The slab has no label box; the rest have.
         assert!(nodes[0]["label"].is_null());
         assert!(nodes[1..].iter().all(|n| n["label"]["w"].as_f64().unwrap() > 0.0));

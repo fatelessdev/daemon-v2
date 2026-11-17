@@ -688,13 +688,19 @@ fn the_automations_tab_draws_a_listeners_card_and_flow() {
     assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-9" })]);
     ok(&app, &told, "open listener agent");
     // Its Dashboard: the flow above the stats; Triage opens the listener
-    // agent too, Agents and PRs take no click.
+    // agent too, Agents the Agents tab (B17b, `onSelectAgents`); PRs takes
+    // no click until its tab.
     app.click("role:tab \"Dashboard\"");
     assert!(app.wait_until(|a| a.find("droid-pane-flow").is_some() && a.find("droid-pane-dashboard").is_some()), "{}", app.tree());
     assert!(app.find("droid-pane-flow >> \"TRIAGE\"").is_some(), "{}", app.tree());
-    for stage in ["Agents", "PRs", "Integrations", "Signals"] {
+    for stage in ["PRs", "Integrations", "Signals"] {
         assert!(app.find(&format!("role:button \"{stage}\"")).is_none(), "{stage} takes no click: {}", app.tree());
     }
+    let tabs = parsed(&told, "open_tab").len();
+    app.click("role:button \"Agents\"");
+    assert!(app.wait_until(|_| parsed(&told, "open_tab").len() == tabs + 1), "{:?}", told.borrow());
+    let tab = parsed(&told, "open_tab").pop().unwrap();
+    assert_eq!((tab["kind"].as_str(), tab["data"]["key"].as_str()), (Some("droid-agents"), Some("droid-agents:c-lead")), "{tab}");
     app.frames(20);
     // Resting on Triage: what it does (`nodeDetails`), beside the stage, not
     // at the pane's corner (R26 item 24). Its label is part of the stage
