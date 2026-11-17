@@ -208,6 +208,26 @@ impl<S, W, E> Proxy<S, W, E> {
         let heard = self.agent_chats().get(session).and_then(|c| c.title.clone());
         Some(roster::name(heard.as_deref(), listed["title"].as_str(), session))
     }
+
+    /// Every listed workstream's agents by name, and each lead by its
+    /// chat's title (or none: "orchestrator"), as Factory's chat names them
+    /// (`missionPeerNames`, R:875031): for the transcript's agent tool rows
+    /// (src/droid_agent_group.rs).
+    pub fn peers(&self) -> crate::droid_agent_group::Peers {
+        let mut peers = crate::droid_agent_group::Peers::default();
+        for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {
+            let Some(lead) = w["sessionId"].as_str() else { continue };
+            peers.leads.insert(lead.to_owned(), self.lead_chat(lead).and_then(|c| c.title.clone()));
+            for a in w["agents"].as_array().into_iter().flatten() {
+                if let Some(session) = a["sessionId"].as_str()
+                    && let Some(name) = self.agent_name(session)
+                {
+                    peers.names.insert(session.to_owned(), name);
+                }
+            }
+        }
+        peers
+    }
 }
 
 #[cfg(test)]

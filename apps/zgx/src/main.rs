@@ -39,6 +39,7 @@ mod chat;
 mod cloud;
 mod dev;
 mod dictation;
+mod droid_agent_group;
 mod droid_autonomy;
 mod droid_spec;
 mod completion;

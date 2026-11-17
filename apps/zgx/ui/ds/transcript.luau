@@ -695,6 +695,11 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 				live = function()
 					return brow:get().live == true
 				end,
+				-- Daemon: a group that starts open after its reply ends (a
+				-- Droid lead's agent run, src/droid_agent_group.rs).
+				open = function()
+					return brow:get().open == true
+				end,
 				summary = function()
 					return brow:get().summary
 				end,

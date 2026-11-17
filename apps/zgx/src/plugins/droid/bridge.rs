@@ -372,6 +372,8 @@ impl Bridge {
         // rosters' unread marks brought up to date.)
         self.droid.borrow_mut().sync_progress();
         self.droid.borrow_mut().roster_settle(chrono::Utc::now().timestamp_millis());
+        // (The lead's agent tool rows name agents as the roster does.)
+        crate::droid_agent_group::set_peers(self.droid.borrow().peers());
         let (value, to): (Value, Vec<Shared>) = {
             let d = self.droid.borrow();
             let to = d

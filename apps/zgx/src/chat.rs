@@ -4837,11 +4837,15 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
             .enumerate()
             .filter_map(|(i, p)| tool_live(p, live && i + 1 == group.len()))
             .collect();
+        // Daemon: a lead's folded agent run says Factory's line and starts
+        // open (droid_agent_group.rs, 5.11 hooks 2 and 3).
+        let agents = crate::droid_agent_group::summary(group, streaming);
         out.push(Value::record([
             ("id", Value::from(format!("g:{first}").as_str())),
             ("kind", Value::from("tools")),
-            ("summary", Value::from(group_summary(group).as_str())),
+            ("summary", Value::from(agents.clone().unwrap_or_else(|| group_summary(group)).as_str())),
             ("live", Value::Bool(streaming && group_last == last_ix)),
+            ("open", Value::Bool(agents.is_some())),
             ("tools", Value::List(tools.into())),
         ]));
         group.clear();
@@ -4878,7 +4882,11 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
                 out.extend(card_block(part));
             }
             Some("tool") => {
-                if group.first().is_some_and(|head| is_agent(head) != is_agent(part)) {
+                // (Daemon: a lead's agent tools part as Factory's runs do,
+                // droid_agent_group.rs, 5.11 hook 1.)
+                if group.first().is_some_and(|head| {
+                    is_agent(head) != is_agent(part) || crate::droid_agent_group::run_class(head) != crate::droid_agent_group::run_class(part)
+                }) {
                     flush(&mut out, &mut group, group_last);
                 }
                 group.push(part);
@@ -4888,7 +4896,7 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
                 if part["text"].as_str().unwrap_or_default().trim().is_empty() {
                     continue;
                 }
-                if group.first().is_some_and(|head| is_agent(head)) {
+                if group.first().is_some_and(|head| is_agent(head) || crate::droid_agent_group::run_class(head).is_some()) {
                     flush(&mut out, &mut group, group_last);
                 }
                 group.push(part);
@@ -5573,6 +5581,11 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
                     } else {
                         ("exec", "Used".into(), Some(format!("{}.{tool}", s("server").unwrap_or_default())))
                     }
+                }
+                // Daemon: a lead's agent tool in Factory's words (5.11 hook 4).
+                "unknown" if crate::droid_agent_group::row(part).is_some() => {
+                    let (verb, target, _) = crate::droid_agent_group::row(part).unwrap_or_default();
+                    ("agent", verb.to_owned(), Some(target))
                 }
                 _ => {
                     let name = s("name").unwrap_or_else(|| "a tool".into());
@@ -7664,6 +7677,46 @@ mod tests {
         ] });
         let Value::List(other) = blocks(&other) else { panic!("no blocks") };
         assert_eq!(text_of(&other[0], "summary"), "Called 1 tool");
+    }
+
+    /// Daemon (findings 5.11): a Droid lead's agent tools in a reply, as
+    /// Factory's transcript shows them: a run of one tool folds when it has
+    /// several calls or a spawn, its line counted in Factory's words and
+    /// open after the reply ends; another tool or another agent tool ends
+    /// the run; each call names its agent as the roster does, the lead
+    /// "orchestrator"; a lone message stays an ordinary group.
+    #[test]
+    fn a_leads_agent_tools_fold_as_factorys_runs() {
+        crate::droid_agent_group::set_peers(crate::droid_agent_group::Peers {
+            names: [("a1".to_owned(), "Scout".to_owned())].into(),
+            leads: [("lead".to_owned(), None)].into(),
+        });
+        let tool = |id: &str, name: &str, input: Json, resolved: bool, failed: bool| {
+            json!({ "kind": "tool", "id": id, "call": { "kind": "unknown", "name": name, "input": input }, "resolved": resolved, "isError": failed })
+        };
+        let spawn = |id: &str, title: &str, failed: bool| tool(id, "SpawnAgent", json!({ "title": title }), true, failed);
+        let send = |id: &str, to: &str| tool(id, "SendMessage", json!({ "sessionId": to, "message": "go" }), true, false);
+        let entry = |status: &str, parts: Vec<Json>| json!({ "id": "a", "role": "assistant", "status": status, "parts": parts });
+        let exec = json!({ "kind": "tool", "id": "x", "call": { "kind": "exec", "command": "ls" }, "resolved": true, "isError": false });
+        let parts = vec![spawn("s1", "Scout", false), spawn("s2", "Docs", true), spawn("s3", "Tests", false), exec.clone(), send("m1", "a1"), send("m2", "abcdef123456"), send("m3", "lead")];
+        let Value::List(done) = blocks(&entry("done", parts.clone())) else { panic!("no blocks") };
+        let lines: Vec<String> = done.iter().map(|b| text_of(b, "summary")).collect();
+        assert_eq!(lines, ["Started 2 of 3 agents", "Ran 1 command", "Sent message to 3 agents"]);
+        let open: Vec<bool> = done.iter().map(|b| b.field("open").is_some_and(Value::truthy)).collect();
+        assert_eq!(open, [true, false, true], "a fold starts open, the reply done");
+        let Some(Value::List(rows)) = done[2].field("tools") else { panic!("no tools") };
+        let words: Vec<String> = rows.iter().map(|r| format!("{} {}", text_of(r, "verb"), text_of(r, "target"))).collect();
+        assert_eq!(words, ["Messaged Scout", "Messaged Agent abcdef12", "Sent message back to orchestrator"]);
+        let Some(Value::List(spawned)) = done[0].field("tools") else { panic!("no tools") };
+        assert_eq!(text_of(&spawned[1], "verb"), "Failed to start");
+        // Still working, a call without its result: pending words.
+        let mut pending = parts[..2].to_vec();
+        pending[1] = tool("s2", "SpawnAgent", json!({ "title": "Docs" }), false, false);
+        let Value::List(working) = blocks(&entry("streaming", pending)) else { panic!("no blocks") };
+        assert_eq!(text_of(&working[0], "summary"), "Starting 2 agents");
+        // A lone message isn't a fold: Zeron's own line, folded once done.
+        let Value::List(lone) = blocks(&entry("done", vec![send("m1", "a1")])) else { panic!("no blocks") };
+        assert_eq!((text_of(&lone[0], "summary"), lone[0].field("open").is_some_and(Value::truthy)), ("Called 1 tool".to_owned(), false));
     }
 
     #[test]

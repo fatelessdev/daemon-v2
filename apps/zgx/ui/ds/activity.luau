@@ -77,6 +77,8 @@ export type Writing = { words: (id: string) -> string?, seeded: () -> boolean }
 export type Props = {
 	tools: () -> { Tool },
 	live: (() -> boolean)?,
+	-- Daemon: open until the reader folds it, live or not.
+	open: (() -> boolean)?,
 	-- How long it worked, in seconds, once it is done ("Worked for 42s").
 	worked: (() -> number?)?,
 	-- Its line, as the caller words it (Zeron's grouping, the host's); by
@@ -853,7 +855,8 @@ return ui.component(function(props: Props): Node
 		if c ~= nil then
 			return c
 		end
-		return live()
+		-- (Daemon: `open`, a group that starts open, live or not.)
+		return live() or (props.open ~= nil and props.open())
 	end
 	local opened = ui.computed(open)
 	local tools = ui.computed(props.tools)
