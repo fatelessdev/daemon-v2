@@ -14,7 +14,11 @@
 --   (the question carries the plan), else, once the call is answered, what
 --   it asked read back from its host's run journal (`On.input`, row 140);
 --   pending while its review waits, else read-only (`handleOpenSpecReview`,
---   R:870767-870805). An approved spec's saved file has
+--   R:870767-870805). Its state is the row's, but a call whose part keeps
+--   no result (`no_result`, a Droid chat's) reads the state its result in
+--   the run journal gives (read with its input, row 140): a spec sent back
+--   with Keep iterating is "Changes requested", not "Failed" (B18e). An
+--   approved spec's saved file has
 --   Download, Default App and File Explorer as small buttons of their own
 --   (deviation 89; Factory's "Open in" menu, `Prt`).
 -- - A mission proposal: Factory's ordinary row (`Ppl`, R:436073): "Propose
@@ -34,7 +38,8 @@ local M = {}
 -- What the chat page lends a card: its `ask` (session.ask), whether it
 -- runs, the review opened (`pending`: answerable, else read-only), and a
 -- saved spec's file opened (`how`: "open", "reveal", "download"), and what
--- an answered call asked (`{ kind, plan, title? }`, or nil), told to `got`.
+-- an answered call asked (`{ kind, plan, title?, state? }`, or nil, `state`
+-- the one its result reads), told to `got`.
 export type On = {
 	ask: () -> any,
 	running: () -> boolean,
@@ -52,6 +57,7 @@ export type Review = {
 	output_ref: string?,
 	waiting_state: string?,
 	running_state: string?,
+	no_result: boolean?,
 }
 
 -- How it stands now: a call not yet answered reads as its review waiting
@@ -68,6 +74,17 @@ local function stands(id: string, r: Review, on: On): (string, any)
 		end
 	end
 	return r.state, nil
+end
+
+-- How it stands, with what was read back: an answered call whose part keeps
+-- no result reads the state its result gives (`input.state`, row 140), once
+-- read.
+local function standing(id: string, r: Review, on: On, input: any): (string, any)
+	local s, a = stands(id, r, on)
+	if r.no_result and a == nil and type(input) == "table" and type(input.state) == "string" then
+		return input.state, nil
+	end
+	return s, a
 end
 
 -- `chat.v3ExitSpecModeToolResult.*`: the type line for each state.
@@ -131,10 +148,10 @@ local function spec_card(now: () -> any, on: On): Node
 	end
 	local input = asked(id, review, on)
 	local function state(): string
-		return (stands(id, review(), on))
+		return (standing(id, review(), on, input()))
 	end
 	local function title(): string
-		local _, a = stands(id, review(), on)
+		local _, a = standing(id, review(), on, input())
 		return title_of(review(), input(), a) or locale.s("ds.review_card.untitled")
 	end
 	-- Waiting on the person (`isPendingReview`).
@@ -144,7 +161,7 @@ local function spec_card(now: () -> any, on: On): Node
 	-- Openable with a plan to show (`v`): the waiting review's, else what
 	-- the answered call asked; never while it's written.
 	local function openable(): boolean
-		local s, a = stands(id, review(), on)
+		local s, a = standing(id, review(), on, input())
 		return s ~= "loading" and (a ~= nil or has_plan(input()))
 	end
 	local function saved(): { path: string?, ref: string? }?
@@ -183,7 +200,7 @@ local function spec_card(now: () -> any, on: On): Node
 		end,
 		on_click = function()
 			if openable() then
-				local _, a = stands(id, review(), on)
+				local _, a = standing(id, review(), on, input())
 				on.open({ tool = id, kind = "spec", title = title(), pending = a ~= nil })
 			end
 		end,
@@ -243,16 +260,16 @@ local function mission_row(now: () -> any, on: On): Node
 	end
 	local input = asked(id, review, on)
 	local function state(): string
-		return (stands(id, review(), on))
+		return (standing(id, review(), on, input()))
 	end
 	local function title(): string?
-		local _, a = stands(id, review(), on)
+		local _, a = standing(id, review(), on, input())
 		return title_of(review(), input(), a)
 	end
 	-- `A`: a proposal to show (the waiting review's, else what the answered
 	-- call asked), not loading, and somewhere to open it.
 	local function openable(): boolean
-		local s, a = stands(id, review(), on)
+		local s, a = standing(id, review(), on, input())
 		return s ~= "loading" and (a ~= nil or has_plan(input()))
 	end
 	local function word(): string?
@@ -289,7 +306,7 @@ local function mission_row(now: () -> any, on: On): Node
 		on_click = function()
 			if openable() then
 				-- (Pending while it awaits approval, R:436344-436352.)
-				local s, a = stands(id, review(), on)
+				local s, a = standing(id, review(), on, input())
 				on.open({ tool = id, kind = "mission", title = title(), pending = s == "awaiting-review" and a ~= nil })
 			end
 		end,

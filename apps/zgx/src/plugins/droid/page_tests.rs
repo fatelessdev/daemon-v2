@@ -1659,3 +1659,39 @@ fn rewind_offers_factorys_button_and_modal() {
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
+
+/// An answered review's card (ui/ds/review_card.luau, in
+/// ui/review_card_fixture.luau): a Droid chat's tool part carries no result
+/// (`crates/doc/src/parts.rs`, the `ToolResult` fold), so a call sent back
+/// (`isError`) would read "Failed"; its state comes from the result its
+/// host's journal reads back (`ReadReviewInput`, row 140) when the part has
+/// none. A spec sent back with Keep iterating reads "Changes requested"
+/// (`Wjn` R:408527-408539, ToolExecutor.ts `EXIT_SPEC_MODE_REJECTED`), a
+/// mission proposal sent back "changes requested" (deviation 138).
+#[test]
+fn a_sent_back_reviews_card_reads_changes_requested_from_its_journal() {
+    let entry = crate::ui_dir().join("review_card_fixture.luau");
+    let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, &entry));
+    app.frames(5);
+    fn show(app: &TestApp, n: f64, name: &str, output: &str) {
+        // The tool part as a Droid chat's doc has it: resolved, failed, no output.
+        let part = json!({ "kind": "tool", "id": "t1", "resolved": true, "isError": true, "call": { "kind": "unknown", "name": name } });
+        let review = crate::droid_spec::row(&part).unwrap();
+        let kind = if name == "ExitSpecMode" { "spec" } else { "mission" };
+        let answer = json!({ "kind": kind, "plan": "# Plan", "title": "Release checklist", "result": { "output": output, "isError": true } });
+        app.host.shared("review_card.review", Value::Nil).set(review);
+        app.host.shared("review_card.input", Value::Nil).set(json_value(&super::spec::input_read(&answer)));
+        app.host.shared("review_card.n", Value::Num(0.)).set(Value::Num(n));
+        app.frames(10);
+        assert_eq!(app.error(), None);
+    }
+    show(&app, 1., "ExitSpecMode", "Plan not approved - remaining in Spec Mode. Provide feedback to refine the spec.");
+    assert!(app.wait_until(|a| a.tree().contains("\"Release checklist\"")), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"Changes requested\"") && !tree.contains("\"Failed\""), "{tree}");
+    show(&app, 2., "ProposeMission", "Tool execution cancelled by user");
+    assert!(app.wait_until(|a| a.tree().contains("\"changes requested\"")), "{}", app.tree());
+    // A call that failed on its own still reads Failed.
+    show(&app, 3., "ExitSpecMode", "Error: something broke");
+    assert!(app.wait_until(|a| a.tree().contains("\"Failed\"")), "{}", app.tree());
+}

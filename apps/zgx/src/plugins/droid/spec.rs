@@ -28,10 +28,12 @@
 //!   (`ref`) when the summary lost it; "path" answers `{ path }`, "download"
 //!   `{ path }` (where it went) or null.
 //! - `review_input { chat, tool }`: what an answered call asked, `{ kind,
-//!   plan, title? }`, read from the run journal of the chat's host
+//!   plan, title?, state? }`, read from the run journal of the chat's host
 //!   (`ReadReviewInput`, row 140): an answered card's title, and the plan
 //!   its Plan tab shows read-only (Factory's card always has the input,
-//!   `Wjn`/`Etl` R:408085-408570). Null when the journal doesn't keep it.
+//!   `Wjn`/`Etl` R:408085-408570); `state`, the card state its result reads
+//!   (`droid_spec::answered_state`), for a card whose part keeps no result
+//!   (B18e). Null when the journal doesn't keep it.
 //! - `review_picture { chat, path }`: a picture the plan names, read
 //!   through Droid's daemon from the chat's session (`IWd`'s
 //!   `getWorkspaceFileContent`, R:859185, row 143) and kept as a file:
@@ -158,13 +160,18 @@ pub fn input_params(chat: &str, tool: &str, host: Option<String>) -> Json {
 }
 
 /// What `ReadReviewInput` answered, as the plugin reads it: `{ kind, plan,
-/// title? }` with a plan, else null.
+/// title?, state? }` with a plan, else null; `state` once the call has a
+/// result.
 pub fn input_read(answer: &Json) -> Json {
     match answer["plan"].as_str() {
         Some(plan) if !plan.trim().is_empty() => {
-            let mut out = json!({ "kind": answer["kind"].as_str().unwrap_or("spec"), "plan": plan });
+            let kind = if answer["kind"].as_str() == Some("mission") { Kind::Mission } else { Kind::Spec };
+            let mut out = json!({ "kind": kind.wire(), "plan": plan });
             if let Some(title) = answer["title"].as_str().filter(|t| !t.trim().is_empty()) {
                 out["title"] = json!(title);
+            }
+            if let Some(state) = droid_spec::answered_state(kind, &answer["result"]) {
+                out["state"] = json!(state.wire());
             }
             out
         }
@@ -432,6 +439,16 @@ mod tests {
         assert_eq!(input_params("c", "t1", None), json!({ "chatId": "c", "toolId": "t1" }));
         assert_eq!(input_read(&json!({ "kind": "mission", "plan": "Do it", "title": "M" })), json!({ "kind": "mission", "plan": "Do it", "title": "M" }));
         assert_eq!(input_read(&json!({ "kind": "spec", "plan": " ", "title": "T" })), Json::Null, "no plan: nothing to show");
+        // With its result, the state it reads (`Wjn`, `lQn`; row 140).
+        let refused = "Plan not approved - remaining in Spec Mode. Provide feedback to refine the spec.";
+        let spec = input_read(&json!({ "kind": "spec", "plan": "P", "result": { "output": refused, "isError": true } }));
+        assert_eq!(spec, json!({ "kind": "spec", "plan": "P", "state": "rejected" }));
+        let approved = input_read(&json!({ "kind": "spec", "plan": "P", "result": { "output": "{\"approved\":true}", "isError": false } }));
+        assert_eq!(approved["state"], "accepted");
+        let mission = input_read(&json!({ "kind": "mission", "plan": "P", "result": { "output": "Tool execution cancelled by user", "isError": true } }));
+        assert_eq!(mission["state"], "rejected");
+        let broke = input_read(&json!({ "kind": "spec", "plan": "P", "result": { "isError": true } }));
+        assert_eq!(broke["state"], "failed");
     }
 
     #[test]

@@ -20,7 +20,7 @@ local M = {}
 M.opener = nil :: ((session: any, tab: { [string]: any }) -> ())?
 
 -- What each answered call asked, by `<chat>:<tool>`: `{ kind, plan,
--- title? }`, false when its host doesn't keep it (an answered call's input
+-- title?, state? }` (`state`, the card state its result reads), false when its host doesn't keep it (an answered call's input
 -- never changes), and who waits while it's read.
 local inputs: { [string]: any } = {}
 local waiting: { [string]: { (any) -> () } } = {}

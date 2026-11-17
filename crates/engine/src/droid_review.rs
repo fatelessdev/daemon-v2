@@ -1,6 +1,7 @@
-//! Daemon: `ReadReviewInput {chatId, toolId}` → `{kind, plan, title?}`: what
-//! a Droid spec's (`ExitSpecMode`) or mission proposal's (`ProposeMission`)
-//! call asked, read from the run journal of the device that ran it.
+//! Daemon: `ReadReviewInput {chatId, toolId}` → `{kind, plan, title?,
+//! result?: {output?, isError}}`: what a Droid spec's (`ExitSpecMode`) or
+//! mission proposal's (`ProposeMission`) call asked, and once it is answered
+//! what it gave back, read from the run journal of the device that ran it.
 //!
 //! A chat's doc keeps no tool input (`sanitize_tool_call`), so once Droid's
 //! question about the call is answered nothing on the chat page has its plan
@@ -11,8 +12,14 @@
 //! `ReadToolOutput`, leaving Zeron's doc as it is (session 22, deviation
 //! 140).
 //!
-//! Only these two tools' `plan` / `proposal` and `title` leave the host;
-//! every other call's input stays in its journal, as the doc keeps it. A
+//! The doc keeps no tool's result either (the `ToolResult` fold in
+//! `crates/doc/src/parts.rs`), so a call Droid sent back (`isError`, its
+//! refusal in the output) would read "Failed" on the card. The card reads
+//! its state from this result when its part has none (B18e, the user's
+//! choice, session 27; Factory's card reads the result, `Wjn`/`lQn`).
+//!
+//! Only these two tools' `plan` / `proposal`, `title` and result leave the
+//! host; every other call's input stays in its journal, as the doc keeps it. A
 //! chat whose journal doesn't hold the call (a turn Droid ran without
 //! Daemon, an old chat) answers that it isn't there.
 
@@ -43,13 +50,22 @@ pub fn input_of(call: &ToolCall) -> Option<Value> {
 }
 
 /// Tool `tool_id`'s review input in doc `doc_id` (a subagent's doc reads its
-/// root chat's journal, as `ReadToolOutput`).
+/// root chat's journal, as `ReadToolOutput`), with its `result` once there
+/// is one.
 pub fn read(journal: &RunJournal, doc_id: &str, tool_id: &str) -> Result<Value, RpcError> {
     let exchange = journal
         .tool_exchange(crate::tool_output::journal_chat(doc_id), tool_id)
         .map_err(|e| RpcError::Failed(e.to_string()))?
         .ok_or_else(|| RpcError::BadParams("This call isn't kept on the device that ran it.".into()))?;
-    input_of(&exchange.call).ok_or_else(|| RpcError::BadParams("Not a spec or a mission proposal.".into()))
+    let mut out = input_of(&exchange.call).ok_or_else(|| RpcError::BadParams("Not a spec or a mission proposal.".into()))?;
+    if let Some(result) = exchange.result {
+        let mut given = json!({ "isError": result.is_error });
+        if let Some(output) = result.output {
+            given["output"] = json!(output);
+        }
+        out["result"] = given;
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -117,5 +133,30 @@ mod tests {
         assert_eq!(read(&journal, "chat-1--sub--a", "t1").unwrap()["plan"], "# Plan");
         assert!(read(&journal, "chat-1", "t2").is_err(), "not kept");
         assert!(read(&journal, "chat-2", "t1").is_err(), "no journal");
+    }
+
+    #[test]
+    fn an_answered_call_gives_its_result_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        let result = |id: &str, output: &str| AgentEvent::ToolResult {
+            id: id.into(),
+            is_error: true,
+            output: Some(output.into()),
+            diff: None,
+            preview_paths: Vec::new(),
+            image_payloads: Vec::new(),
+            exit_code: None,
+        };
+        journal.append("chat-1", &AgentEvent::ToolCall { id: "t1".into(), call: unknown("ExitSpecMode", json!({ "plan": "# Plan" })) }).unwrap();
+        // Still waiting: no result.
+        assert_eq!(read(&journal, "chat-1", "t1").unwrap(), json!({ "kind": "spec", "plan": "# Plan" }));
+        // Sent back (ToolExecutor.ts `EXIT_SPEC_MODE_REJECTED`, isError).
+        let refused = "Plan not approved - remaining in Spec Mode. Provide feedback to refine the spec.";
+        journal.append("chat-1", &result("t1", refused)).unwrap();
+        assert_eq!(
+            read(&journal, "chat-1", "t1").unwrap(),
+            json!({ "kind": "spec", "plan": "# Plan", "result": { "output": refused, "isError": true } })
+        );
     }
 }

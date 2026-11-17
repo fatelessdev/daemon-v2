@@ -293,6 +293,20 @@ pub fn card(kind: Kind, input: Option<&Json>, result: Option<&str>, call: CallSt
     Card { kind, plan, title, state, saved_file }
 }
 
+/// The state an answered call's result reads (`ReadReviewInput`'s `result`,
+/// `{ output?, isError }`, read from the run journal of the chat's host,
+/// row 140): the card's when its part keeps no result, as a Droid chat's
+/// never does (`crates/doc/src/parts.rs`, the `ToolResult` fold). Factory's
+/// card reads it from the call's result (`Wjn`, `lQn`); B18e, the user's
+/// choice. None without a result.
+pub fn answered_state(kind: Kind, result: &Json) -> Option<CardState> {
+    if !result.is_object() {
+        return None;
+    }
+    let call = CallState { is_error: result["isError"].as_bool() == Some(true), resolved: true, running: false, pending_review: false };
+    Some(card(kind, None, result["output"].as_str(), call).state)
+}
+
 /// `Wjn`'s order (R:408527-408539).
 fn spec_state(text: &str, has_plan: bool, call: CallState) -> CardState {
     let trimmed = text.trim();
@@ -336,11 +350,15 @@ fn mission_state(text: &str, has_plan: bool, call: CallState) -> CardState {
 }
 
 /// A review's tool row's `review` field (H2): `{ kind, state, title?,
-/// saved_file?, output_ref? }`, and for a call not yet resolved the state
-/// it reads while its review waits (`waiting_state`) and while it runs with
-/// none (`running_state`): the row is built once and kept, so the chat page
-/// picks between them by its `ask` and `running` (ui/ds/review_card.luau).
+/// saved_file?, output_ref?, no_result? }`, and for a call not yet
+/// resolved the state it reads while its review waits (`waiting_state`)
+/// and while it runs with none (`running_state`): the row is built once
+/// and kept, so the chat page picks between them by its `ask` and
+/// `running` (ui/ds/review_card.luau).
 /// `output_ref`, for an approved spec whose summary lost its saved file.
+/// `no_result`, for an answered call whose part keeps no result (a Droid
+/// chat's): the card reads its state from the one read back with its input
+/// (`answered_state`, row 140).
 pub fn row(part: &Json) -> Option<Value> {
     let call = &part["call"];
     if call["kind"].as_str() != Some("unknown") {
@@ -364,6 +382,9 @@ pub fn row(part: &Json) -> Option<Value> {
         let running = self::card(kind, input, result, CallState { running: true, ..base });
         fields.push(("waiting_state", Value::from(waiting.state.wire())));
         fields.push(("running_state", Value::from(running.state.wire())));
+    }
+    if resolved && result.is_none() {
+        fields.push(("no_result", Value::from(true)));
     }
     match &card.saved_file {
         Some(path) => fields.push(("saved_file", Value::from(path.as_str()))),
@@ -677,6 +698,10 @@ mod tests {
         assert_eq!(saved["saved_file"], "/s.md");
         let mission = rows(json!({ "kind": "tool", "id": "t2", "call": { "kind": "unknown", "name": "ProposeMission" }, "resolved": true, "isError": true, "output": SENT_BACK }));
         assert_eq!(mission, json!({ "kind": "mission", "state": "rejected" }));
+        // A Droid chat's part: answered, no result kept; the card reads its
+        // state with its input (row 140).
+        let bare = rows(json!({ "kind": "tool", "id": "t4", "call": { "kind": "unknown", "name": "ExitSpecMode" }, "resolved": true, "isError": true }));
+        assert_eq!(bare, json!({ "kind": "spec", "state": "failed", "no_result": true }));
         assert!(row(&json!({ "kind": "tool", "id": "t3", "call": { "kind": "unknown", "name": "Execute" } })).is_none());
     }
 

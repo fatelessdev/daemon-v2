@@ -235,7 +235,8 @@
 --                         (its default app), "reveal" (its folder) or
 --                         "path" ({ path })
 --     .input(chat, tool)  what an answered call asked, read from the chat's
---                         host's run journal: { kind, plan, title? }, or nil
+--                         host's run journal: { kind, plan, title?,
+--                         state? } (`state`, what its result reads), or nil
 --                         when it isn't kept (row 140)
 --     .picture(chat, path)  a picture the plan names, read through Droid's
 --                         daemon and kept as a file: { src }, or { error }
