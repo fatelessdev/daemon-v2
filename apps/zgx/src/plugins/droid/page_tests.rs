@@ -1090,6 +1090,9 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     }
     assert!(tree.contains("parser"), "the plan's prose: {tree}");
     assert!(app.find("droid-plan-download").is_some() && app.find("droid-plan-close").is_some(), "{tree}");
+    // One approve button (`zJl`, R:539898), its menu's anchor drawn once
+    // (R26 item 4 saw two stacked).
+    assert_eq!(tree.matches("#droid-plan-approve ").count(), 1, "{tree}");
     ok(&app, &told, "waiting");
 
     // The autonomy button steps through the offered levels, round.
@@ -1103,6 +1106,7 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     app.click("droid-plan-approve");
     assert!(app.wait_until(|a| a.tree().contains("\"Start fresh with only the approved spec\"")), "{}", app.tree());
     assert!(app.tree().contains("\"(40% context savings)\""), "{}", app.tree());
+    assert_eq!(app.tree().matches("#droid-plan-approve ").count(), 1, "the menu open: {}", app.tree());
     if let Err(e) = app.target("\"New chat\"") {
         panic!("{e}: {}", app.tree());
     }
@@ -1160,6 +1164,7 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
     assert!(app.find("droid-plan-autonomy").is_none(), "{tree}");
+    assert_eq!(tree.matches("#droid-plan-approve ").count(), 1, "{tree}");
     app.click("droid-plan-reject");
     app.frames(10);
     assert_eq!(answers(&window).len(), 3, "a mission sent back needs a comment: {:?}", window.borrow());

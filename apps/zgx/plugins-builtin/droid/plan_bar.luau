@@ -220,9 +220,11 @@ return function(zeron: any)
 				color = "$text.tertiary",
 			}
 			else nil
+		-- (One button, `zJl`'s split `lY` in its `lh`, R:540048-540063: the
+		-- menu draws its anchor, the trigger, in place, so it isn't a child
+		-- here too; R26 item 4 saw it twice.)
 		return ui.div {
 			shrink = 0,
-			trigger,
 			ui.menu(Menu.panel {
 				open = open,
 				anchor = trigger,
