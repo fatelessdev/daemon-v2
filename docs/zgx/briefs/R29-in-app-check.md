@@ -36,4 +36,18 @@ As R26's End (the `-Check` at the end also with `ZERON_ZGX_UI` set): the table (
 
 ## Result
 
-(Filled by the planning session after checking the evidence.)
+2026-11-17, session 30; checked by the planning session. Evidence: the zgx worktree's `.claude/skills/verify-droid-harness/evidence/20261117T102426Z-r29-in-app/` (`checks.md`, shots). `-Check` PASS at start and end; 37643 held by the user's droid 23592 before and after. The planning session looked at 08z, 11b, 15b and 18z itself; the rest are the checker's word plus its quoted tree lines.
+
+| Item | Result | Proof / note |
+|---|---|---|
+| 1, 4, 9, 10 | PASS | as R26; 10: the Plan switch was off after "This chat" (note c holds) |
+| 8 (B1) | PASS | Download, Default App, File Explorer on the "Approved" card, outside the fold (08z checked: the three icons are there, very faint on the wallpaper; a look note for the user) |
+| 11a (B3) | PASS | the disabled Request changes' tooltip "Add an inline comment to request changes", popup captured (11a) |
+| 11b (B2) | **FAIL** | after Approve Mission and `DONE {"accepted":true,…}`, `#review-row-call_8_0` "Propose Mission" still reads "awaiting approval" at 12 s and 52 s (11b checked) |
+| 11c | PASS | the row reopens the Plan tab read-only |
+| 15 (B4, B5's second case) | PASS | no Create Skill dialog on Spec desk's row click (15b checked); the skill-creation chat's two cards read "Release checklist · Approved" |
+| 18 (B5) | PASS | the rewound chat's card reads "Release checklist · Approved" (18z checked) |
+
+**B2 is not fixed** by `1544db79`: the route is the same as R28's (the proposal comes back when the chat is loaded by "show the proposal", then Approve Mission). B20a's `ReadReviewInput` reads the session first; the row's state still doesn't take the answer. Needs a diagnosis (a brief of its own), not built.
+
+Observations, not graded: zgx's stderr repeats `Droid session watch for chat 4a0fcde0… ended (… Session not found: e5dd3453…)` every 2 s for a "Release train" chat from an earlier run whose Droid session is gone (a watch retrying forever; compare Factory's handling before calling it a bug); the lint banner reads 23 findings; the rewind pick list still shows raw `<system-reminder>` rows (R28's note). The checker's `taskkill /T` on serve.ts also ended a keep-awake PowerShell under the test Droid (its own child, not the user's).
