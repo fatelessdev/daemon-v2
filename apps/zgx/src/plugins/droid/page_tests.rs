@@ -686,6 +686,14 @@ fn the_automations_tab_draws_a_listeners_card_and_flow() {
         assert!(app.find(&format!("role:button \"{stage}\"")).is_none(), "{stage} takes no click: {}", app.tree());
     }
     app.frames(20);
+    // Resting on Triage: what it does (`nodeDetails`), beside the stage, not
+    // at the pane's corner (R26 item 24).
+    app.hover("droid-pane-flow >> \"TRIAGE\"");
+    let says = "\"Polls connected integrations and generates signals.\"";
+    assert!(app.wait_until(|a| a.find(says).is_some()), "{}", app.tree());
+    let (stage, tip) = (app.bounds("droid-pane-flow >> \"TRIAGE\""), app.bounds(says));
+    let beside = tip.x < stage.x + stage.width && tip.x + tip.width > stage.x && (tip.y + tip.height <= stage.y + 1.0 || tip.y >= stage.y + stage.height - 1.0);
+    assert!(beside, "Triage {stage:?}, its tooltip {tip:?}, the flow {:?}", app.bounds("droid-pane-flow"));
     app.click("role:button \"Triage\"");
     assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 2), "{:?}", window.borrow());
     ok(&app, &told, "flow");
@@ -852,7 +860,7 @@ fn the_migration_tab_is_offered_on_a_ledger_lead_and_draws_its_report() {
                     "id": "e1", "title": "Move invoices", "description": "Copy then verify.", "working": 1, "total": 2,
                     "agents": [
                         { "session": "a1", "name": "Ada", "working": true, "assignment": "Copy the rows" },
-                        { "session": "a9", "name": null, "working": false, "assignment": "" },
+                        { "session": "a9", "name": null, "working": false, "assignment": "Check the totals" },
                     ],
                 }],
                 "remaining": "Switch the readers over.",
@@ -892,6 +900,13 @@ fn the_migration_tab_is_offered_on_a_ledger_lead_and_draws_its_report() {
     for text in ["Copy then verify.", "Working", "Agent unavailable", "Idle"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
+    // An agent's assignment on hover (`Qsc`'s tooltip, shown by `Gn`'s
+    // wrapper): an unavailable agent's disabled row too (R26 item 21).
+    assert!(!tree.contains("Check the totals"), "{tree}");
+    app.hover("role:button \"Open agent session: Agent unavailable, Idle\"");
+    assert!(app.wait_until(|a| a.tree().contains("Check the totals")), "the unavailable agent's assignment: {}", app.tree());
+    app.hover("role:button \"Open agent session: Ada, Working\"");
+    assert!(app.wait_until(|a| a.tree().contains("Copy the rows")), "Ada's assignment: {}", app.tree());
     ok(&app, &told, "opened");
     // An agent opens its session (`Asked::Session`), the chat answered opened.
     app.frames(20);

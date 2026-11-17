@@ -222,31 +222,41 @@ return function(zeron: any, droid: any, P: any)
 		local working = named and a.working == true
 		local name = a.name or zeron.s("progress.agent_unavailable")
 		local state = if working then zeron.s("progress.working") else zeron.s("progress.idle")
+		local assigned = (a.assignment or "") ~= ""
+		-- (Its assignment as compact Markdown in the secondary ink, to its
+		-- left: `Qsc`'s `K_e` tooltip. The tooltip sits on a wrapper around
+		-- the row, as `Gn` wraps its trigger in a full-width span (`hor`,
+		-- R:123800; `Gn` R:123804, `fullWidth` from `Qsc`), so it shows on
+		-- an unavailable agent's disabled row too. zgx's pointer finds no
+		-- node over a disabled one, so that row lets the pointer through to
+		-- the wrapper, as a browser's disabled button does to its span.)
 		return ui.row {
-			class = "droid-ledger-agent",
 			w_full = true,
-			items = "center",
-			gap = "$space.2",
-			px = "$space.2",
-			py = "$space.1",
-			rounded = "$radius.md",
-			role = "button",
-			label = zeron.s("progress.open_agent", { name = name, state = state }),
-			disabled = not named,
-			cursor = if named then "pointer" else nil,
-			hover = if named then { bg = "$hover" } else nil,
-			-- (Its assignment as compact Markdown in the secondary ink, to its
-			-- left: `Qsc`'s `K_e` tooltip.)
-			tooltip = if (a.assignment or "") ~= "" then prose(a.assignment, "$text.secondary") else nil,
-			tooltip_placement = if (a.assignment or "") ~= "" then { side = "left" } else nil,
-			on_click = if named
-				then function()
-					P.go_to_session(a.session, a.name)
-				end
-				else nil,
-			mark(working),
-			Text { name, style = "caption", tone = if named then "primary" else "tertiary", truncate = true, min_w = 0, grow = 1 },
-			ui.text { state, shrink = 0, text_size = "$font.size.xs", color = if working then SUCCESS else "$text.tertiary" },
+			tooltip = if assigned then prose(a.assignment, "$text.secondary") else nil,
+			tooltip_placement = if assigned then { side = "left" } else nil,
+			ui.row {
+				pointer_events = if named then nil else "none",
+				class = "droid-ledger-agent",
+				w_full = true,
+				items = "center",
+				gap = "$space.2",
+				px = "$space.2",
+				py = "$space.1",
+				rounded = "$radius.md",
+				role = "button",
+				label = zeron.s("progress.open_agent", { name = name, state = state }),
+				disabled = not named,
+				cursor = if named then "pointer" else nil,
+				hover = if named then { bg = "$hover" } else nil,
+				on_click = if named
+					then function()
+						P.go_to_session(a.session, a.name)
+					end
+					else nil,
+				mark(working),
+				Text { name, style = "caption", tone = if named then "primary" else "tertiary", truncate = true, min_w = 0, grow = 1 },
+				ui.text { state, shrink = 0, text_size = "$font.size.xs", color = if working then SUCCESS else "$text.tertiary" },
+			},
 		}
 	end
 
