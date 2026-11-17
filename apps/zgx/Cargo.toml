@@ -223,6 +223,8 @@ embed-resource = "3.0.11"
 
 [dev-dependencies]
 tempfile = "3"
+# Property-based tests (AGENTS.md, Testing rules).
+proptest = "1"
 
 # src/terminal.rs's test: the bridge line split as Windows itself splits a
 # command line (CommandLineToArgvW).

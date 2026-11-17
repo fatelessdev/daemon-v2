@@ -58,3 +58,78 @@ The common case: to bring a Factory feature to life, Daemon built its own piece 
 3. Build one version that keeps the better part of each, and retire the other code path in harness mode.
 
 Done when one version remains and each of its parts is the better of the two, with the reason. When the better choice isn't clear, or the merge would change what the Factory feature does, stop and ask the user, setting both versions side by side. Where the merged version departs from Factory, add the row to `references/factory-deviations.md`.
+
+## Testing rules
+
+### Why
+Tests cost tokens to write, run and keep up, and agent-written unit tests
+mostly restate the implementation: they pass by construction, catch few
+real bugs and break whenever code is restructured. So keep few tests, each
+the highest-value check for what it guards. A test that can't catch a real
+bug is a cost with no return.
+
+### Which tests
+- **E2E tests** are the main way to verify features. Test through public
+  behaviour (UI, CLI, HTTP API), not internals.
+  - Every E2E run must produce a verifiable, repeatable artifact:
+    screenshot, output file, recorded response or log.
+  - Command: `bun .claude/skills/verify-droid-harness/drive.ts [journey…]`
+    (a real `droid daemon` driven as Daemon drives it; evidence in
+    `.claude/skills/verify-droid-harness/evidence/<stamp>-<journey>/`). zgx's
+    interface: `apps/zgx/scripts/smoke.sh` (macOS) and the
+    `verify-droid-harness` skill's `wider/zgx-workstreams.ts`.
+- **Property-based tests** (proptest for Rust, fast-check for droid/'s
+  TypeScript) for logic. Assert rules that hold for ALL inputs, for example
+  decode(encode(x)) == x, running an operation twice == running it once, or
+  never throws on valid input.
+- Golden master / snapshot tests of real output are fine for refactors.
+- When something must be tested below E2E level, test the largest unit
+  possible, never the smallest.
+- **One good test, not several.** Add a test only for behaviour a person
+  would notice breaking, or a rule that is easy to get wrong. Before adding
+  one, look for an existing test of that behaviour and extend it instead.
+  Nothing the compiler or type checker already guards gets a test.
+
+### Every new or changed test
+- It fails on the code without the change (or with the fix set aside),
+  then passes. A test that never failed proves nothing: delete it.
+- Never edit a test or weaken an assertion just to make it pass. Change an
+  existing test that judges your own change only to fix a real mistake in
+  it, and say so in the commit message.
+
+### Bug fixes
+- Add the one test (property or E2E) that would have caught the whole
+  class of bug, not a single hard-coded example. It must fail on the
+  unfixed code and pass on the fix.
+
+### Flaky tests
+- Never rerun until it passes, add a sleep, or skip it. Find the cause; if
+  you can't, delete the test and say why in the commit message.
+
+### Stop instead of looping
+- If a check still fails after three attempts to fix it, stop and ask the
+  user rather than keep spending tokens.
+
+### Say how it was verified
+- Each commit message says how the change was verified: the tests run, an
+  in-app check, or "not verified".
+
+### Banned
+- Example-based unit tests written after the code that restate the
+  implementation.
+- Tautological tests: tests that pass by definition (e.g. asserting a
+  constant contains its own substrings, or a mock returns what it was
+  told to return).
+- Change-detector tests: tests that break when code is restructured but
+  can't catch a behaviour bug (asserting call order, private methods,
+  internal structure).
+- Coverage targets of any kind.
+- TDD as a ritual.
+- Editing a test or weakening an assertion just to make it pass.
+- Mocking the thing under test.
+- Mutation testing (the user dropped it on 2026-11-17: days per full run,
+  minutes per mutant, and it says nothing about whether a feature works).
+
+### Allowed
+- Executable specs (e.g. Quint) for state machines and user flows, and
+  code contracts (e.g. LemmaScript for TypeScript).
