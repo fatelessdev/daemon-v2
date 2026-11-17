@@ -1,8 +1,11 @@
 ---
 title: zgx Droid proxy, the roster (B17a)
 kind: builder's notes (not a finding)
-checked: bfd881862e8ebe3d8a7dbae49eaadb29b17bc738
+checked: f1e1ec3c
 sources:
+  - apps/zgx/plugins-builtin/droid/agents_tab.luau
+  - apps/zgx/plugins-builtin/droid/droid.luau
+  - apps/zgx/ui/screens/panel/init.luau
   - apps/zgx/src/plugins/droid/roster.rs
   - apps/zgx/src/plugins/droid/roster_proxy.rs
   - apps/zgx/src/plugins/droid/roster_bridge.rs
@@ -44,11 +47,20 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - `card`: `{ session, name, summary, waiting }` or nil: the lead's attention card.
 - `line`: `{ working, live }` or nil: the lead's activity line. The plugin hides it while its Agents tab is on show (`agentsViewFocused`, only it knows).
 
-## Left to the plugin (B17b, B17c)
+## B17b, the Agents tab (committed `f1e1ec3c`)
 
-- Search, the listener filter chip, the Idle window and the folds (Q5): one comparison each over `rows`.
-- Hiding the activity line while the Agents tab shows.
-- Deviation 126's held part (the flow's Agents click, the listener chip) closes with B17b.
+- `plugins-builtin/droid/agents_tab.luau`: `Agents.tab(panel, filter?)`, `Agents.View { chat, panel }`, `Agents.Badge(chat)`. Built in `auto_page.luau` (`automations.agents`) so the Automations pane's flow can open it; registered in `init.luau` (`zeron.tab`, the home row letter G, the chip place).
+- The plugin applies the search, the listener filter (module state `droid.agents.filter`, by lead chat), the Idle window and the folds over `rows`; folds and window kept in `zeron.store("agents_panes")` = `{ order = { lead }, panes = { [lead] = { folded = { [group] = bool }, window } } }`, last 50.
+- The proxy's fixed English words are mapped to locale keys in `said_line`/`said_name` (Starting, Working, Needs your approval, Has N questions, New agent, Agent {id8}); live request summaries pass through as the proxy words them.
+- A click: `droid.roster_open` then `zeron.open { session = chat }` (centre; B17c turns it into the split). Keys on the list (`#droid-agents-list`): Up/Down/Home/End open the next agent; a one-character key calls `zeron.focus_composer()` (row 171).
+- The chip badge: Zeron's panel chip provides `plugin_tab = "<plugin>:<kind>"` and its end slot has `class = "panel-tab-end"`; the plugin places `before` it and reads `zeron.read("plugin_tab")`. A node placed `after` a target is its sibling and does not see the target's provides.
+- `waiting` counts live requests only (`xYd`): a listing-only wait shows its line (row 166) but no badge.
+- Not drawn headless: a click-opened ContextMenu is a popup window (the Idle window's menu); the page test sets the window through the store instead.
+
+## Left (B17c, B17d)
+
+- B17c: the split, H1 to H4, the attention card and activity line (`card`, `line`; hide the line while the Agents tab shows: H3).
+- B17d: `apps/zgx/src/droid_agent_group.rs` exists (rules), uncommitted; wire 5.11's four hooks in `chat.rs` and fill `Peers` from the proxy (needs a `roster_proxy.rs` `agent_names`-style map and a call in `bridge.rs` `droid_publish`).
 
 ## Tests
 
