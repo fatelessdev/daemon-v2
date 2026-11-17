@@ -83,4 +83,37 @@ Stop zgx (its pid), its engine (only the one whose exe is the worktree's `target
 
 ## Result
 
-(To be filled by the planning session after checking the evidence.)
+Run of 2026-11-17 (session 26, Haiku), on `f9533441` in the zgx-upstream-merge-349f10 worktree. Evidence (git-ignored): `.claude/skills/verify-droid-harness/evidence/20261117T035103Z-r26-in-app/` (`checks.md` and screenshots 01 to 50). PASS 11, FAIL 4, BLOCKED 11. The planning session looked at screenshots 07, 10 and 15. After the End section it checked, read-only, that droid.exe 24384 still holds 37643 (a listener entry with no state, remote port 0) and that no test zgx, test engine or serve.ts was left running.
+
+| # | Result | Proof / why |
+|---|---|---|
+| 1 | PASS | ⌘K shows "Kestrel notes" with "3 matches" (the brief expected 2 or 1); the session listed twice; the placeholder reads "files", not "settings" |
+| 2 | PASS | trust before `isTrusted:false`, after `true`; no dialog |
+| 3 | **FAIL** | in the child chat, `/rew` gives "No matching commands" (right); in the top chat, the `/` menu lists only Zeron's commands; compress, handoff, create-skill and rewind-conversation are missing |
+| 4 | PASS, bug | card "Awaiting review", Plan tab; **two stacked "Approve Spec" buttons** (both `#droid-plan-approve`, screenshot 10) |
+| 5 | PASS | Escape twice leaves the review waiting |
+| 6 | PASS | comment card with the words; the quote in the sent message is cut ("un the unit and integr", screenshot 15) |
+| 7 | **FAIL** | after Keep iterating the first card reads "Failed", not "Changes requested". The revised ExitSpecMode serve.ts sent ("Release checklist (revised)", with `## Rollback`) draws as "Untitled specification · Failed"; no Plan tab opens. Droid's tool result: "Error: Plan not approved - remaining in Spec Mode. Provide feedback to refine the spec." |
+| 8, 9 | BLOCKED | need item 7's revised card |
+| 10 | BLOCKED | SPEC_REVIEW again gave an error reply, no new card (carries over from item 7) |
+| 11 | BLOCKED | no Propose Mission row within 60 s |
+| 12 | BLOCKED | "Compressing history..." seen; the toast wasn't caught |
+| 13 | PASS, note | the context breakdown opens; no Skills tab |
+| 14 | PASS, note | /handoff opens a new chat with the note; its sidebar title reads "New chat" |
+| 15 | BLOCKED | Start is disabled while the box is empty (right); the new chat ended before its first message. The plugins unloaded here (below) |
+| 16 | BLOCKED | the inspector has no right-click; the row menu was never reached |
+| 17 | BLOCKED | Spec desk never went idle |
+| 18 | BLOCKED | row Pin menu not reachable |
+| 19 | **FAIL** | (after relaunch) the Migration view stays at the top; scrolling doesn't move it |
+| 20 | PASS | acme/web#41 and #42 drawn as pills with glyphs |
+| 21 | **FAIL** | agent rows read "Agent unavailable"; no Builder name; no tooltip |
+| 22 | PASS (the user judges) | promise and plan chips draw glyphs, screenshot 37 |
+| 23, 24 | BLOCKED | Sentry sweep's Dashboard draws no flow |
+| 25 | PASS | "Open listener agent" opens the seeded listener session, where LISTENER_PROBE was found |
+| 26 | PASS (the user judges how faint) | attempt 1 and 2 lines drawn faint on the wallpaper; "answered after the retries"; no error toast |
+
+**Plugins unloaded mid-run.** At item 15, just after "Start skill creation" (about 04:10:47Z, 3 s after an engine start), zgx logged "The system cannot find the path specified. (os error 3)" for the droid, git and github plugins' `init.luau` under `.daemon-zgx-test\plugins\.loaded\<plugin>\<hash>\`, and the file was there on disk (written 2026-11-16 22:20). From then on, Workstreams and Automations showed "Its plugin isn't on right now." Relaunching the test zgx fixed it. Items 19 to 26 ran after the relaunch. Cause not found yet.
+
+Other notes: the "zgx lint: 24 findings" banner is always up (`session_commands.luau:70:16: lint[update-copy]`); after the relaunch there were "Session not found" watch errors; before the relaunch, more than one of this worktree's zeron-engine processes was alive.
+
+Open: item 3 (top chat menu missing Droid's commands), item 7 (the revised ExitSpecMode draws as failed; blocks 8 to 10), the two Approve Spec buttons, items 19, 21 and 23, the plugin unload, and items 11, 12 and 15 to 18 (rerun once the fixes are in).
