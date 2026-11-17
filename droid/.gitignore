@@ -3,6 +3,3 @@ dist/
 # Native binaries staged by scripts/natives.ts from an extracted release.
 /src/generated/bin/
 /src/generated/agent-browser/agent-browser
-# Stryker (stryker.config.mjs): its backups while it runs in place, and its log.
-.stryker-tmp/
-stryker.log

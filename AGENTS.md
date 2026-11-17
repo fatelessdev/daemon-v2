@@ -62,12 +62,13 @@ Done when one version remains and each of its parts is the better of the two, wi
 ## Testing rules
 
 ### Why
-Example-based unit tests written by agents mostly restate the
-implementation. They pass by construction, catch few real bugs, break
-whenever code is restructured, lock in bad code, and waste CI time and
-tokens. Tests here must catch breakage, which the mutation gate proves.
+Tests cost tokens to write, run and keep up, and agent-written unit tests
+mostly restate the implementation: they pass by construction, catch few
+real bugs and break whenever code is restructured. So keep few tests, each
+the highest-value check for what it guards. A test that can't catch a real
+bug is a cost with no return.
 
-### Primary checks
+### Which tests
 - **E2E tests** are the main way to verify features. Test through public
   behaviour (UI, CLI, HTTP API), not internals.
   - Every E2E run must produce a verifiable, repeatable artifact:
@@ -78,38 +79,40 @@ tokens. Tests here must catch breakage, which the mutation gate proves.
     interface: `apps/zgx/scripts/smoke.sh` (macOS) and the
     `verify-droid-harness` skill's `wider/zgx-workstreams.ts`.
 - **Property-based tests** (proptest for Rust, fast-check for droid/'s
-  TypeScript) for logic. Assert rules that hold for ALL inputs, for example:
-  - decode(encode(x)) == x
-  - running an operation twice == running it once
-  - sorting preserves elements and order is monotonic
-  - never throws or crashes on valid input
-  - never returns a 5xx error
+  TypeScript) for logic. Assert rules that hold for ALL inputs, for example
+  decode(encode(x)) == x, running an operation twice == running it once, or
+  never throws on valid input.
 - Golden master / snapshot tests of real output are fine for refactors.
 - When something must be tested below E2E level, test the largest unit
   possible, never the smallest.
+- **One good test, not several.** Add a test only for behaviour a person
+  would notice breaking, or a rule that is easy to get wrong. Before adding
+  one, look for an existing test of that behaviour and extend it instead.
+  Nothing the compiler or type checker already guards gets a test.
 
-### Before writing code that needs isolated tests
-- List every way the component could fail, in the PR or task notes.
-- Write property tests that cover those failure modes.
-
-### Mutation gate (mandatory)
-- Every new or changed test must catch at least one mutant that no
-  existing test catches. A test that catches none is deleted, not fixed
-  up to pass.
-- Run before declaring a task done: `bun scripts/mutation.ts changed`
-  (cargo-mutants on the root workspace and apps/zgx, Stryker on droid/;
-  only the lines changed since `origin/daemon/droid`, `--base <ref>` for
-  another, `--only rust,zgx,droid` to narrow it; reports in
-  `target/mutation/`). On Windows run it from PowerShell with the MSVC
-  environment loaded. Stryker mutates droid/ in place until it finishes, so
-  don't build Droid in the same checkout meanwhile.
-- The full run happens nightly: `bun scripts/mutation.ts full`
-  (`--shard k/n` to split it; `.github/workflows/mutation.yml`).
+### Every new or changed test
+- It fails on the code without the change (or with the fix set aside),
+  then passes. A test that never failed proves nothing: delete it.
+- Never edit a test or weaken an assertion just to make it pass. Change an
+  existing test that judges your own change only to fix a real mistake in
+  it, and say so in the commit message.
 
 ### Bug fixes
-- Add a property test (or E2E test) that would have caught the whole
-  class of bug, not a single hard-coded example.
-- It must fail on the unfixed code and pass on the fix.
+- Add the one test (property or E2E) that would have caught the whole
+  class of bug, not a single hard-coded example. It must fail on the
+  unfixed code and pass on the fix.
+
+### Flaky tests
+- Never rerun until it passes, add a sleep, or skip it. Find the cause; if
+  you can't, delete the test and say why in the commit message.
+
+### Stop instead of looping
+- If a check still fails after three attempts to fix it, stop and ask the
+  user rather than keep spending tokens.
+
+### Say how it was verified
+- Each commit message says how the change was verified: the tests run, an
+  in-app check, or "not verified".
 
 ### Banned
 - Example-based unit tests written after the code that restate the
@@ -124,6 +127,8 @@ tokens. Tests here must catch breakage, which the mutation gate proves.
 - TDD as a ritual.
 - Editing a test or weakening an assertion just to make it pass.
 - Mocking the thing under test.
+- Mutation testing (the user dropped it on 2026-11-17: days per full run,
+  minutes per mutant, and it says nothing about whether a feature works).
 
 ### Allowed
 - Executable specs (e.g. Quint) for state machines and user flows, and
