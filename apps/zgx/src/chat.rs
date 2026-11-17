@@ -7040,6 +7040,31 @@ mod tests {
         }
     }
 
+    /// Daemon (H4, findings 5.22): the message box words a Droid lead's chat
+    /// and its agents' as Factory's composer does (`missionComposer`
+    /// R:907660, R:910653); any other chat keeps Zeron's.
+    #[test]
+    fn a_droid_lead_and_its_agents_are_messaged_in_factorys_words() {
+        let entry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/chat_fixture.luau");
+        let mut app = zgx_script::testing::TestApp::new(|runtime| ScriptHost::new(runtime, entry));
+        app.frames(10);
+        app.host.run_command("child_chats");
+        app.host.run_command("go_s2");
+        app.frames(30);
+        let words = |app: &mut zgx_script::testing::TestApp| app.tree();
+        let zeron = words(&mut app);
+        assert!(!zeron.contains("Message the orchestrator"), "a plain chat:\n{zeron}");
+        // s2 a workstream's lead, as the Droid bridge publishes it.
+        app.host.shared("chat.droid_leads", Value::Nil).set(Value::List(vec![Value::from("s2")].into()));
+        app.frames(30);
+        let lead = words(&mut app);
+        assert!(lead.contains("Message the orchestrator…"), "the lead's box:\n{lead}");
+        app.host.run_command("go_k4");
+        app.frames(30);
+        let agent = words(&mut app);
+        assert!(agent.contains("Message this agent…"), "the agent's box:\n{agent}");
+    }
+
     /// The interface as boxes, without node ids (a rebuild makes new
     /// ones): what a person sees move, appear or go.
     /// A tree line's box: its top and height.

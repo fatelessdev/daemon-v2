@@ -2995,6 +2995,8 @@
     "composer": {
       "account_not_switched": "Couldn't switch accounts",
       "placeholder": "Ask anything, @ to mention…",
+      "droid_agent": "Message this agent…",
+      "droid_lead": "Message the orchestrator…",
       "comments": "{n, plural, one {# comment} other {# comments}}",
       "edit_conflict": "The queued message changed meanwhile: your edit wasn't saved",
       "edit_not_saved": "Your edit wasn't saved",

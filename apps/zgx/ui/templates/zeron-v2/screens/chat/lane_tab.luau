@@ -475,7 +475,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		focus = focus,
 		value = draft,
 		-- (ds.Composer's placeholder is a string: read as the tab is made.)
-		placeholder = locale.s("chat.lane_tab.placeholder"),
+		-- (Daemon: a Droid lead's or agent's words, H4.)
+		placeholder = locale.s(require("@app/screens/chat/droid_words").placeholder(chat) or "chat.lane_tab.placeholder"),
 		running = running,
 		access = access,
 		plan = plan,

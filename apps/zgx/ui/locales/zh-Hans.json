@@ -2995,6 +2995,8 @@
     "composer": {
       "account_not_switched": "无法切换账号",
       "placeholder": "随便问，用 @ 提及…",
+      "droid_agent": "给这个代理发消息…",
+      "droid_lead": "给编排者发消息…",
       "comments": "{n, plural, other {# 条评论}}",
       "edit_conflict": "队列中的消息已更改：你的编辑未保存",
       "edit_not_saved": "你的编辑未保存",

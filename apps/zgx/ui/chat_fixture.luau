@@ -2091,7 +2091,7 @@ ui.command {
 		require("@app/screens/chat/shared").mention_chat("s1")
 	end,
 }
-for _, id in { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" } do
+for _, id in { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "k4" } do
 	ui.command {
 		id = `go_{id}`,
 		title = `Open {id}`,

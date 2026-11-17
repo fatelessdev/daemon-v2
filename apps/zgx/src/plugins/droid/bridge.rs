@@ -15,6 +15,10 @@ use super::super::{Bridge, call, json_value};
 use super::automations::{Landed, READ_BOUND};
 use super::{Heard, WORKING_STATES, WORKSTREAMS};
 
+/// The window's lead chats, for the message box's words in them
+/// (ui/screens/chat/droid_words, H4).
+const LEADS: &str = "chat.droid_leads";
+
 impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
     /// (`droid_call`; a rule a form asks as it types, now: `droid_rule`), and
@@ -374,6 +378,9 @@ impl Bridge {
         self.droid.borrow_mut().roster_settle(chrono::Utc::now().timestamp_millis());
         // (The lead's agent tool rows name agents as the roster does.)
         crate::droid_agent_group::set_peers(self.droid.borrow().peers());
+        // (The message box's words in a lead's chat: H4.)
+        let leads = self.droid.borrow().lead_chats();
+        self.host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
         let (value, to): (Value, Vec<Shared>) = {
             let d = self.droid.borrow();
             let to = d

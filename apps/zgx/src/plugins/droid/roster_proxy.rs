@@ -213,6 +213,12 @@ impl<S, W, E> Proxy<S, W, E> {
     /// chat's title (or none: "orchestrator"), as Factory's chat names them
     /// (`missionPeerNames`, R:875031): for the transcript's agent tool rows
     /// (src/droid_agent_group.rs).
+    /// The workstream leads' chats (Missions 2.0, not archived), for the
+    /// message box's words in them (ui/screens/chat/droid_words, H4).
+    pub fn lead_chats(&self) -> Vec<String> {
+        self.chats.iter().filter(|c| c.lead && !c.archived).map(|c| c.id.clone()).collect()
+    }
+
     pub fn peers(&self) -> crate::droid_agent_group::Peers {
         let mut peers = crate::droid_agent_group::Peers::default();
         for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {

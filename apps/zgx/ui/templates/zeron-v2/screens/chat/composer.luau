@@ -1206,7 +1206,11 @@ local function Composer(): Node
 				end
 			end,
 			value = shared.text,
-			placeholder = ui.t("chat.composer.placeholder"),
+			-- (Daemon: a Droid lead's or agent's words, H4.)
+			placeholder = ui.computed(function(): string
+				local droid = require("@app/screens/chat/droid_words").placeholder(session_id:get())
+				return ui.t(droid or "chat.composer.placeholder"):get()
+			end),
 			expanded = shown_new,
 			snap = snap,
 			menus_below = shown_new,
