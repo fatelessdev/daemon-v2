@@ -74,6 +74,8 @@ mod listeners_bridge;
 mod new_chat;
 #[cfg(test)]
 mod page_tests;
+#[cfg(test)]
+mod page_tests_b19b;
 mod photo_metadata;
 mod progress;
 mod progress_bridge;
