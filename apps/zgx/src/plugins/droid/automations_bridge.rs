@@ -57,6 +57,8 @@ impl Bridge {
                     super::Opening::Resume { session, cwd, title } => resume(&session, &cwd, title.as_deref()).await.map(|chat| json!({ "chat": chat })),
                 }
             }
+            // A roster's agent (roster_bridge.rs).
+            Asked::RosterOpen { workstream, session } => Bridge::droid_roster_open(me.clone(), workstream, session).await,
             Asked::Engine { method, params, answer } => {
                 let reply = call(method, params).await;
                 match answer {

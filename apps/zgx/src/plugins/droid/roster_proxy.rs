@@ -1,0 +1,296 @@
+//! The proxy's side of a workstream's roster (roster.rs, lead_cards.rs):
+//! what it reads for each shown roster from what the window already holds
+//! (the listing, the chats, the broadcast, the chats on show), and what it
+//! publishes, as `roster = { [workstream] = { state, chat?, rows, waiting,
+//! card?, line? } }` (the keep-file B17a-keep.md says what each holds).
+//! Pure: roster_bridge.rs spawns and publishes.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde_json::{Map, Value as Json, json};
+use zeron_proto::mission::MissionV2Agent;
+
+use super::{Chat, Proxy, REFRESH, lead_cards, roster};
+
+impl<S, W, E> Proxy<S, W, E> {
+    /// Whether the broadcast watch, the chats and the listing's re-read are
+    /// held: a page shows the workstreams, or a roster shows.
+    pub fn held(&self) -> bool {
+        !self.watching.is_empty() || self.roster.wanted()
+    }
+
+    /// How long until the listing is read again while held: `PACE` while a
+    /// roster shows (Factory's agents query, `M4e`), else `REFRESH`.
+    pub fn pace(&self) -> Duration {
+        if self.roster.wanted() { roster::PACE } else { REFRESH }
+    }
+
+    /// Workstream `workstream`'s lead chat: the one on this device that
+    /// holds its session, else any lead chat that does, else the lead chat
+    /// whose id it is (a lead whose session hasn't started: its row's id is
+    /// its chat's).
+    fn lead_chat(&self, workstream: &str) -> Option<&Chat> {
+        let here = self.here.as_deref();
+        let holds = |c: &&Chat| c.session.as_deref() == Some(workstream);
+        self.chats
+            .iter()
+            .filter(holds)
+            .find(|c| Some(c.device.as_str()) == here)
+            .or_else(|| self.chats.iter().filter(holds).find(|c| c.lead))
+            .or_else(|| self.chats.iter().find(|c| c.lead && c.id == workstream))
+    }
+
+    /// Plugin `plugin` showing workstream `workstream`'s roster, or no
+    /// longer: the lead's chat watched or let go.
+    pub fn roster_show(&mut self, plugin: &str, workstream: &str, on: bool) -> roster::Watches<W> {
+        let chat = self.lead_chat(workstream).map(|c| c.id.clone());
+        self.roster.show(plugin, workstream, on, chat.as_deref())
+    }
+
+    /// The window's chats read again: each shown roster's lead chat, as it
+    /// is now.
+    pub fn roster_chats_read(&mut self) -> roster::Watches<W> {
+        let chats: HashMap<String, String> =
+            self.roster.workstreams().filter_map(|w| Some((w.clone(), self.lead_chat(w)?.id.clone()))).collect();
+        self.roster.chats_read(|w| chats.get(w).cloned())
+    }
+
+    /// A frame of a lead's `WatchMission`.
+    pub fn roster_heard(&mut self, workstream: &str, ticket: u64, frame: &Json, now_ms: i64) -> roster::Heard {
+        self.roster.heard(workstream, ticket, frame, &self.listed, now_ms)
+    }
+
+    /// Whether `session` is a shown roster's lead or one of its listed
+    /// agents: its broadcast moves what's published.
+    pub(super) fn rostered(&self, session: &str) -> bool {
+        self.roster.workstreams().any(|w| w == session || self.listed_agents(w).iter().any(|a| a.session_id == session))
+    }
+
+    /// Workstream `workstream`'s agents as listed, in the listing's order.
+    fn listed_agents(&self, workstream: &str) -> Vec<MissionV2Agent> {
+        self.listing
+            .as_ref()
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .find(|w| w["sessionId"].as_str() == Some(workstream))
+            .map(|w| w["agents"].as_array().into_iter().flatten().filter_map(|a| serde_json::from_value(a.clone()).ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The chats on this device bound to a session that isn't a lead's (an
+    /// agent's child chat), by session.
+    fn agent_chats(&self) -> HashMap<&str, &Chat> {
+        let here = self.here.as_deref();
+        self.chats
+            .iter()
+            .filter(|c| !c.lead && Some(c.device.as_str()) == here)
+            .filter_map(|c| Some((c.session.as_deref()?, c)))
+            .collect()
+    }
+
+    /// The lead's Droid working state as last broadcast; idle when none was
+    /// heard (`wcu`'s `?? Ai.Idle`).
+    fn lead_state(&self, workstream: &str) -> &str {
+        self.roster.broadcast.get(workstream).map_or("idle", |l| l.state.as_str())
+    }
+
+    /// Workstream `workstream`'s roster as it reads now.
+    fn team(&self, workstream: &str, now_ms: i64) -> Vec<roster::Agent> {
+        let listed = self.listed_agents(workstream);
+        let (snapshot, spawns) = self.roster.lead(workstream);
+        // (`pF`: the title the app last heard; an agent's is its chat's,
+        // which a rename changes, Q3.)
+        let titles: HashMap<String, String> =
+            self.agent_chats().into_iter().filter_map(|(s, c)| Some((s.to_string(), c.title.clone()?))).collect();
+        roster::agents(&roster::Inputs {
+            listed: &listed,
+            snapshot,
+            broadcast: &self.roster.broadcast,
+            spawns,
+            lead_working: self.lead_state(workstream) != "idle",
+            titles: &titles,
+            unread: self.roster.unread(),
+            returned: self.roster.returned(),
+            now_ms,
+        })
+    }
+
+    /// The unread marks brought up to date with what each shown roster
+    /// reads and which chats are on show: whether one moved.
+    pub fn roster_settle(&mut self, now_ms: i64) -> bool {
+        let visible: HashSet<String> =
+            self.agent_chats().into_iter().filter(|(_, c)| self.sessions.shown(&c.id)).map(|(s, _)| s.to_string()).collect();
+        let teams: Vec<Vec<roster::Agent>> = self.roster.workstreams().map(|w| self.team(w, now_ms)).collect();
+        let mut moved = false;
+        for team in teams {
+            moved |= self.roster.settle(&team, |s| visible.contains(s));
+        }
+        moved
+    }
+
+    /// `roster`: each shown workstream's `{ state ("loading" until a read
+    /// has answered, "failed" when none ever listed, else "ready"), chat (the
+    /// lead's), rows (in the groups' order, each sorted, roster.rs `row`),
+    /// waiting (the agents with a live request, `xYd`: the Agents button's
+    /// badge, R:785182), card?, line? (lead_cards.rs) }`.
+    pub fn roster_published(&self, now_ms: i64) -> Json {
+        let mut out = Map::new();
+        for w in self.roster.workstreams() {
+            let team = self.team(w, now_ms);
+            let lead = self.lead_chat(w);
+            let state = match (self.answered, &self.listing) {
+                (false, _) => "loading",
+                (true, None) => "failed",
+                (true, Some(_)) => "ready",
+            };
+            let line = lead_cards::line(
+                &team,
+                lead_cards::Lead {
+                    state: self.lead_state(w),
+                    asks: lead.is_some_and(|c| self.roster.asking.contains(&c.id)),
+                    archived: lead.is_some_and(|c| c.archived),
+                },
+            );
+            out.insert(
+                w.clone(),
+                json!({
+                    "state": state,
+                    "chat": lead.map(|c| c.id.as_str()),
+                    "waiting": team.iter().filter(|a| a.attention.is_some()).count(),
+                    "card": lead_cards::card(&team),
+                    "line": line,
+                    "rows": roster::sorted(team).iter().map(roster::row).collect::<Vec<_>>(),
+                }),
+            );
+        }
+        Json::Object(out)
+    }
+
+    /// Agent `session` of workstream `workstream` opened from its roster
+    /// (a click, `$ru`): `OpenDroidChild`'s params, its lead's chat the
+    /// parent (another device's names it, as the GPUI shell's
+    /// `open_droid_child`), its name the roster's; its unread mark cleared
+    /// (R:904482). A row that isn't a listed agent (a pending spawn's, whose
+    /// click Factory drops) opens nothing.
+    pub fn roster_opening(&mut self, workstream: &str, session: &str) -> Result<Json, String> {
+        if !self.listed_agents(workstream).iter().any(|a| a.session_id == session) {
+            return Err("not listed".into());
+        }
+        let lead = self.lead_chat(workstream).ok_or("The workstream's lead has no chat")?;
+        let mut params = json!({
+            "parentChatId": lead.id,
+            "sessionId": session,
+            "kind": "agent",
+            "title": self.agent_name(session),
+        });
+        if self.here.as_deref() != Some(lead.device.as_str()) {
+            params["targetDeviceId"] = json!(lead.device);
+        }
+        // (Published by the bridge as it answers.)
+        self.roster.open(session);
+        Ok(params)
+    }
+
+    /// Any listed agent's name, as the roster names it (R:902240): for the
+    /// lead's agent tool rows in the transcript (findings 5.11's hook 4),
+    /// which can't read a plugin's shared.
+    pub fn agent_name(&self, session: &str) -> Option<String> {
+        let listed = self
+            .listing
+            .as_ref()
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|w| w["agents"].as_array().into_iter().flatten())
+            .find(|a| a["sessionId"].as_str() == Some(session))?;
+        let heard = self.agent_chats().get(session).and_then(|c| c.title.clone());
+        Some(roster::name(heard.as_deref(), listed["title"].as_str(), session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Heard as Broadcast;
+    use super::*;
+    use zeron_proto::mission::{AgentAttention, MissionSnapshot, WorkerActivity};
+
+    type Plain = Proxy<(), (), ()>;
+
+    fn chat(id: &str, device: &str, session: &str, extra: Json) -> Json {
+        let mut c = json!({ "id": id, "deviceId": device, "title": null, "archived": false, "createdAt": "2026-11-01T00:00:00Z", "harnessSessionId": session, "parentChatId": null, "config": null });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            c[k] = v;
+        }
+        c
+    }
+
+    fn names(roster: &Json) -> Vec<&str> {
+        roster["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect()
+    }
+
+    /// A shown roster as a person meets it: the lead's watch on its chat
+    /// (another device's here), its frames and the broadcast moving the
+    /// rows, an agent not listed read once (Q7), the unread mark lit and
+    /// cleared by opening (Q4), the open under the lead's chat, the listing
+    /// at `PACE` only while shown.
+    #[test]
+    fn a_shown_roster_follows_its_lead_and_opens_an_agent_under_it() {
+        let mut p = Plain::default();
+        let v2 = json!({ "harness": "droid", "modelOptions": { "missionMode": "v2" } });
+        p.chats_read(
+            Some("d"),
+            &json!([
+                chat("c-lead", "far", "lead", json!({ "config": v2 })),
+                chat("c-a1", "d", "a1", json!({ "parentChatId": "c-lead", "title": " Renamed " })),
+            ]),
+        );
+        assert!(!p.held());
+        let w = p.roster_show("plug", "lead", true);
+        assert_eq!(w.tries, vec![roster::Try { workstream: "lead".into(), chat: "c-lead".into(), ticket: 1 }]);
+        assert!(p.held() && p.pace() == roster::PACE);
+        assert!(p.roster.started("lead", 1, ()).is_none());
+        assert_eq!(p.roster_published(0)["lead"]["state"], "loading");
+        let read = p.read_wanted().unwrap();
+        p.read_answered(
+            read,
+            Some(json!([{ "sessionId": "lead", "agents": [
+                { "sessionId": "a1", "status": "idle", "title": "Parser" },
+                { "sessionId": "a2", "status": "waiting_on_you", "title": "Tests", "pendingPermissions": 1 },
+            ] }])),
+        );
+        // The lead at work and a spawn in flight: a "New agent" row.
+        assert_eq!(p.heard(&json!({ "sessionId": "lead", "state": "executing_tool", "changedAtMs": 5 })), Broadcast::Moved);
+        let mut mission = MissionSnapshot::default();
+        mission.worker_activity.insert("a1".into(), WorkerActivity { state: "executing_tool".into(), changed_at_ms: 9 });
+        let frame = json!({ "mission": mission, "spawns": [{ "toolUseId": "t1", "title": "Docs", "calledAtMs": 0, "settled": false, "failed": false }] });
+        assert_eq!(p.roster_heard("lead", 1, &frame, 10), roster::Heard { moved: true, read: false });
+        assert!(p.roster_settle(10), "a2 came to wait unseen");
+        let r = &p.roster_published(10)["lead"];
+        assert_eq!((&r["state"], &r["chat"], &r["waiting"]), (&json!("ready"), &json!("c-lead"), &json!(0)));
+        assert_eq!(names(r), ["Tests", "Docs", "Renamed"], "waiting, working (by name), the frame's a1 live");
+        assert_eq!((&r["rows"][0]["unread"], &r["rows"][0]["line"]), (&json!(true), &json!("Needs your approval")));
+        // A shown agent's broadcast moves its row when only its time moved.
+        let a2 = |at: i64| json!({ "sessionId": "a2", "state": "waiting_for_tool_confirmation", "changedAtMs": at });
+        assert_eq!(p.heard(&a2(20)), Broadcast::Moved);
+        assert_eq!(p.heard(&a2(30)), Broadcast::Moved, "its since moved");
+        assert_eq!(p.heard(&a2(30)), Broadcast::Same);
+        // An agent the frame names that isn't listed: read once (Q7).
+        mission.agent_attention.insert("a9".into(), AgentAttention::Question);
+        let frame = json!({ "mission": mission, "spawns": [] });
+        assert_eq!(p.roster_heard("lead", 1, &frame, 11), roster::Heard { moved: true, read: true });
+        assert_eq!(p.roster_heard("lead", 1, &frame, 12), roster::Heard { moved: false, read: false });
+        // Opened: under the lead's chat, on its device, named as the row; the mark gone.
+        assert_eq!(
+            p.roster_opening("lead", "a2"),
+            Ok(json!({ "parentChatId": "c-lead", "sessionId": "a2", "kind": "agent", "title": "Tests", "targetDeviceId": "far" }))
+        );
+        assert_eq!(p.roster_published(12)["lead"]["rows"][0]["unread"], false);
+        assert_eq!(p.roster_opening("lead", "a9"), Err("not listed".into()), "only a listed agent opens");
+        assert_eq!(p.agent_name("a1").as_deref(), Some("Renamed"));
+        let w = p.roster_show("plug", "lead", false);
+        assert_eq!((w.let_go.len(), p.held(), p.pace()), (1, false, REFRESH));
+        assert_eq!(p.heard(&a2(40)), Broadcast::Same, "no roster shows it");
+    }
+}

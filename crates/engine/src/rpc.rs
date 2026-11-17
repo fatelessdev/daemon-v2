@@ -3888,11 +3888,16 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::WATCH_MISSION => {
+                let roster = params.get("roster").and_then(|v| v.as_bool()) == Some(true);
                 let p: ChatParams = parse_params(params)?;
                 let handle = self
                     .doc_host
                     .open(&p.chat_id)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
+                // Daemon: zgx's roster asks for the lead's spawns too.
+                if roster {
+                    return Ok(RpcReply::Stream(crate::droid_roster::stream(handle.watch_messages(), handle.doc_arc())));
+                }
                 Ok(RpcReply::Stream(mission_stream(
                     handle.watch_messages(),
                     handle.doc_arc(),

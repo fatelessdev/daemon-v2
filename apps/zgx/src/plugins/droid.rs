@@ -49,6 +49,11 @@
 //! state, truncated, can_add, explorer, open? } }` (files_bridge.rs says
 //! what each holds), and asked of through `droid_call`'s `files_*`.
 //!
+//! And a workstream's roster while a plugin shows it (roster.rs, its
+//! proxy side roster_proxy.rs, lead_cards.rs), published as `roster = {
+//! [workstream] = { state, chat?, rows, waiting, card?, line? } }`, an
+//! agent opened from it through `droid_call`'s `roster_open`.
+//!
 //! Next, not wired yet: `missions` (`ListMissions`), the session state's
 //! loops and returned draft, and `LaunchDroidWorkstream`.
 
@@ -67,6 +72,7 @@ mod copy_markdown;
 mod create_skill;
 mod files;
 mod files_bridge;
+mod lead_cards;
 mod ledger;
 mod listener_flow;
 mod listeners;
@@ -86,6 +92,9 @@ mod photo_metadata;
 mod progress;
 mod progress_bridge;
 mod rewind;
+mod roster;
+mod roster_bridge;
+mod roster_proxy;
 mod session_actions;
 mod session_actions_bridge;
 mod session_search;
@@ -114,6 +123,14 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
             Some(id) => Ok(Asked::Workstream { id: id.to_string() }),
             None => Err("Which workstream?".into()),
         },
+        // A roster's agent opened (`Proxy::roster_opening`).
+        Some("roster_open") => {
+            let field = |k: &str| asked[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+            match (field("workstream"), field("session")) {
+                (Some(workstream), Some(session)) => Ok(Asked::RosterOpen { workstream, session }),
+                _ => Err("Which workstream's agent?".into()),
+            }
+        }
         // A folder for a form's Working directory: the window's own dialog,
         // for a plugin that may also see your files.
         Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
@@ -158,6 +175,10 @@ pub enum Asked {
     /// chat: the one that holds it, else a new one resumed on it, as the
     /// GPUI section's row (`render_workstream_row`, `Proxy::opening`).
     Workstream { id: String },
+    /// Agent `session` of workstream `workstream` opened from its roster
+    /// in its chat under the lead's, answered with the chat
+    /// (roster_bridge.rs `droid_roster_open`).
+    RosterOpen { workstream: String, session: String },
     /// The automations read again now, for every page (the list's Refresh).
     Refresh,
     /// A folder chosen in the window's folder dialog (`title` its title),
@@ -338,6 +359,9 @@ pub struct Proxy<S, W, E> {
     /// The workstreams whose Shared files tab plugins draw, and each
     /// workstream's explorer and open file (files.rs).
     pub files: files::Files,
+    /// The workstreams whose roster plugins show, and what every roster
+    /// reads (roster.rs).
+    pub roster: roster::Rosters<W>,
 }
 
 /// The engine's calls behind it.
@@ -372,6 +396,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             reports: Default::default(),
             reviews: Default::default(),
             files: Default::default(),
+            roster: Default::default(),
         }
     }
 }
@@ -444,6 +469,8 @@ impl<S, W, E> Proxy<S, W, E> {
         };
         let status = live_status(state);
         let was = self.live.insert(session.to_string(), status);
+        // (A roster reads the state itself and when it changed.)
+        let raw = self.roster.heard_state(session, state, broadcast["changedAtMs"].as_i64().unwrap_or_default());
         // (Every session on the device is broadcast; a bound on what's kept.
         // A listed one's status is always kept, or its row would go back to
         // what its transcript said; an unlisted one is only remembered so it
@@ -452,17 +479,22 @@ impl<S, W, E> Proxy<S, W, E> {
             let listed = &self.listed;
             self.live.retain(|s, _| listed.contains(s));
         }
+        if self.roster.broadcast.len() > MAX_LIVE {
+            let listed = &self.listed;
+            self.roster.broadcast.retain(|s, _| listed.contains(s));
+        }
         if !self.listed.contains(session) {
             return if was.is_none() { Heard::Unlisted } else { Heard::Same };
         }
-        if was == Some(status) { Heard::Same } else { Heard::Moved }
+        if was != Some(status) || (raw && self.rostered(session)) { Heard::Moved } else { Heard::Same }
     }
 
     /// The stream ended: what it said is stale (the desktop app's
     /// `markBroadcastWorkingStatesStale`). Whether anything was dropped.
     pub fn stale(&mut self) -> bool {
-        let had = !self.live.is_empty();
+        let had = !self.live.is_empty() || !self.roster.broadcast.is_empty();
         self.live.clear();
+        self.roster.broadcast.clear();
         had
     }
 
@@ -492,6 +524,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "progress": progress,
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
             "files": self.files.published(self.listing.as_ref(), &self.folders),
+            "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
         })
     }
 
@@ -507,6 +540,7 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(self.reports.showing.values().flatten())
             .chain(&self.reviews.watching)
             .chain(self.files.showing.values().flatten())
+            .chain(self.roster.showing())
             .collect()
     }
 
@@ -974,7 +1008,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

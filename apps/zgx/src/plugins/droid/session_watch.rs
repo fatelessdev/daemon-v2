@@ -327,6 +327,12 @@ impl<W, E> Sessions<W, E> {
         self.chats.values().flat_map(|w| &w.plugins)
     }
 
+    /// Whether any plugin shows chat `chat` (the Droid plugin watches every
+    /// chat on show, status_line.luau): the roster's unread mark reads it.
+    pub fn shown(&self, chat: &str) -> bool {
+        self.chats.contains_key(chat)
+    }
+
     /// Whether plugin `plugin` shows chat `chat`.
     pub fn shows(&self, plugin: &str, chat: &str) -> bool {
         self.chats.get(chat).is_some_and(|w| w.plugins.contains(plugin))

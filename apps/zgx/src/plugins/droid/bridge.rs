@@ -13,7 +13,7 @@ use zgx_script::{Shared, Value};
 
 use super::super::{Bridge, call, json_value};
 use super::automations::{Landed, READ_BOUND};
-use super::{Heard, REFRESH, WORKING_STATES, WORKSTREAMS};
+use super::{Heard, WORKING_STATES, WORKSTREAMS};
 
 impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
@@ -24,8 +24,9 @@ impl Bridge {
     /// what it says in a chat's working word's place (`droid_turn_word`), a
     /// workstream's listeners read (`droid_watch_listeners`,
     /// listeners_bridge.rs), a Ledger workstream's progress report read
-    /// (`droid_watch_progress`, progress_bridge.rs) and a workstream's Shared
-    /// files tab drawn (`droid_watch_files`, files_bridge.rs).
+    /// (`droid_watch_progress`, progress_bridge.rs), a workstream's Shared
+    /// files tab drawn (`droid_watch_files`, files_bridge.rs) and a
+    /// workstream's roster shown (`droid_watch_roster`, roster_bridge.rs).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
@@ -88,6 +89,15 @@ impl Bridge {
                 }
             }
         });
+        // A workstream's roster shown (roster_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_roster"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_roster(&plugin, &asked);
+                }
+            }
+        });
         // Daemon: the reviews the chats wait on (spec_bridge.rs).
         host.action(format!("plugin.{id}.droid_watch_reviews"), {
             let (me, plugin) = (me.clone(), plugin.clone());
@@ -121,21 +131,32 @@ impl Bridge {
         if on && !self.item(plugin).is_some_and(|i| i.may("droid")) {
             return eprintln!("zeron-zgx: plugins: {plugin}: droid_watch without \"droid\"");
         }
-        let (first, let_go) = {
+        let was = {
             let mut d = self.droid.borrow_mut();
-            let was = d.watching.is_empty();
+            let was = d.held();
             if on {
                 d.watching.insert(plugin.to_string());
             } else {
                 d.watching.remove(plugin);
             }
-            if d.watching.is_empty() {
+            was
+        };
+        self.droid_held(was, on);
+    }
+
+    /// The watch, the chats and the read held (`held`, once `was` not: a
+    /// page's or a roster's), or let go once nothing holds them; `on`, a
+    /// showing, which reads the listing again.
+    pub(super) fn droid_held(self: &Rc<Self>, was: bool, on: bool) {
+        let (first, let_go) = {
+            let mut d = self.droid.borrow_mut();
+            if !d.held() {
                 d.watch = None;
                 d.stale();
                 d.retry.heard();
                 (false, std::mem::take(&mut d.following))
             } else {
-                (was, Vec::new())
+                (!was, Vec::new())
             }
         };
         // (Dropped with no borrow held.)
@@ -168,31 +189,39 @@ impl Bridge {
         });
         let active = ui.observe_window_active();
         let mut was = active.with_untracked(|a| *a);
+        let runtime_front = ui.runtime.clone();
         let me = Rc::downgrade(self);
         let front = ui.runtime.effect(move || {
             let now = active.get();
             if now && !was && let Some(b) = me.upgrade() {
                 b.droid_list();
             }
+            // (A roster's unread marks: an agent is seen only at the front.)
+            if let Some(b) = me.upgrade() {
+                runtime_front.untracked(|| b.droid_roster_focused(now));
+            }
             was = now;
         });
         let mut d = self.droid.borrow_mut();
-        if d.watching.is_empty() {
+        if !d.held() {
             return;
         }
         d.following = vec![chats, front];
     }
 
     /// The window's chats read again: published when a row may have moved.
-    fn droid_chats(&self) {
+    fn droid_chats(self: &Rc<Self>) {
         let moved = crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
-        if moved {
+        // (A roster's lead chat, and who waits on you.)
+        let asking = self.droid_roster_chats();
+        if moved || asking {
             self.droid_publish();
         }
     }
 
-    /// The workstreams read every `REFRESH` while a page shows them (one
-    /// loop a window, ending once none does).
+    /// The workstreams read every `REFRESH` while a page shows them, every
+    /// `PACE` while a roster does (`pace`; one loop a window, ending once
+    /// nothing holds them).
     fn droid_refresh(self: &Rc<Self>) {
         if std::mem::replace(&mut self.droid.borrow_mut().refreshing, true) {
             return;
@@ -200,11 +229,12 @@ impl Bridge {
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             loop {
-                zgx::timer::sleep(REFRESH).await;
+                let Some(pace) = me.upgrade().map(|b| b.droid.borrow().pace()) else { return };
+                zgx::timer::sleep(pace).await;
                 let Some(b) = me.upgrade() else { return };
                 {
                     let mut d = b.droid.borrow_mut();
-                    if d.watching.is_empty() {
+                    if !d.held() {
                         d.refreshing = false;
                         return;
                     }
@@ -218,7 +248,7 @@ impl Bridge {
     fn droid_start(self: &Rc<Self>) {
         {
             let mut d = self.droid.borrow_mut();
-            if d.watch.is_some() || d.starting || d.watching.is_empty() {
+            if d.watch.is_some() || d.starting || !d.held() {
                 return;
             }
             d.starting = true;
@@ -229,7 +259,7 @@ impl Bridge {
             let Some(b) = me.upgrade() else { return };
             b.droid.borrow_mut().starting = false;
             let Some(rpc) = rpc else { return b.droid_ended("no engine") };
-            if b.droid.borrow().watching.is_empty() {
+            if !b.droid.borrow().held() {
                 return;
             }
             let (heard, ended) = (me.clone(), me.clone());
@@ -256,7 +286,7 @@ impl Bridge {
     /// had no answer within `READ_BOUND` (deviation 130), keeps what was
     /// last listed (with nothing listed, the page shows what the chats alone
     /// give); the next is the next `REFRESH`'s, as the GPUI section's.
-    fn droid_list(self: &Rc<Self>) {
+    pub(super) fn droid_list(self: &Rc<Self>) {
         let Some(ticket) = self.droid.borrow_mut().read_wanted() else { return };
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
@@ -287,6 +317,7 @@ impl Bridge {
         // get its session without the window's `sessions` moving, and its
         // row would be listed twice, by session and by chat.)
         crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
+        self.droid_roster_chats();
         self.droid_publish();
         // (The listeners', the Ledger's and the Shared files tabs' folders,
         // as the listing leaves them.)
@@ -317,7 +348,7 @@ impl Bridge {
         let wait = {
             let mut d = self.droid.borrow_mut();
             d.watch = None;
-            if d.watching.is_empty() {
+            if !d.held() {
                 return;
             }
             d.stale();
@@ -337,8 +368,10 @@ impl Bridge {
 
     /// What the window holds, to each plugin that shows it and may.
     pub(super) fn droid_publish(&self) {
-        // (The Ledger's reports read since, parsed once a version.)
+        // (The Ledger's reports read since, parsed once a version; the
+        // rosters' unread marks brought up to date.)
         self.droid.borrow_mut().sync_progress();
+        self.droid.borrow_mut().roster_settle(chrono::Utc::now().timestamp_millis());
         let (value, to): (Value, Vec<Shared>) = {
             let d = self.droid.borrow();
             let to = d

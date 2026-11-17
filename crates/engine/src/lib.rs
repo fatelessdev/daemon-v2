@@ -22,6 +22,8 @@ mod droid_session;
 mod droid_transcript;
 mod droid_sync;
 mod droid_child;
+// Daemon: a workstream lead's spawns on `WatchMission` for zgx's roster.
+mod droid_roster;
 // Daemon: the chat a `/` list is asked for (`ListCommands` with a chatId).
 mod chat_commands;
 mod droid_mirror;
