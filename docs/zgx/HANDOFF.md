@@ -57,7 +57,9 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17, session 29: no builder runs.** B20 done: B20b `06165ca2`; B20a finished by the planning session (`1544db79`): B1's page test red without the card fix and green with it; harness `droid::` 143 and `--test droid` 11, engine droid 48 and `sessions::` 37, zgx `plugins::droid droid_spec chat:: i18n_tests zeron_v2_is_in_step` 281 passed; `zeron-ui` compiles. Row 140 now reads the session first (the user's yes, session 29).
+**As of 2026-11-17, session 30 (the user: "run B16b and B17a, and the in-app check of B20, in parallel using subagents"): three subagents run.** B16b (Opus 5.5 high) and B17a (Opus 5.5 high) edit the zgx worktree together, uncommitted; told about each other's files, not to build the two exes or launch zgx. R29, the B20 in-app check (Haiku 5.5 high, `briefs/R29-in-app-check.md`), drives a test zgx from exes the planning session built at a clean `1544db79` (15:46 and 15:48 local) and a **frozen copy of the Luau scripts** at `1544db79` (`ZERON_ZGX_UI` = the session's scratchpad `r29-frozen\apps\zgx\ui`; `git archive` of `ui`, `plugins-builtin`, `plugins-sdk`, `plugins-dev`), so the builders' edits can't leak into it. If the session dies: the builders' work is uncommitted in the worktree; review it against B16b's and B17a's keep-files (`briefs/keep/`), and rerun R29 only on a rebuilt clean tree.
+
+Earlier, session 29: B20 done (B20b `06165ca2`, B20a `1544db79`); row 140 reads the session first (the user's yes).
 
 
 ## How the user wants the work done
