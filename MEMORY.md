@@ -52,6 +52,8 @@ Rules for this file (the user, 2026-11-10):
 - [build-only-on-ticked-research](#build-only-on-ticked-research): On the zgx move, brief and build a piece only when its research row is ticked; otherwise research it first (on Fable), then build
 - [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
 - [in-app-check-by-haiku](#in-app-check-by-haiku): The live in-app check (driving a test zgx's UI) is done by a Haiku 5.5 subagent at high effort, at the end of a round; the planning session checks every claim against its evidence
+- [zeron-first-where-covered](#zeron-first-where-covered): Where Zeron (zgx) already has a piece that does the job, judge the design neutrally on its merits, not by Factory's shape
+- [ui-choices-as-zgx-mockups](#ui-choices-as-zgx-mockups): Put UI choices to the user as 1:1 zgx window mockups (Zeron Dark, animated transitions), then AskUserQuestion with 3 options, recommended first
 
 ## pwsh7-audit-gate
 
@@ -648,3 +650,23 @@ What it is: an Agent subagent on Haiku 5.5 at high effort launches a test zgx be
 - The planning session reads every screenshot and the quoted inspector lines itself before believing a PASS, and writes the result into the check brief's "Run N".
 - After the run, stop only the checker's own `serve.ts`, test zgx and test engine, matched by their exe paths in the worktree.
 - **Until B8 (`docs/zgx/briefs/B8-test-engine-port-guard.md`) is committed and its launch script's dry check passes, no test zgx is launched** ([[test-zgx-apart-from-installed-daemon]], finding 5.21): a test engine's Droid keeper still stops the user's Droid daemon. After B8, launch only through the skill's `scripts/zgx-test.ps1`, which refuses an engine without the fix.
+
+## zeron-first-where-covered
+
+*feedback*
+
+The user, 2026-11-17 (session 26), on the roster's Q1 (where an agent opens): "tbh i don't want factory behaviour for stuff zeron already has covered like im thinking split panes will do a wonder full job here first remove the factory bias and then think from a neutral stnadpoint what would be the best".
+
+**Why:** Factory is the spec for what Droid's features do, but where Zeron already has a piece doing the same job (split panes, the composer dock, session rows, the sidebar), copying Factory's shape on top of it gives a worse, less native app.
+
+**How to apply:** for layout and placement where a Zeron piece covers the job, set Factory aside, compare the options on their merits (what you can see at once, clicks, screen size, code), and recommend the best one. Factory still decides states, rules, guards and wording ([[factory-not-gospel]]). Any result that differs from Factory still gets its row in `references/factory-deviations.md`. First applied: 5.22's answers (Q1 split beside the lead, Q9 no Subagents tab, Q10 Zeron's session row, Q11 no header).
+
+## ui-choices-as-zgx-mockups
+
+*feedback*
+
+The user, 2026-11-17 (session 26): questions came back as "give pros and cons", then "i am not familiar with zeron's zgx version DO ONE THING MAKE HTML ARTIFACTS", "make them perfect as zeron does it today for all options show the transition too maybe animate it", and "check the artifacts u already made want it like that" (the Automations mockup, a 1440x900 zgx frame in Zeron Dark with a screen switcher).
+
+**Why:** the user doesn't know zgx's pieces by name (panel tab, dock, split), so words alone don't let them choose.
+
+**How to apply:** for any UI or placement choice, publish an HTML artifact that draws zgx's real window (Zeron Dark tokens from `apps/zgx/ui/ds/themes/zeron-dark.json`, sidebar 277 px, panel 420 px, the composer with its dock, panel tabs, split panes), one screen per option, each replaying the click and its transition with a step caption, and pros/cons under it. Then ask with AskUserQuestion: 3 options, the recommended one first. Example: "Roster on zgx", https://claude.ai/artifact/22Jm4NhRYBA8kJ7CDAdohx.
