@@ -284,6 +284,31 @@ function M.languages(): { Language }
 	return out
 end
 
+-- Daemon: every extension `language` knows a file by (lowercase, without
+-- the dot), and the whole names it knows that have none ("makefile"): what
+-- a plugin's list of files takes as code, so it follows this highlighter
+-- (the Droid plugin's Shared files, its Code kind).
+function M.extensions(): { string }
+	local known: { [string]: boolean } = { markdown = true }
+	for id in highlighters do
+		known[id] = true
+	end
+	for alias in ALIASES do
+		known[alias] = true
+	end
+	for name in NAMES do
+		if not string.find(name, ".", 1, true) then
+			known[name] = true
+		end
+	end
+	local out: { string } = {}
+	for ext in known do
+		table.insert(out, ext)
+	end
+	table.sort(out)
+	return out
+end
+
 local TEXT = lex.C.text
 
 -- One line as runs: its spans' colours, the text's own between them.

@@ -22,6 +22,12 @@
 -- Automations, opened from the panel's empty page (its letter, M) while the
 -- chat is a Ledger lead's.
 --
+-- A workstream's Shared files tab (files_tab.luau), its shared folder's
+-- explorer, in its lead's chat panel, opened from the panel's empty page
+-- (its own row, letter D: 5.25 Q2, deviation 167) while the chat is a
+-- lead's, and from Migration's documents and Automations' "Open skills"
+-- (files_link.luau).
+--
 -- And Droid's status line (status_line.luau): compacting, or a model retry,
 -- said in a Droid chat's turn's working word's place.
 --
@@ -146,13 +152,21 @@ zeron.page {
 }
 
 zeron.tab(PANE, function(tab: any): Node
-	return automations.Pane { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+	-- (The panel read here, in the place's build: what "Open skills" opens
+	-- the Shared files tab in.)
+	return automations.Pane { chat = if type(tab.data) == "table" then tab.data.chat else nil, panel = zeron.context("panel") }
 end)
 
 local MIGRATION = "droid-migration"
 
 zeron.tab(MIGRATION, function(tab: any): Node
-	return ledger.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+	return ledger.View { chat = if type(tab.data) == "table" then tab.data.chat else nil, panel = zeron.context("panel") }
+end)
+
+local Link = require("./files_link")(zeron, droid)
+local shared_files = require("./files_tab")(zeron, droid)
+zeron.tab(Link.KIND, function(tab: any): Node
+	return shared_files.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
 
 -- A spec's or mission proposal's review in the chat panel's Plan tab
@@ -163,11 +177,13 @@ local plan = require("./plan_pane")(zeron, droid)
 zeron.tab(plan.KIND, plan.Tab)
 plan.opener()
 
--- The panel's empty page: Migration and Automations, in the order of
--- Factory's right pane launcher (`rightPaneV2Launcher.progress` then
--- `.automations`, R:562799), after Zeron's own rows: Migration only on a
--- Ledger lead's chat (`mi`, R:906816), Automations on any lead's; their
--- letters M and A (`panel_key`, as the Git plugin's C and H).
+-- The panel's empty page: Migration, Shared files and Automations, in the
+-- order of Factory's right pane launcher (`nMd`, R:784876: progress, then
+-- files, then automations), after Zeron's own rows: Migration only on a
+-- Ledger lead's chat (`mi`, R:906816), Shared files and Automations on any
+-- lead's; their letters M, D and A (`panel_key`, as the Git plugin's C and
+-- H). Shared files is a row of its own beside Zeron's Files (5.25 Q2:
+-- Factory's launcher names it "Files", `l6u`; deviation 167).
 zeron.place {
 	at = "hook:panel.empty",
 	after = function(): Node
@@ -213,6 +229,10 @@ zeron.place {
 				ui.after(0, open)
 			elseif letter == "M" and ledgered() then
 				ui.after(0, open_migration)
+			elseif letter == "D" and lead() then
+				ui.after(0, function()
+					Link.tab(panel)
+				end)
 			end
 		end)
 		return ui.show(lead, ui.column {
@@ -226,6 +246,15 @@ zeron.place {
 				key = "M",
 				on_click = open_migration,
 			}),
+			PanelHome.Choice {
+				id = "droid-open-files",
+				icon = "folder",
+				label = zeron.t("files.tab") :: any,
+				key = "D",
+				on_click = function()
+					Link.tab(panel)
+				end,
+			},
 			PanelHome.Choice {
 				id = "droid-open-automations",
 				icon = "clock-circle",

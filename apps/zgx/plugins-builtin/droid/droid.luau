@@ -118,6 +118,17 @@
 --                         as apps/zgx/src/plugins/droid/progress_bridge.rs
 --                         says. Words: `locales/` (`progress.*`).
 --
+--   droid.files(workstream)  in a build function: `workstream` as for
+--                         `listeners`. Keeps its Shared files tab drawn
+--                         (its shared folder listed every 15 s, none
+--                         otherwise) and returns a function reading it: nil
+--                         until published, else the tab as apps/zgx/src/
+--                         plugins/droid/files_bridge.rs says (`state`,
+--                         `truncated`, `can_add`, `explorer`, `open`)
+--   droid.file(op, workstream, fields?)  what the tab asks (`files_<op>`):
+--                         a promise of nil, the change published
+--   droid.file_languages(extensions)  the highlighter's extensions, once
+--
 --   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
 --                         nothing now) in the chat's turn's working word's
 --                         place, for as long as this plugin shows the chat
@@ -432,6 +443,14 @@ return function(id: string): any
 		end
 	end
 
+	local filing = per_team("droid_watch_files")
+	function M.files(workstream: string | () -> string?): () -> any
+		local team = filing(workstream)
+		return function(): any
+			return ((heard:get() or {}).files or {})[team() or ""]
+		end
+	end
+
 	function M.turn_word(chat: string, line: { text: string, spinner: boolean? }?)
 		ui.invoke(`{prefix}.droid_turn_word`, {
 			chat = chat,
@@ -561,6 +580,20 @@ return function(id: string): any
 
 	function M.folder(title: string?): any
 		return ask("folder", { title = title or "" })
+	end
+
+	-- A workstream's Shared files tab asked (apps/zgx/src/plugins/droid/
+	-- files.rs `OPS`): `op` without its `files_` ("set", "toggle", "folder",
+	-- "parent", "open", "open_path", "open_folder", "back", "reload"), the
+	-- workstream a row's `id`; a promise of nil, what it changed published.
+	function M.file(op: string, workstream: string, fields: { [string]: any }?): any
+		local asked: { [string]: any } = if fields then table.clone(fields) else {}
+		asked.workstream = workstream
+		return ask(`files_{op}`, asked)
+	end
+	-- The highlighter's extensions, sent once (5.25 Q7: what is Code).
+	function M.file_languages(extensions: { string }): any
+		return ask("files_languages", { extensions = extensions })
 	end
 
 	function M.droid_chats(): { string }

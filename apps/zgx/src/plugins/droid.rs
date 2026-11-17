@@ -81,6 +81,8 @@ mod new_chat;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
+mod page_tests_b16b;
+#[cfg(test)]
 mod page_tests_b19b;
 #[cfg(test)]
 mod page_tests_b19d;

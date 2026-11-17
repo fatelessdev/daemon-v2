@@ -296,11 +296,78 @@
       "description": "Progress is published in the workstream's shared folder, which can't be reached from here."
     }
   },
+  "files": {
+    "tab": "Shared files",
+    "root": "Shared files",
+    "search": "Search files",
+    "filter": "Filter by type",
+    "filter_applied": "Filter by type, {count} applied",
+    "type": "Type",
+    "all_types": "All types",
+    "clear_filters": "Clear filters",
+    "parent": "Go to parent folder",
+    "folder_path": "Folder path",
+    "results": "{count, plural, one {# result} other {# results}}",
+    "loading": "Loading shared files…",
+    "could_not_load": "Could not load shared files",
+    "empty_title": "No shared files yet",
+    "empty_description": "Files the workstream's agents save to its shared folder show up here.",
+    "no_matching": "No matching files",
+    "no_kind": "No files of this type here",
+    "showing_first": "Showing the first {count} files",
+    "files_in": "Files in {folder}",
+    "search_results": "Search results",
+    "expand": "Expand {name}",
+    "collapse": "Collapse {name}",
+    "view": "View",
+    "list_view": "List view",
+    "grid_view": "Grid view",
+    "sort_by": "Sort by",
+    "sort": {
+      "name_asc": "Name A–Z",
+      "name_desc": "Name Z–A",
+      "modified_desc": "Newest first",
+      "modified_asc": "Oldest first",
+      "kind_asc": "Kind",
+      "kind_desc": "Kind, reversed"
+    },
+    "items": "{count, plural, one {# item} other {# items}}",
+    "folder_tile": "{name}, folder, {items}",
+    "file_tile": "{name}, {kind}, modified {modified}",
+    "file_tile_in": "{name}, {kind}, in {folder}",
+    "file_tile_undated": "{name}, {kind}",
+    "back": "Back to files",
+    "columns": {
+      "name": "Name",
+      "modified": "Modified",
+      "kind": "Kind"
+    },
+    "kinds": {
+      "folder": "Folder",
+      "markdown": "Markdown",
+      "text": "Text",
+      "data": "Data",
+      "code": "Code",
+      "image": "Image",
+      "pdf": "PDF",
+      "other": "Other"
+    },
+    "menu": {
+      "download": "Download",
+      "download_folder": "Download folder"
+    },
+    "add": {
+      "label": "Add to shared folder",
+      "files": "Upload files…",
+      "folder": "Upload folder…"
+    }
+  },
   "listener": {
     "title": "Listener",
     "data_sources": "Data sources",
     "no_data_sources": "No data sources configured",
     "open_agent": "Open listener agent",
+    "open_skills": "Open skills",
     "flow": {
       "label": "Data flow for {name}",
       "connected": "Connected integrations:",

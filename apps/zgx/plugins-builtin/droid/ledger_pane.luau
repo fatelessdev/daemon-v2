@@ -24,10 +24,12 @@
 -- 558458). A web link to a pull request is a pill of the PR glyph and its
 -- repository and number (`K_e`'s links, R:557775-557797).
 --
--- Document chips and the report's own chip can't be pressed yet, and links
--- into the shared folder read as plain words (deviation 134); other web
--- links stay Zeron's underlined words (deviation 82: Zeron has no link
--- glyph).
+-- A document chip, the report's own chip and a link in the prose to a file
+-- in the shared folder (`Woc`, drawn as Zeron's file chip) open it in the
+-- workstream's Shared files tab (`onOpenFile`: `Mg.openPath` and the Files
+-- tab, R:906817; files_link.luau). A pull request's link opens in the
+-- browser (deviation 134); other web links stay Zeron's underlined words
+-- (deviation 82: Zeron has no link glyph).
 
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
@@ -40,6 +42,7 @@ local SUCCESS = "$zeron.tone.success.ink"
 
 return function(zeron: any, droid: any, P: any)
 	local M = {}
+	local Link = require("./files_link")(zeron, droid)
 
 	-- The workstream led from `chat` (nil: not a lead's).
 	local function team_of(rows: any, chat: string?): any
@@ -64,10 +67,26 @@ return function(zeron: any, droid: any, P: any)
 	local CHIP_ICONS: { [string]: string } = { promise = "shield-check", plan = "map-arrow-right" }
 
 	-- A document's chip (`PKe`): its glyph, name and extension, its path on
-	-- hover. Not pressable yet (deviation 134).
-	local function chip(doc: any): Node
+	-- hover; pressed, the file opened (`go`).
+	local function chip(doc: any, go: (path: string) -> ()): Node
+		local function press()
+			go(doc.path)
+		end
 		return ui.row {
 			class = `droid-ledger-chip droid-ledger-{doc.kind}`,
+			role = "button",
+			focusable = true,
+			label = `{doc.name}{doc.extension or ""}`,
+			cursor = "pointer",
+			hover = { bg = "$hover" },
+			on_click = press,
+			on_key = function(e: any): boolean?
+				if (e.key == "Enter" or e.key == " " or e.key == "Space") and not (e.cmd or e.ctrl or e.alt) then
+					press()
+					return true
+				end
+				return nil
+			end,
 			shrink = 0,
 			items = "center",
 			gap = "$space.1",
@@ -111,8 +130,46 @@ return function(zeron: any, droid: any, P: any)
 		return if label then { icon = "pull-request", label = label } else nil
 	end
 
-	local function prose(text: string, ink: string): Node
-		return Markdown { text = text, small = true, ink = ink, link_pill = pill }
+	-- `qoc`: a link's percent escapes decoded.
+	local function decoded(text: string): string
+		return (string.gsub(text, "%%(%x%x)", function(hex: string): string
+			return string.char(tonumber(hex, 16) :: number)
+		end))
+	end
+	-- `Woc` (R:557203): a link that is a path in the shared folder (no
+	-- scheme, not `#…` or `//…`, its query and fragment dropped, a leading
+	-- `./` or `/` too, no empty, `.` or `..` part), as that path; else nil.
+	local function folder_path(href: string): string?
+		if string.sub(href, 1, 1) == "#" or string.sub(href, 1, 2) == "//" or string.match(href, "^%a[%w+.%-]*:") then
+			return nil
+		end
+		local path = string.gsub(decoded(string.match(href, "^[^?#]*") or ""), "^%.?/", "")
+		for part in string.gmatch(path .. "/", "([^/]*)/") do
+			if part == "" or part == "." or part == ".." then
+				return nil
+			end
+		end
+		return path
+	end
+
+	-- The report's prose (`K_e`): a pull request's link a pill, a link into
+	-- the shared folder a file chip opening it (`go`).
+	local function prose(text: string, ink: string, go: (path: string) -> ()): Node
+		return Markdown {
+			text = text,
+			small = true,
+			ink = ink,
+			link_pill = pill,
+			link_chip = function(target: string): { file: boolean? }?
+				return if folder_path(target) then { file = true } else nil
+			end,
+			open = function(target: string)
+				local path = folder_path(target)
+				if path then
+					go(path)
+				end
+			end,
+		}
 	end
 
 	-- Words opened and shut, kept across the tab's redraws (by id).
@@ -127,10 +184,10 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- The header (`Ksc`).
-	local function header(title: string, p: any): Node
+	local function header(title: string, p: any, go: (path: string) -> ()): Node
 		local documents: { Node } = {}
 		for _, d in (p and p.documents) or {} do
-			table.insert(documents, chip(d))
+			table.insert(documents, chip(d, go))
 		end
 		local report = p and p.report
 		local percent = report and report.percent
@@ -187,7 +244,7 @@ return function(zeron: any, droid: any, P: any)
 
 	-- One entry of the history (`Gsc`): its time (the full time on hover),
 	-- its title opening to its description when it has one.
-	local function history_row(h: any, opened: any, pin: any, last: boolean): Node
+	local function history_row(h: any, opened: any, pin: any, last: boolean, go: (path: string) -> ()): Node
 		local has = (h.description or "") ~= ""
 		local open = opened:peek()[h.id] == true
 		local title: Node = Text { h.title, style = "caption", min_w = 0, wrap = true }
@@ -211,13 +268,13 @@ return function(zeron: any, droid: any, P: any)
 					chevron(open),
 				}
 				else title,
-			if has and open then prose(h.description, "$text.secondary") else nil,
+			if has and open then prose(h.description, "$text.secondary", go) else nil,
 		}
 	end
 
 	-- An effort's agent (`Qsc`): opening its session; one no longer on the
 	-- team can't, and reads "Agent unavailable"; its assignment on hover.
-	local function agent_row(a: any): Node
+	local function agent_row(a: any, go: (path: string) -> ()): Node
 		local named = a.name ~= nil
 		local working = named and a.working == true
 		local name = a.name or zeron.s("progress.agent_unavailable")
@@ -232,7 +289,7 @@ return function(zeron: any, droid: any, P: any)
 		-- the wrapper, as a browser's disabled button does to its span.)
 		return ui.row {
 			w_full = true,
-			tooltip = if assigned then prose(a.assignment, "$text.secondary") else nil,
+			tooltip = if assigned then prose(a.assignment, "$text.secondary", go) else nil,
 			tooltip_placement = if assigned then { side = "left" } else nil,
 			ui.row {
 				pointer_events = if named then nil else "none",
@@ -261,7 +318,7 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- An effort under Active (`$sc`): opening to its description and agents.
-	local function effort_row(e: any, opened: any, pin: any): Node
+	local function effort_row(e: any, opened: any, pin: any, go: (path: string) -> ()): Node
 		local agents = e.agents or {}
 		local expandable = (e.description or "") ~= "" or #agents > 0
 		local open = expandable and opened:peek()[e.id] == true
@@ -278,7 +335,7 @@ return function(zeron: any, droid: any, P: any)
 		local rows: { Node } = {}
 		if open then
 			for _, a in agents do
-				table.insert(rows, agent_row(a))
+				table.insert(rows, agent_row(a, go))
 			end
 		end
 		return ui.column {
@@ -302,7 +359,7 @@ return function(zeron: any, droid: any, P: any)
 				count,
 				if expandable then chevron(open) else nil,
 			},
-			if open and (e.description or "") ~= "" then ui.column { w_full = true, pl = "$space.6", prose(e.description, "$text.secondary") } else nil,
+			if open and (e.description or "") ~= "" then ui.column { w_full = true, pl = "$space.6", prose(e.description, "$text.secondary", go) } else nil,
 			if #rows > 0 then ui.column { w_full = true, pl = "$space.4", label = zeron.s("progress.agents", { title = e.title }), table.unpack(rows) } else nil,
 		}
 	end
@@ -312,7 +369,7 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- The report (`qsc`): History, Now, Active, Up next.
-	local function ready(read: () -> any, opened_history: any, opened_efforts: any, pin: any): Node
+	local function ready(read: () -> any, opened_history: any, opened_efforts: any, pin: any, go: (path: string) -> ()): Node
 		local report = (read() or {}).report or {}
 		for url, label in report.pull_requests or {} do
 			named[url] = label
@@ -323,11 +380,11 @@ return function(zeron: any, droid: any, P: any)
 			pin.none()
 		end
 		for i, h in entries do
-			table.insert(history, history_row(h, opened_history, pin, i == #entries))
+			table.insert(history, history_row(h, opened_history, pin, i == #entries, go))
 		end
 		local efforts: { Node } = {}
 		for _, e in report.efforts or {} do
-			table.insert(efforts, effort_row(e, opened_efforts, pin))
+			table.insert(efforts, effort_row(e, opened_efforts, pin, go))
 		end
 		-- "Updated …", moving on with the panel's clock (the proxy's 30 s).
 		local function updated(): string
@@ -374,7 +431,7 @@ return function(zeron: any, droid: any, P: any)
 						w_full = true,
 						gap = "$space.1",
 						if status_line ~= "" then Text { status_line, style = "body", weight = "$font.weight.medium", wrap = true } else nil,
-						if summary ~= "" then prose(summary, "$text.primary") else nil,
+						if summary ~= "" then prose(summary, "$text.primary", go) else nil,
 					}
 					else nil,
 				if #efforts > 0
@@ -392,7 +449,7 @@ return function(zeron: any, droid: any, P: any)
 						w_full = true,
 						gap = "$space.1",
 						section(zeron.t("progress.remaining")),
-						prose(remaining, "$text.secondary"),
+						prose(remaining, "$text.secondary", go),
 					}
 					else nil,
 			},
@@ -400,7 +457,7 @@ return function(zeron: any, droid: any, P: any)
 	end
 
 	-- No report to draw (`Wsc`).
-	local function empty(p: any): Node
+	local function empty(p: any, go: (path: string) -> ()): Node
 		local state = p and p.state or "loading"
 		if state == "loading" then
 			return ui.column {
@@ -419,12 +476,12 @@ return function(zeron: any, droid: any, P: any)
 			py = "$space.6",
 			Text { zeron.t(`progress.{state}.title`), style = "body", weight = "$font.weight.medium" },
 			Text { zeron.t(`progress.{state}.description`), style = "caption", tone = "secondary", align = "center", wrap = true, w_full = true },
-			if state == "unreadable" and p.file then chip(p.file) else nil,
+			if state == "unreadable" and p.file then chip(p.file, go) else nil,
 		}
 	end
 
 	-- The tab: `chat`, the lead's chat it's on.
-	M.View = ui.component(function(props: { chat: string? }): Node
+	M.View = ui.component(function(props: { chat: string?, panel: any }): Node
 		local teams = droid.workstreams()
 		local function team(): any
 			return team_of(teams(), props.chat)
@@ -434,6 +491,15 @@ return function(zeron: any, droid: any, P: any)
 			local w = team()
 			return if w and w.ledger then w.id else nil
 		end)
+		-- A path in the workstream's shared folder, opened in its Shared
+		-- files tab.
+		local open = Link.opener(props.panel)
+		local function go(path: string)
+			local w = team()
+			if w then
+				open.path(w.id, path)
+			end
+		end
 		local opened_history = ui.use_state({} :: { [string]: boolean })
 		local opened_efforts = ui.use_state({} :: { [string]: boolean })
 		-- The view on the newest History entry (`qsc`'s effect): while
@@ -493,7 +559,7 @@ return function(zeron: any, droid: any, P: any)
 				return `{w and w.title or ""}|{p and p.state or "loading"}|{p and p.key or ""}`
 			end, function(): Node
 				local w = team()
-				return header((w and w.title) or zeron.s("workstreams.untitled"), read())
+				return header((w and w.title) or zeron.s("workstreams.untitled"), read(), go)
 			end, { w_full = true }),
 			ui.scroll {
 				id = "droid-ledger-scroll",
@@ -523,10 +589,10 @@ return function(zeron: any, droid: any, P: any)
 					end, function(): Node
 						local p = read()
 						if p and p.state == "ready" then
-							return ready(read, opened_history, opened_efforts, pin)
+							return ready(read, opened_history, opened_efforts, pin, go)
 						end
 						pin.none()
-						return empty(p)
+						return empty(p, go)
 					end, { w_full = true }),
 				},
 			},

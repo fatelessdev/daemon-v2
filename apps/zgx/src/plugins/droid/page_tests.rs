@@ -577,7 +577,9 @@ fn the_automations_page_walks_every_screen() {
 /// card (Factory's `Ncc`), whose "Open listener agent" asks to open that
 /// session and opens the chat answered, and its Dashboard draws the data
 /// flow (`Occ`, auto_flow.luau) whose Triage does the same; Agents and PRs
-/// take no click (deviation 126). Without a badge, neither draws.
+/// take no click (deviation 126). The card's "Open skills" opens the
+/// listener's folder in the workstream's Shared files tab (R:883897-883901).
+/// Without a badge, neither draws.
 #[test]
 fn the_automations_tab_draws_a_listeners_card_and_flow() {
     use super::{listener_flow, listeners::DataSource};
@@ -663,11 +665,19 @@ fn the_automations_tab_draws_a_listeners_card_and_flow() {
     app.click("role:button \"Sentry sweep\"");
     assert!(app.wait_until(|a| a.find("droid-pane-listener").is_some()), "{}", app.tree());
     let tree = app.tree();
-    for text in ["Listener", "Sentry triage", "Watches errors", "Data sources", "Sentry", "GitHub", "web", "Open listener agent"] {
+    for text in ["Listener", "Sentry triage", "Watches errors", "Data sources", "Sentry", "GitHub", "web", "Open listener agent", "Open skills"] {
         assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
     }
-    assert!(!tree.contains("Open skills"), "no Files tab to open yet (deviation 126): {tree}");
     ok(&app, &told, "card");
+    // Open skills: the listener's folder shown in the Shared files tab.
+    app.frames(20);
+    app.click("droid-pane-open-skills");
+    assert!(app.wait_until(|_| !said(&told, "open_tab").is_empty()), "{:?} {:?} {:?}", told.borrow(), window.borrow(), app.error());
+    let asked: Vec<serde_json::Value> = parsed(&window, "droid_call").into_iter().filter(|a| a["op"] == "files_open_folder").collect();
+    assert_eq!(asked, vec![json!({ "op": "files_open_folder", "workstream": "lead", "folder": "listeners/sentry" })], "{:?}", window.borrow());
+    let tab = &parsed(&told, "open_tab")[0];
+    assert_eq!((tab["kind"].as_str(), tab["data"]["key"].as_str()), (Some("droid-files"), Some("droid-files:c-lead")), "{tab}");
+    ok(&app, &told, "open skills");
     // Open listener agent: the listener's session asked for, the chat answered opened.
     app.frames(20);
     app.click("droid-pane-open-listener-agent");

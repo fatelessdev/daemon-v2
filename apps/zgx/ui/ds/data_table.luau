@@ -35,6 +35,12 @@ export type Props = {
 	-- automations list opens one; its name for assistive technology.)
 	on_row: ((row: number) -> ())?,
 	row_label: ((row: number) -> string)?,
+	-- (Daemon: a row of a list that keeps its own selection, keys and menu,
+	-- as the Droid plugin's shared files: what the caller adds to a row's
+	-- box (a ref, its selected wash, its press and keys), and the row
+	-- wrapped in something of its own (its context menu).)
+	row_props: ((row: number) -> { [string]: any })?,
+	wrap_row: ((row: number, node: Node) -> Node)?,
 }
 
 local Icon = require("@self/icon")
@@ -133,7 +139,7 @@ return function(props: Props): Node
 			table.insert(cells, cell(c, props.cell(r, c)))
 		end
 		local open = props.on_row
-		table.insert(out, ui.row {
+		local box: { [any]: any } = {
 			class = "data-table-row",
 			w_full = true,
 			rounded = "$radius.md",
@@ -146,7 +152,12 @@ return function(props: Props): Node
 				open(r)
 			end else nil,
 			cells,
-		})
+		}
+		for k, v in if props.row_props then props.row_props(r) else {} do
+			box[k] = v
+		end
+		local row = ui.row(box)
+		table.insert(out, if props.wrap_row then props.wrap_row(r, row) else row)
 	end
 	return ui.column {
 		class = "data-table",

@@ -1,0 +1,419 @@
+//! A workstream's Shared files tab (B16b: plugins-builtin/droid
+//! files_tab.luau), headless in a lead's chat panel
+//! (ui/droid_files_fixture.luau), with the real proxy behind it: the
+//! plugin's asks (`droid_call` `files_*`, `droid_watch_files`) go to a
+//! `Proxy`'s `files` and `folders` (files.rs, shared_folder.rs), its folder's
+//! listing landed by the test, and what the proxy publishes is what the tab
+//! draws. Then the panel's empty page offering it (letter D) and Migration's
+//! document chips opening it (ui/droid_migration_fixture.luau).
+
+use std::{cell::RefCell, rc::Rc};
+
+use serde_json::{Value as Json, json};
+use zgx_script::{ScriptHost, Value, testing::TestApp};
+
+use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::shared_files::tests::sample_docs;
+
+type Told = Rc<RefCell<Vec<(String, String)>>>;
+type Plain = super::Proxy<(), (), ()>;
+
+/// The proxy as the bridge drives it, played by the test: the asks heard,
+/// done in `pump`.
+#[derive(Default)]
+struct Play {
+    proxy: RefCell<Plain>,
+    watches: RefCell<Vec<Json>>,
+    ops: RefCell<Vec<super::files::Op>>,
+    /// The folder's listing lands when asked (else it stays loading).
+    deliver: RefCell<bool>,
+}
+
+const LEAD_ROWS: fn() -> Json = || json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle", "sessions": ["lead"] }]);
+
+fn listing() -> Json {
+    let docs: Vec<Json> = sample_docs().iter().map(|d| json!({ "id": d.id, "path": d.path, "version": d.version, "updatedAt": d.updated_at })).collect();
+    json!({ "documents": docs, "truncated": true })
+}
+
+/// The plugin in `fixture`, its host's store and Droid asks played here.
+fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
+    let entry = crate::ui_dir().join(fixture);
+    let item = builtin("droid");
+    let told: Told = Told::default();
+    let heard = told.clone();
+    let app = TestApp::new(move |runtime| {
+        let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+        expose_surface(&host);
+        expose_own(&host, "droid");
+        locales::publish(&host, "droid", &builtin_dir().join("droid"));
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_progress", "droid_watch_listeners", "droid_watch_session", "open_tab", "close_tab", "cost", "palette_source"] {
+            let (heard, key) = (heard.clone(), name.to_string());
+            host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
+        }
+        {
+            let (heard, play) = (heard.clone(), play.clone());
+            host.action("plugin.droid.droid_watch_files", move |v: Value| {
+                heard.borrow_mut().push(("droid_watch_files".into(), v.to_json()));
+                play.watches.borrow_mut().push(value_json(&v));
+            });
+        }
+        {
+            // (Storage as the host keeps it: written, then published.)
+            let (heard, store) = (heard.clone(), host.shared("plugin.droid.store", json_value(&json!({}))));
+            host.action("plugin.droid.store_set", move |v: Value| {
+                heard.borrow_mut().push(("store_set".into(), v.to_json()));
+                let asked = value_json(&v);
+                let mut now = value_json(&store.signal().with_untracked(Value::clone));
+                if !now.is_object() {
+                    now = json!({});
+                }
+                now[asked["key"].as_str().unwrap()] = asked["value"].clone();
+                store.set(json_value(&now));
+            });
+        }
+        let (asks, play) = (heard.clone(), play.clone());
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            asks.borrow_mut().push(("droid_call".into(), v.to_string()));
+            let answer = match super::call(&v, |p| p == "droid") {
+                Ok(super::Asked::Files(op)) => {
+                    play.ops.borrow_mut().push(op);
+                    Ok(Json::Null)
+                }
+                Ok(_) => Ok(Json::Null),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+        host.set_plugins(item.plugin().into_iter().collect());
+        host
+    });
+    app.ui.scene.borrow_mut().resize(1100., 800.);
+    app.frames(10);
+    (app, told)
+}
+
+/// The proxy publishing, the lead's row listed with its chat.
+fn publish(app: &TestApp, play: &Play) {
+    let mut out = play.proxy.borrow().published();
+    out["workstreams"] = LEAD_ROWS();
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
+}
+
+/// The folder listed now, if the test lets it land.
+fn land(play: &Play, space: &str) {
+    if !*play.deliver.borrow() {
+        return;
+    }
+    let mut proxy = play.proxy.borrow_mut();
+    if let Some(ticket) = proxy.folders.list_wanted(space) {
+        proxy.folders.listed(space, ticket, Some(&listing()));
+    }
+}
+
+/// What the plugin asked, done as the bridge does it, then published; a few
+/// rounds, so what a change asks next is done too.
+fn pump(app: &mut TestApp, play: &Play) {
+    for _ in 0..4 {
+        app.frames(3);
+        let watches: Vec<Json> = play.watches.borrow_mut().drain(..).collect();
+        for w in &watches {
+            play.proxy.borrow_mut().files.show("droid", w["workstream"].as_str().unwrap(), w["on"] == true);
+        }
+        let starts = play.proxy.borrow_mut().read_files();
+        for s in starts.iter().filter(|s| s.list_now) {
+            land(play, &s.space);
+        }
+        let ops: Vec<super::files::Op> = play.ops.borrow_mut().drain(..).collect();
+        for op in ops {
+            let list = play.proxy.borrow_mut().files_act(op);
+            if let Some(space) = list {
+                land(play, &space);
+            }
+        }
+        let (reads, _) = play.proxy.borrow_mut().files_due(false, false);
+        for (space, r) in &reads {
+            play.proxy.borrow_mut().folders.read_landed(space, &r.id, &r.version, r.ticket, Some(&json!({ "text": "# Read me" })));
+        }
+        publish(app, play);
+    }
+    app.frames(5);
+}
+
+fn said(told: &Told, name: &str) -> Vec<Json> {
+    told.borrow().iter().filter(|(k, _)| k == name).map(|(_, v)| serde_json::from_str(v).unwrap()).collect()
+}
+
+fn asked(told: &Told, op: &str) -> Vec<Json> {
+    said(told, "droid_call").into_iter().filter(|a| a["op"] == op).collect()
+}
+
+/// The explorer as the proxy publishes it now.
+fn explorer(play: &Play) -> Json {
+    play.proxy.borrow().published()["files"]["lead"]["explorer"].clone()
+}
+
+/// The rows' names as the proxy orders them.
+fn names(play: &Play) -> Vec<String> {
+    explorer(play)["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// The id of the proxy's row named `name`.
+fn row_id(play: &Play, name: &str) -> Json {
+    explorer(play)["rows"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name}"))["id"].clone()
+}
+
+/// Where row `name`'s file icon sits, across, as the tree says (the row's
+/// last glyph before its words: a chevron comes first).
+fn icon_x(tree: &str, name: &str) -> f32 {
+    let lines: Vec<&str> = tree.lines().collect();
+    let at = lines.iter().position(|l| l.contains(&format!("button \"{name}\""))).unwrap_or_else(|| panic!("{name}: {tree}"));
+    let depth = lines[at].len() - lines[at].trim_start().len();
+    let x = |l: &str| -> f32 { l.rsplit(' ').nth(1).unwrap().split(',').next().unwrap().parse().unwrap() };
+    lines[at + 1..]
+        .iter()
+        .take_while(|l| l.len() - l.trim_start().len() > depth)
+        .filter(|l| l.contains(" img ") && !l.ends_with("hidden"))
+        .map(|l| x(l))
+        .fold(f32::MIN, f32::max)
+}
+
+fn ok(app: &TestApp, told: &Told, at: &str) {
+    assert_eq!(app.error(), None, "{at}");
+    assert!(said(told, "problem").is_empty() && said(told, "toast").is_empty(), "{at}: {:?}", told.borrow());
+}
+
+/// The rows drawn in the order the proxy gives them.
+fn drawn_in_order(app: &mut TestApp, play: &Play, at: &str) {
+    let tree = app.tree();
+    let names = names(play);
+    let mut last = 0;
+    for n in &names {
+        let found = tree[last..].find(&format!("button \"{n}\"")).unwrap_or_else(|| panic!("{at}: {n} after the one before, of {names:?}: {tree}"));
+        last += found + 1;
+    }
+}
+
+/// The tab, in the proxy's hands: its folder listed while it's drawn, its
+/// states, rows, headers, folders opened in place, keys, clicks, crumbs, a
+/// file opened and left, a search, the grid and its keys, the 500 footer,
+/// and the watch let go as it closes. Each as Factory's explorer (`Ooc`,
+/// `boc`, `goc`, `ooc`, `XAo`, `oe`, `ne`, `tvo`; files_tab.luau names
+/// the lines).
+#[test]
+fn the_shared_files_tab_draws_the_proxys_explorer_and_asks_for_each_change() {
+    let play = Rc::new(Play::default());
+    {
+        // The workstreams' listing: the lead's shared folder.
+        let mut proxy = play.proxy.borrow_mut();
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+    }
+    let (mut app, told) = page_in("droid_files_fixture.luau", play.clone());
+    ok(&app, &told, "mounted");
+
+    // The highlighter's extensions, sent once (5.25 Q7).
+    pump(&mut app, &play);
+    let languages = asked(&told, "files_languages");
+    assert_eq!(languages.len(), 1, "{:?}", told.borrow());
+    let extensions: Vec<&str> = languages[0]["extensions"].as_array().unwrap().iter().filter_map(Json::as_str).collect();
+    for e in ["rs", "luau", "makefile"] {
+        assert!(extensions.contains(&e), "{e}: {extensions:?}");
+    }
+
+    // Listed, the folder's listing not landed: watched, and loading.
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert_eq!(said(&told, "droid_watch_files"), [json!({ "workstream": "lead", "on": true })]);
+    assert!(app.wait_until(|a| a.tree().contains("\"Loading shared files…\"")), "{}", app.tree());
+    ok(&app, &told, "loading");
+
+    // Landed (its first 500): the rows in the proxy's order, the footer.
+    *play.deliver.borrow_mut() = true;
+    play.proxy.borrow_mut().files.show("droid", "lead", false);
+    play.proxy.borrow_mut().read_files();
+    play.proxy.borrow_mut().files.show("droid", "lead", true);
+    pump(&mut app, &play);
+    assert_eq!(names(&play), ["data", "notes", "shots", "README.md"]);
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+    drawn_in_order(&mut app, &play, "landed");
+    let tree = app.tree();
+    for text in ["Name", "Modified", "Kind", "Shared files", "Showing the first 500 files", "Folder", "Markdown"] {
+        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
+    }
+    let header = |app: &mut TestApp, name: &str| app.bounds(&format!("role:button \"{name}\"")).height;
+    assert_eq!(header(&mut app, "Modified"), header(&mut app, "Name"), "the headers on one line");
+    ok(&app, &told, "landed");
+
+    // A header sorts its column (`Qic`), the order the proxy's.
+    app.click("role:button \"Kind\"");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "files_set").last().unwrap()["column"], "kind", "{:?}", told.borrow());
+    drawn_in_order(&mut app, &play, "by kind");
+    app.click("role:button \"Name\"");
+    pump(&mut app, &play);
+    assert_eq!(names(&play), ["data", "notes", "shots", "README.md"], "by name again");
+    drawn_in_order(&mut app, &play, "by name");
+
+    // A folder opened in place, its rows a level in.
+    app.click("role:button \"Expand notes\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("role:button \"plan.md\"").is_some()), "{}", app.tree());
+    drawn_in_order(&mut app, &play, "notes open");
+    let tree = app.tree();
+    let (folder, child) = (icon_x(&tree, "notes"), icon_x(&tree, "plan.md"));
+    assert!(child > folder + 8., "indented: {folder} {child}: {tree}");
+    ok(&app, &told, "expanded");
+
+    // Keys (`oe`): a click selects a folder; Down moves; Left goes to the
+    // row it's in, then shuts it; Enter enters; Alt+Up goes up again.
+    app.click("role:button \"notes\"");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, "notes"), "a click selects a folder");
+    assert!(explorer(&play)["crumbs"].as_array().unwrap().is_empty(), "not entered");
+    app.keys("ArrowDown");
+    pump(&mut app, &play);
+    let below = names(&play)[names(&play).iter().position(|n| n == "notes").unwrap() + 1].clone();
+    assert_eq!(explorer(&play)["active"], row_id(&play, &below), "Down");
+    app.keys("ArrowLeft");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, "notes"), "Left to the row it's in");
+    app.keys("ArrowLeft");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("role:button \"plan.md\"").is_none()), "Left shuts it: {}", app.tree());
+    app.keys("Enter");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["folder"], "notes", "Enter enters");
+    assert!(app.wait_until(|a| a.find("role:button \"Go to parent folder\"").is_some()), "{}", app.tree());
+    drawn_in_order(&mut app, &play, "in notes");
+    app.keys("alt+ArrowUp");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["folder"], "", "Alt+Up");
+    assert_eq!(explorer(&play)["active"], row_id(&play, "notes"), "the folder left is active");
+    // The row's menu, from the keys (`tvo`): a folder downloads whole.
+    app.keys("shift+F10");
+    assert!(app.wait_until(|a| a.tree().contains("\"Download folder\"")), "{}", app.tree());
+    app.keys("Escape");
+    app.frames(5);
+    ok(&app, &told, "keys");
+
+    // A double click enters; a crumb goes back.
+    app.double_click("role:button \"data\"");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["folder"], "data", "{:?}", told.borrow());
+    assert!(app.wait_until(|a| a.find("role:button \"rows.csv\"").is_some()), "{}", app.tree());
+    app.click("role:button \"Shared files\"");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["folder"], "");
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+
+    // A file's click opens it; Back returns to the files.
+    app.click("role:button \"README.md\"");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "files_open").last().unwrap()["id"], "id-README.md");
+    assert!(app.wait_until(|a| a.find("droid-files-back").is_some()), "{}", app.tree());
+    assert!(app.find("droid-files-explorer").is_none() || !app.shown("droid-files-explorer"), "the file in the explorer's place");
+    app.click("droid-files-back");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "files_back").last().unwrap()["view"], "list");
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+    ok(&app, &told, "opened");
+
+    // A search: flat, counted.
+    app.type_text("role:textbox \"Search\"", "day");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["query"], "day");
+    assert!(app.wait_until(|a| a.tree().contains("\"2 results\"")), "{}", app.tree());
+    app.fill("role:textbox \"Search\"", "");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+    ok(&app, &told, "searched");
+
+    // The grid, 300 wide: two tiles a line (`ioc`); Down, Right, Ctrl+Home
+    // (`ne`). The view kept in the plugin's store (5.25 Q11).
+    app.host.set_state("droid_files_fixture.w", Value::from(300.)).unwrap();
+    app.click("droid-files-view-grid");
+    pump(&mut app, &play);
+    assert_eq!(said(&told, "store_set").last().unwrap(), &json!({ "key": "files_view", "value": "grid" }));
+    assert!(app.wait_until(|a| a.find("role:button \"data, folder, 1 item\"").is_some()), "{}", app.tree());
+    let (first, second, third) = (app.bounds("role:button \"data, folder, 1 item\""), app.bounds("role:button \"notes, folder, 3 items\""), app.bounds("role:button \"shots, folder, 1 item\""));
+    assert!(first.y == second.y && third.y > first.y, "two a line: {first:?} {second:?} {third:?}");
+    let tiles = ["data", "notes", "shots", "README.md"];
+    app.click("role:button \"data, folder, 1 item\"");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, tiles[0]));
+    app.keys("ArrowDown");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, tiles[2]), "Down a line of two");
+    app.keys("ArrowRight");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, tiles[3]), "Right");
+    app.keys("ctrl+Home");
+    pump(&mut app, &play);
+    assert_eq!(explorer(&play)["active"], row_id(&play, tiles[0]), "Ctrl+Home");
+    ok(&app, &told, "grid");
+
+    // Closed: no longer watched.
+    app.host.set_state("droid_files_fixture.shown", Value::from(false)).unwrap();
+    pump(&mut app, &play);
+    assert_eq!(said(&told, "droid_watch_files").last().unwrap(), &json!({ "workstream": "lead", "on": false }));
+    assert!(play.proxy.borrow().published()["files"].as_object().unwrap().is_empty(), "nothing published for a tab not drawn");
+    ok(&app, &told, "closed");
+}
+
+/// The panel's empty page offers Shared files on a lead's chat, between
+/// Migration and Automations (`nMd`, R:784876), letter D (5.25 Q2); and
+/// Migration's document chips open it on that file (`onOpenFile`,
+/// R:906817).
+#[test]
+fn shared_files_is_offered_on_a_leads_panel_and_opened_from_migrations_chips() {
+    let play = Rc::new(Play::default());
+    let (mut app, told) = page_in("droid_migration_fixture.luau", play.clone());
+    let ledger = |ledger: bool| json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle", "sessions": ["lead"], "ledger": ledger }]);
+    let chip = |kind: &str, path: &str| json!({ "kind": kind, "path": path, "name": kind, "extension": ".md" });
+    let shown = json!({
+        "workstreams": ledger(true),
+        "progress": { "lead": { "state": "missing", "key": "m", "working": false, "documents": [chip("promise", "ledger/promise.md")], "file": null } },
+    });
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&shown));
+    app.frames(10);
+
+    // A chip opens the file in Shared files.
+    assert!(app.wait_until(|a| a.find("role:button \"promise.md\"").is_some()), "{}", app.tree());
+    app.click("role:button \"promise.md\"");
+    assert!(app.wait_until(|_| !said(&told, "open_tab").is_empty()), "{:?}", told.borrow());
+    assert_eq!(asked(&told, "files_open_path").last().map(|a| (a["workstream"].clone(), a["path"].clone())), Some((json!("lead"), json!("ledger/promise.md"))));
+    assert_eq!(said(&told, "open_tab")[0]["kind"], "droid-files");
+    ok(&app, &told, "chip");
+
+    // The empty page: M, D, A in that order; D's click and its letter.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("empty")).unwrap();
+    assert!(app.wait_until(|a| a.find("#droid-open-files").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    let at = |id: &str| tree.find(id).unwrap_or_else(|| panic!("{id}: {tree}"));
+    assert!(at("droid-open-migration") < at("droid-open-files") && at("droid-open-files") < at("droid-open-automations"), "{tree}");
+    assert!(tree.contains("\"D\""), "its letter: {tree}");
+    let before = said(&told, "open_tab").len();
+    app.click("#droid-open-files");
+    assert!(app.wait_until(|_| said(&told, "open_tab").len() == before + 1), "{:?}", told.borrow());
+    let tab = said(&told, "open_tab").pop().unwrap();
+    assert_eq!(
+        (tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["chat"].as_str(), tab["data"]["key"].as_str()),
+        (Some("droid-files"), Some("Shared files"), Some("folder"), Some("c-lead"), Some("droid-files:c-lead")),
+        "{tab}"
+    );
+    assert!(super::super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "d", "n": 1 }))).unwrap();
+    assert!(app.wait_until(|_| said(&told, "open_tab").len() == before + 2), "{:?}", told.borrow());
+    ok(&app, &told, "offered");
+
+    // Not a lead's chat: no row, and D opens nothing.
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&json!({ "workstreams": [] })));
+    assert!(app.wait_until(|a| a.find("#droid-open-files").is_none()), "{}", app.tree());
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "D", "n": 2 }))).unwrap();
+    app.frames(10);
+    assert_eq!(said(&told, "open_tab").len(), before + 2, "not offered: {:?}", told.borrow());
+    ok(&app, &told, "not a lead");
+    let _ = play;
+}
