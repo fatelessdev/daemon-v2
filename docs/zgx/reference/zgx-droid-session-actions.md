@@ -28,6 +28,7 @@ sources:
   - apps/zgx/ui/ds/transcript.luau
   - apps/zgx/plugins-builtin/droid/create_skill.luau
   - .claude/skills/verify-droid-harness/wider/r26_engine.rs
+  - apps/zgx/src/plugins/droid/page_tests_b19g.rs
 ---
 
 # Droid session actions on zgx (B15)
@@ -167,6 +168,8 @@ sources:
 
 - **Start's guard** is Factory's: `Cdc` (R:568256-568321) enables Start (and ⌘/Ctrl+Enter) only when `description.trim()` is non-empty and not `starting`; `emptyError` is unreachable from the button. `create_skill.luau` does the same. An in-app step "press Start with the field empty" can't happen in Factory either.
 - **The fork's mode:** `HZd` R:867477 `updateSessionSettings(f, { interactionMode: Spec })`, so the new chat's Plan chip is right (`session_actions.rs` `skill_config`, harness `prepare_skill_creation`). Title `$Zd` R:867455-867458: "[skill-creation] Skill Creation: <source title>".
-- **Gaps found:** Factory disables the example "Use" buttons while starting (B19g builds it); `HZd`'s `userMessageSource: d3()` is not sent (row 165, the user's decision).
+- **Gaps found:** Factory disables the example "Use" buttons while starting (built by B19g, below); `HZd`'s `userMessageSource: d3()` is not sent (row 165, the user's decision).
 - **The transcript** draws the person's line only ("Create a reusable skill: …"); the `<system-notification>`/`<system-reminder>` parts don't show.
 - **Headless run:** `r26_engine.rs` `r27_item15_skill_creation_reaches_droid` (in `r26_engine.ps1`'s default list) makes `session_actions_bridge.rs` `create_skill_chat`'s calls in order: `DroidSessionAction fork {title}`, `Mutate createChat` (config `plan = true`), `BindDroidSession`, `Mutate renameChat`, `DroidSessionAction prepareSkillCreation`, `startSkillCreation {text}`; then `WatchDocMessages` until the user entry and serve.ts's `echo` answer show. Run serve.ts with `DROID_EXECUTABLE=<main checkout>\droid\dist\droid.exe`, then `r26_engine.ps1 -Port <p> -Work <w> [-Only r27_item15_skill_creation_reaches_droid]`.
+
+- **While starting (Factory's `Cdc` R:568241-568405, B19g `67ad5147`):** Factory disables Cancel (Daemon keeps it live, row 152), Start (and shows it loading) and every example's Use; the text area stays enabled. Daemon's Use buttons are `disabled = busy`. Test `page_tests_b19g.rs` `the_examples_are_locked_while_skill_creation_starts` opens the dialog by publishing `sessions.chat-a.events` (`{ id, kind = "create_skill", text }`) on `droid_status_line_fixture.luau` and holds Start's call open.

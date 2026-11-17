@@ -17,6 +17,7 @@ sources:
   - apps/zgx/src/plugins/examples_tests.rs
   - crates/engine/src/plugins/agents.rs
   - apps/zgx/ui/droid_automations_pane_window_fixture.luau
+  - apps/zgx/src/plugins/droid/page_tests_b19g.rs
 ---
 
 # zgx plugin UI reference
@@ -159,3 +160,12 @@ No Zeron or zgx change was needed for any of this. Paths under `~/.cargo/git/che
 - **A child outside its parent's box is still hit** unless clipped (`zgx/src/scene.rs` `hit_test_walk` 6706-6830); opacity 0 and `pointer_events = "none"` are not hit. So a hit target widens without moving the tooltip by giving the anchor a clear absolute child over the extra area (Factory's `::before` trick; `auto_flow.luau` `Stage`).
 - **Popups are windows of their own on Windows** (menus, popovers, tooltips): see `zgx-in-app-capture.md`.
 - **Testing a pane where a real window puts it:** `ui/droid_automations_pane_window_fixture.luau` lays the Automations tab in a 480-point side panel at x 760, content from y 88, in a 1240 x 820 window (R27's, 1.25 DPI).
+
+## Reading a canvas, a glyph's tint and a cursor in a page test; holding a call open (B19g)
+
+- **A canvas's commands:** `app.find("\"<its label>\"")` finds the canvas's label holder, a `Container(Overlay)`. Walk `scene.children(id)` down to `NodeKind::Canvas(arc)`, then `arc.commands()` (`&[zgx::canvas::Draw]`: `Clip`, `Fill { path, brush, rule }`, `Stroke { path, brush, style }`, `Restore`; `Brush::Solid(zgx::scene::Color(r, g, b, a))`, `style.width`). Commands that move between states are matched by `path` (`Path: PartialEq`). Example: `page_tests_b19b.rs` `drawn()`, `stage_now()`.
+- **A glyph's colour:** the svg node's `NodeKind::Svg(data)`; `SvgData`'s `tint` is private, but `{:?}` prints `tint: Some(Color(..))`.
+- **A reactive colour from a computed hex:** `color = function() return ui.raw("#rrggbbaa", "why") end` (a bare `#hex` is refused; `visual_ink.paint` does the same).
+- **A cursor:** `scene.cursor_for(id)` (own, else the nearest ancestor's) and `scene.cursor_at(x, y)` (the topmost hit; `pointer_events = "none"` skipped).
+- **A plugin call held pending:** in `host.async_action("plugin.droid.droid_call", ...)`, make a `tokio::sync::oneshot`, keep the sender in an `Rc<RefCell<Option<_>>>`, return `async move { rx.await.map(...).map_err(|e| e.to_string()) }`; the call waits until the test sends (`page_tests_b19g.rs`).
+- A disabled ds `Button` shows `disabled` on its tree line; ds `Button` passes a `disabled = function` through to `ui.button`.
