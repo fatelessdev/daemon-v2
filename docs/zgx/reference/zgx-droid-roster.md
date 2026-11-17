@@ -64,9 +64,17 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - `ds/transcript.luau` passes `open` to `ds/activity.luau`, whose `open()` is `live() or open`.
 - Names: `Proxy::peers` (listed agents by `agent_name`, leads by `lead_chat`'s title, else "orchestrator"), set in `bridge.rs` `droid_publish`. A built row keeps its name until its part changes (row 172).
 
+## B17c so far (H2 `ea59c091`, H1 and the split `d5e90189`, H4 `74b00b1b`)
+
+- An agent's chat is a child chat of kind `agent`, listed only under `sessions.now.children`. Zeron's pieces that looked only at `chats` now also see it: `shell/route.luau` `chat_of` (so `route.session` is set), `shell/split.luau` `known` (else the split drops the pane).
+- H1: `panel/state.luau` `M.key` gives an agent's chat its lead's key.
+- The split rule: `ui/screens/shell/agent_split.luau`, through `zeron.open { session, beside, add }` (the plugins screen). Split's computeds lag a drop within the same handler: the swap closes the old pane with `ui.after(0)`.
+- H2: `chat/lanes.luau` `M.side` skips `agent`/`worker` children.
+- H4: `chat/droid_words.luau`; `chat.droid_leads` (window shared) from `Proxy::lead_chats` via `droid_publish`.
+
 ## Left (B17c)
 
-- B17c: the split, H1 to H4, the attention card and activity line (`card`, `line`; hide the line while the Agents tab shows: H3).
+- H3, the attention card and activity line at `#chat-composer` (`card`, `line`; hide the line while the Agents tab shows), Q6's auto-open.
 
 ## Tests
 
