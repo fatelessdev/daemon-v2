@@ -29,6 +29,9 @@ sources:
   - apps/zgx/plugins-builtin/droid/create_skill.luau
   - .claude/skills/verify-droid-harness/wider/r26_engine.rs
   - apps/zgx/src/plugins/droid/page_tests_b19g.rs
+  - apps/zgx/ui/ds/command_palette.luau
+  - apps/zgx/ui/screens/shell/palette_finds.luau
+  - apps/zgx/src/plugins/droid/page_tests_b19e.rs
 ---
 
 # Droid session actions on zgx (B15)
@@ -173,3 +176,10 @@ sources:
 - **Headless run:** `r26_engine.rs` `r27_item15_skill_creation_reaches_droid` (in `r26_engine.ps1`'s default list) makes `session_actions_bridge.rs` `create_skill_chat`'s calls in order: `DroidSessionAction fork {title}`, `Mutate createChat` (config `plan = true`), `BindDroidSession`, `Mutate renameChat`, `DroidSessionAction prepareSkillCreation`, `startSkillCreation {text}`; then `WatchDocMessages` until the user entry and serve.ts's `echo` answer show. Run serve.ts with `DROID_EXECUTABLE=<main checkout>\droid\dist\droid.exe`, then `r26_engine.ps1 -Port <p> -Work <w> [-Only r27_item15_skill_creation_reaches_droid]`.
 
 - **While starting (Factory's `Cdc` R:568241-568405, B19g `67ad5147`):** Factory disables Cancel (Daemon keeps it live, row 152), Start (and shows it loading) and every example's Use; the text area stays enabled. Daemon's Use buttons are `disabled = busy`. Test `page_tests_b19g.rs` `the_examples_are_locked_while_skill_creation_starts` opens the dialog by publishing `sessions.chat-a.events` (`{ id, kind = "create_skill", text }`) on `droid_status_line_fixture.luau` and holds Start's call open.
+
+## ⌘K: one row per session (B19e, `e3ec9bf9`)
+
+- **Two sources of session rows.** `ui/screens/shell/palette.luau` `session_items()` lists every chat (`id = session:<chat>`); `palette_finds.luau` `rows_of` adds the plugins' finds (`find:<plugin>:<id>`), a Droid find held by a chat drawn as that chat. `ui/ds/command_palette.luau` `build` merges them: the page's pool loop, then the search's far rows (`found_far`, first `SEARCH_MOST`).
+- **The hook (Zeron's file):** an item's `covers = <page row id>`. While a listed far row covers it, the page's row is left out of the list but stays `matched`, so a longer query narrows from it. `rows_of` sets `covers`, `pinned` and `alt` (Unarchive) from the held chat's own row.
+- **Factory.** While typing, sessions come only from `$jo` R:922823-923135: title matches (`Fli`, `Vpu`) and index hits merged by `XUe` R:922642-922660 (one per `sessionId`, snippets unioned, `hitCount` the max). Recent sessions (`rof`) only with nothing typed (R:1065862-1065868). A real second chat with the same title is listed in both apps.
+- **Test.** `page_tests_b19e.rs` `a_droid_find_and_its_own_chat_are_one_palette_row` (`shell_fixture.luau`, `plugins.palette_search` played, counts `option` lines). The Luau palette tests (`ui/tests/command_palette_order.test.luau`) need the `zgx test` CLI, not installed on this laptop.

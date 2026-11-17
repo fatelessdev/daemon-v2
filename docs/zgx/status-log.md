@@ -129,3 +129,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 28: engine worker stacks 8 MiB and deviation rows 164, 165 committed on zgx (`6204792f`; the engine built).
 - 2026-11-17, session 28 (end): B19e and B19g stopped on the user's word at ~20%, no code changed, handoffs `briefs/B19e-handoff.md` and `briefs/B19g-handoff.md`; HANDOFF rewritten for session 29 (restart them, merge B19 keep-files, then R28).
 - 2026-11-17, session 29: B19g committed on zgx (`67ad5147`, the flow's hover look and help cursor, create-skill's Use buttons off while starting); its keep-file and B19a-d, f's merged into reference/.
+- 2026-11-17, session 29: B19e committed on zgx (`e3ec9bf9`: a chat's Plan switch and level follow Droid after an approval, one ⌘K row per Droid session; note d did not reproduce headless). B19 done; keep-files merged; HANDOFF rewritten for R28.

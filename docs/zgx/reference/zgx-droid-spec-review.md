@@ -55,6 +55,8 @@ sources:
   - crates/harness/src/droid/mod.rs
   - apps/zgx/ui/review_fold_fixture.luau
   - apps/zgx/src/plugins/droid/page_tests_b19d.rs
+  - crates/engine/src/droid_sync.rs
+  - crates/proto/src/mission.rs
 ---
 
 Where things are, for the spec review build (design in `docs/zgx/findings/5.23-spec-review-on-zgx.md` §4).
@@ -284,3 +286,10 @@ Proposed to merge into `docs/zgx/reference/zgx-droid-spec-review.md` (with B14b'
 - **Drawing:** `transcript.luau` draws a `"card"` block with `view.review` (the main chat) as `ReviewCard.Card` full width at its place; without `review` (a side-panel lane) it falls back to an `Activity` group of its one row, so lanes still show the call inside a fold. `activity.luau`'s review branch (`row`, ~612) is now reached only there.
 - **Factory:** `Cdo` R:441159 classes calls; `J1l` R:441255-441308 folds only exploration, connector and thinking runs and pushes any other call on its own; `y1l` R:440190 = {ExitSpecMode, ProposeMission}, drawn as their card alone (R:440759-440770). Factory has no compact mode: splitting compact work before and after a card is Daemon's reading.
 - **Tests:** `src/plugins/droid/page_tests_b19d.rs` (spec and mission, full and compact, through `ui/review_fold_fixture.luau`; and block kinds and `live` from `crate::chat::message`). `crate::chat::built_whole` builds a streaming message without the live-row cache.
+
+## After an approval: the chat's Plan switch and level follow Droid (B19e, `e3ec9bf9`)
+
+- **Path.** Droid's `settings_updated` for the run's own session → `Runner::follow_mode` (`crates/harness/src/droid/session.rs`, beside `report_model`) → `AgentEvent::Mission { MissionUpdate::SessionMode { plan, autonomy } }` (`crates/proto/src/mission.rs`; mission state ignores it) → `crates/engine/src/sessions.rs` `drive_run` (beside `SessionModel`) → `droid_sync::session_mode` writes the chat's config: `plan`, `AUTONOMY_OPTION`, `access = level.access()` (as `droid_child::seed`). The composer already follows `config.plan`.
+- **Only what changed is sent.** `follow_mode` compares with `self.request` (`plan`, and `Runner::autonomy()`, High under `auto_approve`) and updates `self.request` too, so the next steer carrying the written config reads as no change and resends nothing. `left_plan` (Zeron's Claude model's "plan again") is gone from the Droid driver; the Claude driver keeps its own.
+- **Factory.** `SETTINGS_UPDATED` R:100225-100253 → `applyInteractionSettings` R:100820-100830 → `E9` R:99335-99346 (each field present replaces the store's). Droid leaves Spec on a This-chat approval (`droid/src/agent/tool-confirmation.ts:640-697`) and stays in Spec on a New-chat one (:651-659), so the planning chat's switch stays on then.
+- **Tests.** `droid::session::mode_tests` (a fake daemon recording methods; `runner.client.request("daemon.load_session", …)` opens the session) and `zeron-engine sessions::tests::a_droid_chat_follows_its_sessions_mode_and_level` (FeedHarness on a Droid chat).

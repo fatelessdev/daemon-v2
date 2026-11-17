@@ -18,6 +18,7 @@ sources:
   - crates/engine/src/plugins/agents.rs
   - apps/zgx/ui/droid_automations_pane_window_fixture.luau
   - apps/zgx/src/plugins/droid/page_tests_b19g.rs
+  - apps/zgx/ui/chat_fixture.luau
 ---
 
 # zgx plugin UI reference
@@ -169,3 +170,8 @@ No Zeron or zgx change was needed for any of this. Paths under `~/.cargo/git/che
 - **A cursor:** `scene.cursor_for(id)` (own, else the nearest ancestor's) and `scene.cursor_at(x, y)` (the topmost hit; `pointer_events = "none"` skipped).
 - **A plugin call held pending:** in `host.async_action("plugin.droid.droid_call", ...)`, make a `tokio::sync::oneshot`, keep the sender in an `Rc<RefCell<Option<_>>>`, return `async move { rx.await.map(...).map_err(|e| e.to_string()) }`; the call waits until the test sends (`page_tests_b19g.rs`).
 - A disabled ds `Button` shows `disabled` on its tree line; ds `Button` passes a `disabled = function` through to `ui.button`.
+
+## The chat page with Droid's plugin, headless (B19e)
+
+- `ui/chat_fixture.luau` mounts with the Droid plugin the way `page_tests.rs` `page_in` mounts its fixtures (`lend_design_system`, `expose_surface`, `expose_own`, `locales::publish`, the `plugin.droid.*` actions, `set_plugins`); `run_command("go_s2")` opens chat s2. The proxy's events go in through `plugin.droid.droid` = `{ sessions = { s2 = { rewind = { idle = true }, events = [...] } } }`. A `/` pick is sent as a reference: the fixture's `calls` state reads `send:s2:[/review](zeron-invoke:…)`.
+- The editor's text menu (`src/editor_menu.rs`, `editor_menu.at`) is not installed there: neither `Key::ContextMenu` nor `driver::right_click_at` opens it, so anything about it needs a running zgx.
