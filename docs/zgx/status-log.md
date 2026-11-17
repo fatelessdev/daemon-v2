@@ -126,3 +126,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 28: B19b committed on zgx (`9aa0d31a`, test only; item 24 was a misread by the checker).
 - 2026-11-17, session 28: B19c done (capture helpers fixed and moved to the skill's zgx/ folder); B19d committed (`b58e084e`, review cards out of the tool fold). B19b's two Factory differences on the flow label put to the user with a mockup (https://claude.ai/artifact/SCUhefSD4DmrNqXjguj2hg).
 - 2026-11-17, session 28: B19a committed (`06d05ba6`, the engine's stack overflow at /create-skill), B19f committed (`9a7e0ee8`, the flow label as part of its stage). B19 a to d and f done; B19e left.
+- 2026-11-17, session 28: engine worker stacks 8 MiB and deviation rows 164, 165 committed on zgx (`6204792f`; the engine built).
