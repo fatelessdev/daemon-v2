@@ -59,7 +59,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-17 ~18:00 IST, end of session 28: no builder runs.** B19e and B19g stopped on the user's word after writing their handoffs (`briefs/B19e-handoff.md`, `briefs/B19g-handoff.md`); neither changed code. The zgx worktree should be clean at `6204792f` (check `git status` there first). The installed Daemon was not touched this session; B19c's test zgx used `scripts/zgx-test.ps1` and stopped everything it started.
+**As of 2026-11-17, session 29 (an Opus planning session): B19g and B19e run again** as two Opus 5.5 high builders in the zgx worktree, from their handoffs. Session 29 settled both open points (`decisions.md`): B19g draws a lit face 1.18x brighter as seen against the theme's background (handoff option B); B19e (c) follows Factory (no user decision behind `left_plan`). Neither commits; the planning session reviews and commits. If this session is gone, check the worktree's `git status`, the keep-files `briefs/keep/B19g-keep.md` and `B19e-keep.md`, and restart from the handoffs.
 
 
 ## How the user wants the work done
