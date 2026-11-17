@@ -7,10 +7,21 @@ use zeron_cli::EngineCommand;
 
 use crate::{auth_cli, engine_config_from_env, ipc_cli, plugin_cli};
 
+/// Daemon: the engine's own runtime, its workers given 8 MiB of stack (Tokio's
+/// default is 2 MiB). In a debug build `EngineRpc::handle`'s frame alone takes
+/// about 1.5 MiB, and Droid's session actions overflowed the rest (B19a, R27
+/// item 15; the user chose bigger stacks, session 28).
+pub(crate) fn engine_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 << 20)
+        .build()
+}
+
 pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
     match command {
         EngineCommand::Headless => {
-            let runtime = tokio::runtime::Runtime::new()?;
+            let runtime = engine_runtime()?;
             runtime.block_on(async {
                 let engine = zeron_engine::Engine::new(engine_config_from_env());
                 engine.run().await

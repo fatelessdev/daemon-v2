@@ -46,7 +46,7 @@ fn open_in_app(app: Option<&Path>, target: &str) {
 
 #[cfg(not(target_os = "macos"))]
 fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = crate::engine_commands::engine_runtime()?;
     runtime.block_on(zeron_engine::Engine::new(config).run_managed())
 }
 
@@ -58,7 +58,7 @@ fn run_engine(config: zeron_engine::EngineConfig) -> anyhow::Result<()> {
     let worker = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
-            let result = tokio::runtime::Runtime::new()
+            let result = crate::engine_commands::engine_runtime()
                 .map_err(anyhow::Error::from)
                 .and_then(|runtime| {
                     runtime.block_on(zeron_engine::Engine::new(config).run_managed())
