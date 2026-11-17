@@ -5514,6 +5514,12 @@ async fn drive_run(
                 crate::droid_sync::session_model(&workspace, &chat_id, &model.model_id);
                 continue;
             }
+            if let zeron_proto::mission::MissionUpdate::SessionMode { plan, autonomy } = &update {
+                if let Some(workspace) = inner.workspace() {
+                    crate::droid_sync::session_mode(&workspace, &chat_id, *plan, autonomy.as_deref());
+                }
+                continue;
+            }
             inner.publish(&chat_id, &AgentEvent::Mission { update: update.clone() });
             let current = mission.get_or_insert_with(|| doc_ref.mission().unwrap_or_default());
             current.apply(update);
@@ -7473,6 +7479,65 @@ mod tests {
             roles,
             [MessageRole::Assistant, MessageRole::User, MessageRole::Assistant]
         );
+        feed.send(done(DoneStatus::Completed)).unwrap();
+        core.sessions.shutdown().await;
+    }
+
+    /// A Droid chat follows the mode and level its session moved to (B19e):
+    /// an approved spec takes it out of plan mode at the level picked, as
+    /// the desktop app's composer reads `settings_updated`.
+    #[tokio::test]
+    async fn a_droid_chat_follows_its_sessions_mode_and_level() {
+        use zeron_proto::droid_session::AUTONOMY_OPTION;
+        use zeron_proto::mission::MissionUpdate;
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        let chat = "chat-spec";
+        let config = zeron_proto::ChatConfig {
+            harness: HarnessId::Droid,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            access: zeron_proto::AccessMode::Supervised,
+            plan: true,
+        };
+        core.workspace
+            .create_chat(chat, None, Some(&core.device_id), Some(config), None)
+            .unwrap();
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        for event in [
+            started(),
+            AgentEvent::Mission {
+                update: MissionUpdate::SessionMode {
+                    plan: Some(false),
+                    autonomy: Some("medium".into()),
+                },
+            },
+        ] {
+            feed.send(event).unwrap();
+        }
+        let config_of = || core.workspace.chat(chat).unwrap().unwrap().config.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while config_of().plan {
+            assert!(tokio::time::Instant::now() < deadline, "the chat left plan mode");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let config = config_of();
+        assert_eq!(config.model_options.get(AUTONOMY_OPTION), Some(&serde_json::json!("medium")));
+        assert_eq!(config.access, zeron_proto::AccessMode::AutoAcceptEdits);
+        // Never the mission's: the doc holds no mission for it.
+        assert!(core.doc_host.open(chat).unwrap().doc().mission().is_none());
         feed.send(done(DoneStatus::Completed)).unwrap();
         core.sessions.shutdown().await;
     }

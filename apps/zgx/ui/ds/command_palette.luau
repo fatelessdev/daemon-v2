@@ -99,6 +99,11 @@ export type Item = {
 	-- Daemon: a session's lines under it (Droid's search's snippets, B15c:
 	-- screens/shell/palette_finds.luau), each marked at `at`'s bytes.
 	snippets: { { text: string, at: { number }? } }?,
+	-- Daemon: a row of the search's that stands for one of the page's own
+	-- (`id`), listed in its place while found: a Droid session found by
+	-- what it says, held by a chat here, is that chat's one row, as
+	-- Factory's palette lists a session once (`XUe` R:922642-922660).
+	covers: string?,
 	-- A setting, flipped in place (the palette stays open).
 	toggle: State<boolean>?,
 	-- The page it opens.
@@ -814,6 +819,19 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		type Hit = { item: Item, score: number, order: number?, rank: number }
 		local n_all, n_kind = 0, { sessions = 0, commands = 0, settings = 0 } :: { [string]: number }
 		local found: { Hit } = {}
+		-- (Daemon: the page's rows the search's listed rows stand for, left
+		-- out.)
+		local covered: { [string]: boolean } = {}
+		if found_far.page == p and found_far.q == q then
+			for i, item in found_far.items do
+				if i > SEARCH_MOST then
+					break
+				end
+				if item.covers then
+					covered[item.covers] = true
+				end
+			end
+		end
 		local matched: { Item } = {}
 		local new_hits: { [string]: { [string]: { number } } } = {}
 		for _, item in pool do
@@ -849,6 +867,10 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				if not item.session then
 					s -= #item.label * 0.05
 				end
+			end
+			-- (Still matched, for a longer query to narrow from.)
+			if covered[item.id] then
+				continue
 			end
 			local kind = scope_of(item)
 			n_all += 1

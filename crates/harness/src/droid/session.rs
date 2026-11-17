@@ -116,8 +116,6 @@ pub(super) struct Runner {
     deliveries: HashSet<String>,
     /// The request id of the prompt that opened the running turn.
     opener: Option<String>,
-    /// The chat is in plan mode and an approved plan took Droid out of it.
-    left_plan: bool,
     pub input: Option<Arc<Input>>,
     dialogs: JoinSet<()>,
     /// Droid's requests waiting on the person, by request id.
@@ -230,7 +228,6 @@ impl Runner {
             pending: HashMap::new(),
             deliveries: HashSet::new(),
             opener: None,
-            left_plan: false,
             input: None,
             dialogs: JoinSet::new(),
             asking: HashMap::new(),
@@ -325,15 +322,19 @@ impl Runner {
             .filter(|m| !m.is_empty() && *m != "default")
     }
 
-    /// The session settings this run asks for.
-    fn settings(&self) -> Value {
-        // The chat's own level (Medium included), else its access mode's.
-        let autonomy = if self.request.auto_approve {
+    /// The level this run asks for: the chat's own (Medium included), else
+    /// its access mode's.
+    fn autonomy(&self) -> Autonomy {
+        if self.request.auto_approve {
             Autonomy::High
         } else {
             Autonomy::of(&self.request.model_options, self.request.access)
         }
-        .wire();
+    }
+
+    /// The session settings this run asks for.
+    fn settings(&self) -> Value {
+        let autonomy = self.autonomy().wire();
         let mode = if self.mission_mode() || self.lead() {
             "mission"
         } else if self.request.plan {
@@ -742,6 +743,45 @@ impl Runner {
         self.emit(AgentEvent::Mission { update }).await
     }
 
+    /// The chat follows the mode and autonomy level its session moved to,
+    /// as the desktop app's composer reads them from the session's
+    /// `settings_updated` (`applyInteractionSettings`, R:100820-100830; `E9`
+    /// R:99340: each field it carries replaces the store's). So an approved
+    /// spec that keeps the work in this chat takes the chat out of plan mode
+    /// at the level picked (`tool-confirmation.ts:661-697`), and its next
+    /// turn doesn't plan again; a new-chat approval leaves the session in
+    /// Spec (:651-659), and the chat with it. Told once per change: Droid's
+    /// echo of what this run asked for moves nothing.
+    async fn follow_mode(&mut self, settings: &Value) -> Result<(), HarnessError> {
+        let plan = settings["interactionMode"]
+            .as_str()
+            .map(|mode| mode == "spec")
+            .filter(|plan| *plan != self.request.plan);
+        let autonomy = settings["autonomyLevel"]
+            .as_str()
+            .and_then(Autonomy::from_wire)
+            .filter(|level| *level != self.autonomy());
+        if plan.is_none() && autonomy.is_none() {
+            return Ok(());
+        }
+        // The run's own settings too, so the next message, sent with the
+        // chat's settings as they now are, reads as no change.
+        if let Some(plan) = plan {
+            self.request.plan = plan;
+        }
+        if let Some(level) = autonomy {
+            self.request
+                .model_options
+                .insert(zeron_proto::droid_session::AUTONOMY_OPTION.to_owned(), json!(level.wire()));
+            self.request.access = level.access();
+        }
+        let update = MissionUpdate::SessionMode {
+            plan,
+            autonomy: autonomy.map(|level| level.wire().to_owned()),
+        };
+        self.emit(AgentEvent::Mission { update }).await
+    }
+
     async fn advertise_commands(&mut self) -> Result<(), HarnessError> {
         let offer = self.offer();
         self.advertised = offer;
@@ -920,17 +960,11 @@ impl Runner {
             self.request.auto_approve = next.auto_approve;
             self.request.plan = next.plan;
             if changed {
-                self.left_plan = false;
                 self.update_settings()?;
             }
             // Mission mode on or off takes `/rewind-conversation` away or
             // gives it back.
             self.readvertise_commands().await?;
-        }
-        if !self.active && self.request.plan && self.left_plan {
-            // A new turn of a chat still in plan mode plans again.
-            self.left_plan = false;
-            self.update_settings()?;
         }
         if let Some(command) = super::app_commands::parse(&steer.prompt, self.offer()) {
             // Taken here, so delivered: the engine closes the reply at this
@@ -1547,10 +1581,7 @@ impl Runner {
                 {
                     self.emit(event).await?;
                 }
-                if self.request.plan && settings["interactionMode"].as_str().is_some_and(|m| m != "spec")
-                {
-                    self.left_plan = true;
-                }
+                self.follow_mode(settings).await?;
             }
             _ => {}
         }
@@ -2260,5 +2291,114 @@ mod background_tests {
             .expect("note_wake: the host's turn.woke() resolves")
             .unwrap();
         assert!(matches!(events.try_recv(), Ok(Ok(AgentEvent::SessionStarted { .. }))));
+    }
+}
+
+/// The chat follows the mode and level Droid reports for its own session
+/// (B19e, R27 note c).
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use super::super::daemon_client::tests::fake_daemon;
+    use std::sync::Mutex;
+    use zeron_proto::droid_session::AUTONOMY_OPTION;
+
+    /// A plan chat at Autonomy off.
+    fn planning() -> RunRequest {
+        RunRequest {
+            mcp: None,
+            prompt: "hi".into(),
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: ".".into(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            access: zeron_proto::AccessMode::Supervised,
+            plan: true,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: None,
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+        }
+    }
+
+    /// A run on a fake daemon that records the methods it is asked for.
+    async fn runner() -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let port = fake_daemon(move |frame| {
+            log.lock().unwrap().push(frame["method"].as_str().unwrap_or_default().to_owned());
+            vec![json!({"type": "response", "id": frame["id"], "result": {}})]
+        })
+        .await;
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        (Runner::new(host, tx, planning()), rx, asked)
+    }
+
+    fn settings(mode: &str, level: &str) -> Value {
+        json!({"type": "settings_updated", "settings": {"interactionMode": mode, "autonomyLevel": level}})
+    }
+
+    fn modes(events: &mut mpsc::Receiver<Result<AgentEvent, HarnessError>>) -> Vec<MissionUpdate> {
+        let mut found = Vec::new();
+        while let Ok(Ok(event)) = events.try_recv() {
+            if let AgentEvent::Mission { update: update @ MissionUpdate::SessionMode { .. } } = event {
+                found.push(update);
+            }
+        }
+        found
+    }
+
+    /// An approval that keeps the work here takes Droid out of Spec at the
+    /// level picked (`tool-confirmation.ts:661-685`): the chat leaves plan
+    /// mode at that level, as the desktop app's composer does. A new-chat
+    /// approval leaves the planning session in Spec (:651-659): Droid's
+    /// echo of the chat's own settings moves nothing.
+    #[tokio::test]
+    async fn an_approval_out_of_spec_moves_the_chat_out_of_plan_mode_at_its_level() {
+        let (mut runner, mut events, _) = runner().await;
+        runner.notification(&settings("spec", "off")).await.unwrap();
+        assert!(modes(&mut events).is_empty());
+        assert!(runner.request.plan);
+        runner.notification(&settings("auto", "high")).await.unwrap();
+        assert_eq!(
+            modes(&mut events),
+            [MissionUpdate::SessionMode { plan: Some(false), autonomy: Some("high".into()) }]
+        );
+        assert!(!runner.request.plan);
+        assert_eq!(runner.request.model_options.get(AUTONOMY_OPTION), Some(&json!("high")));
+        assert_eq!(runner.request.access, zeron_proto::AccessMode::FullAccess);
+        // Said once: the same settings again move nothing.
+        runner.notification(&settings("auto", "high")).await.unwrap();
+        assert!(modes(&mut events).is_empty());
+    }
+
+    /// The next message, sent with the chat's settings as they now are,
+    /// asks Droid for nothing: no return to Spec, no settings resent.
+    #[tokio::test]
+    async fn the_next_message_after_an_approval_does_not_plan_again() {
+        let (mut runner, _events, asked) = runner().await;
+        // The session open, as a load leaves it.
+        runner.session = "s1".into();
+        runner.client.request("daemon.load_session", json!({"sessionId": "s1"})).unwrap();
+        runner.notification(&settings("auto", "low")).await.unwrap();
+        let mut next = planning();
+        next.plan = false;
+        next.access = zeron_proto::AccessMode::AutoAcceptEdits;
+        next.model_options.insert(AUTONOMY_OPTION.into(), json!("low"));
+        let mut steer = SteerMessage::text("now build it");
+        steer.config = Some(Box::new(next));
+        runner.steer(steer).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !asked.lock().unwrap().iter().any(|m| m == "daemon.add_user_message") {
+            assert!(tokio::time::Instant::now() < deadline, "the message reached Droid");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.iter().any(|m| m == "daemon.update_session_settings"), "{asked:?}");
     }
 }

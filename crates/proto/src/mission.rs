@@ -940,6 +940,16 @@ pub enum MissionUpdate {
     /// The model the chat's own Droid session runs on, as its
     /// `settings_updated` reports it (the desktop app's `setModelId`).
     SessionModel { model: WorkerModel },
+    /// The mode and autonomy level the chat's own Droid session moved to, as
+    /// its `settings_updated` reports them (the desktop app's
+    /// `applyInteractionSettings`, R:100820-100830): `plan` is Spec mode,
+    /// `autonomy` Droid's wire level. Only what changed is set.
+    SessionMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autonomy: Option<String>,
+    },
     /// What a workstream agent now needs from the person (`None`: nothing).
     #[serde(rename_all = "camelCase")]
     AgentAttention {
@@ -1071,7 +1081,7 @@ impl MissionSnapshot {
                     self.worker_step.remove(&worker_session_id);
                 }
             },
-            MissionUpdate::SessionModel { .. } => {}
+            MissionUpdate::SessionModel { .. } | MissionUpdate::SessionMode { .. } => {}
             MissionUpdate::AgentAttention {
                 session_id,
                 attention,

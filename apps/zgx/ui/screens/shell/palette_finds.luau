@@ -6,7 +6,10 @@
 -- draws that chat (its state, project, branch), else when it last moved
 -- and its agent's mark; its hint ("3 matches") at its end and its snippets
 -- under it (ds/command_palette `snippets`). Choosing one goes back to its
--- plugin, which opens it.
+-- plugin, which opens it. One that stands for a chat here is that chat's
+-- one row (`covers`: its own row left out, its pin and Unarchive kept), as
+-- Factory's palette lists a session once, its title match and content
+-- hits merged (`XUe` R:922642-922660).
 --
 -- `finds.with(files, query, chats)`: the palette's search, `files` Zeron's
 -- promise of its files' rows (or nil: no session open), the plugins' rows
@@ -24,11 +27,11 @@ local function rows_of(found: { any }, chats: () -> { [string]: any }): { any }
 		if type(r) ~= "table" or type(r.id) ~= "string" or type(r.label) ~= "string" then
 			continue
 		end
-		local look: any = nil
+		local look: any, own: any = nil, nil
 		if type(r.chat) == "string" then
 			held = held or chats()
-			local row = (held :: { [string]: any })[`session:{r.chat}`]
-			look = if row and row.session then table.clone(row.session) else nil
+			own = (held :: { [string]: any })[`session:{r.chat}`]
+			look = if own and own.session then table.clone(own.session) else nil
 		end
 		local plugin, id = r.plugin, r.id
 		table.insert(out, {
@@ -39,6 +42,9 @@ local function rows_of(found: { any }, chats: () -> { [string]: any }): { any }
 			session = look or { time = r.time, agent = r.mark },
 			hint = r.hint,
 			snippets = r.snippets,
+			covers = if own then own.id else nil,
+			pinned = if own then own.pinned else nil,
+			alt = if own then own.alt else nil,
 			verb = locale.s("shell.palette.open"),
 			run = function()
 				ui.invoke("plugins.palette_open", { plugin = plugin, row = id })
