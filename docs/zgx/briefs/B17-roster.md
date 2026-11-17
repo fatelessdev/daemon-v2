@@ -31,9 +31,9 @@ Another builder may hold the cargo lock: wait, don't kill anything. A `cargo mut
 - Touches the engine's `crates/engine/src/rpc.rs` (`mission_stream` ~2905): wait until B18a is committed (the planning session tells you), or keep your edit there to a call into your own new file.
 - Ends with the published shape written into your keep-file for B17b to C.
 
-## B17b: the Agents tab (plugin; waits on its mockup)
+## B17b: the Agents tab (plugin)
 
-Not to start until the planning session has the user's choice on the tab's mockup (search, chip, group heads with folds, the Idle window, empty states, the waiting badge on the tab chip). Then: 5.22 section 7's B17b with Q5 (folds and the Idle window per lead in `zeron.store`, last 50) and Q10 (each row is Zeron's `ds/session_row` with the agent's activity after its name). The flow's Agents click and the listener filter chip close deviation 126's held part for Agents. Headless page tests as B12's.
+The look (decided by session 27, `decisions.md`, no mockup): Zeron's sidebar pieces, `ds/session_row` `Header`, `Fold` and `Row`, the Idle window as the Idle header's trail, the waiting count as a badge on the tab chip. The work: 5.22 section 7's B17b with Q5 (folds and the Idle window per lead in `zeron.store`, last 50) and Q10 (each row is Zeron's `ds/session_row` with the agent's activity after its name). The flow's Agents click and the listener filter chip close deviation 126's held part for Agents. Headless page tests as B12's.
 
 ## B17c: agents as child chats (hooks)
 

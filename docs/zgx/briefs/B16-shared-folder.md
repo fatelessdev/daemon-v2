@@ -23,9 +23,9 @@ Another builder may hold the cargo lock: wait, don't kill anything. A `cargo mut
 
 Stay inside `apps/zgx/src/plugins/droid/` (and `grants.rs`). The Droid driver needs nothing (5.25: the four engine calls exist). Don't edit `crates/`.
 
-## B16b: the explorer (plugin; waits on its mockup)
+## B16b: the explorer (plugin)
 
-Not to start until the planning session has the user's choice on the explorer's mockup (list/grid with columns has no Zeron counterpart, Q1). Then 5.25's B16b: the "Shared files" panel tab and its own panel-home row (Q2), toolbar (search, Sort and Type popovers, List/Grid, the + menu), path row and crumbs, list with column headers and expanding folders, grid tiles, empty states, "Showing the first 500", the row menu, the keys in Luau (Q6, GPUI's key tests rewritten as plugin tests). Wires Migration's file chips (row 134) and Automations' "Open skills" (row 126) through `files_open_path`, closing those rows' held parts.
+The look (decided by session 27, `decisions.md`, no mockup): the list on Zeron's `ds/data_table` (Name, Modified, Kind; a header click sorts; folders open in place), grid tiles on Zeron's raised surface. After B16a. The work: 5.25's B16b: the "Shared files" panel tab and its own panel-home row (Q2), toolbar (search, Sort and Type popovers, List/Grid, the + menu), path row and crumbs, list with column headers and expanding folders, grid tiles, empty states, "Showing the first 500", the row menu, the keys in Luau (Q6, GPUI's key tests rewritten as plugin tests). Wires Migration's file chips (row 134) and Automations' "Open skills" (row 126) through `files_open_path`, closing those rows' held parts.
 
 ## B16c: the open file
 

@@ -53,7 +53,7 @@ Rules for this file (the user, 2026-11-10):
 - [reading-survives-compaction](#reading-survives-compaction): Subagents read as much as they need but keep notes that survive compaction; kept notes are consolidated into `docs/zgx/reference/` as fresh-checked maps, the rest deleted
 - [in-app-check-by-haiku](#in-app-check-by-haiku): The live in-app check (driving a test zgx's UI) is done by a Haiku 5.5 subagent at high effort, at the end of a round; the planning session checks every claim against its evidence
 - [zeron-first-where-covered](#zeron-first-where-covered): Where Zeron (zgx) already has a piece that does the job, judge the design neutrally on its merits, not by Factory's shape
-- [ui-choices-as-zgx-mockups](#ui-choices-as-zgx-mockups): Put UI choices to the user as 1:1 zgx window mockups (Zeron Dark, animated transitions), then AskUserQuestion with 3 options, recommended first
+- [ui-choices-as-zgx-mockups](#ui-choices-as-zgx-mockups): Mockups only when there are real options to ask about (2026-11-17): then 1:1 zgx window mockups (Zeron Dark, animated), and AskUserQuestion with 3 options, recommended first
 
 ## pwsh7-audit-gate
 
@@ -670,3 +670,5 @@ The user, 2026-11-17 (session 26): questions came back as "give pros and cons", 
 **Why:** the user doesn't know zgx's pieces by name (panel tab, dock, split), so words alone don't let them choose.
 
 **How to apply:** for any UI or placement choice, publish an HTML artifact that draws zgx's real window (Zeron Dark tokens from `apps/zgx/ui/ds/themes/zeron-dark.json`, sidebar 277 px, panel 420 px, the composer with its dock, panel tabs, split panes), one screen per option, each replaying the click and its transition with a step caption, and pros/cons under it. Then ask with AskUserQuestion: 3 options, the recommended one first. Example: "Roster on zgx", https://claude.ai/artifact/22Jm4NhRYBA8kJ7CDAdohx.
+
+**Narrowed 2026-11-17 (session 27):** "u dont need to build mockup for something onyl build it when u have multiple options and want to ask me which onet o choose". A mockup is made only when there are real options to put to the user and a question follows. When the user's standing rules ([[zeron-first-where-covered]], Factory for behaviour) already settle a look, decide it, record it in `decisions.md`, and let the in-app check's screenshots show it; a brief that says "mockup first" doesn't override this. (Artifacts made on another account can't be read from this one.)
