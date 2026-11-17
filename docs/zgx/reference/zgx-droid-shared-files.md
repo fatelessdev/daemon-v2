@@ -1,0 +1,67 @@
+---
+title: zgx Droid proxy, the Shared files tab (B16a)
+kind: builder's notes (not a finding)
+checked: 56356959
+sources:
+  - apps/zgx/src/plugins/droid/files.rs
+  - apps/zgx/src/plugins/droid/files_bridge.rs
+  - apps/zgx/src/plugins/droid/shared_files.rs
+  - apps/zgx/src/plugins/droid/shared_folder.rs
+  - apps/zgx/src/plugins/droid/shared_upload.rs
+  - apps/zgx/src/plugins/droid/photo_metadata.rs
+  - apps/zgx/src/plugins/droid/listeners_bridge.rs
+  - apps/zgx/src/plugins/droid/bridge.rs
+  - apps/zgx/src/plugins/droid/automations_bridge.rs
+  - apps/zgx/src/plugins/droid.rs
+  - apps/zgx/src/plugins/grants.rs
+---
+
+Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B16a built in the Droid proxy for the Shared files tab, for B16b to B16e. The Factory lines behind each rule are in the code comments; 5.25 (`findings/5.25-shared-folder-on-zgx.md`) has the research. `checked` is the worktree's HEAD; B16a's files were uncommitted then.
+
+## Map
+
+| File | What's there |
+|---|---|
+| `src/plugins/droid/shared_files.rs` | The explorer's rules (GPUI's file, its tests carried): `FileKind::of(path, &Languages)` (`dRe`), `Sort` and its six `OPTIONS`, `toggled` (`Qic`), `FolderNode::tree`/`resolve`, `folder_rows`, `search_rows`, `kind_options`, `crumbs`, `parent`, `file_name`, `natural_cmp`; Factory's moves GPUI lacked: `Explorer` (`dic`) with `moved_to` (`OKe`), `entered` (`Me`), `shows` (`Yic`), `back_from` (`Jic`); `toward` (`WAo`, a crumb's active row), `is_folder` (`$Ao`). Kind, sort and direction keys: `key()` / `of_key()`. |
+| `src/plugins/droid/shared_folder.rs` | The one reader of every folder (B11). Added for the tab: `Contents` (`Text` or `Bytes { content_type, bytes }`), `want(reader, space, &[(id, version)], retry)` (on-demand reads), `contents`, `failed`, `reading`, `last_read` (`spaceDocumentLastRead`), `has_listing`, `listings` (landed count, one on its way), `mismatched`/`unmark` and `MISMATCH` (bytes that fail their size and hash: not retried by listings, only by Reload, as `Lau`). Bytes are kept only while demanded; text as before. `Document::of` is public (a find's answer). |
+| `src/plugins/droid/files.rs` | The tab's state and rules: `Files { showing, tabs, languages }`; `call(op, asked)` (the asks, `OPS`); `Act`, `Op`; `show`, `wanted` (Q8 pace), `demands`, `finds_due`, `found`, `act`, `reveal` (for B16d), `published`. `space_of(listing, workstream)`. Its tests: the module's `tests`. |
+| `src/plugins/droid/files_bridge.rs` | `droid_watch_files`, `droid_files_op` (the `droid_call` asks), `droid_files_listed` (after the workstreams' listing), `droid_files_folder_listed` (after a folder's listing: retries and finds), finds through `FindSharedFile` bounded at `READ_BOUND`. Its module comment is the published shape (below). |
+| `src/plugins/droid.rs` | `Proxy.files`; `read_files`, `files_read`, `files_due`, `files_act` (Reload unmarks mismatches); `published()["files"]`; `showing()` includes drawn tabs; `call` routes `files_*` to `Asked::Files`. |
+| `src/plugins/droid/shared_upload.rs`, `photo_metadata.rs` | Carried whole from GPUI with their tests, `#![allow(dead_code)]` until B16d calls them: every limit, reason and word of an addition, `collect`/`prepare` over local paths, photo data removed. |
+| `src/plugins/grants.rs` | `OWN_ACTIONS` has `droid_watch_files`. |
+
+## Asks (all through `plugin.droid.droid_call`, answered with nil, then published)
+
+Every ask but `files_languages` carries `workstream` (the lead's session, as the other Droid tabs key it). A Luau table can't hold nil, so "none" is a word: `kind = "all"`, `active = ""`.
+
+| op | fields | does (Factory) |
+|---|---|---|
+| `files_set` | any of `query`, `kind` (`"markdown"`…`"other"`, `"all"`), `sort = { key, direction }` (one of `sorts`), `column` (`"name"`/`"modified"`/`"kind"`: a header click), `active` (row id), `scroll` (number) | `Ie({…})`; query and kind reset `scroll` to 0 |
+| `files_toggle` | `folder` | expand/collapse, that row active (`De`) |
+| `files_folder` | `folder` | a crumb or a grid tile (`Me`; active: the crumb's child toward where you were, `WAo`) |
+| `files_parent` | | up (`qe`); nothing while searching or at the root |
+| `files_open` | `id`, `from_tree?` | open a listed file by id (`u`) |
+| `files_open_path` | `path` | `openPath`: a folder is shown (search cleared, file closed), else the file is opened by path (found with `FindSharedFile`); the folder is listed now. For Migration's chips (row 134), Open skills (row 126), B16e's links |
+| `files_open_folder` | `folder` | a folder crumb in the open file's header (`g`) |
+| `files_back` | `view` (`"grid"` or anything else) | back (`p`): `Jic` (the grid expands nothing), or after a reveal just close |
+| `files_reload` | | Reload (`v`): lists again, retries failed reads (a mismatch too), looks for a path again |
+| `files_languages` | `extensions` (list, a leading dot and case ignored) | Q7: what the highlighter knows; Code = extension in it. Nothing is Code until sent |
+
+Watch: `plugin.droid.droid_watch_files({ workstream, on })`, on while the tab is drawn (Q8: 15 s listing while drawn, none otherwise, listed at once when drawn again; what was listed stays meanwhile).
+
+## Published: `plugin.droid.droid.files[workstream]` (only drawn tabs)
+
+The full field list is `files_bridge.rs`'s module comment. In short: `key` (redraw on change), `space?`, `state` (`loading`/`error`/`empty`/`ready`: the body with no document), `truncated` ("Showing the first {{count}} files", 500), `can_add`, `explorer = { folder, folder_name, query, searching, results?, kind?, kinds, clear_filters, sort, sorts, expanded, active?, scroll, crumbs, parent?, add_folder, empty? ("no_matching"/"no_kind"), rows }`, `open? = { by, id?, path, name, kind, crumbs, from_tree, file_state ("present"/"deleted"/"missing"), last_version, reloading, doc? }`.
+
+- Rows: `{ id, type, name, path, depth, modified? (Unix ms; the plugin words it, Q5), expanded, items, kind, folder_path, document }`. Grid tiles = rows of depth 0; a folder tile shows `items`, a file tile its `modified`, or `folder_path` while searching (Q9).
+- `add_folder` is where an addition or drop goes ("" while searching, Q9); the drop overlay names `folder_name` ("" → "Shared files").
+- `open.doc` is for Zeron's `FileViewer` (Q5): `{ path, state = "loading" | "ready" | "binary" | "error", text?, content_type?, size? }`; nil while the banner alone shows (deleted or missing with nothing read). `ready` with `text = ""` is Zeron's empty state.
+- Banners are Factory's (Q5): `file_state == "deleted"` → "This file was deleted" + `last_version` ? "You're viewing its last version." : "Its contents are no longer available."; `"missing"` → "Not in the shared folder".
+
+## For the next parts
+
+- **B16b**: words for `kinds`/`sorts` keys are Factory's `missionFilesExplorer.kinds.*`, `.sort.*` (plugin locale). The keys (Q6) work over `rows` in order. View mode lives in `zeron.store` (Q11); pass it to `files_back`. **Q7 gap:** `ui/ds/syntax/init.luau` exports no extension list (`ALIASES` and highlighter ids are local; `M.languages()` gives ids and names only), so the plugin can't send what `M.language` knows without a way to list it. Settle how before building (an export in a Zeron ds file is an upstream edit: ask).
+- **B16c**: the open file's bytes are in the proxy (`Folders::contents`); `doc.state == "binary"` carries `content_type` and `size`. Images through temp files and PDF/HTML in the web view are yours; `kind` says which. `reloading` drives "Reloading file…".
+- **B16d**: `shared_upload.rs` and `photo_metadata.rs` are here with their tests; `Files::reveal(workstream, folder, path)` is `m` (pendingReveal); `can_add` should also go false while an addition runs (`Ye`). Not built: transfers, `files_download`, `files_add`, `files_answer`, `files_cancel`, `files_dismiss`, zip, Downloads (Q14).
+- **B16e**: call `files_open_path` with the `<rest>` of a `…/spaces/<space>/docs/<rest>` link and open the tab.
+- Deviation rows still due from the later parts: Q2 (two file rows, B16b), Q5 (Zeron's words, B16b/c), row 81 narrowed (Q3, B16c), row 87 closed (Q14, B16d), row 88's width/folders closed and search rewritten (Q11, Q14, B16c). B16a added row 162 (Q8) and extended row 130 (the find and the tab are bounded too).

@@ -27,6 +27,10 @@ Stay inside `apps/zgx/src/plugins/droid/` (and `grants.rs`). The Droid driver ne
 
 The look (decided by session 27, `decisions.md`, no mockup): the list on Zeron's `ds/data_table` (Name, Modified, Kind; a header click sorts; folders open in place), grid tiles on Zeron's raised surface. After B16a. The work: 5.25's B16b: the "Shared files" panel tab and its own panel-home row (Q2), toolbar (search, Sort and Type popovers, List/Grid, the + menu), path row and crumbs, list with column headers and expanding folders, grid tiles, empty states, "Showing the first 500", the row menu, the keys in Luau (Q6, GPUI's key tests rewritten as plugin tests). Wires Migration's file chips (row 134) and Automations' "Open skills" (row 126) through `files_open_path`, closing those rows' held parts.
 
+**Q7's extension list (session 27's call, from B16a's report):** `ui/ds/syntax/init.luau` exports no extension list (`ALIASES` is private; `M.languages()` gives ids and names only), so until one is sent nothing is Code. Add a small export there (a few lines, e.g. `M.extensions()` returning the known extensions), Zeron's own file, and have the plugin send it once with `files_languages`; re-bless the v2 guard only if the file has a v2 copy. A proxy-side copy of the list would drift from the viewer's highlighter, which Q7 rules out.
+
+B16a's built pieces are mapped in `reference/zgx-droid-shared-files.md` (the published `droid.files[workstream]` shape, the asks, the reader).
+
 ## B16c: the open file
 
 After B16a. 5.25's B16c: `FilesPane` with the read-only `FileTree` (`reveal` on the open file, Download in `more_menu`) beside `FileViewer`; the header (Back, crumbs, source/preview, Reload, Download, Copy, tree toggle); states and banners in Zeron's words where `FileViewer` has them (Q5); images through temp files; PDF and HTML inline in the plugin's web view (Q3; row 81 narrowed to what still can't render, checked headless where possible); Escape and Alt+Left; the tree's visibility and width kept in `zeron.store` (Q11).
@@ -45,4 +49,4 @@ The files changed and why, each behaviour's Factory line or the user's answer, d
 
 ## Status
 
-- 2026-11-17, session 27: brief written. Nothing started.
+- 2026-11-17, session 27: brief written. **B16a committed** `56356959` (170 passed in `plugins::droid` + `i18n_tests`; deviation 162 added, 130 extended). Its keep-file is `reference/zgx-droid-shared-files.md`. Left for later parts: Q7's extension export (B16b), images/PDF/HTML bytes (B16c), transfers, zip, Downloads and `can_add` while adding (B16d), links (B16e); deviation rows for Q2, Q5, 81, 87, 88.
