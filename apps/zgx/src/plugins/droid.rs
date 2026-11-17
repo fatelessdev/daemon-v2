@@ -43,6 +43,12 @@
 //! chat's session state and told to the plugin as `sessions[chat].events`,
 //! with a handoff's new chat's `continues`.
 //!
+//! And a workstream's Shared files tab while a plugin draws it (files.rs,
+//! its rules in shared_files.rs, read from the shared folder by
+//! shared_folder.rs), published as `files = { [workstream] = { key, space?,
+//! state, truncated, can_add, explorer, open? } }` (files_bridge.rs says
+//! what each holds), and asked of through `droid_call`'s `files_*`.
+//!
 //! Next, not wired yet: `missions` (`ListMissions`), the session state's
 //! loops and returned draft, and `LaunchDroidWorkstream`.
 
@@ -59,6 +65,8 @@ mod bridge;
 mod context_breakdown;
 mod copy_markdown;
 mod create_skill;
+mod files;
+mod files_bridge;
 mod ledger;
 mod listener_flow;
 mod listeners;
@@ -66,6 +74,7 @@ mod listeners_bridge;
 mod new_chat;
 #[cfg(test)]
 mod page_tests;
+mod photo_metadata;
 mod progress;
 mod progress_bridge;
 mod rewind;
@@ -74,7 +83,9 @@ mod session_actions_bridge;
 mod session_search;
 mod session_watch;
 mod session_watch_bridge;
+mod shared_files;
 mod shared_folder;
+mod shared_upload;
 mod spec;
 mod spec_bridge;
 
@@ -102,6 +113,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // Daemon: Droid's sessions searched for the palette, and a hit opened
         // (session_search.rs).
         Some(op) if session_search::OPS.contains(&op) => session_search::call(op, asked),
+        // A workstream's Shared files tab (files.rs).
+        Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
         // Daemon: a spec's or mission's review (spec.rs), a chat's session
         // actions (session_actions.rs).
         Some(op) => match (spec::call(op, asked), session_actions::call(op, asked)) {
@@ -149,6 +162,9 @@ pub enum Asked {
     /// Daemon: one of a chat's session actions (session_actions.rs,
     /// session_actions_bridge.rs).
     SessionOp(session_actions::Op),
+    /// What a workstream's Shared files tab asks (files.rs,
+    /// files_bridge.rs).
+    Files(files::Op),
 }
 
 /// How an engine call's answer reaches the plugin.
@@ -311,6 +327,9 @@ pub struct Proxy<S, W, E> {
     pub reports: progress::Reports,
     /// The plugins that show the reviews the chats wait on (spec.rs).
     pub reviews: spec::Reviews,
+    /// The workstreams whose Shared files tab plugins draw, and each
+    /// workstream's explorer and open file (files.rs).
+    pub files: files::Files,
 }
 
 /// The engine's calls behind it.
@@ -344,6 +363,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             folders: Default::default(),
             reports: Default::default(),
             reviews: Default::default(),
+            files: Default::default(),
         }
     }
 }
@@ -463,11 +483,13 @@ impl<S, W, E> Proxy<S, W, E> {
             "listeners": listeners,
             "progress": progress,
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
+            "files": self.files.published(self.listing.as_ref(), &self.folders),
         })
     }
 
     /// Every plugin to publish to: those showing the workstreams, the
-    /// automations, a chat, a workstream's listeners or its Migration tab.
+    /// automations, a chat, a workstream's listeners, its Migration tab or
+    /// its Shared files tab.
     pub fn showing(&self) -> BTreeSet<&String> {
         self.watching
             .iter()
@@ -476,6 +498,7 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(self.listening.values().flatten())
             .chain(self.reports.showing.values().flatten())
             .chain(&self.reviews.watching)
+            .chain(self.files.showing.values().flatten())
             .collect()
     }
 
@@ -499,6 +522,51 @@ impl<S, W, E> Proxy<S, W, E> {
     pub fn sync_progress(&mut self) {
         let wanted = self.reports.wanted(self.listing.as_ref());
         self.reports.sync(&self.folders, &wanted);
+    }
+
+    /// The shared folders the Shared files tabs read, as the listing and
+    /// what's drawn leave them: each drawn tab's, every 15 s, none once it
+    /// isn't drawn (files.rs, 5.25 Q8). What each folder newly read asks.
+    pub fn read_files(&mut self) -> Vec<shared_folder::Start> {
+        let wanted = self.files.wanted(self.listing.as_ref());
+        self.folders.read_only(files::READER, &wanted, files::Files::picks())
+    }
+
+    /// Whether a drawn Shared files tab reads folder `space`.
+    pub fn files_read(&self, space: &str) -> bool {
+        self.files.wanted(self.listing.as_ref()).contains_key(space)
+    }
+
+    /// What the drawn tabs' open files ask now: the reads to start (by
+    /// folder; `retry`, a failed one too) and the paths to look for
+    /// (`listed`: after a listing, as files.rs `finds_due`).
+    pub fn files_due(&mut self, retry: bool, listed: bool) -> (Vec<(String, shared_folder::ReadTry)>, Vec<files::FindTry>) {
+        let mut reads = Vec::new();
+        for (space, keys) in self.files.demands(self.listing.as_ref(), &self.folders) {
+            reads.extend(self.folders.want(files::READER, &space, &keys, retry).into_iter().map(|r| (space.clone(), r)));
+        }
+        let finds = self.files.finds_due(self.listing.as_ref(), &self.folders, listed);
+        (reads, finds)
+    }
+
+    /// What a plugin asked of a Shared files tab, done: the folder to list
+    /// now, if it asks one.
+    pub fn files_act(&mut self, op: files::Op) -> Option<String> {
+        match op {
+            files::Op::Languages(languages) => {
+                self.files.set_languages(languages);
+                None
+            }
+            files::Op::Tab { workstream, act } => {
+                let space = files::space_of(self.listing.as_ref(), &workstream);
+                // (Reload tries every failed read again, a mismatch too.)
+                if let (files::Act::Reload, Some(space)) = (&act, &space) {
+                    self.folders.unmark(space);
+                }
+                let list = self.files.act(&workstream, act, self.listing.as_ref(), &self.folders);
+                space.filter(|_| list)
+            }
+        }
     }
 
     /// Plugin `plugin` showing workstream `workstream`'s listeners, or no
@@ -898,7 +966,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.
@@ -1004,6 +1072,40 @@ mod tests {
         assert!(proxy.stale());
         assert_eq!(proxy.published()["workstreams"][0]["state"], "idle");
         assert!(!proxy.stale(), "nothing left to drop");
+    }
+
+    #[test]
+    fn a_drawn_shared_files_tab_reads_its_folder_and_its_open_file_on_demand() {
+        let mut proxy = Plain::default();
+        list(&mut proxy, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+        // Asked through `droid_call`, with "droid" only.
+        let asked = json!({ "op": "files_open", "workstream": "lead", "id": "d1" });
+        assert!(call(&asked, |p| p == "github").unwrap_err().contains("wasn't allowed"));
+        let Asked::Files(open) = call(&asked, |p| p == "droid").unwrap() else { panic!() };
+        // Not drawn: nothing read, nothing published.
+        assert_eq!(proxy.read_files(), []);
+        assert_eq!(proxy.published()["files"], json!({}));
+        proxy.files.show("droid", "lead", true);
+        assert!(proxy.showing().contains(&"droid".to_string()));
+        assert_eq!(proxy.read_files(), [shared_folder::Start { space: "sp".into(), list_now: true, start_loop: true }]);
+        assert!(proxy.files_read("sp") && !proxy.files_read("other"));
+        let ticket = proxy.folders.list_wanted("sp").unwrap();
+        proxy.folders.listed("sp", ticket, Some(&json!({ "documents": [{ "id": "d1", "path": "a.md", "version": "3" }], "truncated": false })));
+        assert_eq!(proxy.files_act(open), None, "opening a row lists nothing");
+        let (reads, finds) = proxy.files_due(false, false);
+        assert_eq!((reads.len(), finds.len()), (1, 0));
+        assert_eq!((reads[0].0.as_str(), reads[0].1.id.as_str(), reads[0].1.version.as_str()), ("sp", "d1", "3"));
+        proxy.folders.read_landed("sp", "d1", "3", reads[0].1.ticket, Some(&json!({ "text": "hi" })));
+        let shown = &proxy.published()["files"]["lead"];
+        assert_eq!((shown["open"]["doc"]["text"].as_str(), shown["explorer"]["rows"][0]["name"].as_str()), (Some("hi"), Some("a.md")));
+        // Reload lists the folder again.
+        let reload = call(&json!({ "op": "files_reload", "workstream": "lead" }), |p| p == "droid").unwrap();
+        let Asked::Files(reload) = reload else { panic!() };
+        assert_eq!(proxy.files_act(reload), Some("sp".to_string()));
+        // No longer drawn: let go.
+        proxy.files.show("droid", "lead", false);
+        assert_eq!(proxy.read_files(), []);
+        assert!(!proxy.files_read("sp"));
     }
 
     #[test]

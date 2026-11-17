@@ -12,7 +12,7 @@ use zgx_script::Value;
 
 use super::super::{Bridge, call, value_json};
 use super::automations::READ_BOUND;
-use super::shared_folder::{LIST, Listed, READ, ReadTry, Start};
+use super::shared_folder::{LIST, Listed, MISMATCH, READ, ReadTry, Start};
 
 impl Bridge {
     /// Plugin `plugin` showing a workstream's listeners (`{ workstream, on
@@ -80,7 +80,7 @@ impl Bridge {
 
     /// Folder `space`'s listing read: one on its way at a time (at most one
     /// more wanted after it), its answer or `READ_BOUND`, whichever is first.
-    fn droid_folder_list(self: &Rc<Self>, space: &str) {
+    pub(super) fn droid_folder_list(self: &Rc<Self>, space: &str) {
         let Some(ticket) = self.droid.borrow_mut().folders.list_wanted(space) else { return };
         let (me, at) = (Rc::downgrade(self), space.to_string());
         self.tasks.spawn(async move {
@@ -110,6 +110,8 @@ impl Bridge {
         if moved {
             self.droid_publish();
         }
+        // (A Shared files tab's open file, files_bridge.rs.)
+        self.droid_files_folder_listed(space);
         if again {
             self.droid_folder_list(space);
         }
@@ -117,7 +119,7 @@ impl Bridge {
 
     /// One document of folder `space` read, its answer or `READ_BOUND`,
     /// whichever is first; a failure is tried again with the next listing.
-    fn droid_folder_read(self: &Rc<Self>, space: &str, read: ReadTry) {
+    pub(super) fn droid_folder_read(self: &Rc<Self>, space: &str, read: ReadTry) {
         let (me, at, r) = (Rc::downgrade(self), space.to_string(), read.clone());
         self.tasks.spawn(async move {
             let answer = call(READ, json!({ "spaceId": at, "documentId": r.id })).await;
@@ -138,7 +140,12 @@ impl Bridge {
         let (on_way, moved) = {
             let mut d = self.droid.borrow_mut();
             let on_way = d.folders.on_way(space, &read.id, &read.version, read.ticket);
-            (on_way, d.folders.read_landed(space, &read.id, &read.version, read.ticket, answer.as_ref().ok()))
+            let moved = d.folders.read_landed(space, &read.id, &read.version, read.ticket, answer.as_ref().ok());
+            // (The Shared files tab doesn't read such bytes again by itself.)
+            if on_way && answer.as_ref().is_err_and(|why| why.contains(MISMATCH)) {
+                d.folders.mismatched(space, &read.id, &read.version);
+            }
+            (on_way, moved)
         };
         // (Only the read on its way: the bound passing after its answer is quiet.)
         if let (true, Err(why)) = (on_way, &answer) {

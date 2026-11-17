@@ -24,6 +24,17 @@
 //! each document's `updatedAt`, and whether a version has been read
 //! (`settled`).
 //!
+//! For the Shared files tab (B16a, files.rs) a reader also asks for exact
+//! documents on demand (`want`: the open file, at the version it wants), read
+//! whole, text or bytes, as Factory's file view reads one (`tau` R:897572,
+//! one query per id and version, `staleTime: Infinity`; the bytes `Oau`
+//! R:898593). A demanded read that failed says so (`failed`) until one
+//! lands, and is tried again with each listing, which for a shown folder is
+//! every 15 s: Factory's `refetchInterval` of 15 s while a read is in error
+//! (`iau`, `Lau` R:898684). The last demanded read of each folder is kept
+//! (`last_read`), as Factory's `spaceDocumentLastRead`: what a file deleted
+//! since still shows, and what a newer version shows until it is read.
+//!
 //! Every listing and every read has its own ticket and is bounded by the
 //! bridge at `automations::READ_BOUND`, as the proxy's other reads are
 //! (deviations 129, 130): one that never answers counts as failed then, so
@@ -43,6 +54,12 @@ use super::automations::Read;
 /// The engine's calls (crates/rpc/src/lib.rs `methods`).
 pub const LIST: &str = "ListSharedFiles";
 pub const READ: &str = "ReadSharedFile";
+
+/// How a read of bytes that don't match their recorded size and hash
+/// fails: the Droid driver's words (crates/harness/src/droid/shared_folder.rs
+/// `file_bytes`), Factory's `t5e` message (R:897244), passed through the
+/// engine's `ReadSharedFile` as its error.
+pub const MISMATCH: &str = "does not match its recorded size and hash";
 
 /// How often a reader wants the listing read again (Factory's `fk`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,7 +97,8 @@ pub struct Document {
 }
 
 impl Document {
-    fn of(v: &Json) -> Option<Document> {
+    /// A document as the listing, or `FindSharedFile`, names it.
+    pub fn of(v: &Json) -> Option<Document> {
         Some(Document {
             id: v["id"].as_str()?.to_string(),
             path: v["path"].as_str()?.to_string(),
@@ -98,6 +116,38 @@ impl Document {
 
 /// Which documents a reader wants read whole.
 pub type Picks = fn(&Document) -> bool;
+
+/// A document's version as read whole (`ReadSharedFile`'s answer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Contents {
+    /// A text document's body.
+    Text(String),
+    /// A binary upload's bytes and its type.
+    Bytes { content_type: String, bytes: Vec<u8> },
+}
+
+impl Contents {
+    /// What an answer read: its text, its bytes, or nothing (`notFound`, or
+    /// bytes that don't decode).
+    fn of(answer: &Json) -> Option<Contents> {
+        use base64::Engine as _;
+        if let Some(text) = answer["text"].as_str() {
+            return Some(Contents::Text(text.to_string()));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(answer["base64"].as_str()?).ok()?;
+        Some(Contents::Bytes { content_type: answer["contentType"].as_str().unwrap_or_default().to_string(), bytes })
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Contents::Text(text) => Some(text),
+            Contents::Bytes { .. } => None,
+        }
+    }
+}
+
+/// A document's id and version, as read.
+pub type Key = (String, String);
 
 /// A document read to start: its id and version, and the read's ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,19 +198,45 @@ struct Folder {
     failed: bool,
     truncated: bool,
     reading: Read,
-    /// What each `(id, version)` read gave: its text, or none (not found,
-    /// or no text).
-    texts: HashMap<(String, String), Option<String>>,
+    /// What each `(id, version)` read gave: its contents, or none (not
+    /// found, or bytes that don't decode).
+    texts: HashMap<Key, Option<Contents>>,
     /// The reads on their way, by `(id, version)`: their tickets.
-    on_way: HashMap<(String, String), u64>,
+    on_way: HashMap<Key, u64>,
     tickets: u64,
     /// Its loop runs (listeners_bridge.rs `droid_folder_loop`).
     looping: bool,
+    /// The documents each reader asks for on demand (`want`).
+    demand: HashMap<&'static str, HashSet<Key>>,
+    /// The demanded reads whose latest try failed: whether as bytes that
+    /// don't match their size and hash (`MISMATCH`), not tried again by a
+    /// listing.
+    unread: HashMap<Key, bool>,
+    /// The last demanded read that landed: its id, version and contents.
+    last_read: Option<(String, String, Option<Contents>)>,
+    /// How many listings have landed, either way.
+    generation: u64,
 }
 
 impl Folder {
     fn pace(&self) -> Option<Pace> {
         self.readers.values().map(|(p, _)| *p).min()
+    }
+
+    fn demanded(&self, key: &Key) -> bool {
+        self.demand.values().any(|keys| keys.contains(key))
+    }
+
+    /// What was read and isn't wanted any more let go: a demanded read is
+    /// kept while a reader demands it, text while its version is listed (as
+    /// a picking reader's always was); a file's bytes, which can be large,
+    /// only while demanded.
+    fn prune(&mut self) {
+        let listed: HashSet<Key> = self.listing.iter().flatten().map(Document::key).collect();
+        let demand = &self.demand;
+        let demanded = |k: &Key| demand.values().any(|keys| keys.contains(k));
+        self.texts.retain(|k, c| demanded(k) || (listed.contains(k) && !matches!(c, Some(Contents::Bytes { .. }))));
+        self.unread.retain(|k, _| demanded(k));
     }
 }
 
@@ -180,6 +256,9 @@ impl Folders {
         for (space, folder) in &mut self.spaces {
             if !wanted.contains_key(space) {
                 folder.readers.remove(reader);
+                if folder.demand.remove(reader).is_some() {
+                    folder.prune();
+                }
             }
         }
         for (space, pace) in wanted {
@@ -229,6 +308,7 @@ impl Folders {
             return Listed::Stale;
         }
         let again = folder.reading.finish();
+        folder.generation += 1;
         let documents = answer.and_then(|a| a["documents"].as_array()).map(|d| d.iter().filter_map(Document::of).collect::<Vec<_>>());
         let Some(documents) = documents else {
             let moved = !std::mem::replace(&mut folder.failed, true);
@@ -237,8 +317,10 @@ impl Folders {
         let recovered = std::mem::replace(&mut folder.failed, false);
         let truncated = answer.is_some_and(|a| a["truncated"].as_bool() == Some(true));
         let moved = recovered || folder.listing.as_ref() != Some(&documents) || folder.truncated != truncated;
-        let listed: HashSet<(String, String)> = documents.iter().map(Document::key).collect();
-        folder.texts.retain(|k, _| listed.contains(k));
+        let listed: HashSet<Key> = documents.iter().map(Document::key).collect();
+        let demand = &folder.demand;
+        folder.texts.retain(|k, _| listed.contains(k) || demand.values().any(|keys| keys.contains(k)));
+        folder.unread.retain(|k, _| listed.contains(k) || demand.values().any(|keys| keys.contains(k)));
         let mut reads = Vec::new();
         for d in &documents {
             let key = d.key();
@@ -265,10 +347,106 @@ impl Folders {
             return false;
         }
         folder.on_way.remove(&key);
-        let Some(answer) = answer else { return false };
-        // (`notFound`, or a binary answer: read, with no text.)
-        folder.texts.insert(key, answer["text"].as_str().map(str::to_string));
+        let demanded = folder.demanded(&key);
+        let Some(answer) = answer else {
+            // (Nothing new for a picking reader; a demanded read says so.)
+            if demanded {
+                folder.unread.insert(key, false);
+            }
+            return demanded;
+        };
+        folder.unread.remove(&key);
+        // (`notFound`: read, with nothing.)
+        let contents = Contents::of(answer);
+        if demanded {
+            folder.last_read = Some((key.0.clone(), key.1.clone(), contents.clone()));
+        }
+        folder.texts.insert(key, contents);
         true
+    }
+
+    /// Reader `reader` asks for exactly `docs` of `space` read whole, each
+    /// `(id, version)` (none: nothing now); what it asked before and no
+    /// reader wants any more is let go. The reads to start now: each not
+    /// read at its version, not on its way, and, unless `retry`, not failed
+    /// already (a failed one is tried again with each listing, which asks
+    /// with `retry`). Nothing for a folder no reader shows.
+    pub fn want(&mut self, reader: &'static str, space: &str, docs: &[Key], retry: bool) -> Vec<ReadTry> {
+        let Some(folder) = self.spaces.get_mut(space).filter(|f| !f.readers.is_empty()) else { return Vec::new() };
+        let now: HashSet<Key> = docs.iter().cloned().collect();
+        if folder.demand.get(reader).map_or(!now.is_empty(), |was| *was != now) {
+            if now.is_empty() {
+                folder.demand.remove(reader);
+            } else {
+                folder.demand.insert(reader, now);
+            }
+            folder.prune();
+        }
+        let mut reads = Vec::new();
+        for key in docs {
+            if folder.texts.contains_key(key) || folder.on_way.contains_key(key) || folder.unread.get(key).is_some_and(|mismatch| !retry || *mismatch) {
+                continue;
+            }
+            folder.tickets += 1;
+            folder.on_way.insert(key.clone(), folder.tickets);
+            reads.push(ReadTry { id: key.0.clone(), version: key.1.clone(), ticket: folder.tickets });
+        }
+        reads
+    }
+
+    /// Document `id` at `version` of `space` as read: its contents, or none
+    /// (not found); `None` while it hasn't been.
+    pub fn contents(&self, space: &str, id: &str, version: &str) -> Option<Option<&Contents>> {
+        let read = self.spaces.get(space)?.texts.get(&(id.to_string(), version.to_string()))?;
+        Some(read.as_ref())
+    }
+
+    /// Whether demanded document `id` at `version` failed its latest read.
+    pub fn failed(&self, space: &str, id: &str, version: &str) -> bool {
+        self.spaces.get(space).is_some_and(|f| f.unread.contains_key(&(id.to_string(), version.to_string())))
+    }
+
+    /// Demanded document `id` at `version`'s failed read was bytes that
+    /// don't match their size and hash (`MISMATCH`): not tried again with
+    /// the listings, as `Lau` (R:898684) refetches every error but
+    /// Factory's `MissionSpaceFileMismatchError` (`t5e`, R:897244).
+    pub fn mismatched(&mut self, space: &str, id: &str, version: &str) {
+        if let Some(mismatch) = self.spaces.get_mut(space).and_then(|f| f.unread.get_mut(&(id.to_string(), version.to_string()))) {
+            *mismatch = true;
+        }
+    }
+
+    /// Every failed read of `space` tried again with the next listing, a
+    /// mismatch too: Reload's `retryFailedRead` refetches every read in
+    /// error (`Pau`, R:898681).
+    pub fn unmark(&mut self, space: &str) {
+        for mismatch in self.spaces.get_mut(space).into_iter().flat_map(|f| f.unread.values_mut()) {
+            *mismatch = false;
+        }
+    }
+
+    /// Whether a read of document `id` at `version` is on its way.
+    pub fn reading(&self, space: &str, id: &str, version: &str) -> bool {
+        self.spaces.get(space).is_some_and(|f| f.on_way.contains_key(&(id.to_string(), version.to_string())))
+    }
+
+    /// The last demanded read of `space` that landed (Factory's
+    /// `spaceDocumentLastRead`): its id, version and contents.
+    pub fn last_read(&self, space: &str) -> Option<(&str, &str, Option<&Contents>)> {
+        let (id, version, contents) = self.spaces.get(space)?.last_read.as_ref()?;
+        Some((id, version, contents.as_ref()))
+    }
+
+    /// Whether `space` has ever been listed (Factory's `data !== undefined`).
+    pub fn has_listing(&self, space: &str) -> bool {
+        self.spaces.get(space).is_some_and(|f| f.listing.is_some())
+    }
+
+    /// How many of `space`'s listings have landed, either way, and whether
+    /// one is on its way: a reload is done once a listing asked after it
+    /// has landed.
+    pub fn listings(&self, space: &str) -> (u64, bool) {
+        self.spaces.get(space).map(|f| (f.generation, f.reading.busy())).unwrap_or_default()
     }
 
     /// Whether read `ticket` of document `id` at `version` is the one on its
@@ -284,14 +462,13 @@ impl Folders {
     }
 
     /// Whether more documents exist than the listing holds (`truncated`).
-    #[allow(dead_code)]
     pub fn truncated(&self, space: &str) -> bool {
         self.spaces.get(space).is_some_and(|f| f.truncated)
     }
 
     /// Document `d`'s text as read at its version, if it has been.
     pub fn text(&self, space: &str, d: &Document) -> Option<&str> {
-        self.spaces.get(space)?.texts.get(&d.key())?.as_deref()
+        self.spaces.get(space)?.texts.get(&d.key())?.as_ref()?.text()
     }
 
     /// Whether document `d` has been read at its version, its text or none
@@ -447,5 +624,83 @@ mod tests {
         assert!(!f.read_landed("sp", "a", "1", hung_read, Some(&json!({ "text": "late" }))), "stale");
         assert!(f.read_landed("sp", "a", "1", reads[0].ticket, Some(&json!({ "text": "now" }))));
         assert_eq!(f.text("sp", &f.documents("sp")[0].clone()), Some("now"));
+    }
+
+    fn nothing(_: &Document) -> bool {
+        false
+    }
+
+    fn key(id: &str, version: &str) -> Key {
+        (id.to_string(), version.to_string())
+    }
+
+    #[test]
+    fn a_demanded_document_is_read_whole_once_a_version_and_its_failure_said() {
+        let mut f = Folders::default();
+        assert_eq!(f.want("files", "sp", &[key("a", "1")], false), [], "a folder no reader shows: nothing");
+        f.read_only("files", &HashMap::from([("sp".to_string(), Pace::Shown)]), nothing);
+        let docs = || Some(listing(&[("a", "notes.md", "1"), ("b", "shot.png", "1")]));
+        assert_eq!(reads(&list(&mut f, "sp", docs())), Vec::<(&str, &str)>::new(), "picks nothing by the listing");
+        let tries = f.want("files", "sp", &[key("a", "1")], false);
+        assert_eq!(tries.len(), 1);
+        assert!(f.reading("sp", "a", "1"));
+        assert_eq!(f.want("files", "sp", &[key("a", "1")], false), [], "on its way");
+        // Failed: said, and not tried again on an ask, only with a listing.
+        assert!(f.read_landed("sp", "a", "1", tries[0].ticket, None), "a demanded read's failure moves what's shown");
+        assert!(f.failed("sp", "a", "1"));
+        assert_eq!(f.want("files", "sp", &[key("a", "1")], false), []);
+        let retry = f.want("files", "sp", &[key("a", "1")], true);
+        assert_eq!(retry.len(), 1);
+        assert!(f.failed("sp", "a", "1"), "said until one lands");
+        assert!(f.read_landed("sp", "a", "1", retry[0].ticket, Some(&json!({ "text": "hi" }))));
+        assert!(!f.failed("sp", "a", "1"));
+        assert_eq!(f.contents("sp", "a", "1"), Some(Some(&Contents::Text("hi".into()))));
+        assert_eq!(f.want("files", "sp", &[key("a", "1")], true), [], "read once a version");
+        assert_eq!(f.last_read("sp"), Some(("a", "1", Some(&Contents::Text("hi".into())))));
+        // Bytes: decoded and kept while demanded.
+        let tries = f.want("files", "sp", &[key("b", "1")], false);
+        f.read_landed("sp", "b", "1", tries[0].ticket, Some(&json!({ "contentType": "image/png", "base64": "AAEC" })));
+        assert_eq!(f.contents("sp", "b", "1"), Some(Some(&Contents::Bytes { content_type: "image/png".into(), bytes: vec![0, 1, 2] })));
+        // Let go: the bytes go, the listed text stays, the last read stays.
+        f.want("files", "sp", &[], false);
+        assert_eq!(f.contents("sp", "b", "1"), None);
+        assert_eq!(f.contents("sp", "a", "1"), Some(Some(&Contents::Text("hi".into()))));
+        assert_eq!(f.last_read("sp").map(|(id, _, _)| id), Some("b"));
+        // Bytes that don't match: not tried again with the listings, until
+        // a Reload asks.
+        let tries = f.want("files", "sp", &[key("b", "1")], false);
+        f.read_landed("sp", "b", "1", tries[0].ticket, None);
+        f.mismatched("sp", "b", "1");
+        assert!(f.failed("sp", "b", "1"));
+        assert_eq!(f.want("files", "sp", &[key("b", "1")], true), []);
+        f.unmark("sp");
+        assert_eq!(f.want("files", "sp", &[key("b", "1")], true).len(), 1);
+        // Not found: read, with nothing.
+        let tries = f.want("files", "sp", &[key("a", "2")], false);
+        f.read_landed("sp", "a", "2", tries[0].ticket, Some(&json!({ "notFound": true })));
+        assert_eq!(f.contents("sp", "a", "2"), Some(None));
+    }
+
+    #[test]
+    fn a_demanded_version_outlives_the_listing_and_the_reader_leaving_lets_it_go() {
+        let mut f = Folders::default();
+        f.read_only("files", &HashMap::from([("sp".to_string(), Pace::Shown)]), nothing);
+        list(&mut f, "sp", Some(listing(&[("a", "notes.md", "1")])));
+        // A version found by its path, beyond what's listed: kept through a
+        // listing that doesn't name it.
+        let tries = f.want("files", "sp", &[key("z", "4")], false);
+        f.read_landed("sp", "z", "4", tries[0].ticket, Some(&json!({ "contentType": "application/pdf", "base64": "AA==" })));
+        list(&mut f, "sp", Some(listing(&[("a", "notes.md", "1")])));
+        assert!(f.contents("sp", "z", "4").is_some());
+        // The reader gone (its tab not drawn): what it demanded let go.
+        f.read_only("files", &HashMap::new(), nothing);
+        assert_eq!(f.contents("sp", "z", "4"), None);
+        // Listings landed, and one on its way.
+        let (landed, busy) = f.listings("sp");
+        assert_eq!((landed, busy), (2, false));
+        f.read_only("files", &HashMap::from([("sp".to_string(), Pace::Shown)]), nothing);
+        f.list_wanted("sp");
+        assert_eq!(f.listings("sp"), (2, true));
+        assert!(f.has_listing("sp") && !f.has_listing("other"));
     }
 }

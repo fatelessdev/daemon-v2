@@ -235,6 +235,12 @@ impl Read {
         self.on_way == Some(ticket)
     }
 
+    /// Whether a try is on its way (the Shared files tab's reload waits on
+    /// it, shared_folder.rs `listings`).
+    pub(super) fn busy(&self) -> bool {
+        self.on_way.is_some()
+    }
+
     /// The read done, either way: whether to read once more now.
     pub(super) fn finish(&mut self) -> bool {
         self.on_way = None;

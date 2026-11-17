@@ -23,8 +23,9 @@ impl Bridge {
     /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs),
     /// what it says in a chat's working word's place (`droid_turn_word`), a
     /// workstream's listeners read (`droid_watch_listeners`,
-    /// listeners_bridge.rs) and a Ledger workstream's progress report read
-    /// (`droid_watch_progress`, progress_bridge.rs).
+    /// listeners_bridge.rs), a Ledger workstream's progress report read
+    /// (`droid_watch_progress`, progress_bridge.rs) and a workstream's Shared
+    /// files tab drawn (`droid_watch_files`, files_bridge.rs).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
@@ -75,6 +76,15 @@ impl Bridge {
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
                     b.droid_watch_progress(&plugin, &asked);
+                }
+            }
+        });
+        // A workstream's Shared files tab drawn (files_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_files"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_files(&plugin, &asked);
                 }
             }
         });
@@ -278,9 +288,11 @@ impl Bridge {
         // row would be listed twice, by session and by chat.)
         crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
         self.droid_publish();
-        // (The listeners' and the Ledger's folders, as the listing leaves them.)
+        // (The listeners', the Ledger's and the Shared files tabs' folders,
+        // as the listing leaves them.)
         self.droid_listeners_listed();
         self.droid_progress_listed();
+        self.droid_files_listed();
         if again {
             self.droid_list();
         }
