@@ -121,3 +121,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 27: engine and zgx built at `28a0aba9`; the installed Daemon stopped on the user's word; R27 brief written (`briefs/R27-in-app-check.md`) and the Haiku checker started; HANDOFF rewritten for session 27.
 - 2026-11-17, session 27: R27 ran (Haiku): most of B18's fixes seen working; item 15 FAIL (skill-creation chat empty), item 24 tooltip placement suspect, 8/11 to recheck (folded tool group), 16-18 blocked; result written in briefs/R27-in-app-check.md.
 - 2026-11-17, session 27 (end): HANDOFF rewritten for session 28: R27's follow-ups as B19a-c and R28, note (b) to ask the user, then B16b and B17a.
+- 2026-11-17, session 27 (end): the user answered R27 note (b): review cards come out of Zeron's tool fold, as Factory (decisions.md; B19d in HANDOFF).
