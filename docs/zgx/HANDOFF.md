@@ -22,6 +22,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 - **B18c committed** `ad916aee` (the tooltip wrapper; 127 passed in `plugins::droid` + `i18n_tests`). `briefs/B18c-handoff.md` deleted.
 - **The user answered** (`decisions.md`, end): B18a's `/` gap → wake the session to list (fallback Factory's rows); B18d → **option 1, patch the engine's snapshot sweep**; no upstream report.
+- **B18d committed** `b67154b3` (the engine keeps snapshots on disk for 60 s after its first sweep; `plugins::snapshot` 4/4; its keep-file is now `reference/zgx-plugin-snapshots.md`). Known unrelated failure: `plugins::templates::tests::plugins_templates_bad_and_taken_ids_are_refused` fails on this laptop because `%TEMP%\x\serve.js` exists.
 - **Running builders (Opus 5.5 high, in the zgx worktree, uncommitted):** B18a (from `briefs/B18a-handoff.md`, with the user's answer sent to it), B18d (the snapshot sweep, `crates/engine/src/plugins/snapshot.rs`), B16a (shared files rules and reader, `apps/zgx/src/plugins/droid/` only). If this session is gone: `git status` in the worktree shows their edits; each writes `briefs/keep/B18a-keep.md`, `B18d-keep.md`, `B16a-keep.md` when done. Review each diff, test, commit.
 - **Briefs written:** `briefs/B17-roster.md` (B17a to B17d; B17b waits on a mockup; B17a waits on B18a for `rpc.rs`) and `briefs/B16-shared-folder.md` (B16a to B16e; B16b waits on a mockup).
 - **Keep-files merged:** `m037-keep.md` and `B18b-keep.md` into `reference/zgx-plugin-ui.md` (and the quote note into `reference/zgx-droid-spec-review.md`); `briefs/keep/` removed (the builders recreate it).
@@ -159,6 +160,7 @@ Earlier in session 26 (the user: "hold onto the test clean up, proceed with the 
 | `reference/zgx-droid-session-watch.md` | B7: the session watch, `chat.turn_word`, the turn foot hook, `OWN_ACTIONS` | From B7's keep-file |
 | `reference/droid-background-tasks.md` | B9: Zeron's task-list surface and Droid's driver pieces | From B9's keep-file |
 | `reference/zgx-chat-wallpaper.md` | B10: wallpaper in chats, headless test recipes | From B10's keep-file |
+| `reference/zgx-plugin-snapshots.md` | B18d: who writes and sweeps `.loaded`, the 60 s start rule, the windowless-engine gap | From B18d's keep-file |
 | `reference/zgx-test-launch.md` | B8: the engine's keeper guard and the test zgx launch script | From B8's keep-file |
 | `reference/zgx-droid-listeners.md` | B11: the shared-folder reader (B12 builds on it), the listeners' published shape, the SDK call, the card and flow, canvas facts, the in-app check's steps | From B11's keep-file |
 | `reference/zgx-droid-ledger.md` | B12: the Ledger's rules, the proxy's `progress` shape, the Migration tab | From B12's keep-file |
