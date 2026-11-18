@@ -930,6 +930,32 @@ pub struct EngineRpc {
 }
 
 impl EngineRpc {
+    /// `ListModels`: `harness`'s catalog (`force`: asked of the agent again),
+    /// a changed one told to plugins (models.updated).
+    async fn list_models(&self, harness: HarnessId, force: bool) -> Result<Vec<zeron_proto::Model>, RpcError> {
+        let lease = std::sync::Arc::new(self.registry.execution_lease(harness).await);
+        let agent = self.registry.resolve(harness).map_err(|e| RpcError::Failed(e.to_string()))?;
+        let models = crate::model_catalogs::list_with_lease(self.repos.data_dir(), agent, force, Some(lease))
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?;
+        if let Some(plugins) = &self.plugins {
+            plugins.agents().observe_models(harness, &models);
+        }
+        Ok(models)
+    }
+
+    /// Droid's catalog listed again after a save that changes which model it
+    /// marks as its default or which custom models it has (the default
+    /// model, `UpdateDroidDefaults` `modelId`; `daemon.upsert_custom_model`,
+    /// `daemon.delete_custom_model`), as Factory's app reads its defaults
+    /// again after a custom model save (`NDo`, R:792160). A failed list
+    /// leaves the save as it is.
+    async fn relist_droid(&self) {
+        if let Err(error) = Box::pin(self.list_models(HarnessId::Droid, true)).await {
+            tracing::warn!(%error, "Droid's models didn't list again after a save");
+        }
+    }
+
     #[allow(clippy::too_many_arguments)] // engine assembly seam, not a public API
     pub fn new(
         sessions: SessionsEngine,
@@ -3481,24 +3507,7 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
-                let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
-                let harness = self
-                    .registry
-                    .resolve(p.harness)
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let models = crate::model_catalogs::list_with_lease(
-                    self.repos.data_dir(),
-                    harness,
-                    p.force,
-                    Some(lease),
-                )
-                .await
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
-                // A catalog that changed is told to plugins (models.updated).
-                if let Some(plugins) = &self.plugins {
-                    plugins.agents().observe_models(p.harness, &models);
-                }
-                RpcReply::value(&models)
+                RpcReply::value(&Box::pin(self.list_models(p.harness, p.force)).await?)
             }
             methods::LIST_SKILLS => {
                 #[derive(Deserialize)]
@@ -4213,14 +4222,29 @@ impl RpcService for EngineRpc {
             }
             methods::LAUNCH_DROID_WORKSTREAM => RpcReply::value(&crate::droid_session::launch_workstream(params).await?),
             methods::CHECK_DROID_FOLDER => RpcReply::value(&crate::droid_session::check_folder(params).await?),
-            methods::DROID_DAEMON_CALL => RpcReply::value(&crate::droid_session::daemon_call(params).await?),
+            methods::DROID_DAEMON_CALL => {
+                let custom_models = matches!(
+                    params.get("method").and_then(|m| m.as_str()),
+                    Some("daemon.upsert_custom_model" | "daemon.delete_custom_model")
+                );
+                let answer = crate::droid_session::daemon_call(params).await?;
+                if custom_models {
+                    self.relist_droid().await;
+                }
+                RpcReply::value(&answer)
+            }
             methods::LIST_SHARED_FILES => RpcReply::value(&crate::droid_session::list_shared_files(params).await?),
             methods::READ_SHARED_FILE => RpcReply::value(&crate::droid_session::read_shared_file(params).await?),
             methods::FIND_SHARED_FILE => RpcReply::value(&crate::droid_session::find_shared_file(params).await?),
             methods::ADD_SHARED_FILE => RpcReply::value(&crate::droid_session::add_shared_file(params).await?),
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();
-                RpcReply::value(&crate::droid_session::defaults(Some(patch)).await?)
+                let default_model = patch.get("modelId").is_some();
+                let answer = crate::droid_session::defaults(Some(patch)).await?;
+                if default_model {
+                    self.relist_droid().await;
+                }
+                RpcReply::value(&answer)
             }
             methods::AUTOMATION_ACTION => {
                 #[derive(Deserialize)]

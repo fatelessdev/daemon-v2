@@ -881,13 +881,18 @@ impl DroidHarness {
     }
 
     /// The models Droid's daemon offers (`daemon.list_models`), as the
-    /// desktop app lists them.
+    /// desktop app lists them, with the one Droid starts a session on marked
+    /// (`daemon.get_default_settings`' `modelId`, [`catalog::models`]).
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         let env = Default::default();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             drop(daemon_host(&exe, &env).await?);
-            store::call(daemon_client::port(&env), "daemon.list_models", json!({})).await
+            let port = daemon_client::port(&env);
+            let models = store::call(port, "daemon.list_models", json!({})).await?;
+            // Unread defaults leave the mark to the first custom model.
+            let defaults = store::call(port, "daemon.get_default_settings", json!({})).await.ok();
+            Ok::<_, HarnessError>((models, defaults))
         })
         .await
         .unwrap_or_else(|_| {
@@ -895,7 +900,9 @@ impl DroidHarness {
                 "Droid model discovery timed out".into(),
             ))
         });
-        let models = catalog::models(&result?);
+        let (result, defaults) = result?;
+        let default_id = defaults.as_ref().and_then(|d| d["modelId"].as_str());
+        let models = catalog::models(&result, default_id);
         if models.is_empty() {
             return Err(HarnessError::Protocol(
                 "Droid returned no models; sign in with `droid` or add customModels to \

@@ -71,9 +71,18 @@ fn level(effort: &str) -> Option<ReasoningLevel> {
 
 /// The models a session may use, in Droid's order: built-in ones the account
 /// has, then the user's own (BYOK `customModels` from settings.json).
-pub(super) fn models(result: &Value) -> Vec<Model> {
+///
+/// One is marked `default`: the model a session started without one runs
+/// on, as Droid picks it. That is `default_id`, the `modelId` of
+/// `daemon.get_default_settings` (the user's `sessionDefaultSettings.model`
+/// as Droid resolves it), when listed; else the first custom model, as
+/// Droid's airgap rule picks one (`SettingsService.getModel`,
+/// `droid/src/services/SettingsService.ts:2715-2745`). Factory's app takes
+/// it from the organisation's settings on Factory's servers (`E1`,
+/// R:913440), which Daemon has none of (deviation 195).
+pub(super) fn models(result: &Value, default_id: Option<&str>) -> Vec<Model> {
     let mut seen = std::collections::HashSet::new();
-    result["models"]
+    let mut models: Vec<(Model, bool)> = result["models"]
         .as_array()
         .into_iter()
         .flatten()
@@ -97,7 +106,7 @@ pub(super) fn models(result: &Value) -> Vec<Model> {
                 .collect();
             levels.sort();
             levels.dedup();
-            Some(Model {
+            Some((Model {
                 id: id.into(),
                 label: label.into(),
                 description: (row["isCustom"] == true).then(|| "Your own model (BYOK)".into()),
@@ -105,9 +114,17 @@ pub(super) fn models(result: &Value) -> Vec<Model> {
                 options: vec![script_mode(row)],
                 provider: None,
                 default: false,
-            })
+            }, row["isCustom"] == true))
         })
-        .collect()
+        .collect();
+    let default_id = default_id.map(str::trim).filter(|id| !id.is_empty());
+    let marked = default_id
+        .and_then(|id| models.iter().position(|(m, _)| m.id == id))
+        .or_else(|| models.iter().position(|(_, custom)| *custom));
+    if let Some(at) = marked {
+        models[at].0.default = true;
+    }
+    models.into_iter().map(|(m, _)| m).collect()
 }
 
 #[cfg(test)]
@@ -124,7 +141,7 @@ mod tests {
             {"id":"custom:GPT-6-Luna-0","displayName":"duplicate"},
             {"id":"claude-opus-5-5","shortDisplayName":"Opus 5.5","disabled":true},
             {"id":"  ","displayName":"blank"},
-        ]}));
+        ]}), None);
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["auto", "custom:GPT-6-Luna-0"]
@@ -150,7 +167,7 @@ mod tests {
             {"id":"gpt-6.1-sol","defaultToolExecutionMode":"script_only"},
             {"id":"custom:Gemini-3.8-Flash-2","defaultToolExecutionMode":"direct_only"},
             {"id":"older-droid-without-the-field"},
-        ]}));
+        ]}), None);
         let defaults: Vec<_> = models
             .iter()
             .map(|m| (m.options[0].id.as_str(), m.options[0].default_choice.as_str()))
