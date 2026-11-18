@@ -6,7 +6,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-18, session 32. B16 and B17 are done and committed on the zgx branch (last code commit `d3fff3dd`). The in-app check R30 ran (`briefs/R30-in-app-check.md`, Result): B16b to B16e and B17b/c pass; one bug was fixed (`d3fff3dd`). Open: B21's proposal row still reads "awaiting approval" in the app, and Escape doesn't leave an open shared file in the app. Next: diagnose those two ("Do next" step 1), then the workstream basics.**
+> **State as of 2026-11-18, session 32. B16 and B17 are done and committed on the zgx branch (last code commit `d3fff3dd`). The in-app check R30 ran (`briefs/R30-in-app-check.md`, Result): B16b to B16e and B17b/c pass; one bug was fixed (`d3fff3dd`). Both open bugs diagnosed: B21's in-app FAIL was a stale engine binary (no code bug; the test script now refuses stale builds), and Escape is fixed (`6de8c7bc`). Both are to be seen in the next in-app check. Next: the workstream basics.**
 >
 > - **Session 28 in one paragraph.** Wrote `briefs/B19-r27-fixes.md` from R27 and ran its parts on Opus builders. B19a: the empty skill-creation chat was the debug engine overflowing its 2 MiB worker stack (also R26's "plugins unloaded"); fixed per action, then for the whole engine with 8 MiB workers (the user's pick). B19b: no bug, R27 misread a tooltip's corner; a window-layout test added. B19c: popups are zgx's own windows, hidden under a topmost main window and closed by the real cursor; the helpers fixed and moved to the worktree's `.claude/skills/verify-droid-harness/zgx/`. B19d: review cards stand outside Zeron's tool fold (hook H7 in `chat.rs`, the user's decision). B19f: the flow label is part of its stage (the user chose Factory's way from a mockup, https://claude.ai/artifact/SCUhefSD4DmrNqXjguj2hg). The user left the builders' small Factory gaps to the planning session (decided in `decisions.md`: build the flow's hover look and the create-skill examples lock as B19g; keep Zeron's tooltip delay, row 164; no `userMessageSource`, row 165). Session 27's story is in `status-log.md`.
 >
@@ -45,7 +45,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-1. **Diagnose R30's two open bugs** (`briefs/R30-in-app-check.md`, Result):
+1. **Done (session 32): R30's two open bugs**, see R30's Result. Left from it: re-see B21 and Escape in the next in-app check, and the other notes below. Was: **Diagnose R30's two open bugs** (`briefs/R30-in-app-check.md`, Result):
    - B21's route in the app: the mission proposal is loaded by "show the proposal", then Approve Mission is pressed, and the row keeps reading "awaiting approval" after `DONE {"accepted":true`. B21 `c192c060` passed its harness test and live check, so the app's path differs: trace from the row's state (`reference/zgx-droid-spec-review.md`, B20a and B21 sections).
    - Escape in an open shared file: it works headless (`page_tests_b16b`) but not in the app. Find which handler takes Escape first (the panel's, or the chat's "Stop agent with Escape") against `files_open.luau`'s key handler.
    - Use the `diagnosing-bugs` skill; each fix needs the test that would have caught it.
