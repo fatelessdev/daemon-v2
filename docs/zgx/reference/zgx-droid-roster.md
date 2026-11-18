@@ -75,9 +75,11 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - Lead cards: `plugins-builtin/droid/lead_cards.luau` (before `#chat-composer-dock`; the panel read as it builds); `Agents.open_agent`, `Agents.workstream_of`.
 - H3: `ui/screens/panel/panel_shown.luau` → window shared `zeron.panel_shown` `{ key, open, tab }`; `zeron.panel_shown()`; listed in `grants.rs` `SHARED_READ`.
 
-## Left (B17c)
+- The auto-open (`6250d11a`): in `lead_cards.luau`, a per-lead count kept in the plugin's memory (active set, spawns, baseline); stops for a lead once a file tab shows (row 176). A spawn row shows only while its lead works.
 
-- Q6's auto-open (HANDOFF "Do next" step 1 has the plan).
+## Left
+
+- Nothing of B17.
 
 ## Tests
 

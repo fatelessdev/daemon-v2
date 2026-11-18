@@ -142,3 +142,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 32: B17d committed on zgx (`92463991`): the lead's agent tool runs fold as Factory's (`droid_agent_group.rs`, four `chat.rs` hooks, `open` through ds/transcript and ds/activity, names from `Proxy::peers`). Row 172. New chat test; zgx `chat:: plugins::droid` 275 passed.
 - 2026-11-17, session 32: B17c three parts committed on zgx: H2 the dock (`ea59c091`, row 173), H1 and the split beside the lead (`d5e90189`, row 174), H4 the message box words (`74b00b1b`, v2 guard blessed). Left: H3, the attention card and activity line, the auto-open.
 - 2026-11-18, session 32: B17c lead cards (`12f57239`, row 175) and H3 (`ae6f1e39`, row 175 closed) committed on zgx. Left of B17: the auto-open (Q6).
+- 2026-11-18, session 32: B17c's auto-open committed (`6250d11a`, row 176): B17 done. The user asked for B16c to B16e, an in-app check and the workstream basics in this session.
