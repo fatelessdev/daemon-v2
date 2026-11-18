@@ -319,6 +319,9 @@ pub struct Chat {
     /// mission's worker (`childKind` "worker").
     pub parent: Option<String>,
     pub worker: bool,
+    /// A top-level chat in Mission mode (`missionMode` "on", `mission_mode`
+    /// of its `modelOptions`): a mission's orchestrator, started or not.
+    pub mission: bool,
 }
 
 /// The chats a workstream row can be: a lead, or one with a session on this
@@ -334,7 +337,9 @@ pub fn chats_of(chats: &Json, here: &str) -> Vec<Chat> {
             let session = c["harnessSessionId"].as_str().filter(|s| !s.is_empty());
             let lead = c["parentChatId"].is_null()
                 && c["config"]["modelOptions"].as_object().is_some_and(zeron_proto::mission::mission_v2);
-            if !lead && !(device == here && session.is_some()) {
+            let mission = c["parentChatId"].is_null()
+                && c["config"]["modelOptions"].as_object().is_some_and(zeron_proto::mission::mission_mode);
+            if !lead && !(device == here && (session.is_some() || mission)) {
                 return None;
             }
             let at = c["lastMessageAt"].as_str().or(c["createdAt"].as_str()).and_then(millis);
@@ -348,6 +353,7 @@ pub fn chats_of(chats: &Json, here: &str) -> Vec<Chat> {
                 at,
                 parent: c["parentChatId"].as_str().map(str::to_string),
                 worker: c["childKind"].as_str() == Some("worker"),
+                mission,
             })
         })
         .collect()
@@ -603,7 +609,23 @@ impl<S, W, E> Proxy<S, W, E> {
             "launches": self.launches.published(),
             "mission": self.missions_published(chrono::Utc::now().timestamp_millis()),
             "missions": (!self.missions_page.watching.is_empty()).then(|| self.missions_page.published(&self.chats, self.here.as_deref())),
+            "mission_chats": self.mission_chats(),
         })
+    }
+
+    /// `mission_chats = { [chat] = orchestrator chat }`: each mission's
+    /// orchestrator chat (itself) and each of its workers' chats (B24c: what
+    /// a chat's Mission tab, header and lock follow).
+    fn mission_chats(&self) -> serde_json::Map<String, Json> {
+        let missions: BTreeSet<&str> = self.chats.iter().filter(|c| c.mission).map(|c| c.id.as_str()).collect();
+        self.chats
+            .iter()
+            .filter_map(|c| match (&c.parent, c.mission) {
+                (_, true) => Some((c.id.clone(), json!(c.id))),
+                (Some(parent), _) if c.worker && missions.contains(parent.as_str()) => Some((c.id.clone(), json!(parent))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Each drawn Shared files tab, its transfers with it (`transfer`;
@@ -1101,7 +1123,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

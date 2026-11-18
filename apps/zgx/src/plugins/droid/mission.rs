@@ -526,6 +526,7 @@ fn log_row(e: &ProgressLogEntry, snapshot: &MissionSnapshot, root: Option<&str>,
         "worker": worker,
         "at": e.timestamp().and_then(ms),
         "run_ms": run,
+        "run": run.map(run_time),
         "tone": tone,
     })
 }
@@ -679,7 +680,7 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
             let workers: Vec<Json> = known
                 .iter()
                 .filter(|s| s.feature.as_deref() == Some(f.id.as_str()))
-                .map(|s| json!({ "session": s.session, "label": label(s), "title": chat_title(s), "run_ms": s.run_ms, "run_from": s.run_from_ms, "done": s.done }))
+                .map(|s| json!({ "session": s.session, "label": label(s), "title": chat_title(s), "run_ms": s.run_ms, "run_from": s.run_from_ms, "done": s.done, "run": s.run_ms.filter(|_| s.done).map(run_time) }))
                 .collect();
             let page = json!({
                 "id": f.id,

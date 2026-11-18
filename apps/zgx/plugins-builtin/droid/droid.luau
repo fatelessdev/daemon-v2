@@ -278,6 +278,21 @@
 --   droid.mission.open(id)  a row pressed: a promise of { chat }, the chat
 --                         holding the mission, else a new one in Mission
 --                         mode resumed on it. Failed: the bare reason
+--   droid.mission.settings(chat, patch)  the mission's models and skip
+--                         switches (`patch` { worker_model?, worker_effort?,
+--                         validator_model?, validator_effort?,
+--                         skip_scrutiny?, skip_user_testing? }): { ok }
+--   droid.mission.pause(chat), .resume(chat)  { ok }
+--   droid.mission_of(chat)  in a build function: a function reading the
+--                         orchestrator chat of a mission chat (itself, or a
+--                         worker chat's parent), nil for another chat
+--   droid.mission_watch(chat)  in a build function (`chat` an orchestrator
+--                         chat, or a function giving it): keeps its mission
+--                         watched while the node shows; returns a function
+--                         reading `{ state ("loading" | "none" | "ready"),
+--                         header, models, features, feature, log, sessions,
+--                         lock, workers }` (apps/zgx/src/plugins/droid/
+--                         mission.rs `published`)
 --
 --   droid.folder(title?)  a promise of the folder chosen in the window's
 --                         folder dialog (its path), or nil ("files" too)
@@ -395,13 +410,15 @@ return function(id: string): any
 		end
 	end
 
-	-- What a node shows of a workstream (its listeners, its Migration tab):
+	-- What a node shows of a workstream (its listeners, its Migration tab),
+	-- or of a mission (`field` "chat"):
 	-- how many nodes show each, the host told (`action`, `{ workstream, on
-	-- }`) only as one goes from none to some and back, as `session(chat)`
-	-- is. Gives the function that holds `workstream` (a row's `id`, or a
+	-- }`, or `{ [field], on }`) only as one goes from none to some and back,
+	-- as `session(chat)` is. Gives the function that holds `workstream` (a row's `id`, or a
 	-- function giving it, followed as it changes) for as long as the node
 	-- shows, and returns the workstream it reads now.
-	local function per_team(action: string): (workstream: string | () -> string?) -> () -> string?
+	local function per_team(action: string, field: string?): (workstream: string | () -> string?) -> () -> string?
+		local key = field or "workstream"
 		local count: { [string]: number } = {}
 		local told: { [string]: boolean } = {}
 		local asking: { [string]: boolean } = {}
@@ -410,7 +427,7 @@ return function(id: string): any
 			local now = (count[team] or 0) > 0
 			if now ~= (told[team] == true) then
 				told[team] = if now then true else nil
-				ui.invoke(`{prefix}.{action}`, { workstream = team, on = now })
+				ui.invoke(`{prefix}.{action}`, { [key] = team, on = now })
 			end
 			if not now then
 				count[team] = nil
@@ -621,7 +638,36 @@ return function(id: string): any
 		open = function(id: string): any
 			return ask("mission_open", { id = id })
 		end,
+		settings = function(chat: string, patch: { [string]: any }): any
+			return ask("mission_settings", { chat = chat, patch = patch })
+		end,
+		pause = function(chat: string): any
+			return ask("mission_pause", { chat = chat })
+		end,
+		resume = function(chat: string): any
+			return ask("mission_resume", { chat = chat })
+		end,
 	}
+
+	-- A mission (mission.rs, mission_watch.rs, mission_bridge.rs): its
+	-- orchestrator chat's `WatchMission` held while a node shows it.
+	local watching_mission = per_team("droid_watch_mission", "chat")
+	function M.mission_watch(chat: string | () -> string?): () -> any
+		local of = watching_mission(chat)
+		return function(): any
+			return ((heard:get() or {}).mission or {})[of() or ""]
+		end
+	end
+	-- The orchestrator chat of a mission chat (itself, or a worker's
+	-- parent), nil for any other chat; the window's chats followed while
+	-- the node shows (the workstreams' follow holds them).
+	function M.mission_of(chat: string | () -> string?): () -> string?
+		workstreams()
+		return function(): string?
+			local c = if type(chat) == "function" then (chat :: () -> string?)() else chat :: string
+			return ((heard:get() or {}).mission_chats or {})[c or ""]
+		end
+	end
 
 	M.workstream = {
 		open = function(workstream: string): any

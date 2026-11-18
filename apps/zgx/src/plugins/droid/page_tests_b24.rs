@@ -10,6 +10,8 @@ use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
 use super::automations::{Bound, RESUME_MISSION, session_calls};
+use super::mission_bridge::Op as MissionOp;
+use super::mission_watch::Missions;
 use super::missions_page::{MissionsPage, Op as PageOp};
 use super::{Chat, Opening};
 
@@ -18,8 +20,9 @@ type Told = Rc<RefCell<Vec<(String, Json)>>>;
 /// What a test answers a `droid_call` with (the proxy's rules, played).
 type Answer = Rc<dyn Fn(&Json) -> Result<Json, String>>;
 
-/// The plugin in `fixture`'s place, `answer` answering its `droid_call`s.
-fn page_in(fixture: &str, told: Told, answer: Answer) -> TestApp {
+/// The plugin in `fixture`'s place, `answer` answering its `droid_call`s and
+/// `agents` its `zeron.models`, `zeron.chat_model` and `zeron.set_model`.
+fn page_in(fixture: &str, told: Told, answer: Answer, agents: Answer) -> TestApp {
     let entry = crate::ui_dir().join(fixture);
     let item = builtin("droid");
     let app = TestApp::new(move |runtime| {
@@ -45,6 +48,13 @@ fn page_in(fixture: &str, told: Told, answer: Answer) -> TestApp {
             let out = answer(&v);
             async move { out.map(|a| json_value(&a)) }
         });
+        let heard = told.clone();
+        host.async_action("plugin.droid.agents", move |v: Value| {
+            let v = value_json(&v);
+            heard.borrow_mut().push(("agents".into(), v.clone()));
+            let out = agents(&v);
+            async move { out.map(|a| json_value(&a)) }
+        });
         host.set_plugins(item.plugin().into_iter().collect());
         host
     });
@@ -64,7 +74,7 @@ fn heard(told: &Told, name: &str) -> Vec<Json> {
 }
 
 fn chat(id: &str, session: &str, archived: bool) -> Chat {
-    Chat { id: id.into(), device: "d".into(), title: None, archived, session: Some(session.into()), lead: false, at: None, parent: None, worker: false }
+    Chat { id: id.into(), device: "d".into(), title: None, archived, session: Some(session.into()), lead: false, at: None, parent: None, worker: false, mission: false }
 }
 
 /// The Missions page (B24b), Factory's Mission Control page (`Sjo`): this
@@ -95,7 +105,7 @@ fn the_missions_page_lists_the_missions_and_a_row_opens_its_chat_else_resumes_it
         })
     };
     let told = Told::default();
-    let mut app = page_in("droid_missions_fixture.luau", told.clone(), answer);
+    let mut app = page_in("droid_missions_fixture.luau", told.clone(), answer, Rc::new(|_: &Json| Err("no agents here".into())));
     assert_eq!(app.error(), None);
     assert!(heard(&told, "add_page").iter().any(|v| v.to_string().contains("\"Mission Control\"")), "{:?}", told.borrow());
     assert_eq!(heard(&told, "droid_watch_missions"), vec![json!(true)], "the list wanted while the page shows");
@@ -142,6 +152,93 @@ fn the_missions_page_lists_the_missions_and_a_row_opens_its_chat_else_resumes_it
     app.click("role:radio \"Completed\"");
     app.frames(5);
     assert!(app.tree().contains("\"No completed missions\""), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// The Mission tab (B24c), Factory's mission panel (`MKd`): opened by
+/// itself as the orchestrator's chat shows its mission; the features under
+/// their milestones in `eLo`'s order (finished, under way, not started),
+/// each milestone's in `bKd`'s (completed, in progress, pending,
+/// cancelled); and a Worker model picked sends the mission's settings
+/// (`fJ`: `MissionCommand::Settings` with the worker's model alone and its
+/// starting level), never the Validator's or the chat's own model.
+#[test]
+fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pick_sends_the_missions_settings() {
+    let feature = |id: &str, milestone: &str, status: &str| json!({ "id": id, "description": format!("{id} work"), "status": status, "skillName": "worker", "milestone": milestone });
+    let frame = json!({
+        "state": "running",
+        "title": "Offline sync",
+        "workingDirectory": "C:/work/app",
+        "features": [
+            feature("retry-backoff", "net-layer", "pending"),
+            feature("drop-legacy", "core-sync", "cancelled"),
+            feature("schema-v2", "core-sync", "pending"),
+            feature("delta-upload", "core-sync", "in_progress"),
+            feature("local-cache", "core-sync", "completed"),
+            feature("conflict-ui", "polish", "completed"),
+        ],
+        "progressLog": [{ "type": "mission_accepted", "timestamp": "2026-11-18T10:00:00Z", "title": "Offline sync" }],
+        "missionSettings": { "workerModel": "sonnet", "workerReasoningEffort": "medium", "validationWorkerModel": "sonnet" },
+    });
+    let mut missions: Missions<()> = Missions::default();
+    let tries = missions.show("droid", "c-orch", true).tries;
+    assert!(missions.heard("c-orch", tries[0].ticket, &frame, |_| false));
+    let mission = json!(missions.published(|_| Some("orch".into()), chrono::Utc::now().timestamp_millis()));
+    let models = json!([
+        { "id": "sonnet", "label": "Sonnet", "efforts": ["low", "medium", "high"] },
+        { "id": "opus", "label": "Opus", "efforts": ["low", "medium", "high"] },
+    ]);
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(_) => Ok(json!({ "ok": true })),
+        Err(e) => Err(e),
+    });
+    let agents: Answer = Rc::new(move |v: &Json| match v["op"].as_str() {
+        Some("models") => Ok(models.clone()),
+        Some("chat_model") => Ok(json!({ "chat": "c-orch", "provider": "acp.daemon-droid", "model": "opus", "effort": "high" })),
+        _ => Ok(json!({})),
+    });
+    let told = Told::default();
+    let mut app = page_in("droid_mission_fixture.luau", told.clone(), answer, agents);
+    assert_eq!(app.error(), None);
+    publish(&mut app, json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": {} }));
+    assert!(heard(&told, "droid_watch_mission").contains(&json!({ "chat": "c-orch", "on": true })), "{:?}", told.borrow());
+    assert!(heard(&told, "open_tab").is_empty(), "not before the mission is heard");
+    publish(&mut app, json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": mission }));
+    app.frames(5);
+    let opened = heard(&told, "open_tab");
+    assert_eq!(opened.len(), 1, "opened once: {opened:?}");
+    assert_eq!((&opened[0]["kind"], &opened[0]["data"]["chat"]), (&json!("droid-mission"), &json!("c-orch")));
+    // Features: milestones in `eLo`'s order, features in `bKd`'s.
+    let tree = app.tree();
+    let at = |text: &str| tree.find(&format!("\"{text}\"")).unwrap_or_else(|| panic!("{text}: {tree}"));
+    assert!(at("Milestone 1: Polish") < at("Conflict ui"), "{tree}");
+    assert!(at("Conflict ui") < at("Milestone 2: Core Sync"), "{tree}");
+    let core = ["Milestone 2: Core Sync", "Local cache", "Delta upload", "Schema v2", "Drop legacy", "Milestone 3: Net Layer", "Retry backoff"];
+    for pair in core.windows(2) {
+        assert!(at(pair[0]) < at(pair[1]), "{} before {}: {tree}", pair[0], pair[1]);
+    }
+    assert!(tree.contains("\"2/6\""), "done/total: {tree}");
+    // The Worker row's picker (folded on its model: pressed, its list
+    // opens out): Opus picked.
+    app.click("role:button \"Worker\"");
+    app.frames(20);
+    app.click("role:option \"Sonnet\"");
+    app.frames(20);
+    app.click("role:option \"Opus\"");
+    app.frames(20);
+    let sent: Vec<Json> = heard(&told, "droid_call").into_iter().filter(|v| v["op"] == json!("mission_settings")).collect();
+    assert_eq!(sent.len(), 1, "{:?}\n{}", told.borrow(), app.tree());
+    match super::call(&sent[0], |p| p == "droid") {
+        Ok(super::Asked::Mission(MissionOp::Settings { chat, settings })) => {
+            assert_eq!(chat, "c-orch");
+            assert_eq!((settings.worker_model.as_deref(), settings.worker_reasoning_effort.as_deref()), (Some("opus"), Some("medium")), "{}", sent[0]);
+            assert_eq!((settings.worker_model.as_deref(), settings.worker_reasoning_effort.as_deref()), (Some("opus"), Some("medium")));
+            assert_eq!((settings.validation_worker_model, settings.validation_worker_reasoning_effort), (None, None), "the Validator's left alone");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!heard(&told, "agents").iter().any(|v| v["op"] == json!("set_model")), "the chat's own model left alone");
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }

@@ -682,5 +682,40 @@
       "progress": "Progress",
       "created": "Created"
     }
+  },
+  "mission": {
+    "tab": "Mission details",
+    "none": "No mission data yet.",
+    "models": {
+      "title": "Model",
+      "orchestrator": "Orchestrator",
+      "worker": "Worker",
+      "validator": "Validator",
+      "default": "Default",
+      "experimental": "Experimental",
+      "skip_scrutiny": "Skip scrutiny",
+      "skip_scrutiny_description": "Skip code review validation at milestone boundaries",
+      "skip_user_testing": "Skip user testing",
+      "skip_user_testing_description": "Skip user testing validation at milestone boundaries"
+    },
+    "features": {
+      "title": "Features",
+      "none": "No features defined yet"
+    },
+    "feature": {
+      "back": "Back",
+      "milestone": "Milestone: {milestone}",
+      "unassigned": "Unassigned milestone",
+      "description": "Description",
+      "preconditions": "Preconditions",
+      "expected": "Expected Behavior",
+      "fulfills": "Fulfills",
+      "workers": "Workers"
+    },
+    "log": {
+      "title": "Progress Log",
+      "none": "No progress entries yet",
+      "run": "{ago} · {run} run"
+    }
   }
 }

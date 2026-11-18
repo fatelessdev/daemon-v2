@@ -37,6 +37,12 @@
 --
 -- A spec's or mission proposal's review (plan_pane.luau): the chat panel's
 -- Plan tab, as the Factory desktop app's review panel.
+--
+-- A mission's Mission tab (mission_tab.luau, B24c): Factory's mission
+-- panel in the chat panel of the mission's orchestrator and workers,
+-- opened every time one of their chats is, and from the panel's empty page
+-- (letter M: a mission chat is never a Ledger lead, whose Migration row M
+-- is).
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
@@ -248,6 +254,12 @@ local plan = require("./plan_pane")(zeron, droid)
 zeron.tab(plan.KIND, plan.Tab)
 plan.opener()
 
+local Mission = require("./mission_tab")(zeron, droid)
+zeron.tab(Mission.KIND, function(tab: any): Node
+	return Mission.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
+Mission.opener()
+
 -- The panel's empty page: Migration, Shared files and Automations, in the
 -- order of Factory's right pane launcher (`nMd`, R:784876: progress, then
 -- files, then automations), after Zeron's own rows: Migration only on a
@@ -264,6 +276,7 @@ zeron.place {
 			return ui.div {}
 		end
 		local teams = droid.workstreams()
+		local mission_of = droid.mission_of(session.id)
 		local function lead(): boolean
 			return automations.sessions_of(teams(), session.id) ~= nil
 		end
@@ -296,7 +309,11 @@ zeron.place {
 			end
 			seen = k.n
 			local letter = string.upper(tostring(k.key or ""))
-			if letter == "A" and lead() then
+			if letter == "M" and mission_of() then
+				ui.after(0, function()
+					Mission.tab(panel, mission_of() :: string)
+				end)
+			elseif letter == "A" and lead() then
 				ui.after(0, open)
 			elseif letter == "M" and ledgered() then
 				ui.after(0, open_migration)
@@ -310,44 +327,62 @@ zeron.place {
 				end)
 			end
 		end)
-		return ui.show(lead, ui.column {
-			id = "droid-empty-rows",
+		return ui.column {
 			w_full = true,
 			gap = "$zeron.list.gap",
-			-- (Agents first: the roster is the workstream pane's own tab,
-			-- Factory's Agents button beside the launcher, `ehn`.)
-			PanelHome.Choice {
-				id = "droid-open-agents",
-				icon = "bot",
-				label = zeron.t("agents.tab") :: any,
-				key = "G",
-				on_click = function()
-					Agents.tab(panel)
-				end,
-			},
-			ui.show(ledgered, PanelHome.Choice {
-				id = "droid-open-migration",
-				icon = "checklist",
-				label = zeron.t("progress.tab") :: any,
+			ui.show(function(): boolean
+				return mission_of() ~= nil
+			end, PanelHome.Choice {
+				id = "droid-open-mission",
+				icon = "flag",
+				label = zeron.t("mission.tab") :: any,
 				key = "M",
-				on_click = open_migration,
-			}),
-			PanelHome.Choice {
-				id = "droid-open-files",
-				icon = "folder",
-				label = zeron.t("files.tab") :: any,
-				key = "D",
 				on_click = function()
-					Link.tab(panel)
+					local orchestrator = mission_of()
+					if orchestrator then
+						Mission.tab(panel, orchestrator)
+					end
 				end,
-			},
-			PanelHome.Choice {
-				id = "droid-open-automations",
-				icon = "clock-circle",
-				label = zeron.t("automations.pane.tab") :: any,
-				key = "A",
-				on_click = open,
-			},
-		})
+			}),
+			ui.show(lead, ui.column {
+				id = "droid-empty-rows",
+				w_full = true,
+				gap = "$zeron.list.gap",
+				-- (Agents first: the roster is the workstream pane's own tab,
+				-- Factory's Agents button beside the launcher, `ehn`.)
+				PanelHome.Choice {
+					id = "droid-open-agents",
+					icon = "bot",
+					label = zeron.t("agents.tab") :: any,
+					key = "G",
+					on_click = function()
+						Agents.tab(panel)
+					end,
+				},
+				ui.show(ledgered, PanelHome.Choice {
+					id = "droid-open-migration",
+					icon = "checklist",
+					label = zeron.t("progress.tab") :: any,
+					key = "M",
+					on_click = open_migration,
+				}),
+				PanelHome.Choice {
+					id = "droid-open-files",
+					icon = "folder",
+					label = zeron.t("files.tab") :: any,
+					key = "D",
+					on_click = function()
+						Link.tab(panel)
+					end,
+				},
+				PanelHome.Choice {
+					id = "droid-open-automations",
+					icon = "clock-circle",
+					label = zeron.t("automations.pane.tab") :: any,
+					key = "A",
+					on_click = open,
+				},
+			}),
+		}
 	end,
 }
