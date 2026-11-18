@@ -72,6 +72,8 @@ mod copy_markdown;
 mod create_skill;
 mod files;
 mod files_bridge;
+mod files_transfers;
+mod files_transfers_bridge;
 mod lead_cards;
 mod ledger;
 mod listener_flow;
@@ -144,6 +146,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         Some(op) if session_search::OPS.contains(&op) => session_search::call(op, asked),
         // A workstream's Shared files tab (files.rs).
         Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
+        // Its additions and downloads (files_transfers.rs).
+        Some(op) if files_transfers::OPS.contains(&op) => files_transfers::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Transfer),
         // Daemon: a spec's or mission's review (spec.rs), a chat's session
         // actions (session_actions.rs).
         Some(op) => match (spec::call(op, asked), session_actions::call(op, asked)) {
@@ -198,6 +202,9 @@ pub enum Asked {
     /// What a workstream's Shared files tab asks (files.rs,
     /// files_bridge.rs).
     Files(files::Op),
+    /// An addition to or a download from a Shared files tab
+    /// (files_transfers.rs, files_transfers_bridge.rs).
+    Transfer(files_transfers::Ask),
 }
 
 /// How an engine call's answer reaches the plugin.
@@ -363,6 +370,8 @@ pub struct Proxy<S, W, E> {
     /// The workstreams whose Shared files tab plugins draw, and each
     /// workstream's explorer and open file (files.rs).
     pub files: files::Files,
+    /// Each workstream's addition and download (files_transfers.rs).
+    pub transfers: files_transfers::Transfers,
     /// The workstreams whose roster plugins show, and what every roster
     /// reads (roster.rs).
     pub roster: roster::Rosters<W>,
@@ -400,6 +409,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             reports: Default::default(),
             reviews: Default::default(),
             files: Default::default(),
+            transfers: Default::default(),
             roster: Default::default(),
         }
     }
@@ -527,9 +537,22 @@ impl<S, W, E> Proxy<S, W, E> {
             "listeners": listeners,
             "progress": progress,
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
-            "files": self.files.published(self.listing.as_ref(), &self.folders),
+            "files": self.files_published(),
             "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
         })
+    }
+
+    /// Each drawn Shared files tab, its transfers with it (`transfer`;
+    /// nothing more added while an addition runs: `Ye`).
+    fn files_published(&self) -> serde_json::Map<String, Json> {
+        let mut files = self.files.published(self.listing.as_ref(), &self.folders);
+        for (workstream, tab) in files.iter_mut() {
+            tab["transfer"] = self.transfers.view(workstream);
+            if self.transfers.adding(workstream) {
+                tab["can_add"] = json!(false);
+            }
+        }
+        files
     }
 
     /// Every plugin to publish to: those showing the workstreams, the

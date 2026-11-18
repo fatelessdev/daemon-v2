@@ -213,7 +213,7 @@ pub fn space_of(listing: Option<&Json>, workstream: &str) -> Option<String> {
 
 /// The live documents of `space` as last listed (a retired one counts as
 /// absent, 5.25 Q10).
-fn live(folders: &Folders, space: &str) -> Vec<Document> {
+pub(super) fn live(folders: &Folders, space: &str) -> Vec<Document> {
     folders.documents(space).iter().filter(|d| !d.retired).cloned().collect()
 }
 
@@ -436,7 +436,6 @@ impl Files {
     /// An addition's files revealed (`m`, for B16d): `folder` on show from
     /// `path` with no type filter, and, with a file open, shown so once it's
     /// left (`pendingReveal`).
-    #[allow(dead_code)]
     pub fn reveal(&mut self, workstream: &str, folder: &str, path: &str) {
         let tab = self.tabs.entry(workstream.to_string()).or_default();
         tab.explorer = Explorer { kind: None, ..tab.explorer.clone() }.moved_to(folder, path);
@@ -602,7 +601,8 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
             };
             let failed = find.failed || find.found.as_ref().is_some_and(|d| folders.failed(space, &d.id, &d.version));
             let reading = find.on_way || find.found.as_ref().is_some_and(|d| folders.reading(space, &d.id, &d.version));
-            (state, "path", None, path.as_str(), read, failed, reading)
+            // (Its id once found, for Download: `downloadFile`.)
+            (state, "path", shown.map(|d| d.id.as_str()), path.as_str(), read, failed, reading)
         }
     };
     let banner = state != "present";

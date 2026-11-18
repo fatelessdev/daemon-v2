@@ -137,6 +137,9 @@ chrono-tz = { version = "=0.10.4", features = ["case-insensitive"] }
 serde = "1"
 zeron-update = { path = "../../crates/update" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# Daemon: a shared folder downloaded as one zip (plugins/droid/files_transfers.rs),
+# as the GPUI app zips it (crates/harness `zip_files`; the same version).
+zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Templates' theme files, JSON with comments, read for their previews
 # (src/plugins/looks.rs), as the theme crate reads them.
 json5 = "0.4"

@@ -90,6 +90,7 @@ impl Bridge {
             Asked::SessionOp(op) => Bridge::droid_session_op(op).await,
             // A workstream's Shared files tab (files_bridge.rs).
             Asked::Files(op) => me.upgrade().ok_or("This plugin isn't on")?.droid_files_op(op),
+            Asked::Transfer(ask) => me.upgrade().ok_or("This plugin isn't on")?.droid_transfer(ask),
         };
         if let Some(b) = me.upgrade() {
             if let Some((id, _)) = &pausing {

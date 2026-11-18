@@ -63,6 +63,10 @@ impl Bridge {
             return eprintln!("zeron-zgx: plugins: {plugin}: droid_watch_files without \"droid\"");
         }
         self.droid.borrow_mut().files.show(plugin, workstream, on);
+        // (The tab gone: a download under way goes with it, `Jru`.)
+        if !self.droid.borrow().files.showing.contains_key(workstream) {
+            self.droid.borrow_mut().transfers.abandon(workstream);
+        }
         self.droid_files_read();
         // (Told from the plugin's script: what the window holds, published
         // after it.)

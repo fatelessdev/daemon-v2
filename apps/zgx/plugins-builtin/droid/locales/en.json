@@ -359,7 +359,8 @@
     "add": {
       "label": "Add to shared folder",
       "files": "Upload files…",
-      "folder": "Upload folder…"
+      "folder": "Upload folder…",
+      "drop_here": "Drop to add to {folder}"
     },
     "open": {
       "tree": "Shared folder files",
@@ -373,7 +374,16 @@
       "deleted_last": "You're viewing its last version.",
       "deleted_none": "Its contents are no longer available.",
       "missing_title": "Not in the shared folder",
-      "missing_description": "No file at this path has been published to the shared folder yet. It shows up here once it is."
+      "missing_description": "No file at this path has been published to the shared folder yet. It shows up here once it is.",
+      "download": "Download file"
+    },
+    "transfer": {
+      "cancel": "Cancel",
+      "dismiss": "Dismiss",
+      "details": "Details",
+      "hide_details": "Hide details",
+      "replace": "Replace",
+      "skip_these": "Skip these"
     }
   },
   "listener": {

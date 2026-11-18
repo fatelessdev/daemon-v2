@@ -27,6 +27,8 @@ struct Play {
     ops: RefCell<Vec<super::files::Op>>,
     /// The folder's listing lands when asked (else it stays loading).
     deliver: RefCell<bool>,
+    /// The transfers' asks (B16d), the answers among them done in `pump`.
+    transfers: RefCell<Vec<super::files_transfers::Ask>>,
 }
 
 const LEAD_ROWS: fn() -> Json = || json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle", "sessions": ["lead"] }]);
@@ -83,6 +85,10 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
                     play.ops.borrow_mut().push(op);
                     Ok(Json::Null)
                 }
+                Ok(super::Asked::Transfer(ask)) => {
+                    play.transfers.borrow_mut().push(ask);
+                    Ok(Json::Null)
+                }
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
@@ -135,6 +141,20 @@ fn pump(app: &mut TestApp, play: &Play) {
                 land(play, &space);
             }
         }
+        // (A transfer's answers as the bridge takes them; what runs, the
+        // test sets.)
+        let asks: Vec<super::files_transfers::Ask> = play.transfers.borrow().clone();
+        for ask in asks {
+            use super::files_transfers::Ask;
+            let mut proxy = play.proxy.borrow_mut();
+            match ask {
+                Ask::Answer { workstream, answer } => proxy.transfers.answer(&workstream, answer),
+                Ask::Cancel { workstream } => proxy.transfers.cancel(&workstream),
+                Ask::Dismiss { workstream, download } => proxy.transfers.dismiss(&workstream, download),
+                _ => {}
+            }
+        }
+        play.transfers.borrow_mut().clear();
         let (reads, _) = play.proxy.borrow_mut().files_due(false, false);
         for (space, r) in &reads {
             // (A picture's bytes for an image: a 1×1 PNG.)
@@ -481,4 +501,88 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     assert!(!asked(&told, "files_back").is_empty(), "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.shown("role:button \"home.png\"")), "the explorer, the file's row: {}", app.tree());
     ok(&app, &told, "back");
+}
+
+/// Additions and downloads (B16d), as the tab draws the proxy's states
+/// (`Doc`, `evo`) and asks for each step: the + menu's picker into the
+/// folder shown, the Replace question and its answer, Adding with Cancel,
+/// the summary with Details and Dismiss, the open file's Download, and the
+/// download's bar with its Cancel. The states are set here as the bridge
+/// sets them (files_transfers_bridge.rs).
+#[test]
+fn additions_and_downloads_show_factorys_bars_and_ask_for_each_step() {
+    use super::files_transfers::{AddStatus, Confirm, DownloadStatus};
+    use super::shared_upload::{SkipReason, Skipped};
+    let play = Rc::new(Play::default());
+    {
+        let mut proxy = play.proxy.borrow_mut();
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+    }
+    *play.deliver.borrow_mut() = true;
+    let (mut app, told) = page_in("droid_files_fixture.luau", play.clone());
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+    let transfer = |op: &str| asked(&told, op);
+
+    // The + menu's Upload files…, into the folder shown.
+    app.click("droid-files-add");
+    assert!(app.wait_until(|a| a.tree().contains("Upload files…")), "{}", app.tree());
+    app.click("role:menuitem \"Upload files…\"");
+    pump(&mut app, &play);
+    assert_eq!(transfer("files_add").last().unwrap(), &json!({ "op": "files_add", "workstream": "lead", "pick": "files", "folder": "" }));
+
+    // The Replace question: its paths, and Replace answers it.
+    let answered = play.proxy.borrow_mut().transfers.confirm("lead", vec!["README.md".into()]);
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("Replace existing files?") && a.tree().contains("1 file already exists in the shared folder.")), "{}", app.tree());
+    app.click("droid-files-replace-replace");
+    pump(&mut app, &play);
+    let mut answered = answered;
+    assert_eq!(answered.try_recv().ok(), Some(Confirm::Replace));
+
+    // Adding, with Cancel; nothing more added meanwhile.
+    play.proxy.borrow_mut().transfers.set_add("lead", Some(AddStatus::Running { done: 1, total: 3 }));
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("Adding 1 of 3 files…")), "{}", app.tree());
+    assert_eq!(play.proxy.borrow().published()["files"]["lead"]["can_add"], false, "`Ye`");
+    app.click("droid-files-add-cancel");
+    pump(&mut app, &play);
+    assert_eq!(transfer("files_cancel").len(), 1, "{:?}", told.borrow());
+
+    // The summary: Details shows why each was skipped; Dismiss lets it go.
+    let skipped = vec![Skipped { path: "id_rsa".into(), reason: SkipReason::Secret }];
+    play.proxy.borrow_mut().transfers.set_add("lead", Some(AddStatus::Finished { added: 2, skipped }));
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("2 files added, 1 skipped")), "{}", app.tree());
+    app.click("droid-files-add-details");
+    assert!(app.wait_until(|a| a.tree().contains("id_rsa: looks like a secret, not added")), "{}", app.tree());
+    app.click("droid-files-add-dismiss");
+    pump(&mut app, &play);
+    assert_eq!(transfer("files_dismiss").last().unwrap()["which"], "add");
+    assert!(app.wait_until(|a| a.find("droid-files-added").is_none_or(|_| !a.shown("droid-files-added"))), "{}", app.tree());
+    ok(&app, &told, "added");
+
+    // The open file's Download, by its id.
+    app.click("role:button \"README.md\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("droid-files-download").is_some()), "{}", app.tree());
+    app.click("droid-files-download");
+    pump(&mut app, &play);
+    assert_eq!(transfer("files_download").last().unwrap(), &json!({ "op": "files_download", "workstream": "lead", "id": "id-README.md" }));
+
+    // A folder's download under way: its bar, and Cancel abandons it.
+    let run = play.proxy.borrow_mut().transfers.start_download("lead", Some(DownloadStatus::Running { name: "notes".into(), done: 1, total: 3 }));
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("Downloading notes: 1 of 3 files") && a.tree().contains("Switching tabs cancels the download.")), "{}", app.tree());
+    app.click("droid-files-download-cancel");
+    pump(&mut app, &play);
+    assert!(!play.proxy.borrow().transfers.download_current("lead", run), "abandoned");
+    assert_eq!(play.proxy.borrow().published()["files"]["lead"]["transfer"]["download"], Json::Null);
+    ok(&app, &told, "downloaded");
 }

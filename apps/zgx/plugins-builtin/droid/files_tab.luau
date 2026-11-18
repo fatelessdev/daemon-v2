@@ -37,6 +37,7 @@ local Badge = require("@ds/badge")
 local status = require("@ds/status")
 local Keys = require("./files_keys")
 local OpenFile = require("./files_open")
+local TransferBars = require("./files_bars")
 
 -- The list's Modified and Kind columns (`Aic`, `vic`: 88; Modified 104
 -- here, as zgx's cells pad 12 a side and keep the sort arrow's room, so
@@ -53,6 +54,7 @@ local CLEAR = "#00000000"
 return function(zeron: any, droid: any)
 	local M = {}
 	local Open = OpenFile(zeron, droid)
+	local Bars = TransferBars(zeron)
 
 	local function failed(err: any)
 		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
@@ -163,6 +165,16 @@ return function(zeron: any, droid: any)
 			if ws then
 				droid.file(op, ws, fields):after(function() end, failed)
 			end
+		end
+		-- Where an addition goes (`add_folder`: the root while searching, Q9),
+		-- and whether one may start (a folder, nothing being added: `Ye`).
+		local function add_folder(): string
+			local e = explorer()
+			return if e then e.add_folder or "" else ""
+		end
+		local function can_add(): boolean
+			local f = files()
+			return f ~= nil and f.can_add == true
 		end
 		local view = zeron.store("files_view", "list")
 		local function mode(): string
@@ -442,10 +454,6 @@ return function(zeron: any, droid: any)
 					end,
 				}
 			end
-			local function can_add(): boolean
-				local f = files()
-				return f ~= nil and f.can_add == true
-			end
 			local add = menu_button(zeron.s("files.add.label"), function(): { any }?
 				if not can_add() then
 					return nil
@@ -455,14 +463,14 @@ return function(zeron: any, droid: any)
 						label = zeron.s("files.add.files"),
 						icon = "document-add",
 						on_select = function()
-							ask("add", { pick = "files" })
+							ask("add", { pick = "files", folder = add_folder() })
 						end,
 					},
 					{
 						label = zeron.s("files.add.folder"),
 						icon = "folder-with-files",
 						on_select = function()
-							ask("add", { pick = "folder" })
+							ask("add", { pick = "folder", folder = add_folder() })
 						end,
 					},
 				}
@@ -821,10 +829,70 @@ return function(zeron: any, droid: any)
 			return table.concat(key, "\n")
 		end
 
+		-- Files dropped or pasted on the explorer join its folder (`Ooc`'s
+		-- dropzone and paste; 5.25 Q12: the proxy reads them).
+		local hovering = ui.use_state(false)
+		local function add_paths(list: { any }?)
+			if not can_add() or not list then
+				return
+			end
+			local paths = {}
+			for _, f in list do
+				if type(f) == "table" and type(f.path) == "string" and f.path ~= "" then
+					table.insert(paths, f.path)
+				end
+			end
+			if #paths > 0 then
+				ask("add", { paths = paths, folder = add_folder() })
+			end
+		end
 		local explorer_view = ui.column {
 			id = "droid-files-explorer",
 			w_full = true,
-			h_full = true,
+			grow = 1,
+			min_h = 0,
+			relative = true,
+			on_file_hover = function(on: boolean)
+				hovering:set(on and can_add())
+			end,
+			on_file_drop = function(list: any)
+				hovering:set(false)
+				add_paths(list)
+			end,
+			on_paste = function(e: any): boolean?
+				if e.editing or not e.files or #e.files == 0 then
+					return nil
+				end
+				add_paths(e.files)
+				return true
+			end,
+			ui.show(function(): boolean
+				return hovering:get()
+			end, ui.column {
+				id = "droid-files-drop",
+				absolute = true,
+				left = 0,
+				top = 0,
+				right = 0,
+				bottom = 0,
+				z = 5,
+				items = "center",
+				justify = "center",
+				bg = "$surface.overlay",
+				border = 2,
+				border_color = "$accent",
+				rounded = "$radius.md",
+				pointer_events = "none",
+				ui.text {
+					function(): string
+						local e = explorer()
+						local name = if e and e.folder_name ~= nil and e.folder_name ~= "" then e.folder_name else zeron.s("files.root")
+						return zeron.s("files.add.drop_here", { folder = name })
+					end,
+					text_size = "$font.size.md",
+					color = "$text.primary",
+				},
+			}),
 			ui.column {
 				w_full = true,
 				shrink = 0,
@@ -890,6 +958,13 @@ return function(zeron: any, droid: any)
 				end
 				return "open"
 			end, opened, { w_full = true, grow = 1, min_h = 0 }),
+			Bars.View {
+				transfer = function(): any
+					local f = files()
+					return f and f.transfer
+				end,
+				ask = ask,
+			},
 		}
 	end)
 

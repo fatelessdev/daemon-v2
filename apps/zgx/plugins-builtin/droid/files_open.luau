@@ -10,7 +10,8 @@
 --   click away (`XAo`'s `onOpenFolder`: `files_open_folder`); then View
 --   source / View preview for an HTML page (`pse`; Markdown's is the
 --   viewer's own switch), Reload file (busy, "Reloading file…", while a
---   read or a listing asked for is on its way), Copy contents (text only,
+--   read or a listing asked for is on its way), Download file (B16d; off
+--   with nothing read), Copy contents (text only,
 --   "Copied" a moment), and the tree's toggle (the pane's own, at its
 --   start: Zeron's place for it).
 -- - The banners (`Zo`): deleted ("This file was deleted", its last version
@@ -210,6 +211,19 @@ return function(zeron: any, _droid: any)
 					ask("reload")
 				end)
 			end),
+			-- Download file: off with nothing read (`At = !Te`).
+			ui.presence(function(): string
+				local o = open()
+				local d = o and o.doc
+				return if o and o.id and d and (d.state == "ready" or d.state == "binary") then "on" else "off"
+			end, function(k: string): Node
+				return button("droid-files-download", zeron.s("files.open.download"), Icon { name = "download", size = 16 }, function()
+					local o = open()
+					if o and o.id then
+						ask("download", { id = o.id })
+					end
+				end, k == "off")
+			end),
 			-- Copy contents: text only (`i === void 0`), none to copy yet: off.
 			ui.presence(function(): string
 				local o = open()
@@ -341,12 +355,29 @@ return function(zeron: any, _droid: any)
 					revision = revision,
 					active = active,
 					search = false,
+					readonly = true,
 					label = zeron.s("files.open.tree"),
 					on_open = function(path: string)
 						local id = ids[path]
 						if id then
 							ask("open", { id = id, from_tree = true })
 						end
+					end,
+					-- Download and Download folder (`Goc`'s `onDownloadFile`,
+					-- `onDownloadFolder`; `tvo`'s words).
+					more_menu = function(path: string, kind: string): { any }
+						if kind == "folder" then
+							return { { label = zeron.s("files.menu.download_folder"), on_select = function()
+								ask("download", { folder = path })
+							end } }
+						end
+						local id = ids[path]
+						if not id then
+							return {}
+						end
+						return { { label = zeron.s("files.menu.download"), on_select = function()
+							ask("download", { id = id })
+						end } }
 					end,
 				},
 				viewer = {

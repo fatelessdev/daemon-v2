@@ -602,6 +602,9 @@ export type Props = {
 	loading: (() -> boolean)?,
 	-- Declared hooks for plugins (zgx's `hook`): its tools in the head.
 	hooks: { tools: string? }?,
+	-- Daemon: files it shows but can't change (a Droid shared folder's,
+	-- Factory's `Goc`): no New, Rename, Trash or moves, by menu, key or drag.
+	readonly: boolean?,
 	on_reveal: ((path: string) -> ())?,
 	-- Its head (the filter and its tools) as a pane's band (ds/files_pane):
 	-- its height, with a hairline under it that the file's header beside
@@ -647,6 +650,7 @@ local BOX_KEYS = {
 	head_cut = true,
 	float = true,
 	more_menu = true,
+	readonly = true,
 	folds = true,
 	hooks = true,
 	children = true,
@@ -1489,6 +1493,9 @@ local function component(props: Props): Node
 		end
 	end
 	local function start_rename(id: number)
+		if props.readonly then
+			return
+		end
 		rename_error:set("")
 		renaming:set(id)
 		select_only(id)
@@ -1516,6 +1523,9 @@ local function component(props: Props): Node
 		focus_row(id)
 	end
 	local function create(dir: boolean, near: number)
+		if props.readonly then
+			return
+		end
 		-- In the folder clicked (or the file's), opened.
 		local parent = 0
 		if near > 0 then
@@ -1545,6 +1555,9 @@ local function component(props: Props): Node
 		start_rename(id)
 	end
 	local function move(ids: { number }, into: number): string?
+		if props.readonly then
+			return ""
+		end
 		-- (`into` 0: the top.)
 		for _, id in ids do
 			if into > 0 and within(m, into, id) then
@@ -1594,6 +1607,9 @@ local function component(props: Props): Node
 		return nil
 	end
 	local function delete(ids: { number }, confirmed: boolean?)
+		if props.readonly then
+			return
+		end
 		if props.on_delete then
 			local refused = props.on_delete(paths_of(ids), confirmed == true)
 			if refused then
@@ -1667,14 +1683,16 @@ local function component(props: Props): Node
 					(props.on_reveal :: (string) -> ())(abs[1])
 				end })
 			end
-			add({ separator = true })
-			add({ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
-				create(false, id)
-			end })
-			add({ label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
-				create(true, id)
-			end })
-			add({ separator = true })
+			if not props.readonly then
+				add({ separator = true })
+				add({ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
+					create(false, id)
+				end })
+				add({ label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
+					create(true, id)
+				end })
+				add({ separator = true })
+			end
 		end
 		-- (The shipping app's first: the file, or each of the selection,
 		-- carried with the next message.)
@@ -1708,7 +1726,7 @@ local function component(props: Props): Node
 			end })
 		end
 		add({ separator = true })
-		if not many then
+		if not many and not props.readonly then
 			add({ label = locale.s("ds.file_tree.rename"), icon = "pen", shortcut = "F2", on_select = function()
 				start_rename(id)
 			end })
@@ -1724,6 +1742,9 @@ local function component(props: Props): Node
 				end
 				add({ separator = true })
 			end
+		end
+		if props.readonly then
+			return entries
 		end
 		local trash = props.trash ~= false
 		add({
@@ -1746,14 +1767,17 @@ local function component(props: Props): Node
 	end
 	-- The empty list's menu.
 	local function area_menu(): { ContextMenu.Entry }
-		return {
-			{ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
+		local entries: { ContextMenu.Entry } = {}
+		if not props.readonly then
+			table.insert(entries, { label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
 				create(false, 0)
-			end },
-			{ label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
+			end })
+			table.insert(entries, { label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
 				create(true, 0)
-			end },
-			{ separator = true },
+			end })
+			table.insert(entries, { separator = true })
+		end
+		for _, e in {
 			{ label = locale.s("ds.file_tree.collapse_all_folders"), icon = "collapse-arrows", on_select = collapse_all },
 			{
 				label = locale.s("ds.file_tree.show_ignored_files"),
@@ -1769,7 +1793,10 @@ local function component(props: Props): Node
 			{ label = locale.s("ds.file_tree.copy_path"), icon = "copy", on_select = function()
 				copy(m.root or m.name, locale.s("ds.file_tree.copied", { n = 1 }))
 			end },
-		}
+		} do
+			table.insert(entries, e)
+		end
+		return entries
 	end
 
 	-- The keys.
