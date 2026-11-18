@@ -55,6 +55,7 @@ Rules for this file (the user, 2026-11-10):
 - [zeron-first-where-covered](#zeron-first-where-covered): Where Zeron (zgx) already has the interface, build in Zeron's form factor (copy its screen); Factory gives only the options and features (2026-11-18, the user angry at the New Workstream dialog)
 - [ui-choices-as-zgx-mockups](#ui-choices-as-zgx-mockups): Mockups only when there are real options to ask about (2026-11-17): then 1:1 zgx window mockups (Zeron Dark, animated), and AskUserQuestion with 3 options, recommended first
 - [few-high-value-tests](#few-high-value-tests): 2026-11-17 the user dropped mutation testing and wants few, high-value tests to save tokens; the banned list stays
+- [decide-from-code-dont-ask](#decide-from-code-dont-ask): Questions the code can answer (Factory's behaviour, a default, how a row reads) are decided and recorded, not put to the user; look choices aren't asked either (2026-11-18)
 
 ## pwsh7-audit-gate
 
@@ -685,3 +686,13 @@ The user, 2026-11-17 (session 26): questions came back as "give pros and cons", 
 
 **Why:** a full mutation run is days and each mutant minutes of rebuilding on this laptop; tokens matter more than exhaustive tests.
 **How to apply:** brief builders for one strong test per behaviour (E2E or property first, red-checked), extending an existing test before adding one; never ask for mutation runs. Related: [[test-it-yourself]], [[in-app-check-by-haiku]].
+
+## decide-from-code-dont-ask
+
+*feedback*
+
+On 2026-11-18 (session 36), the user was annoyed at being asked where Create-with-Droid gets its default model and how Droid's search rows read in ⌘K: "it's your job ... you can just read the code and understand it." They also said not to ask about look choices: they will say what they want changed, a bit at a time.
+
+**Why:** questions the code already answers cost the user time and make the work look unsure.
+
+**How to apply:** when Factory's code, Droid's code or the research settles a choice, decide it, build it, and record it (a deviation row if it differs from Factory; `docs/zgx/decisions.md` if it was an open item). Ask only for real product choices that Factory's code can't settle, or for departures from Factory ([[check-before-building]] and AGENTS.md still hold for those). Don't put screenshots to the user for judgement on looks. Related: [[ui-choices-as-zgx-mockups]], [[factory-not-gospel]].

@@ -176,3 +176,13 @@ The user set the rule for these: "fuck the factory 1:1 rule fuck the terminal ru
 - **Worktree folder (5.30 Q8): C, one folder for both**: Daemon › Worktrees shows "Uses Zeron's worktree folder" with a link to General › Git; Daemon keeps Droid's `worktreeDirectory` in step with Zeron's worktree setting.
 - **`unicode-normalization` may be added** to the zgx crate for the worktree slug (5.30 B27a; the user: "Add the crate").
 - **Keys:** with these picks Mission Control has no keyboard navigation of its own; Ctrl+T stays Zeron's (the user: keys depend on the final UI).
+
+## 2026-11-18, session 36: the order after this round, and what the planning session decides itself
+
+- **The workstream PRs tab stays in the plan**, held, not dropped (P1-P3; row 181's Pull requests card with it). Built later, when the user says so.
+- **Order after B24, B26, B27:** their bugs and the round's in-app check, R35's bugs, the two leftovers. Then the research rows that were never ticked (5.16 the loops pill, the running-app checks 5.2/5.6/5.7/5.8, R13), in this order for each row: (1) check whether it needs implementation at all (it may already be built, or need none); (2) if it does, check whether it was researched and just not ticked; (3) research it only if not; (4) then implement it, or adjust what's built to match the research.
+- **Look points: don't ask.** The user tells the planning session gradually what they want changed. The capture-only look items (R26/R27 glyphs, retry-line faintness, B10's and B11's look choices) are no longer questions.
+- **A typed `/compress`, `/handoff`, `/create-skill` showing as the person's message (row 151): kept as a reminder**, for the user to take up later. Not asked again until then.
+- **The planning session decides itself, from Factory's code and the research, without asking:** where a new Droid chat gets its default model (5.29's "Droid's default model", built in B26a), and how Droid's session hits read in ⌘K (row 158). The user: "it's your job ... just read the code and understand it." Decisions like these get recorded, not asked.
+- **The "zgx lint: N findings" banner: left alone**, Zeron's job, not Daemon's; check whether upstream fixed it and take that fix at the next upstream merge. Caveat recorded: the one finding known by name (`session_commands.luau:70:16 lint[update-copy]`) is in Daemon's own Droid plugin, so findings in Daemon's files are Daemon's to fix (at the next merge round). Upstream was 161 commits ahead on 2026-11-18 (`b1064c1b`).
+- **The paused test cleanup and the other backlogs: after everything else.**
