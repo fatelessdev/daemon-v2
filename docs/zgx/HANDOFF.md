@@ -111,7 +111,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-18, end of session 33: none runs.** Session 33's R33 checker has finished.
+**As of 2026-11-18, session 36: the B24 builder runs** (Opus 5.5, high, background): finishing step 1 from B24-missions.md "Where it stands", then B24b to B24f, one commit per step; it rewrites "Where it stands" if it stops. A read-only diagnosis agent works on R35's bugs (a), (b), (c), writing `findings/5.31-r35-bugs.md`. `4e4ddd7c` is reviewed (correct).
 
 
 ## How the user wants the work done
