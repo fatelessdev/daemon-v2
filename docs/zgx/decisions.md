@@ -129,6 +129,6 @@ Asked through the question dialog, each with Factory's behaviour and its line be
 
 - Panel home letters and order kept: Agents **G** first, Migration M, Shared files **D**, Automations A (rows 167, 169).
 - The Agents waiting badge shows on the tab's chip only while the tab is open (row 169).
-- The roster's automation mark: shown both side by side, the user chose **Factory's hover card** (`o1o`). To build as B17e (row 170 open).
+- The roster's automation mark: shown both side by side, the user chose **Factory's hover card** (`o1o`). To build as B17f (row 170 open; B17e was the dropped Subagents tab).
 - A typed letter on the Agents list only focuses the composer; accepted (row 171).
 - Q5's reading confirmed: Zeron's words for the file viewer's states and for times, Factory's for the explorer's states (row 168).
