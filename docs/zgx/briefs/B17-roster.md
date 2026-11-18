@@ -54,3 +54,4 @@ The files changed and why, each behaviour's Factory line or the user's answer, d
 - 2026-11-17, session 32: **B17b committed** `f1e1ec3c` (the Agents tab; rows 169 to 171, 126 updated). Notes in `reference/zgx-droid-roster.md` ("B17b, the Agents tab"). B17d started: `apps/zgx/src/droid_agent_group.rs` (rules from GPUI `agent_group.rs`, reading zgx parts; a thread-local `Peers` the bridge is to fill) written, not yet wired into `chat.rs` nor tested. Next: B17c, or finish B17d first.
 - 2026-11-17, session 32: **B17d committed** `92463991` (row 172; test `a_leads_agent_tools_fold_as_factorys_runs`). Next: B17c.
 - 2026-11-17, session 32: **B17c in part**: H2 `ea59c091` (row 173), H1 and the split `d5e90189` (row 174), H4 `74b00b1b`. Left: H3, the attention card and activity line, the auto-open.
+- 2026-11-18, session 32: lead cards `12f57239`, H3 `ae6f1e39`. B17c left: the auto-open (Q6).

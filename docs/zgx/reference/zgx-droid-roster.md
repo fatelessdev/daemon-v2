@@ -72,9 +72,12 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - H2: `chat/lanes.luau` `M.side` skips `agent`/`worker` children.
 - H4: `chat/droid_words.luau`; `chat.droid_leads` (window shared) from `Proxy::lead_chats` via `droid_publish`.
 
+- Lead cards: `plugins-builtin/droid/lead_cards.luau` (before `#chat-composer-dock`; the panel read as it builds); `Agents.open_agent`, `Agents.workstream_of`.
+- H3: `ui/screens/panel/panel_shown.luau` → window shared `zeron.panel_shown` `{ key, open, tab }`; `zeron.panel_shown()`; listed in `grants.rs` `SHARED_READ`.
+
 ## Left (B17c)
 
-- H3, the attention card and activity line at `#chat-composer` (`card`, `line`; hide the line while the Agents tab shows), Q6's auto-open.
+- Q6's auto-open (HANDOFF "Do next" step 1 has the plan).
 
 ## Tests
 
