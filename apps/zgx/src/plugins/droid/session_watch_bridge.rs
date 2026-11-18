@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 use zgx_script::Value;
 
 use super::super::{Bridge, json_value, value_json};
-use super::session_watch::{AGAIN, Moved, Try, WATCH, word_of};
+use super::session_watch::{Moved, Try, WATCH, word_of};
 
 /// The window's shared state Zeron's turn foot reads: by chat, what a
 /// plugin says in its working word's place.
@@ -91,7 +91,7 @@ impl Bridge {
     }
 
     /// Try `t`'s watch: `WatchDroidSession` at its target, each frame heard,
-    /// its end (or no engine) tried again after `AGAIN` while still wanted.
+    /// its end (or no engine) tried again after its wait while still wanted.
     fn droid_session_start(self: &Rc<Self>, t: Try) {
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
@@ -129,15 +129,13 @@ impl Bridge {
     }
 
     fn droid_session_ended(self: &Rc<Self>, chat: &str, ticket: u64, why: &str) {
-        let (again, ended) = self.droid.borrow_mut().sessions.ended(chat, ticket);
+        let (wait, ended) = self.droid.borrow_mut().sessions.ended(chat, ticket);
         drop(ended);
-        if !again {
-            return;
-        }
-        eprintln!("zeron-zgx: plugins: Droid session watch for chat {chat} ended ({why}); again in {}s", AGAIN.as_secs());
+        let Some(wait) = wait else { return };
+        eprintln!("zeron-zgx: plugins: Droid session watch for chat {chat} ended ({why}); again in {}s", wait.as_secs());
         let (me, chat) = (Rc::downgrade(self), chat.to_string());
         self.tasks.spawn(async move {
-            zgx::timer::sleep(AGAIN).await;
+            zgx::timer::sleep(wait).await;
             let Some(b) = me.upgrade() else { return };
             let next = b.droid.borrow_mut().sessions.again(&chat, ticket);
             if let Some(t) = next {

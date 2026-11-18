@@ -4,8 +4,10 @@
 //! 47-180): the chat's Droid session found among the window's chats (its
 //! harness Droid's, its `harnessSessionId` set; `targetDeviceId` only for a
 //! chat another device hosts), one `WatchDroidSession` a chat however many
-//! plugins and nodes show it, a watch that fails or ends tried again every
-//! `AGAIN` while the chat is still shown, and the state it last sent kept
+//! plugins and nodes show it, a watch that fails or ends tried again while
+//! the chat is still shown (after Zeron's own wait for a pull request watch,
+//! `github::Retry`: 2 s, doubling to five minutes while it keeps ending, 2 s
+//! again once heard), and the state it last sent kept
 //! through an end, as the GPUI watch keeps it.
 //!
 //! Published beside the workstreams as `sessions = { [chat] = { status? } }`
@@ -35,9 +37,11 @@ use zeron_proto::droid_status_line::StatusLine;
 /// The engine's call behind it.
 pub const WATCH: &str = "WatchDroidSession";
 
-/// How long a failed or ended watch waits before it's tried again, as the
-/// GPUI watch's `RETRY_DELAY`.
-pub const AGAIN: Duration = Duration::from_secs(2);
+/// How long a watch waits before it's tried again: Zeron's pull request
+/// watch's (github.rs `Retry`), not GPUI's fixed 2 s (`RETRY_DELAY`), which
+/// asked a session Droid no longer has every 2 s for as long as its chat
+/// showed (R35).
+pub type Again = crate::plugins::github::Retry;
 
 /// Where a chat's session is watched: its Droid session, and the device
 /// that hosts it when that isn't this one.
@@ -122,6 +126,8 @@ struct Watched<W> {
     /// Daemon: whether the chat is a mission's agent (copy_markdown.rs), as
     /// of the window's chats.
     agent: bool,
+    /// How long its next end waits before it's tried again.
+    again: Again,
 }
 
 /// The chats plugins show, each watched once (`W`, the watch; `E`, what the
@@ -177,6 +183,7 @@ impl<W, E> Sessions<W, E> {
                 events: Vec::new(),
                 rewind: false,
                 agent: false,
+                again: Again::new(),
             });
             w.plugins.insert(plugin.to_string());
             if new {
@@ -253,6 +260,7 @@ impl<W, E> Sessions<W, E> {
     pub fn heard(&mut self, chat: &str, ticket: u64, frame: &Json) -> bool {
         let Some(w) = self.chats.get_mut(chat).filter(|w| w.ticket == Some(ticket)) else { return false };
         let Ok(state) = serde_json::from_value::<DroidSessionState>(frame.clone()) else { return false };
+        w.again.heard();
         let was = entry(w, self.continues.get(chat));
         // (Working, it is getting messages: Factory's note shows only on an
         // empty session, R:880199-880214.)
@@ -290,18 +298,18 @@ impl<W, E> Sessions<W, E> {
         self.continues.insert(chat.to_string(), from);
     }
 
-    /// Try `ticket` failed or ended: whether it's tried again after
-    /// `AGAIN` (its chat still shown, its target the same). What it last
-    /// said stays, as GPUI keeps the state through an end. The ended watch
-    /// is handed back to be dropped.
-    pub fn ended(&mut self, chat: &str, ticket: u64) -> (bool, Option<W>) {
+    /// Try `ticket` failed or ended: how long before it's tried again (its
+    /// chat still shown, its target the same), none if it isn't. What it
+    /// last said stays, as GPUI keeps the state through an end. The ended
+    /// watch is handed back to be dropped.
+    pub fn ended(&mut self, chat: &str, ticket: u64) -> (Option<Duration>, Option<W>) {
         match self.chats.get_mut(chat) {
-            Some(w) if w.ticket == Some(ticket) => (true, w.watch.take()),
-            _ => (false, None),
+            Some(w) if w.ticket == Some(ticket) => (Some(w.again.ended()), w.watch.take()),
+            _ => (None, None),
         }
     }
 
-    /// `AGAIN` passed after try `ticket` ended: the next try, unless the
+    /// The wait passed after try `ticket` ended: the next try, unless the
     /// chat went or a newer try is on its way.
     pub fn again(&mut self, chat: &str, ticket: u64) -> Option<Try> {
         let w = self.chats.get(chat)?;
@@ -568,7 +576,7 @@ mod tests {
         let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
         s.started("droid", t.ticket, "w");
         s.heard("droid", t.ticket, &frame("compacting_conversation", None));
-        assert_eq!(s.ended("droid", t.ticket), (true, Some("w")));
+        assert_eq!(s.ended("droid", t.ticket), (Some(Duration::from_secs(2)), Some("w")));
         assert_eq!(
             s.published(),
             json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false } } }),
@@ -578,9 +586,18 @@ mod tests {
         assert_eq!(again.target, t.target);
         assert!(again.ticket > t.ticket);
         assert_eq!(s.again("droid", t.ticket), None, "the old try's wait finds a newer one");
+        // Ending again unheard (a session Droid no longer has): it waits
+        // longer each time, as Zeron's pull request watch; heard, 2 s again.
+        s.started("droid", again.ticket, "w2");
+        assert_eq!(s.ended("droid", again.ticket).0, Some(Duration::from_secs(4)));
+        let again = s.again("droid", again.ticket).expect("tried again");
+        s.started("droid", again.ticket, "w3");
+        s.heard("droid", again.ticket, &frame("idle", None));
+        assert_eq!(s.ended("droid", again.ticket).0, Some(Duration::from_secs(2)), "heard: the least again");
+        let again = s.again("droid", again.ticket).expect("tried again");
         // Gone before its wait ran out: not tried again.
         s.show("droid", "droid", false, Some("here"), &c);
-        assert_eq!(s.ended("droid", again.ticket), (false, None));
+        assert_eq!(s.ended("droid", again.ticket), (None, None));
         assert_eq!(s.again("droid", again.ticket), None);
     }
 
