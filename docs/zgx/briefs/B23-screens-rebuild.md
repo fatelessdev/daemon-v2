@@ -2,7 +2,11 @@
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The user's words: "When i said i want factory features or 1:1 i wanted the options and features in zeron's form factor", angry that the two screens looked bad and that every change left bugs. Four models answered the same question blind; an Opus 5.5 judge at high checked them against the code. Its verdict, the spec for this brief, is `screens-rebuild-verdict.md` (read it whole: "Merged spec", the confirmed bugs, "What all four missed", "Verification method"). The user's answer to "Build the two screens from the judge's spec, deleting the Enter hint?" was **"yes fix all the bugs"**. That covers the rebuild, deleting the "↵ to start" hint (update deviation row 182 with this yes), every confirmed bug, `lead_cards` drawing nothing live (R33's bug c) and the handoff "continues" link (item e).
 
-## Where it stands (end of session 34)
+## Where it stands
+
+**Session 35: steps 1 to 5 and 7 done, committed on zgx as `6d11809a`; step 6's in-app check is `R35-in-app-check.md`.** Found while running the tests: the settings page sat at the left even with `self = "center"` (the SDK's page fill and the page's own presence are one-cell grids), so the page is wrapped in a column with `items = "center"`, as Settings' shell centres its pages; the settings test said `role:option`, but Zeron's Select draws `menuitem`s. The draft folder `B23-drafts/` is deleted (applied). What follows is session 34's record.
+
+## Session 34's record
 
 Everything below is **uncommitted** in the zgx worktree (`.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, last commit `b118d0ed`). Run `git status` there first. Nothing is seen in the app yet.
 
