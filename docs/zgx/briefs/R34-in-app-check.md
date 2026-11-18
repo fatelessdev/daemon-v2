@@ -29,3 +29,7 @@ The round's in-app check (memory `in-app-check-by-haiku`): a Haiku 5.5 subagent 
 ## Report
 
 As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screenshot names), each bug with how to reproduce it, the stderr lines for item 2, what you were unsure of, the processes you started and stopped (by pid, only yours), and the pid on 37643 before and after. Evidence goes in the zgx worktree's `.claude/skills/verify-droid-harness/evidence/<UTC stamp>-r34-in-app/` (`NN-<item>.png`, `checks.md`).
+
+## Result (checked by session 34)
+
+Run 2 (run 1 stopped on the script's false 37643 FAIL). PASS 1a, 1b, 1c, 4. FAIL 2a, 2b, 5. BLOCKED 3 (the folder picker). Screenshots checked: 01-1b-card (the card with schedule and both actions), 04-workstream-settings (`custom:scripted-0`), 02a-30s (no panel and no attention card while Asker waits). HANDOFF "Do next" 0 has what follows.
