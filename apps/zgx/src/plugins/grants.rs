@@ -70,7 +70,15 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
 /// each needs: the sidebar's filter (`{ statuses, by }`, the shell's), for
 /// a plugin allowed "ui.change" on the sidebar or its rows (it's one virtual
 /// list, so the shell filters its sessions by this instead).
-pub const SHARED_WRITE: &[(&str, &str)] = &[("sidebar.filter", "zeron.sidebar.filter")];
+pub const SHARED_WRITE: &[(&str, &str)] = &[
+    ("sidebar.filter", "zeron.sidebar.filter"),
+    // Daemon: a mode asked of a new chat (screens/chat/chat_modes: Droid's
+    // Mission, HM1), "compose"'s.
+    ("chat.mode_asked", "zeron.compose"),
+    // Daemon: the words a person's message shows as (ds/transcript: Droid's
+    // `/readiness-report`), "ui.add"'s.
+    ("chat.prompt_lines", UI_ADD),
+];
 
 /// The selectors a "ui.change" plugin names to be allowed the sidebar's
 /// filter.

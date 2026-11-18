@@ -45,6 +45,15 @@ local opened_at = 0
 local Icon = require("@self/icon")
 local Markdown = require("@self/markdown")
 local UserMessage = require("@self/user_message")
+-- Daemon: the words a person's message shows as, when a plugin gives its
+-- text some (`chat.prompt_lines`, `{ [text] = words }`, "ui.add"'s to
+-- write): Droid's `/readiness-report` reads "Run agent readiness report".
+-- The message itself (what's sent, copied, searched) stays as written.
+local prompt_lines = ui.shared("chat.prompt_lines", {} :: { [string]: string })
+local function prompt_words(text: string): string
+	local words = (prompt_lines:get() or {})[text]
+	return if type(words) == "string" and words ~= "" then words else text
+end
 local Lightbox = require("@self/lightbox")
 local ReplyPicture = require("@self/reply_picture")
 local Visual = require("@self/visual")
@@ -1959,7 +1968,7 @@ local function Transcript(props: Props): Node
 						if m.sender then sender_line(m, props) else nil,
 						UserMessage {
 							id = m.id,
-							text = m.text,
+							text = prompt_words(m.text),
 							attachments = m.attachments,
 							-- (Its pictures follow the message: sent from here,
 							-- this Mac's files, then the chat's copies.)

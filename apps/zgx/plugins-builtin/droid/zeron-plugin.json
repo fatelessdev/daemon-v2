@@ -12,6 +12,7 @@
     "panel.tabs",
     "navigate",
     "compose",
+    "messages.send",
     "models.read",
     "models.set",
     "web",

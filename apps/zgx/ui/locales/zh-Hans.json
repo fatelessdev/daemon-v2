@@ -609,6 +609,9 @@
         "hint": "更改前先探索并提出计划。",
         "short": "计划"
       },
+      "mission": {
+        "short": "任务"
+      },
       "checkout": {
         "label": "检出",
         "local": "本地检出",

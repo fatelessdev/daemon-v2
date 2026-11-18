@@ -38,6 +38,7 @@ local Asks = require("@app/screens/chat/asks")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
 local AccessLevels = require("@app/screens/chat/access_levels")
+local ChatModes = require("@app/screens/chat/chat_modes")
 -- (Loaded with the chat page: captures land on its composer.)
 local Appshots = require("@app/screens/chat/appshots")
 local Carried = require("@app/screens/chat/carried")
@@ -202,6 +203,9 @@ local function Composer(): Node
 		return if s then s.access_levels else nil
 	end
 	AccessLevels.follow(access, access_levels, new_chat)
+	-- Daemon: a plugin's mode asked of a new chat (Droid's Mission), and
+	-- Mission and Plan one at a time (screens/chat/chat_modes).
+	ChatModes.follow(options, plan, model, new_chat)
 
 	-- In: what the session says (or the defaults, arriving on a new chat).
 	-- `applied`: what the choices were set to from the session, so only a
@@ -492,6 +496,23 @@ local function Composer(): Node
 		checkout = checkout,
 		branch = branch,
 		active = new_chat,
+	}
+	-- Daemon: what a plugin's mode reads (provided over the message box, so
+	-- its access panel's modes hook has it): the chat's options, whether
+	-- it's new, its model, the model's agent and the folder it starts in.
+	local modes_read = ChatModes.provide {
+		options = options,
+		new_chat = new_chat,
+		model = function(): string?
+			return model:get()
+		end,
+		harness = function(): string?
+			return AccessLevels.harness_of(model:get())
+		end,
+		folder = function(): string?
+			local at = where.plan()
+			return if type(at) == "table" then at.cwd else nil
+		end,
 	}
 	-- (A new chat's project, for what follows the route: its panel.)
 	ui.effect(function()
@@ -1693,7 +1714,8 @@ local function Composer(): Node
 				hook = "chat.composer",
 				-- (Over the page, not in it: the session it sends to, as the
 				-- session page provides it; none on a new chat.)
-				provide = { session = session_id },
+				-- (Daemon: and what a plugin's mode reads, chat_modes.)
+				provide = ChatModes.with({ session = session_id }, modes_read),
 				w_full = true,
 				pointer_events = "auto",
 				max_w = ui.spring(

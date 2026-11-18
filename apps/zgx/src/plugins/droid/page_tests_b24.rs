@@ -242,3 +242,140 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
+
+/// The overlay (a popover's panel, a modal) `node` shows in, if any.
+fn overlay_of(app: &TestApp, node: zgx::scene::NodeId) -> Option<zgx::scene::NodeId> {
+    let overlays: Vec<_> = app.ui.portals().into_iter().map(|(_, overlay)| overlay).collect();
+    let scene = app.ui.scene.borrow();
+    let mut at = Some(node);
+    while let Some(id) = at {
+        if overlays.contains(&id) {
+            return Some(id);
+        }
+        at = scene.parent(id);
+    }
+    None
+}
+
+/// The chat's options as the fixture's composer holds them.
+fn mission_mode_options(app: &TestApp) -> Json {
+    value_json(&app.host.shared("droid_mission_mode_fixture.options", Value::Nil).signal().get())
+}
+
+/// Mission mode (B24e), Factory's new session (`KHd` R:845370, `ZOd`
+/// R:791262, `$l` R:851772): the plugin's Mission row stands in the access
+/// chip's panel under Plan (hook `chat.composer.modes`, inside the
+/// Dropdown's popover); switched on in a folder with a readiness gate, it
+/// asks the gate and shows the onboarding with the gate's warning and
+/// "Proceed anyway", Mission still off; Proceed acknowledges the warning
+/// and turns Mission on (Plan off: one interaction mode); switched off and
+/// on again in that folder in the same run, it goes straight in.
+#[test]
+fn mission_mode_asks_a_folder_with_a_gate_once_and_proceeding_acknowledges_it_and_turns_mission_on() {
+    const WARNING: &str = "You are about to run a Mission on a repository that is not yet agent-ready enough for this. Your current score is a 2/5.";
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(super::Asked::Mission(MissionOp::Entry { acknowledge: false, .. })) => Ok(json!({ "gate": { "state": "low_score", "level": 2, "warning": WARNING } })),
+        Ok(super::Asked::Mission(MissionOp::Entry { acknowledge: true, .. })) => Ok(json!({})),
+        other => Err(format!("{other:?}")),
+    });
+    let told = Told::default();
+    let mut app = page_in("droid_mission_mode_fixture.luau", told.clone(), answer, Rc::new(|_: &Json| Ok(json!({}))));
+    assert_eq!(app.error(), None);
+    app.host.shared("droid_mission_mode_fixture.plan", Value::Nil).set(Value::Bool(true));
+    app.frames(5);
+    let entries = |told: &Told| -> Vec<Json> { heard(told, "droid_call").into_iter().filter(|v| v["op"] == json!("mission_entry")).collect() };
+
+    // The access chip's panel: the Mission row under Plan's, in the popover.
+    app.click("role:button \"Access\"");
+    app.frames(20);
+    let row = app.target("droid-mission-mode").unwrap_or_else(|e| panic!("{e}\n{}\n{:?}", app.tree(), heard(&told, "problem")));
+    let plan = app.target("role:switch \"Plan mode\"").unwrap_or_else(|e| panic!("{e}\n{}", app.tree()));
+    let popover = overlay_of(&app, row).expect("the row is inside the access chip's popover");
+    assert_eq!(overlay_of(&app, plan), Some(popover), "beside Plan, in the same panel");
+    let (row_at, plan_at, panel) = {
+        let scene = app.ui.scene.borrow();
+        (scene.transformed_bounds(row), scene.transformed_bounds(plan), scene.transformed_bounds(popover))
+    };
+    assert!(row_at.width > 100. && row_at.height > 20., "laid out: {row_at:?}");
+    assert!(row_at.y >= plan_at.y + plan_at.height, "under Plan: {row_at:?} {plan_at:?}");
+    assert!(row_at.x >= panel.x && row_at.x + row_at.width <= panel.x + panel.width + 0.5, "inside the panel: {row_at:?} {panel:?}");
+    assert!(row_at.y + row_at.height <= panel.y + panel.height + 0.5, "inside the panel: {row_at:?} {panel:?}");
+
+    // On: the gate asked, the onboarding shows its warning; Mission not yet.
+    app.click("droid-mission-mode");
+    app.frames(30);
+    assert_eq!(entries(&told), vec![json!({ "op": "mission_entry", "cwd": "C:/work/app", "acknowledge": false })], "{:?}", told.borrow());
+    let warning = app.bounds(&format!("\"{WARNING}\""));
+    assert!(warning.width > 100. && warning.height > 10., "the warning is laid out: {warning:?}\n{}", app.tree());
+    assert!(app.shown("\"Repository not agent-ready\""), "{}", app.tree());
+    assert!(app.shown("\"How it works:\""), "the first time: the onboarding's lists");
+    assert_ne!(mission_mode_options(&app)["missionMode"], json!("on"), "not before it's answered");
+
+    // Proceed: the warning acknowledged, Mission on, Plan off.
+    app.click("role:button \"Proceed anyway\"");
+    app.frames(30);
+    let asked = entries(&told);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[1], json!({ "op": "mission_entry", "cwd": "C:/work/app", "acknowledge": true }));
+    assert_eq!(mission_mode_options(&app)["missionMode"], json!("on"));
+    assert_eq!(value_json(&app.host.shared("droid_mission_mode_fixture.plan", Value::Nil).signal().get()), json!(false), "one mode at a time");
+    assert!(!app.shown("\"Proceed anyway\""), "the dialog closed");
+
+    // Off, and on again in that folder: straight in, nothing asked.
+    if !app.shown("role:listbox \"Access\"") {
+        app.click("role:button \"Access\"");
+        app.frames(20);
+    }
+    app.click("droid-mission-mode");
+    app.frames(20);
+    assert_ne!(mission_mode_options(&app)["missionMode"], json!("on"), "switched off");
+    if !app.shown("role:listbox \"Access\"") {
+        app.click("role:button \"Access\"");
+        app.frames(20);
+    }
+    app.click("droid-mission-mode");
+    app.frames(30);
+    assert_eq!(mission_mode_options(&app)["missionMode"], json!("on"), "straight in");
+    assert_eq!(entries(&told).len(), 2, "nothing asked again: {:?}", told.borrow());
+    assert!(!app.shown("\"Proceed anyway\""), "no dialog the second time");
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// The onboarding's readiness report (B24e; Factory's `x4c`/`w4c` buttons,
+/// R:791262): a folder with no report offers "Run agent readiness report",
+/// which leaves Mission off and starts a Droid chat in the folder sent
+/// Droid's own `/readiness-report` (the user's Q9), opened; the transcript
+/// shows that command in the button's words (`chat.prompt_lines`).
+#[test]
+fn a_folder_without_a_readiness_report_offers_one_sent_as_droids_command_in_a_new_chat() {
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(super::Asked::Mission(MissionOp::Entry { .. })) => Ok(json!({ "gate": { "state": "no_report", "warning": "No agent readiness report yet." } })),
+        other => Err(format!("{other:?}")),
+    });
+    let agents: Answer = Rc::new(|v: &Json| match v["op"].as_str() {
+        Some("new_chat") => Ok(json!({ "status": "sent", "chat": "c-report", "id": "m1" })),
+        _ => Ok(json!({})),
+    });
+    let told = Told::default();
+    let mut app = page_in("droid_mission_mode_fixture.luau", told.clone(), answer, agents);
+    assert_eq!(app.error(), None);
+    let lines = value_json(&app.host.shared("chat.prompt_lines", Value::Nil).signal().get());
+    assert_eq!((&lines["/readiness-report"], &lines["/readiness-fix"]), (&json!("Run agent readiness report"), &json!("Fix agent readiness report")));
+    app.click("role:button \"Access\"");
+    app.frames(20);
+    app.click("droid-mission-mode");
+    app.frames(30);
+    assert!(app.shown("role:button \"Run agent readiness report\""), "{}", app.tree());
+    assert!(app.find("role:button \"Fix agent readiness report\"").is_none(), "Fix only for a low score");
+    app.click("role:button \"Run agent readiness report\"");
+    app.frames(30);
+    let started: Vec<Json> = heard(&told, "agents").into_iter().filter(|v| v["op"] == json!("new_chat")).collect();
+    assert_eq!(started.len(), 1, "{:?}", told.borrow());
+    let s = &started[0]["args"];
+    assert_eq!((&s["prompt"], &s["harness"], &s["model"], &s["cwd"]), (&json!("/readiness-report"), &json!("acp.daemon-droid"), &json!("opus"), &json!("C:/work/app")), "{s}");
+    assert_eq!(heard(&told, "zeron.open"), vec![json!({ "session": "c-report" })]);
+    assert_ne!(mission_mode_options(&app)["missionMode"], json!("on"), "Mission left off");
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}

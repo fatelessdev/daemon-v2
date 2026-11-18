@@ -655,6 +655,11 @@ return function(id: string): any
 		worker = function(chat: string, worker: string): any
 			return ask("mission_worker_open", { chat = chat, worker = worker })
 		end,
+		-- Entering Mission mode in `cwd`: `{ gate? }` (`gate`: `{ state, level?,
+		-- warning }`), the warning acknowledged first with `acknowledge`.
+		entry = function(cwd: string, acknowledge: boolean?): any
+			return ask("mission_entry", { cwd = cwd, acknowledge = acknowledge == true })
+		end,
 	}
 
 	-- A mission (mission.rs, mission_watch.rs, mission_bridge.rs): its

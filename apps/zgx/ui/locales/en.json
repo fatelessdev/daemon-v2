@@ -609,6 +609,9 @@
         "hint": "Explore and propose a plan before changing anything.",
         "short": "Plan"
       },
+      "mission": {
+        "short": "Mission"
+      },
       "checkout": {
         "label": "Checkout",
         "local": "Local checkout",

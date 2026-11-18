@@ -1442,7 +1442,9 @@ return ui.component(function(props: Props): Node
 			end,
 			accent = if plan
 				then function()
-					return plan:get()
+					-- (Daemon: and in Mission mode.)
+					local options = props.options
+					return plan:get() or (options ~= nil and (options:get() or {}).missionMode == "on")
 				end
 				else nil,
 			value = props.access,
@@ -1464,10 +1466,23 @@ return ui.component(function(props: Props): Node
 			width = 300,
 			detail = if plan
 				then function()
+					-- (Daemon: "Mission" in Mission mode, as Factory's mode chip `$pa`.)
+					local options = props.options
+					if options and (options:get() or {}).missionMode == "on" then
+						return locale.s("ds.composer.mission.short")
+					end
 					return if plan:get() then locale.s("ds.composer.plan.short") else ""
 				end
 				else nil,
-			extra = if plan then plan_row(plan) else nil,
+			-- (Daemon: under it, the place a plugin adds a mode: Droid's Mission,
+			-- reading what the chat's page provides, screens/chat/chat_modes.)
+			extra = if plan
+				then ui.column {
+					w_full = true,
+					plan_row(plan),
+					ui.div { hook = "chat.composer.modes", w_full = true },
+				}
+				else nil,
 			placement = { side = "bottom", align = "start", offset = 6 },
 		}
 	end

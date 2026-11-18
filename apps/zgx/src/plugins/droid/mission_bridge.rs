@@ -44,7 +44,7 @@ const LOCKS: &str = "chat.droid_locks";
 pub const RESUME_PROMPT: &str = "[resume the mission]";
 
 /// The ops a plugin asks of a mission.
-pub const OPS: &[&str] = &["mission_settings", "mission_pause", "mission_resume", "mission_worker_open"];
+pub const OPS: &[&str] = &["mission_settings", "mission_pause", "mission_resume", "mission_worker_open", "mission_entry"];
 
 /// What a plugin asked of a mission.
 #[derive(Debug, PartialEq)]
@@ -53,10 +53,18 @@ pub enum Op {
     Pause { chat: String },
     Resume { chat: String },
     WorkerOpen { chat: String, worker: String },
+    /// Entering Mission mode in `cwd`: its readiness gate (`{ gate? }`),
+    /// the warning acknowledged first with `acknowledge` (Factory's
+    /// `YHd`, `acknowledgeWarning` R:851742).
+    Entry { cwd: String, acknowledge: bool },
 }
 
 /// `op` as asked, or why it can't be.
 pub fn ask(op: &str, asked: &Json) -> Result<Asked, String> {
+    if op == "mission_entry" {
+        let cwd = asked["cwd"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or("Which folder?")?.to_string();
+        return Ok(Asked::Mission(Op::Entry { cwd, acknowledge: asked["acknowledge"].as_bool() == Some(true) }));
+    }
     let chat = asked["chat"].as_str().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).ok_or("Which mission?")?;
     Ok(Asked::Mission(match op {
         "mission_settings" => Op::Settings { chat, settings: settings_patch(&asked["patch"])? },
@@ -263,6 +271,7 @@ impl Bridge {
                 let opened = call("OpenDroidChild", params).await?;
                 Ok(json!({ "chat": opened["id"] }))
             }
+            Op::Entry { cwd, acknowledge } => call("MissionEntry", json!({ "cwd": cwd, "acknowledge": acknowledge })).await,
             Op::Pause { chat } => {
                 call(super::automations::QUEUE_COMMAND, json!({ "chatId": chat, "command": { "kind": "interrupt" } })).await?;
                 Ok(json!({ "ok": true }))

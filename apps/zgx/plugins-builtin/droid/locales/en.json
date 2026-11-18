@@ -735,6 +735,38 @@
       "left_undone": "Left undone",
       "issues": "Issues found",
       "blocking": "Blocking"
+    },
+    "mode": {
+      "title": "Mission",
+      "hint": "Autonomous Multi-Agent Execution",
+      "failed": "Couldn't check this folder for Mission: {why}"
+    },
+    "readiness": {
+      "run": "Run agent readiness report",
+      "fix": "Fix agent readiness report",
+      "failed": "Couldn't start the readiness report: {why}"
+    },
+    "onboarding": {
+      "title": "Missions - Autonomous Multi-Agent Execution",
+      "how": "How it works:",
+      "how1": "1. Describe your goal",
+      "how2": "2. Review and approve the mission plan",
+      "how3": "3. Droid executes features autonomously",
+      "how4": "4. Validation occurs at milestones",
+      "concepts": "Key concepts:",
+      "orchestrator": "• Orchestrator — Plans and manages the mission",
+      "workers": "• Workers — Execute individual features",
+      "milestones": "• Milestones — Groups of features with validation",
+      "warnings": "Warnings:",
+      "warn1": "• Not for simple tasks — designed for complex, multi-step work",
+      "warn2": "• Runs for multiple hours or days autonomously",
+      "warn3": "• Significantly higher token usage compared to regular sessions",
+      "not_ready": "Repository not agent-ready",
+      "run": "Run agent readiness report",
+      "fix": "Fix agent readiness report",
+      "proceed": "Proceed anyway",
+      "continue": "Continue",
+      "cancel": "Cancel"
     }
   }
 }
