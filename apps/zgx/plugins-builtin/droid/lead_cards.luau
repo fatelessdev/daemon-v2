@@ -20,6 +20,9 @@
 local Banner = require("@ds/banner")
 
 return function(zeron: any, droid: any, Agents: any)
+	-- Each lead's activations as last counted (Q6's auto-open), kept while
+	-- the plugin runs, as Factory keeps them per lead page.
+	local activations: { [string]: any } = {}
 	zeron.place {
 		at = "#chat-composer-dock",
 		before = function(): Node
@@ -70,6 +73,41 @@ return function(zeron: any, droid: any, Agents: any)
 					action = { label = zeron.s("lead_cards.view_agents"), on_click = agents_tab },
 				}
 			end
+			-- Q6's auto-open (R:904112-904145, R:907478-907500): each new
+			-- activation, an agent newly waiting on you or working (`bYd`,
+			-- `sLo`) once the listing gave the baseline, or a new spawn
+			-- (`Qri`), opens the panel on the Agents tab (`tb`, R:905334),
+			-- unless a file tab has shown in the panel since this lead's chat
+			-- came up (`Mr`'s suppression: row 176). The panel's tab only,
+			-- never the centre (the user's Q6).
+			local seen = activations[lead] or { active = {}, spawned = {}, baseline = false, suppressed = false }
+			activations[lead] = seen
+			ui.effect(function()
+				local p = zeron.panel_shown()
+				if p and p.key == `chat:{lead}` and p.open and p.tab and p.tab.kind == "files" then
+					seen.suppressed = true
+				end
+				local r = roster()
+				if not r or r.state ~= "ready" then
+					return
+				end
+				local active, spawned, fresh = {}, {}, false
+				for _, row in r.rows or {} do
+					if row.pending == true then
+						spawned[row.session] = true
+						fresh = fresh or not seen.spawned[row.session]
+					elseif row.status == "waiting_on_you" or row.status == "working" then
+						active[row.session] = true
+						fresh = fresh or (seen.baseline and not seen.active[row.session])
+					end
+				end
+				-- (The first look only takes the baseline, spawns too.)
+				local first = not seen.baseline
+				seen.active, seen.spawned, seen.baseline = active, spawned, true
+				if fresh and not first and not seen.suppressed then
+					ui.after(0, agents_tab)
+				end
+			end)
 			return ui.column {
 				id = "droid-lead-cards",
 				w_full = true,

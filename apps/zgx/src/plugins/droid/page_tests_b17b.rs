@@ -243,4 +243,22 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert_eq!(asked(&told, "roster_open").last().unwrap()["session"], "a2", "View Agent");
     assert_eq!(said(&told, "open_tab").len(), tabs + 1, "the Agents tab: {:?}", told.borrow());
     ok(&app, &told, "opened");
+
+    // Q6's auto-open: the lead spawns an agent, a new activation: the
+    // Agents tab opens by itself (R:904112-904145, R:907478-907500).
+    let tabs = said(&told, "open_tab").len();
+    {
+        let mut p = play.proxy.borrow_mut();
+        let mut mission = zeron_proto::mission::MissionSnapshot::default();
+        mission.agent_attention.insert("a2".into(), zeron_proto::mission::AgentAttention::Permission);
+        // (A spawn shows while its lead works, as the proxy's own test.)
+        p.heard(&json!({ "sessionId": "lead", "state": "executing_tool", "changedAtMs": now.timestamp_millis() }));
+        let spawn = json!([{ "toolUseId": "t9", "title": "Bench", "calledAtMs": now.timestamp_millis(), "settled": false, "failed": false }]);
+        p.roster_heard("lead", 1, &json!({ "mission": mission, "spawns": spawn }), now.timestamp_millis());
+    }
+    pump(&mut app, &play);
+    let rows = play.proxy.borrow().published()["roster"]["lead"]["rows"].clone();
+    assert!(rows.as_array().is_some_and(|r| r.iter().any(|r| r["pending"] == true)), "the spawn's row: {rows}");
+    assert!(app.wait_until(|_| said(&told, "open_tab").len() == tabs + 1), "no auto-open: {:?}", told.borrow());
+    assert_eq!(said(&told, "open_tab").last().unwrap()["kind"], "droid-agents");
 }
