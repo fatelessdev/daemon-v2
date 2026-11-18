@@ -21,6 +21,8 @@ local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
 local ReplyImages = require("@app/screens/chat/reply_images")
 local FileLinks = require("@app/screens/chat/file_links")
+-- Daemon: a link into a Droid workstream's shared folder (B16e).
+local DroidLinks = require("@app/screens/chat/droid_links")
 local LinkChips = require("@app/screens/chat/link_chips")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local Find = require("@app/screens/chat/find")
@@ -105,6 +107,10 @@ local function Session(id: Id?): Node
 		local chat = string.match(target, "^zeron%-chat:([%w%-_]+)$")
 		if chat then
 			route.open_session(chat)
+			return
+		end
+		-- Daemon: Droid's shared folder first (B16e).
+		if DroidLinks.claim(target, which()) then
 			return
 		end
 		local s = store.session:peek()

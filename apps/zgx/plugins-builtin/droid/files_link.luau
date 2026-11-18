@@ -14,6 +14,8 @@
 --                                         `zeron.tab` builder, given to the view
 --   open.path(workstream, path)           a file, or a folder, by its path in the folder
 --   open.folder(workstream, folder)       a folder
+--   Link.follow()                         a chat's file links into the folder
+--                                         opened here (B16e)
 
 return function(zeron: any, droid: any)
 	local M = {}
@@ -21,9 +23,10 @@ return function(zeron: any, droid: any)
 	M.KIND = "droid-files"
 
 	-- The tab opened in `panel` (a session's, `zeron.context("panel")`), or
-	-- brought forward: one a chat, by its key.
-	function M.tab(panel: any)
-		local chat = panel.session
+	-- brought forward: one a chat, by its key. `lead`: the lead chat's, from
+	-- an agent's chat (its panel is its lead's, H1).
+	function M.tab(panel: any, lead: string?)
+		local chat = lead or panel.session
 		panel.open_tab {
 			kind = M.KIND,
 			title = zeron.s("files.tab"),
@@ -38,13 +41,13 @@ return function(zeron: any, droid: any)
 
 	-- (`panel` is `zeron.context("panel")` as the tab's builder read it: a
 	-- view's own build runs outside the place, where it reads nil.)
-	function M.opener(panel: any): { path: (workstream: string, path: string) -> (), folder: (workstream: string, folder: string) -> () }
+	function M.opener(panel: any, lead: string?): { path: (workstream: string, path: string) -> (), folder: (workstream: string, folder: string) -> () }
 		local function go(op: string, workstream: string, fields: { [string]: any })
 			if panel == nil then
 				return
 			end
 			droid.file(op, workstream, fields):after(function() end, failed)
-			M.tab(panel)
+			M.tab(panel, lead)
 		end
 		return {
 			path = function(workstream: string, path: string)
@@ -52,6 +55,40 @@ return function(zeron: any, droid: any)
 			end,
 			folder = function(workstream: string, folder: string)
 				go("open_folder", workstream, { folder = folder })
+			end,
+		}
+	end
+
+	-- A file link into the folder, clicked in a lead's chat or one of its
+	-- agents' (claimed by the chat, ui/screens/chat/droid_links.luau,
+	-- `chat.droid_link`): the Shared files tab opened at it from that chat,
+	-- as Factory's `Mg.openPath(path)` then `oo("files", { open: true })`
+	-- (R:905905).
+	function M.follow()
+		local asked = ui.shared("chat.droid_link", nil :: any)
+		zeron.place {
+			at = "hook:chat.transcript",
+			after = function(): Node
+				local session = zeron.context("session")
+				local panel = zeron.context("panel")
+				if not session or type(session.id) ~= "string" or not panel then
+					return ui.div {}
+				end
+				local chat: string = session.id
+				local now = asked:peek()
+				local seen = if type(now) == "table" then now.n else nil
+				ui.effect(function()
+					local link = asked:get()
+					if type(link) ~= "table" or link.n == seen or link.at ~= chat then
+						return
+					end
+					seen = link.n
+					local open = M.opener(panel, link.lead)
+					ui.after(0, function()
+						open.path(link.workstream, link.path)
+					end)
+				end)
+				return ui.div {}
 			end,
 		}
 	end

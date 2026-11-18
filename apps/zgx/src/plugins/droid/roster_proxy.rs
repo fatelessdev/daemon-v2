@@ -219,6 +219,20 @@ impl<S, W, E> Proxy<S, W, E> {
         self.chats.iter().filter(|c| c.lead && !c.archived).map(|c| c.id.clone()).collect()
     }
 
+    /// The window's lead chats with their workstream and its shared folder's
+    /// space, `{ chat: { workstream, space } }`: what a file link in one of
+    /// them is checked against (B16e, ui/screens/chat/droid_links.luau).
+    pub fn lead_spaces(&self) -> Json {
+        let mut out = serde_json::Map::new();
+        for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {
+            let (Some(lead), Some(space)) = (w["sessionId"].as_str(), w["spaceId"].as_str()) else { continue };
+            if let Some(chat) = self.lead_chat(lead).filter(|c| !c.archived) {
+                out.insert(chat.id.clone(), serde_json::json!({ "workstream": lead, "space": space }));
+            }
+        }
+        Json::Object(out)
+    }
+
     pub fn peers(&self) -> crate::droid_agent_group::Peers {
         let mut peers = crate::droid_agent_group::Peers::default();
         for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {

@@ -24,6 +24,8 @@ local CloudTray = require("@app/screens/chat/cloud_tray")
 local LinkNotice = require("@app/screens/chat/link_notice")
 local ReplyImages = require("@app/screens/chat/reply_images")
 local FileLinks = require("@app/screens/chat/file_links")
+-- Daemon: a link into a Droid workstream's shared folder (B16e).
+local DroidLinks = require("@app/screens/chat/droid_links")
 local LinkChips = require("@app/screens/chat/link_chips")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local Shared = require("@app/screens/chat/shared")
@@ -770,6 +772,10 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		local other = string.match(target, "^zeron%-chat:([%w%-_]+)$")
 		if other then
 			route.open_session(other)
+			return
+		end
+		-- Daemon: Droid's shared folder first (B16e).
+		if DroidLinks.claim(target, chat) then
 			return
 		end
 		local s = view.session:peek()

@@ -164,6 +164,7 @@ zeron.tab(MIGRATION, function(tab: any): Node
 end)
 
 local Link = require("./files_link")(zeron, droid)
+Link.follow()
 local shared_files = require("./files_tab")(zeron, droid)
 zeron.tab(Link.KIND, function(tab: any): Node
 	return shared_files.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }

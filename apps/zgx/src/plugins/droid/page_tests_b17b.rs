@@ -35,7 +35,7 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_listeners", "droid_watch_session", "droid_watch_files", "droid_watch_progress", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_listeners", "droid_watch_session", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -261,4 +261,44 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert!(rows.as_array().is_some_and(|r| r.iter().any(|r| r["pending"] == true)), "the spawn's row: {rows}");
     assert!(app.wait_until(|_| said(&told, "open_tab").len() == tabs + 1), "no auto-open: {:?}", told.borrow());
     assert_eq!(said(&told, "open_tab").last().unwrap()["kind"], "droid-agents");
+}
+
+/// A file link into the lead's shared folder (B16e): the chat hands it to
+/// the Droid plugin (screens/chat/droid_links, Factory's `Vwn` R:200293:
+/// slashes either way, the space any case, no ".."), which opens the Shared
+/// files tab at its path from the chat it was clicked in (R:905905); a link
+/// into another space, or out of the folder, is left to the chat.
+#[test]
+fn a_link_into_the_leads_shared_folder_opens_shared_files_at_it() {
+    let play = Rc::new(Play::default());
+    play.proxy.borrow_mut().chats_read(
+        Some("d"),
+        &json!([{ "id": "c-lead", "deviceId": "d", "title": null, "archived": false, "createdAt": "2026-11-01T00:00:00Z", "harnessSessionId": "lead", "parentChatId": null, "config": { "harness": "droid", "modelOptions": { "missionMode": "v2" } } }]),
+    );
+    let (mut app, told) = page(play.clone());
+    publish(&app, &play);
+    pump(&mut app, &play);
+    {
+        let mut p = play.proxy.borrow_mut();
+        let ticket = p.read_wanted().unwrap();
+        p.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "0b5d2c1a-3e4f-4a6b-8c7d-9e0f1a2b3c4d", "agents": [] }])));
+    }
+    // (As the bridge publishes the window's lead chats.)
+    app.host.shared("chat.droid_spaces", Value::Nil).set(json_value(&play.proxy.borrow().lead_spaces()));
+    app.frames(3);
+    let claimed = |app: &TestApp| app.host.shared("fixture.link_claimed", Value::Nil).signal().with_untracked(Value::clone);
+    for other in ["link_other", "link_up"] {
+        assert!(app.host.run_command(other));
+        app.frames(5);
+        assert_eq!(claimed(&app), Value::Bool(false), "{other}: left to the chat");
+    }
+    assert!(asked(&told, "files_open_path").is_empty() && said(&told, "open_tab").is_empty(), "{:?}", told.borrow());
+    assert!(app.host.run_command("link_in"));
+    app.frames(10);
+    assert_eq!(claimed(&app), Value::Bool(true));
+    let opened = asked(&told, "files_open_path");
+    assert_eq!(opened, [json!({ "op": "files_open_path", "workstream": "lead", "path": "notes/plan.md" })], "{:?}", told.borrow());
+    let tab = said(&told, "open_tab").last().cloned().expect("the tab opened");
+    assert_eq!((&tab["session"], &tab["kind"], &tab["data"]["chat"]), (&json!("c-lead"), &json!("droid-files"), &json!("c-lead")), "{tab}");
+    ok(&app, &told, "opened");
 }

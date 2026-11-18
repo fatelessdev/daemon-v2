@@ -20,6 +20,9 @@ use super::{Heard, WORKING_STATES, WORKSTREAMS};
 /// The window's lead chats, for the message box's words in them
 /// (ui/screens/chat/droid_words, H4).
 const LEADS: &str = "chat.droid_leads";
+/// Those chats' workstreams and spaces, for file links into a shared folder
+/// (ui/screens/chat/droid_links, B16e).
+const SPACES: &str = "chat.droid_spaces";
 
 impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
@@ -383,6 +386,8 @@ impl Bridge {
         // (The message box's words in a lead's chat: H4.)
         let leads = self.droid.borrow().lead_chats();
         self.host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
+        let spaces = self.droid.borrow().lead_spaces();
+        self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
         let (value, to): (Value, Vec<Shared>) = {
             let d = self.droid.borrow();
             let to = d

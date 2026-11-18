@@ -37,6 +37,10 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // Daemon (H3, findings 5.22): the panel on show, `{ key, open, tab }`
     // (ui/screens/panel/panel_shown): no more than the route says.
     ("zeron.panel_shown", None),
+    // Daemon (B16e): a file link into a Droid workstream's shared folder,
+    // claimed by the chat (ui/screens/chat/droid_links), for the Droid
+    // plugin to open: `{ n, at, lead, workstream, path }`.
+    ("chat.droid_link", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
