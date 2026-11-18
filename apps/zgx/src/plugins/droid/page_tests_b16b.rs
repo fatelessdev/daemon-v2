@@ -474,13 +474,22 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     }
     ok(&app, &told, "opened");
 
-    // Escape with the text clicked: back to the files (R30: a click on the
-    // body took the focus out of the open file, so Escape went nowhere).
-    app.click("\"Read me\"");
-    app.keys("Escape");
-    pump(&mut app, &play);
-    assert_eq!(asked(&told, "files_back").len(), 1, "{:?}", told.borrow());
-    assert!(app.wait_until(|a| a.shown("role:button \"README.md\"")), "{}", app.tree());
+    // Escape at once, nothing clicked since the row (R31: the row that had
+    // the focus went with the list), then with the text clicked (R30: a
+    // click on the body took the focus out of the open file): each time
+    // back to the files.
+    for (n, click) in [(1, false), (2, true)] {
+        if click {
+            app.click("role:button \"README.md\"");
+            pump(&mut app, &play);
+            assert!(app.wait_until(|a| a.tree().contains("Read me")), "{}", app.tree());
+            app.click("\"Read me\"");
+        }
+        app.keys("Escape");
+        pump(&mut app, &play);
+        assert_eq!(asked(&told, "files_back").len(), n, "click {click}: {:?}", told.borrow());
+        assert!(app.wait_until(|a| a.shown("role:button \"README.md\"")), "{}", app.tree());
+    }
     app.click("role:button \"README.md\"");
     pump(&mut app, &play);
     assert!(app.wait_until(|a| a.tree().contains("Read me")), "{}", app.tree());
@@ -512,7 +521,7 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     // Escape: back to the files.
     app.keys("Escape");
     pump(&mut app, &play);
-    assert_eq!(asked(&told, "files_back").len(), 2, "{:?}", told.borrow());
+    assert_eq!(asked(&told, "files_back").len(), 3, "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.shown("role:button \"home.png\"")), "the explorer, the file's row: {}", app.tree());
     ok(&app, &told, "back");
 }

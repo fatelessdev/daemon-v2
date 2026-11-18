@@ -285,6 +285,16 @@ return function(zeron: any, _droid: any)
 			end
 		end)
 		local over = ui.use_state(false)
+		-- The open file takes the focus as it opens: the row that had it went
+		-- with the list, and Escape must still reach it (`Hoc` listens on the
+		-- window).
+		local frame = ui.ref()
+		ui.after(0, function()
+			local el = frame:peek()
+			if el then
+				el:focus()
+			end
+		end)
 
 		local function banner(): Node
 			return ui.presence(function(): string
@@ -327,8 +337,9 @@ return function(zeron: any, _droid: any)
 
 		return ui.column {
 			id = "droid-files-open",
-			-- Takes the focus a click on the body lets go (the body is not
-			-- focusable), so Escape still reaches it: `Hoc` listens on the window.
+			ref = frame,
+			-- Also takes the focus a click on the body lets go (the body is not
+			-- focusable).
 			focusable = true,
 			focus = { border = 0 },
 			w_full = true,
