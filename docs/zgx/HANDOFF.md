@@ -6,12 +6,12 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-18, end of session 32. B16 (Shared files) and B17a to B17d (the Agents roster) are built, committed on the zgx branch and seen in the app (in-app checks R30, R31, R32). No open bugs: B21 passes in the app (R30's FAIL was a stale engine binary) and Escape in an open shared file is fixed and seen (`6de8c7bc`, `e3d2f232`). The user answered every B16b and B17b call (`decisions.md`, 2026-11-18); one asks for new work: **B17f, Factory's automation hover card on the roster's automation mark**. Next: build B17f ("Do next" step 1), then brief the workstream basics.**
+> **State as of 2026-11-18, end of session 33.** B17f (the automation hover card), B22a and B22b (New Workstream and its launch in the lead's chat) and B22d (Workstream settings under a "Daemon" Settings heading) are built and committed on the zgx branch. The round's in-app check R33 ran (`briefs/R33-in-app-check.md`, its result in `status-log.md` and the evidence folder `20261118T071305Z-r33-in-app`) and found four bugs, none fixed yet. **Next: fix R33's bugs ("Do next" step 0), then a short in-app check of the fixes and of R33's blocked items.**
 >
 > - **Repository right now:**
->   - zgx code: worktree `.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, last code commit `e3d2f232` (then `f34a4f84`, deviation rows only), clean, nothing pushed. All implementation happens there. Its builds (`target\debug\zeron-engine.exe`, `apps\zgx\target\debug\zeron-zgx.exe`) are current for `e3d2f232`; a Luau change needs no rebuild, a Rust change does.
->   - Notes (this folder): the main checkout `C:\Users\dashi\Documents\daemon-v2`, branch `daemon/workstream-parity`, clean, nothing pushed. Deviation rows live in the zgx worktree's `references/factory-deviations.md` (rows up to 177); `decisions.md` holds the user's answers.
->   - Nothing of session 32 is running: the R32 checker stopped its zgx, engine and `serve.ts`. Port 37643 is the user's own Droid (pid 25092 at the end); never touch it. The installed Daemon was closed at the end; check before any in-app run.
+>   - zgx code: worktree `.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, last code commit `6fb097d7` (B22d), clean, nothing pushed. All implementation happens there. Its builds (`target\debug\zeron-engine.exe`, `apps\zgx\target\debug\zeron-zgx.exe`) are current for `6fb097d7` (rebuilt for R33); a Luau change needs no rebuild, a Rust change does.
+>   - Notes (this folder): the main checkout `C:\Users\dashi\Documents\daemon-v2`, branch `daemon/workstream-parity`, clean, nothing pushed. Deviation rows live in the zgx worktree's `references/factory-deviations.md` (rows up to 183); `decisions.md` holds the user's answers.
+>   - Nothing of session 33 is running: the R33 checker stopped its zgx, engine and `serve.ts`. Port 37643 is the user's own Droid (pid 25092 at the end); never touch it. The installed Daemon was closed at the end; check before any in-app run.
 >   - Upstream Zeron v0.3.7 is merged on the zgx branch (session 26). The old merge worktree `zgx-merge-037` is gone.
 > - **Building and testing (learned in session 32):**
 >   - Engine binary: `cargo build --locked -p zeron --bin zeron-engine` from the worktree root. `-p zeron-engine` builds only the library; that stale binary caused R30's false B21 FAIL.
@@ -23,6 +23,15 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 > - **Built and committed on zgx (all sessions):** B1 to B15 (engine, plugins, autonomy chip, Automations page, status line, background tasks, wallpaper, listeners and data flow, the Ledger's Migration tab, spec review, session actions, rewind, copy/search/trust), B16 (Shared files: explorer, open file, downloads and adding, file links), B17a to B17d (roster rules, the Agents tab, agents as child chats beside their lead, the lead's agent folds), B18 and B19 (in-app check fixes), B21 (proposal results). Commit ids and rows are in `status-log.md` and the sections below.
 > - **Progress:** research 10 of 14 worklist groups ticked (`findings/5-ledger-and-worklist.md` 5.1). Researched but not yet built: B17f and the workstream basics (New Workstream dialog, setup steps in the composer's place, the lead's row menu, the hover-card roster); with them about 61% of Droid's features (by GPUI lines) are on zgx. Still unresearched, held until the user says: missions and Mission Control (~7,900 lines, the largest), models and defaults (~4,000), worktrees and branches (~2,700), the workstream PRs tab and workstream settings (~1,200).
 > - **Session 25's side track (not zgx):** the testing policy is merged on both branches (AGENTS.md "Testing rules"; mutation testing dropped). The paused test cleanup is described in "Testing policy and test cleanup" below; don't resume it unasked.
+
+## Session 33 (2026-11-18; Opus) — read this first
+
+- **The user asked for** B17f, the workstream basics, the small in-app items and R26's low-priority notes (not the lint banner); then "continue with B22d", "dont worry about the usage limit ... just continue", "Yes, run it" (R33) and "write the handoff". The session hit the 5-hour limit before writing it; session 34 wrote it from the transcript.
+- **B17f** `ffc83527`: the roster's automation mark opens Factory's hover card (`o1o`); row 170.
+- **Research 5.26** (`findings/5.26-workstream-basics-on-zgx.md`): the user took all eleven recommendations (`decisions.md`).
+- **B22a and B22b** `9eae83f8`: New Workstream, the launch shown in the lead's chat, hook C1, silent trust for the lead's folder (in `crates/harness`, so the engine must be rebuilt); rows 178 to 182. **B22d** `6fb097d7`: Workstream settings under "Daemon" in Settings (hook S1), the leads' row-menu "Settings"; row 183. B22c and B22e not built (5.26: the hover-card roster is not Factory's).
+- **Traced, not bugs:** the "Agent 681df045" listener name (Factory's `Tcu` fallback; the seed now gives it a turn), the palette's placeholder, a /handoff chat's title, the context breakdown's missing Skills tab (`status-log.md`).
+- **R33** (Haiku): PASS 1, 2b, 3b, 3c, 4, 5, 5c, 7, 7a, 7c; FAIL 3a and 6; 2a/2c/2d pass only after the Automations page was visited; BLOCKED 5a, 5b, 7b. The bugs are "Do next" step 0.
 
 ## Session 32 (2026-11-17 to 18; Opus) — read this first
 
@@ -55,8 +64,13 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Do next, in this order
 
-0. **Session 33 (2026-11-18).** The user took all eleven of 5.26's recommendations (`decisions.md`). Committed on zgx: **B22a and B22b** (`9eae83f8`: New Workstream, the launch in the lead's chat, hook C1, silent trust; rows 178-182) and **B22d** (`6fb097d7`: Workstream settings in Settings under "Daemon", hook S1, the leads' "Settings"; row 183). Next: (a) rebuild the zgx binary **and the engine** (the lead's folder trust is in `crates/harness`), then run the Haiku in-app check `briefs/R33-in-app-check.md` (items 1 to 7); (b) row 181's open part (the "ready" line, the cards' buttons); (c) two shell tests already failed on zgx before session 33 (`shell_tests::a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `split_tests::a_dragged_sidebar_edge_builds_no_list`: "no state named screens/shell/split.luau::inset_split_trees"): find why.
-
+0. **Fix R33's bugs** (`status-log.md`, session 33's last line; evidence `20261118T071305Z-r33-in-app/checks.md`). Trace each to Factory's code first, as AGENTS.md says:
+   - **(a) Discard can't be pressed** after a failed launch (item 6): the callout draws Discard, but the transcript's scroll area (`#transcript`, "Conversation") lies over it and takes the click (screenshot 24). Then check that Discard refills the Workstreams page's dialog as typed.
+   - **(b) The roster's automation mark has no automation until the Automations page has been opened once** (items 2a, 2c, 2d): before, its label is "Automation Sentry triage", the card has no schedule and no "Open automation", and a press filters; after one visit it is Factory's card. Suspected: the automations list loads only when its page opens.
+   - **(c) The Agents tab does not open by itself** when a lead spawns an agent while the tab is closed (item 3a; B17c's auto-open, row 176, Q6).
+   - **(d) Workstream settings' Orchestrator model and reasoning read "Choose…"** for a lead on Droid's default model. Also: the New Workstream dialog's folder line mixes slashes (`C:\Users\dashi/Downloads`).
+   - Then: row 181's open part (the "ready" line, the cards' buttons); the two shell tests that already failed before session 33 (`shell_tests::a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `split_tests::a_dragged_sidebar_edge_builds_no_list`: "no state named screens/shell/split.luau::inset_split_trees"); and a short Haiku check (R34) of the fixes plus R33's blocked items: 5a/5b (the setup steps and the held Send: setup took 8 s, so slow it down) and 7b (the test daemon lists one model: seed a second).
+   - R33's brief named "Spec desk" for item 4; the proposal is in "Lighthouse rollout". Fix that in R34's brief.
 1. **B17f: DONE, session 33 (`ffc83527`)**; its clicks inside the card wait for the next in-app check. Was: **B17f, the roster's automation hover card** (the user's pick, 2026-11-18; deviation row 170 open). The name B17e was the dropped Subagents tab, so this is B17f. Factory: the mark opens a hover card (`jH` R:453953: opens as the pointer enters, closes 100 ms after it leaves, a click pins it open) holding `o1o` (R:507821): the automation's name with an Active/Paused badge, its description, `pFl` (R:507645, schedule and next run), `gFl` (R:507700, the event that started a listener's agent), then "Open automation" (Repeat icon) and the filter "Show only this automation's agents" (ListFilter icon). Words in `mju` (I:14825). zgx: a node's `tooltip = HoverCard.Card {…}` with `tooltip_interactive = true` (`ui/ds/hover_card.luau`; `findings/5.22-roster-on-zgx.md` lines 50 and 112). Build it in `plugins-builtin/droid/agents_tab.luau`; Open automation goes to the Automations page with that automation; keep the click-to-filter. Extend `page_tests_b17b` (red without the card). Then close row 170's open part in the zgx worktree's `references/factory-deviations.md`, and list B17f for the next in-app check.
 2. **Brief the workstream basics** (5.2's first pass: re-read Factory's code for each piece first, as 5.2 says): the New Workstream dialog, the setup steps in the composer's place, the lead's row menu, the hover-card roster.
 3. **Research still held until the user says so** (`research.md`, the R8 worklist in 5.1): missions and Mission Control, models and defaults, worktrees and branches, the PRs tab and workstream settings; the checks that need a running app (5.8, 5.2, 5.7, 5.6); the loops pill (5.16); R13.
@@ -87,7 +101,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-18, end of session 32: none runs.** Session 32 built everything itself; its Haiku checkers (R30 to R32) have all finished.
+**As of 2026-11-18, end of session 33: none runs.** Session 33's R33 checker has finished.
 
 
 ## How the user wants the work done
