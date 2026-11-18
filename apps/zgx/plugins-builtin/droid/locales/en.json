@@ -598,6 +598,15 @@
     "automation_named": "Automation {name}",
     "untitled_automation": "Untitled automation",
     "clear_filter": "Clear automation filter {name}",
-    "open_failed": "Couldn't open the agent: {err}"
+    "open_failed": "Couldn't open the agent: {err}",
+    "card": {
+      "active": "Active",
+      "paused": "Paused",
+      "next_run": "Next run {next}",
+      "schedule_with_next_run": "{schedule} · Next run {next}",
+      "open_automation": "Open automation",
+      "open_automation_named": "Open automation {name}",
+      "open_item_in": "Open {item} in {source}"
+    }
   }
 }

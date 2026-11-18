@@ -24,7 +24,7 @@
 -- the agent's activity after it, its pull request, its automation's mark,
 -- and Zeron's corner (its state's glyph, else the time since it changed).
 --
---   local Agents = require("./agents_tab")(zeron, droid)
+--   local Agents = require("./agents_tab")(zeron, droid, nav)
 --   Agents.KIND, Agents.tab(panel, filter?)    the tab opened (or brought
 --                                              forward), `filter` a listener
 --                                              session to show only its agents
@@ -38,6 +38,8 @@ local SearchField = require("@ds/search_field")
 local ContextMenu = require("@ds/context_menu")
 local EmptyState = require("@ds/empty_state")
 local SessionRow = require("@ds/session_row")
+local HoverCard = require("@ds/hover_card")
+local Menu = require("@ds/menu")
 local status = require("@ds/status")
 
 -- The groups in Factory's order (`Gxd` R:738278), as the proxy keys them.
@@ -57,7 +59,7 @@ local KEEP = 50
 -- The store's key.
 local KEPT = "agents_panes"
 
-return function(zeron: any, droid: any)
+return function(zeron: any, droid: any, nav: any?)
 	local M = {}
 	M.KIND = "droid-agents"
 
@@ -204,6 +206,135 @@ return function(zeron: any, droid: any)
 		return out
 	end
 
+	-- An automation opened on the Automations page (`onOpenAutomation`,
+	-- `Fru`'s `onOpen`): its detail screen, the page shown.
+	local function open_automation(id: string)
+		if nav then
+			nav.detail(id)
+		end
+		zeron.open({ plugin = "droid", page = "automations" })
+	end
+	M.open_automation = open_automation
+
+	-- The automation's card (`o1o` R:507821) as the mark's hover card: its
+	-- name and Active or Paused (`Ld`, Connected or Neutral: Active with no
+	-- automation behind it); its description, at most three lines; for the
+	-- listener itself its schedule and next run (`pFl`), else the item it
+	-- was started for (`gFl`: the source's label and the item's title, a web
+	-- link opening it); then, under a rule, "Open automation" (when one is
+	-- aimed at the listener) and the filter.
+	local function Card(m: any, on_filter: () -> ()): Node
+		local automation = m.automation
+		local paused = type(automation) == "table" and automation.paused == true
+		local parts: { any } = {
+			ui.row {
+				w_full = true,
+				gap = "$space.2",
+				items = "center",
+				ui.text { m.name or "", literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary" },
+				Badge.Badge { zeron.s(if paused then "agents.card.paused" else "agents.card.active"), tone = if paused then "neutral" else "success", dot = true },
+			},
+		}
+		if type(m.description) == "string" and m.description ~= "" then
+			table.insert(parts, ui.text { m.description, literal = true, w_full = true, wrap = true, lines = 3, text_size = "$font.size.xs", color = "$text.secondary" })
+		end
+		if m.is_listener then
+			local line: string? = nil
+			if type(automation) == "table" then
+				local schedule, next_run = automation.schedule, automation.next_run
+				if type(schedule) == "string" and type(next_run) == "string" then
+					line = zeron.s("agents.card.schedule_with_next_run", { schedule = schedule, next = next_run })
+				elseif type(next_run) == "string" then
+					line = zeron.s("agents.card.next_run", { next = next_run })
+				elseif type(schedule) == "string" then
+					line = schedule
+				end
+			end
+			if line then
+				table.insert(parts, ui.row {
+					class = "droid-agent-automation-schedule",
+					w_full = true,
+					gap = "$space.1",
+					items = "center",
+					ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "clock-circle", size = 12 } },
+					ui.text { line, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" },
+				})
+			end
+		elseif type(m.signal) == "table" then
+			local signal = m.signal
+			local words = {
+				ui.div { shrink = 0, color = "$text.tertiary", Icon { name = signal.glyph or "bell", size = 12 } },
+				ui.text { signal.label or signal.source or "", literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" },
+				ui.text { signal.title or "", literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.primary" },
+			}
+			if type(signal.url) == "string" then
+				-- (A web link: the row opens it, `Lru`.)
+				table.insert(words, ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "arrow-up-right", size = 12 } })
+				table.insert(parts, ui.row {
+					class = "droid-agent-automation-signal",
+					role = "button",
+					label = zeron.s("agents.card.open_item_in", { item = signal.title or "", source = signal.source or "" }),
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					cursor = "pointer",
+					on_click = function()
+						zeron.open_url(signal.url)
+					end,
+					table.unpack(words),
+				})
+			else
+				table.insert(parts, ui.row {
+					class = "droid-agent-automation-signal",
+					w_full = true,
+					gap = "$space.2",
+					items = "center",
+					table.unpack(words),
+				})
+			end
+		end
+		local actions: { any } = {}
+		if type(automation) == "table" and type(automation.id) == "string" then
+			table.insert(actions, Menu.Row {
+				class = "droid-agent-automation-open",
+				icon = "refresh",
+				label = zeron.s("agents.card.open_automation"),
+				on_click = function()
+					open_automation(automation.id)
+				end,
+			})
+		end
+		table.insert(actions, Menu.Row {
+			class = "droid-agent-automation-filter",
+			icon = "tuning",
+			label = zeron.s("agents.filter_agents"),
+			on_click = on_filter,
+		})
+		return HoverCard.Card {
+			class = "droid-agent-automation-card",
+			w = 280,
+			p = 0,
+			gap = 0,
+			ui.column { w_full = true, px = "$space.3", py = "$space.2", gap = "$space.2", table.unpack(parts) },
+			Menu.Rule {},
+			Menu.Group { table.unpack(actions) },
+		}
+	end
+
+	-- What a mark's card shows, as one key: drawn again when it changes.
+	local function mark_key(listener: string, m: any): string
+		if type(m) ~= "table" then
+			return listener
+		end
+		local a = if type(m.automation) == "table" then m.automation else {}
+		local g = if type(m.signal) == "table" then m.signal else {}
+		return table.concat({
+			listener, m.name or "", m.description or "", tostring(m.is_listener),
+			a.id or "", tostring(a.paused), a.schedule or "", a.next_run or "",
+			g.label or "", g.title or "", g.url or "", g.glyph or "",
+		}, "\n")
+	end
+
 	-- A row (`$ru`): one line, Zeron's session row's pieces.
 	local function AgentRow(props: { row: () -> any, selected: () -> boolean, on_open: () -> (), on_filter: (string) -> (), listener_name: (string) -> string }): Node
 		local row = props.row
@@ -276,24 +407,48 @@ return function(zeron: any, droid: any)
 					}
 				end, { shrink = 0 }),
 				ui.presence(function(): string
-					return row().listener or ""
-				end, function(listener: string): Node
-					if listener == "" then
+					local r = row()
+					return if r.listener then mark_key(r.listener, r.mark) else ""
+				end, function(key: string): Node
+					local r = row()
+					local listener = r.listener
+					if key == "" or not listener then
 						return ui.div {}
 					end
-					-- The automation's mark (`s1o`): its name; a click shows
-					-- only its agents ("Show only this automation's agents").
+					-- The automation's mark (`s1o` R:507988): the listener's
+					-- own row the Repeat glyph, an agent it started its
+					-- source's (`Msn`); its card shows as the pointer rests
+					-- on it (`jH` R:453953: at once, the pointer free to move
+					-- in). A click opens the automation when one is aimed at
+					-- the listener, as Factory's; else (zgx's card can't be
+					-- pinned open) it sets the filter (row 170).
+					local m = if type(r.mark) == "table" then r.mark else { name = props.listener_name(listener) }
+					local automation = if type(m.automation) == "table" and type(m.automation.id) == "string" then m.automation else nil
+					local name = m.name or props.listener_name(listener)
+					local glyph = if m.is_listener then "refresh" elseif type(m.signal) == "table" then m.signal.glyph or "bell" else "bell"
+					local function filter()
+						props.on_filter(listener)
+					end
 					return ui.div {
 						class = "droid-agent-automation",
 						role = "button",
-						label = zeron.s("agents.filter_agents"),
-						tooltip = `{zeron.s("agents.automation_named", { name = props.listener_name(listener) })}\n{zeron.s("agents.filter_agents")}`,
+						label = if automation
+							then zeron.s("agents.card.open_automation_named", { name = name })
+							else zeron.s("agents.automation_named", { name = name }),
+						tooltip = Card(m, filter),
+						tooltip_interactive = true,
+						tooltip_delay = 0,
+						tooltip_placement = { side = "bottom", align = "end", offset = 4 },
 						cursor = "pointer",
 						color = "$text.tertiary",
 						on_click = function()
-							props.on_filter(listener)
+							if automation then
+								open_automation(automation.id)
+							else
+								filter()
+							end
 						end,
-						Icon { name = "clock-circle", size = 12 },
+						Icon { name = glyph, size = 12 },
 					}
 				end, { shrink = 0 }),
 				SessionRow.Corner { cur = cur, hovered = hovered }

@@ -34,7 +34,7 @@ return function(zeron: any, droid: any): any
 	local G = require("./auto_gallery")(zeron, droid, P, N)
 	local F = require("./auto_flow")(zeron, droid, P)
 	-- (A workstream's Agents tab: the flow's Agents stage opens it.)
-	local A = require("./agents_tab")(zeron, droid)
+	local A = require("./agents_tab")(zeron, droid, N)
 	local Pane = require("./auto_pane")(zeron, droid, P, N, D, F, A)
 
 	local Page = ui.component(function(_props: any): Node

@@ -164,6 +164,8 @@ pub fn parse_config(body: &str) -> Option<Config> {
 pub struct Automation {
     /// Its uuid, else its id (`s.uuid ?? s.id`).
     pub id: String,
+    /// The listing's id: the Automations page's row (its detail screen).
+    pub row_id: String,
     pub device: String,
     pub name: String,
     pub description: Option<String>,
@@ -188,6 +190,7 @@ pub fn automations_by_session(rows: &[Row], now: DateTime<Utc>) -> HashMap<Strin
         let next_run_at = listing.next_run_at.clone().or_else(|| if listing.paused { None } else { next_from_schedule() });
         map.entry(session.clone()).or_default().push(Automation {
             id: listing.uuid.clone().unwrap_or_else(|| row.id.clone()),
+            row_id: row.id.clone(),
             device: row.device.clone(),
             name: row.name.clone(),
             description: row.description.clone().filter(|d| !d.is_empty()),
@@ -226,9 +229,8 @@ pub struct Mark {
 }
 
 /// A session's mark (`Agn`): none without a listener, or a badge for it.
-/// (The roster's and the PRs tab's marks and the origin line read it; not
-/// drawn on zgx yet.)
-#[allow(dead_code)]
+/// (The roster's automation mark and its hover card read it, B17f; the PRs
+/// tab's mark and the origin line will.)
 pub fn mark(
     badges: &BTreeMap<String, Badge>,
     automations: &HashMap<String, Vec<Automation>>,
@@ -260,7 +262,6 @@ pub fn mark(
 
 /// The mark's "Next run …" time, while the next run is ahead (`i1o`), in the
 /// words of `Xoe` (`Intl.RelativeTimeFormat`, long, `numeric: "auto"`).
-#[allow(dead_code)]
 pub fn next_run_label(next_run_at: &str, now_ms: i64) -> Option<String> {
     let at = chrono::DateTime::parse_from_rfc3339(next_run_at).ok()?.timestamp_millis();
     if at <= now_ms {
@@ -286,6 +287,39 @@ pub fn next_run_label(next_run_at: &str, now_ms: i64) -> Option<String> {
         (_, 1) => format!("in 1 {unit}"),
         _ => format!("in {count} {unit}s"),
     })
+}
+
+/// A mark as a roster row publishes it, for the automation hover card
+/// (`o1o` R:507821): `{ name, description?, is_listener, automation? = { id
+/// (the Automations page's row), name, paused, schedule?, next_run? },
+/// signal? = { key, glyph, source (`eRe`'s label), label (the item's, else
+/// the source's: `i.label ?? r`), title, url? } }`. The schedule and the
+/// next run go apart so the plugin says `pFl`'s line in its own words.
+pub fn mark_json(mark: &Mark, now_ms: i64) -> serde_json::Value {
+    let mut out = serde_json::json!({ "name": mark.name, "is_listener": mark.is_listener });
+    if let Some(d) = &mark.description {
+        out["description"] = serde_json::json!(d);
+    }
+    if let Some(a) = &mark.automation {
+        out["automation"] = serde_json::json!({
+            "id": a.row_id,
+            "name": a.name,
+            "paused": a.paused,
+            "schedule": a.schedule_label,
+            "next_run": a.next_run_at.as_deref().and_then(|at| next_run_label(at, now_ms)),
+        });
+    }
+    if let Some(s) = &mark.signal {
+        out["signal"] = serde_json::json!({
+            "key": s.source.key,
+            "glyph": s.source.glyph(),
+            "source": s.source.label,
+            "label": s.label.clone().unwrap_or_else(|| s.source.label.clone()),
+            "title": s.title,
+            "url": s.url,
+        });
+    }
+    out
 }
 
 /// A mark's schedule line (`pFl`): the schedule and the next run, or either.
@@ -444,6 +478,7 @@ mod tests {
     fn automation(name: &str) -> Automation {
         Automation {
             id: name.into(),
+            row_id: name.into(),
             device: "here".into(),
             name: name.into(),
             description: None,
