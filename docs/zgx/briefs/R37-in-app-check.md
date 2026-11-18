@@ -25,6 +25,8 @@ An in-app check (memory `in-app-check-by-haiku`): a Haiku 5.5 subagent at high e
   - **4d sidebar:** the orchestrator chat's sidebar row carries a flag and "Mission · n/m features". Screenshot.
   - **4e Missions page:** the page from item 1 now lists the mission; clicking it opens its orchestrator chat.
   - Whatever doesn't appear: record exactly what shows instead, with tree lines, and go on.
+- **6 (B26a, a new Droid chat's model).** Open a new chat and pick a Droid model, then note which model the chat starts on when it is first switched to Droid (the model picker's selected row). Expected: the model Droid marks as its default (with serve.ts's settings, Droid's `sessionDefaultSettings.model`, else its first custom model), not just the list's first. Quote the picker's rows and which is selected.
+- **7 (Workstream settings' model list, a suspected bug).** Open the lead's row menu → Settings (Workstream settings). Open its Orchestrator model picker. Expected per the planning session's reading of the code: the list may be empty (the bridge asks the engine for harness `"droid"`, which the engine doesn't know). Record exactly what the picker lists, screenshot.
 - **5 (Reload).** Close the test zgx and launch it again with the same data (R26's Start 3). Open the mission's chat: the header, the Mission tab (it opens by itself every time a mission chat is opened) and the sidebar mark are back. The readiness chat from item 3, if any: its person line is gone and Droid's notice stands (Factory's behaviour, deviation row 192): quote.
 
 ## Report
