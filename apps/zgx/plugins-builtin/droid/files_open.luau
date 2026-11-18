@@ -327,6 +327,10 @@ return function(zeron: any, _droid: any)
 
 		return ui.column {
 			id = "droid-files-open",
+			-- Takes the focus a click on the body lets go (the body is not
+			-- focusable), so Escape still reaches it: `Hoc` listens on the window.
+			focusable = true,
+			focus = { border = 0 },
 			w_full = true,
 			h_full = true,
 			on_key = function(e: any): boolean?

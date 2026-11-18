@@ -474,6 +474,17 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     }
     ok(&app, &told, "opened");
 
+    // Escape with the text clicked: back to the files (R30: a click on the
+    // body took the focus out of the open file, so Escape went nowhere).
+    app.click("\"Read me\"");
+    app.keys("Escape");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "files_back").len(), 1, "{:?}", told.borrow());
+    assert!(app.wait_until(|a| a.shown("role:button \"README.md\"")), "{}", app.tree());
+    app.click("role:button \"README.md\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("Read me")), "{}", app.tree());
+
     // Reload asks the proxy.
     app.click("droid-files-reload");
     pump(&mut app, &play);
@@ -501,7 +512,7 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     // Escape: back to the files.
     app.keys("Escape");
     pump(&mut app, &play);
-    assert!(!asked(&told, "files_back").is_empty(), "{:?}", told.borrow());
+    assert_eq!(asked(&told, "files_back").len(), 2, "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.shown("role:button \"home.png\"")), "the explorer, the file's row: {}", app.tree());
     ok(&app, &told, "back");
 }
