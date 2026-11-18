@@ -168,7 +168,7 @@ end
 -- `Hoc` (R:556278): the keys that leave an open file (Escape, Alt+Left,
 -- Meta+[), for the open file's view (B16c).
 function M.leaves_file(e: any): boolean
-	return e.key == "Escape" or (e.alt == true and e.key == "ArrowLeft") or (e.meta == true and e.key == "[")
+	return e.key == "Escape" or (e.alt == true and e.key == "ArrowLeft") or ((e.meta == true or e.cmd == true) and e.key == "[")
 end
 
 return M

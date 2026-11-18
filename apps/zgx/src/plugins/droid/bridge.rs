@@ -6,10 +6,12 @@
 //! automations_bridge.rs. Bridge methods of Daemon's own, kept out of mod.rs
 //! (which calls `droid_expose` once per plugin, beside its GitHub).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::{rc::Rc, time::Duration};
 
 use serde_json::{Value as Json, json};
-use zgx_script::{Shared, Value};
+use zgx_script::{ScriptHost, Shared, Value};
 
 use super::super::{Bridge, call, json_value};
 use super::automations::{Landed, READ_BOUND};
@@ -389,11 +391,47 @@ impl Bridge {
                 .filter(|p| self.item(p).is_some_and(|i| i.may("droid")))
                 .filter_map(|p| d.shared.get(p).cloned())
                 .collect();
-            (json_value(&d.published()), to)
+            let mut published = d.published();
+            host_pictures(&self.host, &mut published);
+            (json_value(&published), to)
         };
         // (Set with no borrow held: the plugins' effects run at once.)
         for shared in to {
             shared.set(value.clone());
+        }
+    }
+}
+
+/// An open shared file that is a picture, as a plugin may show it (B16c):
+/// its bytes, kept as a file by the proxy (files.rs `shown_file`), decoded
+/// once and lent as the host's image (`host:<key>`; a plugin's own images
+/// come only from its folder). `doc.image` names it; a picture that won't
+/// decode has none (Factory's `Foc` falls back to "Could not show this
+/// file").
+pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
+    thread_local! {
+        static LENT: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    }
+    let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) else { return };
+    for tab in files.values_mut() {
+        // (`get_mut`: indexing would make an `open` where none is.)
+        let Some(doc) = tab.get_mut("open").and_then(|o| o.get_mut("doc")).filter(|d| d.is_object()) else { continue };
+        let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
+        let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
+        let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let lent = LENT.with_borrow_mut(|lent| {
+            *lent.entry(key.clone()).or_insert_with(|| {
+                match std::fs::read(&file).map_err(|e| e.to_string()).and_then(|b| zgx_gpu::assets::decode_image(&b).map_err(|e| e.to_string())) {
+                    Ok(image) => {
+                        host.image(&key, Some(image));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+        });
+        if lent {
+            doc["image"] = json!(format!("host:{key}"));
         }
     }
 }

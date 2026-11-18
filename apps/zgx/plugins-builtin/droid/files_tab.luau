@@ -21,7 +21,7 @@
 -- Zeron says a time ago ("5m": `ds/status` `ago`; Factory's `Xoe`, 5.25
 -- Q5; deviation 168).
 --
--- An open file shows here in the explorer's place (B16c draws it whole).
+-- An open file shows here in the explorer's place (files_open.luau).
 
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
@@ -33,10 +33,10 @@ local EmptyState = require("@ds/empty_state")
 local DataTable = require("@ds/data_table")
 local Surface = require("@ds/surface")
 local FileIcon = require("@ds/file_icons")
-local FileViewer = require("@ds/file_viewer")
 local Badge = require("@ds/badge")
 local status = require("@ds/status")
 local Keys = require("./files_keys")
+local OpenFile = require("./files_open")
 
 -- The list's Modified and Kind columns (`Aic`, `vic`: 88; Modified 104
 -- here, as zgx's cells pad 12 a side and keep the sort arrow's room, so
@@ -52,6 +52,7 @@ local CLEAR = "#00000000"
 
 return function(zeron: any, droid: any)
 	local M = {}
+	local Open = OpenFile(zeron, droid)
 
 	local function failed(err: any)
 		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
@@ -858,40 +859,18 @@ return function(zeron: any, droid: any)
 			}),
 		}
 
-		-- The open file, in the explorer's place, until B16c's view: back
-		-- to the files, and Zeron's file viewer.
+		-- The open file, in the explorer's place (files_open.luau).
 		local function opened(): Node
-			local f = files()
-			local o = f and f.open
-			if not o then
-				return ui.div {}
-			end
-			local doc = ui.use_state(o.doc)
-			return ui.column {
-				id = "droid-files-open",
-				w_full = true,
-				h_full = true,
-				ui.row {
-					w_full = true,
-					shrink = 0,
-					items = "center",
-					gap = "$space.2",
-					px = "$space.3",
-					py = "$space.2",
-					Button {
-						id = "droid-files-back",
-						tone = "ghost",
-						size = "xs",
-						on_click = function()
-							refocus = true
-							ask("back", { view = mode() })
-						end,
-						Icon { name = "alt-arrow-left", size = 12 },
-						zeron.s("files.back"),
-					},
-					Text { o.name or "", style = "caption", truncate = true, min_w = 0 },
-				},
-				if o.doc then ui.column { w_full = true, grow = 1, min_h = 0, FileViewer { doc = doc, readonly = true } } else nil,
+			return Open.View {
+				open = function(): any
+					local f = files()
+					return f and f.open
+				end,
+				ask = ask,
+				back = function()
+					refocus = true
+					ask("back", { view = mode() })
+				end,
 			}
 		end
 
@@ -909,8 +888,7 @@ return function(zeron: any, droid: any)
 				if not o then
 					return ""
 				end
-				local d = o.doc
-				return `{o.path}|{o.file_state}|{d and d.state or ""}|{d and #(d.text or "") or 0}`
+				return "open"
 			end, opened, { w_full = true, grow = 1, min_h = 0 }),
 		}
 	end)

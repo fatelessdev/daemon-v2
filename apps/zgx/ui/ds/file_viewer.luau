@@ -152,6 +152,15 @@ export type Props = {
 	lead: (number | () -> number)?,
 	-- Declared hooks for plugins (zgx's `hook`): the header's actions.
 	hooks: { actions: string? }?,
+	-- Daemon: a caller's own controls in the header, `start` before the
+	-- file's name and `actions` after its own, before the menu (the Droid
+	-- plugin's Back, Reload and Copy: Factory's file header `zoc`).
+	start: Node?,
+	actions: { Node }?,
+	-- Daemon: a file the caller shows itself, under the same header (the
+	-- Droid plugin's HTML and PDF pages, in a web view): `when` says which
+	-- (followed), `view` draws it.
+	own: { when: (doc: Doc) -> boolean, view: (doc: Doc) -> Node }?,
 	[any]: any,
 }
 
@@ -708,6 +717,9 @@ local function component(props: Props): Node
 		local d = doc()
 		if not d then
 			return "none"
+		end
+		if props.own and props.own.when(d) then
+			return "own"
 		end
 		if d.state ~= "ready" then
 			return d.state
@@ -1424,7 +1436,9 @@ local function component(props: Props): Node
 		items = "center",
 		border_sides = { 0, 0, 1, 0 },
 		border_color = "$border.subtle",
-		title(),
+		if props.start
+			then ui.row { grow = 1, min_w = 0, h_full = true, gap = "$space.1", items = "center", props.start, title() }
+			else title(),
 		ui.row {
 			hook = if props.hooks then props.hooks.actions else nil,
 			shrink = 0,
@@ -1452,6 +1466,7 @@ local function component(props: Props): Node
 			}),
 			ui.show(shows({ "markdown" }), source_switch()),
 			ui.show(shows({ "image" }), zoom_controls()),
+			if props.actions then ui.row { gap = "$zeron.space.hair", items = "center", table.unpack(props.actions) } else nil,
 			ui.show(function(): boolean
 				return has_file() and room() >= ROOM_ALL
 			end, ui.row {
@@ -1612,7 +1627,9 @@ local function component(props: Props): Node
 		end
 		local doc_: Doc = d
 		local name = base_name(doc_.path)
-		if k == "loading" then
+		if k == "own" then
+			return (props.own :: any).view(doc_)
+		elseif k == "loading" then
 			return loading()
 		elseif k == "binary" then
 			return notice(
@@ -1802,7 +1819,7 @@ local function component(props: Props): Node
 
 	local box: { [any]: any } = {}
 	for k, v in props do
-		if k ~= "doc" and k ~= "root" and k ~= "limit" and k ~= "readonly" and k ~= "blocks" and k ~= "block_view" and k ~= "head" and k ~= "lead" and k ~= "hooks" and k ~= "drafts" and k ~= "places" and k ~= "openable" and k ~= "more_menu" and k ~= "wrap_default" and k ~= "autosave" and k ~= "code_size" and k ~= "picture" and k ~= "reveal_line" and k ~= "escape_hint" and string.sub(tostring(k), 1, 3) ~= "on_" and k ~= "children" then
+		if k ~= "doc" and k ~= "root" and k ~= "limit" and k ~= "readonly" and k ~= "blocks" and k ~= "block_view" and k ~= "head" and k ~= "lead" and k ~= "hooks" and k ~= "drafts" and k ~= "places" and k ~= "openable" and k ~= "more_menu" and k ~= "wrap_default" and k ~= "autosave" and k ~= "code_size" and k ~= "picture" and k ~= "reveal_line" and k ~= "escape_hint" and k ~= "start" and k ~= "actions" and k ~= "own" and string.sub(tostring(k), 1, 3) ~= "on_" and k ~= "children" then
 			box[k] = v
 		end
 	end

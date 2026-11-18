@@ -31,6 +31,8 @@ struct Play {
 
 const LEAD_ROWS: fn() -> Json = || json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle", "sessions": ["lead"] }]);
 
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
 fn listing() -> Json {
     let docs: Vec<Json> = sample_docs().iter().map(|d| json!({ "id": d.id, "path": d.path, "version": d.version, "updatedAt": d.updated_at })).collect();
     json!({ "documents": docs, "truncated": true })
@@ -98,6 +100,7 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
 fn publish(app: &TestApp, play: &Play) {
     let mut out = play.proxy.borrow().published();
     out["workstreams"] = LEAD_ROWS();
+    super::bridge::host_pictures(&app.host, &mut out);
     app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
 }
 
@@ -134,7 +137,9 @@ fn pump(app: &mut TestApp, play: &Play) {
         }
         let (reads, _) = play.proxy.borrow_mut().files_due(false, false);
         for (space, r) in &reads {
-            play.proxy.borrow_mut().folders.read_landed(space, &r.id, &r.version, r.ticket, Some(&json!({ "text": "# Read me" })));
+            // (A picture's bytes for an image: a 1×1 PNG.)
+            let answer = if r.id.ends_with(".png") { json!({ "contentType": "image/png", "base64": PNG }) } else { json!({ "text": "# Read me" }) };
+            play.proxy.borrow_mut().folders.read_landed(space, &r.id, &r.version, r.ticket, Some(&answer));
         }
         publish(app, play);
     }
@@ -416,4 +421,64 @@ fn shared_files_is_offered_on_a_leads_panel_and_opened_from_migrations_chips() {
     assert_eq!(said(&told, "open_tab").len(), before + 2, "not offered: {:?}", told.borrow());
     ok(&app, &told, "not a lead");
     let _ = play;
+}
+
+/// The open file (B16c), as Factory's `zoc` draws it: Zeron's files pane,
+/// the folder's tree beside the file opened to it, the header's Back,
+/// Reload and Copy, a file opened from the tree, an image from its bytes,
+/// and Escape back to the files (`Hoc`).
+#[test]
+fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
+    let play = Rc::new(Play::default());
+    {
+        let mut proxy = play.proxy.borrow_mut();
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+    }
+    *play.deliver.borrow_mut() = true;
+    let (mut app, told) = page_in("droid_files_fixture.luau", play.clone());
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+
+    // Opened: the tree beside it, the file read, Factory's header.
+    app.click("role:button \"README.md\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("files-tree-beside").is_some() && a.tree().contains("Read me")), "{}", app.tree());
+    let tree = app.tree();
+    for want in ["\"Back to files\"", "\"Reload file\"", "\"Copy contents\"", "\"notes\"", "\"shots\""] {
+        assert!(tree.contains(want), "{want}: {tree}");
+    }
+    ok(&app, &told, "opened");
+
+    // Reload asks the proxy.
+    app.click("droid-files-reload");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "files_reload").len(), 1, "{:?}", told.borrow());
+
+    // A file chosen in the tree opens from it (the pane narrow here: the
+    // tree brought over the file); an image shows its bytes.
+    app.click("role:button \"Toggle File Tree\"");
+    app.frames(20);
+    app.click("role:treeitem \"shots\"");
+    assert!(app.wait_until(|a| a.find("role:treeitem \"home.png\"").is_some_and(|_| a.shown("role:treeitem \"home.png\""))), "{}", app.tree());
+    app.frames(5);
+    app.click("role:treeitem \"home.png\"");
+    pump(&mut app, &play);
+    let opened = asked(&told, "files_open");
+    assert_eq!((opened.last().unwrap()["id"].as_str(), opened.last().unwrap()["from_tree"].as_bool()), (Some("id-shots/home.png"), Some(true)));
+    let doc = play.proxy.borrow().published()["files"]["lead"]["open"]["doc"].clone();
+    let file = doc["file"].as_str().unwrap_or_default().to_string();
+    assert!(std::path::Path::new(&file).is_file(), "the bytes in a file of their own: {doc}");
+    assert_eq!(play.proxy.borrow().published()["files"]["lead"]["open"]["doc"]["content_type"], "image/png");
+    assert!(app.wait_until(|a| a.tree().contains("\"Image home.png\"") || a.tree().contains("img \"home.png\"")), "{}", app.tree());
+    assert!(!app.tree().contains("Copy contents"), "no Copy for a picture: {}", app.tree());
+    ok(&app, &told, "image");
+
+    // Escape: back to the files.
+    app.keys("Escape");
+    pump(&mut app, &play);
+    assert!(!asked(&told, "files_back").is_empty(), "{:?}", told.borrow());
+    assert!(app.wait_until(|a| a.shown("role:button \"home.png\"")), "the explorer, the file's row: {}", app.tree());
+    ok(&app, &told, "back");
 }

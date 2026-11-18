@@ -360,6 +360,20 @@
       "label": "Add to shared folder",
       "files": "Upload files…",
       "folder": "Upload folder…"
+    },
+    "open": {
+      "tree": "Shared folder files",
+      "reload": "Reload file",
+      "reloading": "Reloading file…",
+      "copy": "Copy contents",
+      "copied": "Copied",
+      "view_source": "View source",
+      "view_preview": "View preview",
+      "deleted_title": "This file was deleted",
+      "deleted_last": "You're viewing its last version.",
+      "deleted_none": "Its contents are no longer available.",
+      "missing_title": "Not in the shared folder",
+      "missing_description": "No file at this path has been published to the shared folder yet. It shows up here once it is."
     }
   },
   "listener": {

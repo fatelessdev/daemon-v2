@@ -608,9 +608,13 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
     let banner = state != "present";
     let doc = match read {
         Some(Some(Contents::Text(text))) => Some(json!({ "path": path, "state": "ready", "text": text })),
-        Some(Some(Contents::Bytes { content_type, bytes })) => {
-            Some(json!({ "path": path, "state": "binary", "content_type": content_type, "size": bytes.len() }))
-        }
+        Some(Some(Contents::Bytes { content_type, bytes })) => Some(json!({
+            "path": path,
+            "state": "binary",
+            "content_type": content_type,
+            "size": bytes.len(),
+            "file": shown_file(content_type, bytes),
+        })),
         // (Read, and nothing there: as Factory's 404 read, an error.)
         Some(None) => Some(json!({ "path": path, "state": "error" })),
         None if banner => None,
@@ -632,7 +636,36 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
         "last_version": state == "deleted" && matches!(read, Some(Some(_))),
         "reloading": reloading || reading,
         "doc": doc,
+        // The tree beside the file (`Goc`): every file of the folder, by
+        // path, and its id to open it by.
+        "tree": folder.docs.iter().filter(|d| d.path != PROGRESS_PATH).map(|d| json!({ "path": d.path, "id": d.id })).collect::<Vec<_>>(),
     })
+}
+
+/// Where an image's or a PDF's bytes are shown from (B16c): a file of its
+/// own in the temp folder, named by its bytes, so Zeron's image view and
+/// the plugin's web view read it as Factory's `Foc` and `Uoc` read a blob.
+/// Written once; none for any other kind (`$oc`: "Could not show this file").
+fn shown_file(content_type: &str, bytes: &[u8]) -> Option<String> {
+    let ext = match content_type {
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/bmp" => "bmp",
+        _ => return None,
+    };
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let dir = std::env::temp_dir().join("zeron-droid-files");
+    let file = dir.join(format!("{:016x}-{}.{ext}", hasher.finish(), bytes.len()));
+    if !file.exists() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&file, bytes).ok()?;
+    }
+    Some(file.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
