@@ -1730,6 +1730,9 @@ local function Composer(): Node
 				-- its place, as Zeron's first launch does. Hidden here, inside
 				-- the pill's own box: a `hidden` on the row above, which spans
 				-- the pane, left a box over the transcript taking its wheel.)
+				-- Daemon: the place a plugin draws over the message box, in its
+				-- column and under its session (a Droid lead's cards).
+				ui.div { hook = "chat.composer.head", w_full = true },
 				-- (And not over a plugin's page: the chat's page is kept unseen
 				-- under it, and so is this.)
 				ui.show(function(): boolean

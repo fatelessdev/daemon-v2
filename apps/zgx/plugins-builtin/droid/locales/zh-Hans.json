@@ -118,7 +118,6 @@
     "picker_failed": "无法打开文件夹选择器。",
     "checking": "正在检查文件夹…",
     "location": "编排者从 {path} 开始。此机器上的智能体也从这里开始。",
-    "enter_to_start": "开始",
     "cancel": "取消",
     "start": "开始"
   },
@@ -140,7 +139,7 @@
   "ws_settings": {
     "title": "工作流设置",
     "menu": "设置",
-    "all": "所有工作流",
+    "unavailable": "无法列出工作流。",
     "general": "通用",
     "name": "名称",
     "name_description": "显示在侧边栏和工作流上方。",

@@ -41,7 +41,12 @@ impl Bridge {
                     chats.as_array().and_then(|l| l.iter().find(|c| c["id"].as_str() == Some(&chat))).map(|c| c["config"].clone())
                 })
                 .ok_or(ws::MODEL_SAVE_FAILED)?;
-                let config = ws::picked(&config, field, value.as_deref());
+                let models: Vec<Model> = call(ws::LIST_MODELS, json!({ "harness": "droid" }))
+                    .await
+                    .ok()
+                    .and_then(|list| serde_json::from_value(list).ok())
+                    .unwrap_or_default();
+                let config = ws::picked(&config, field, value.as_deref(), &models);
                 call(MUTATE, json!({ "op": "setChatConfig", "chatId": chat, "config": config })).await.map_err(|e| ws::model_failure(&e))?;
                 let params = crate::sessions::with_chats(|here, chats| session_action(chats, here, &chat, ws::apply_action(&config)));
                 if let Some(params) = params {

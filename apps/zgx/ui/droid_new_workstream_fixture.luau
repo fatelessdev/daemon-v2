@@ -12,6 +12,9 @@ local droid_words = require("@app/screens/chat/droid_words")
 
 local CHAT = "c-new"
 local draft = ui.state("fixture.draft", "")
+-- `.page`, "0" while the window shows another page: the Workstreams page
+-- taken down, as the page area drops a page that's left; "1" builds it again.
+local page_shown = ui.state("droid_new_workstream_fixture.page", "1")
 
 return ui.row {
 	id = "root",
@@ -23,7 +26,14 @@ return ui.row {
 		w = 500,
 		h_full = true,
 		provide = { page = { id = "workstreams", title = "Workstreams" } },
-		ui.column { id = "slot", class = "plugin-page plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } },
+		ui.presence(function(): string
+			return page_shown:get()
+		end, function(key: string): Node
+			if key == "0" then
+				return ui.div {}
+			end
+			return ui.column { id = "slot", class = "plugin-page plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } }
+		end, { w_full = true, h_full = true }),
 	},
 	ui.column {
 		grow = 1,

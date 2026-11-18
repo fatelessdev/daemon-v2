@@ -12,8 +12,8 @@
 --   its tooltip "As of the last check of the agent list." unless one of
 --   them is followed live (`VWd`).
 --
--- Drawn in Zeron's notice (ds/banner) inside `#chat-composer`, before its
--- dock, so it reads the chat the composer provides.
+-- Drawn in Zeron's notice (ds/banner) first in `#chat-composer`, after its
+-- head hook (`chat.composer.head`), so it reads the chat the composer provides.
 --
 --   require("./lead_cards")(zeron, droid, Agents)   placed once, at load
 
@@ -24,8 +24,8 @@ return function(zeron: any, droid: any, Agents: any)
 	-- the plugin runs, as Factory keeps them per lead page.
 	local activations: { [string]: any } = {}
 	zeron.place {
-		at = "#chat-composer-dock",
-		before = function(): Node
+		at = "hook:chat.composer.head",
+		after = function(): Node
 			local session = zeron.context("session")
 			-- (The composer provides its session's id; a page, its record.)
 			if type(session) == "table" and session.id == nil and type(session.get) == "function" then

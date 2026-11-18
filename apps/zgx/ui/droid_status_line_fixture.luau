@@ -14,21 +14,49 @@ local function chat(id: string): Node
 	local said = TurnGlue.of(function(): any
 		return { id = id, state = "ready", running = true }
 	end)
+	-- (As screens/chat/session.luau:261-300 lays a chat out: the page's boxed
+	-- presence, the hooked column filling it, its head hook first, then the
+	-- transcript's list filling the rest; a node beside the hooked column
+	-- lies under it, as live.)
 	return ui.column {
 		provide = { session = id },
 		w_full = true,
-		ui.column {
-			hook = "chat.transcript",
-			w_full = true,
-			ui.text {
-				id = `foot-{id}`,
-				function(): string
-					local s = said({ id = `reply-{id}`, started = os.time() }, false)
-					-- (Whether it spins first: the tree cuts a long text short.)
-					return `{id}: {if s and s.spinner then "(spins) " else ""}{if s then s.text else "working"}`
-				end,
-			},
-		},
+		h = 200,
+		ui.presence(function(): string
+			return "session"
+		end, function(_k: string): Node
+			return ui.column {
+				hook = "chat.transcript",
+				w_full = true,
+				h_full = true,
+				min_h = 0,
+				ui.div { hook = "chat.transcript.head", w_full = true },
+				ui.column {
+					w_full = true,
+					grow = 1,
+					min_h = 0,
+					ui.text {
+						id = `foot-{id}`,
+						function(): string
+							local s = said({ id = `reply-{id}`, started = os.time() }, false)
+							-- (Whether it spins first: the tree cuts a long text short.)
+							return `{id}: {if s and s.spinner then "(spins) " else ""}{if s then s.text else "working"}`
+						end,
+					},
+					ui.list {
+						id = `transcript-{id}`,
+						label = "Conversation",
+						w_full = true,
+						grow = 1,
+						data = ui.state(`fixture.messages.{id}`, {} :: { any }),
+						key = "id",
+						row = function(_m: any): Node
+							return ui.div {}
+						end,
+					},
+				},
+			}
+		end, { w_full = true, h_full = true }),
 	}
 end
 

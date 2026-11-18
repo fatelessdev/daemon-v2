@@ -154,11 +154,44 @@ pub fn fields(config: &Json, models: &[Model]) -> Json {
     })
 }
 
+/// The effort kept for `model` (Factory's `wdt`, R:718716): `current` when
+/// the model is unknown or offers it, else the model's first level (Droid's
+/// `Model` names no default effort), else `current`.
+fn clamped(models: &[Model], model: &str, current: Option<&str>) -> Option<String> {
+    let Some(m) = models.iter().find(|m| m.id == model) else {
+        return current.map(str::to_string);
+    };
+    let offered: Vec<String> = m.reasoning_levels.iter().map(|l| effort(*l)).collect();
+    match current {
+        Some(c) if offered.iter().any(|o| o == c) => Some(c.to_string()),
+        _ => offered.into_iter().next().or(current.map(str::to_string)),
+    }
+}
+
 /// The lead chat's config with `field` picked (GPUI's
 /// `pick_workstream_setting`): the lead's model and effort never cleared,
-/// the agents' cleared by Inherit.
-pub fn picked(config: &Json, field: Field, value: Option<&str>) -> Json {
+/// the agents' cleared by Inherit. A model picked carries an effort it
+/// offers, as Factory's `Lef` (the orchestrator: always) and `Nef` (the
+/// agents: only an effort already set; Inherit keeps it) do, R:1056164.
+pub fn picked(config: &Json, field: Field, value: Option<&str>, models: &[Model]) -> Json {
     let mut config = config.clone();
+    let agent_effort_key = zeron_proto::mission::WORKSTREAM_AGENT_REASONING_OPTION;
+    if let Some(v) = value {
+        match field {
+            Field::OrchestratorModel => {
+                if let Some(e) = clamped(models, v, config["reasoning"].as_str()) {
+                    config["reasoning"] = json!(e);
+                }
+            }
+            Field::AgentModel => {
+                let current = config["modelOptions"][agent_effort_key].as_str().map(str::to_string);
+                if let Some(e) = current.and_then(|c| clamped(models, v, Some(&c))) {
+                    config["modelOptions"][agent_effort_key] = json!(e);
+                }
+            }
+            _ => {}
+        }
+    }
     let option = |config: &mut Json, key: &str| {
         if !config["modelOptions"].is_object() {
             config["modelOptions"] = json!({});
@@ -245,6 +278,35 @@ mod tests {
                 let value = out[name]["value"].as_str().unwrap();
                 let choices: Vec<&str> = out[name]["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect();
                 prop_assert!(value.is_empty() || choices.contains(&value), "{name}: {value} not in {choices:?}");
+            }
+        }
+
+        /// A model picked keeps an effort only if it offers it, else takes
+        /// its first (Factory's `wdt` through `Lef` for the orchestrator and
+        /// `Nef` for the agents, R:1056490; Droid names no default effort):
+        /// the lead is never told an effort its new model lacks.
+        #[test]
+        fn a_picked_model_keeps_only_an_effort_it_offers(
+            listed in prop::collection::vec(prop::collection::vec(level(), 0..3), 1..3),
+            lead_effort in prop::option::of(level()),
+            agent_effort in prop::option::of(level()),
+            which in 0usize..3,
+            agents in any::<bool>(),
+        ) {
+            let models: Vec<Model> = listed.iter().enumerate().map(|(i, levels)| serde_json::from_value(json!({ "id": format!("m{i}"), "label": format!("M{i}"), "reasoningLevels": levels })).unwrap()).collect();
+            let model = &models[which % models.len()];
+            let mut options = serde_json::Map::new();
+            if let Some(e) = agent_effort { options.insert(zeron_proto::mission::WORKSTREAM_AGENT_REASONING_OPTION.into(), json!(effort(e))); }
+            let config = json!({ "model": "m0", "reasoning": lead_effort.map(effort), "modelOptions": options });
+            let (field, effort_of): (Field, fn(&Json) -> Option<String>) = if agents {
+                (Field::AgentModel, |c: &Json| c["modelOptions"][zeron_proto::mission::WORKSTREAM_AGENT_REASONING_OPTION].as_str().map(str::to_string))
+            } else {
+                (Field::OrchestratorModel, |c: &Json| c["reasoning"].as_str().map(str::to_string))
+            };
+            let out = picked(&config, field, Some(&model.id), &models);
+            let offered: Vec<String> = model.reasoning_levels.iter().map(|l| effort(*l)).collect();
+            if let Some(e) = effort_of(&out) {
+                prop_assert!(offered.is_empty() || offered.contains(&e), "{e} kept on {} offering {offered:?}", model.id);
             }
         }
     }

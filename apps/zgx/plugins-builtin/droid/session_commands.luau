@@ -262,6 +262,31 @@ return function(zeron: any, droid: any)
 		end,
 	}
 
+	-- The handoff's "continues" note, first in the transcript's flow
+	-- (`chat.transcript.head`): placed beside the hooked column, the
+	-- transcript's list lay over it and took its click (R34).
+	zeron.place {
+		at = "hook:chat.transcript.head",
+		after = function(): Node
+			local session = zeron.context("session")
+			if not session or type(session.id) ~= "string" then
+				return ui.div {}
+			end
+			local read = droid.session(session.id)
+			return ui.presence(function(): string
+				local now = read()
+				local from = if type(now) == "table" then now.continues else nil
+				return if type(from) == "table" then `{from.chat}\0{from.title}` else ""
+			end, function(key: string): Node
+				local now = read()
+				if key == "" or type(now) ~= "table" then
+					return ui.div {}
+				end
+				return note(now.continues)
+			end, { w_full = true })
+		end,
+	}
+
 	zeron.place {
 		at = "hook:chat.transcript",
 		before = function(): Node
@@ -286,17 +311,6 @@ return function(zeron: any, droid: any)
 			end)
 			return ui.column {
 				w_full = true,
-				ui.presence(function(): string
-					local now = read()
-					local from = if type(now) == "table" then now.continues else nil
-					return if type(from) == "table" then `{from.chat}\0{from.title}` else ""
-				end, function(key: string): Node
-					local now = read()
-					if key == "" or type(now) ~= "table" then
-						return ui.div {}
-					end
-					return note(now.continues)
-				end, { w_full = true }),
 				ui.presence(function(): string
 					local d = dialog:get()
 					return if d ~= nil and d.chat == chat then `{d.kind}:{d.n}` else ""

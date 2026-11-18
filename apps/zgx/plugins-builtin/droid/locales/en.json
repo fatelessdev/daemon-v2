@@ -622,7 +622,6 @@
     "picker_failed": "The folder picker could not be opened.",
     "checking": "Checking the folder…",
     "location": "The orchestrator starts in {path}. Agents on this machine start there too.",
-    "enter_to_start": "to start",
     "cancel": "Cancel",
     "start": "Start"
   },
@@ -644,7 +643,7 @@
   "ws_settings": {
     "title": "Workstream settings",
     "menu": "Settings",
-    "all": "All workstreams",
+    "unavailable": "Workstreams could not be listed.",
     "general": "General",
     "name": "Name",
     "name_description": "Shown in the sidebar and above the workstream.",

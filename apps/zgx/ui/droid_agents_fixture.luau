@@ -47,18 +47,36 @@ return ui.column {
 	h_full = true,
 	theme = "zeron-dark",
 	bg = "$zeron.window",
-	-- (The chat's panel, as screens/panel provides it to its tabs.)
-	provide = { session = "c-lead", panel = "fixture-panel" },
+	-- (No session here: as in the window, only the chat page, the panel and
+	-- the message box each provide it to what is inside them.)
 	-- (The lead's transcript, where a plugin places what follows its chat.)
-	ui.div { hook = "chat.transcript", w = 10, h = 10 },
-	ui.row { id = "chips", gap = 8, chip("chip-agents", "droid-agents", "Agents"), chip("chip-files", "droid-files", "Shared files") },
-	-- (The lead's message box, as screens/chat/composer draws its frame: its
-	-- dock inside, the session provided.)
-	ui.div { id = "chat-composer", w = 420, provide = { session = "c-lead" }, ui.div { id = "chat-composer-dock", h = 40 } },
+	ui.column { provide = { session = "c-lead", panel = "fixture-panel" }, ui.div { hook = "chat.transcript", w = 10, h = 10 } },
+	-- (The chat's panel, as screens/panel provides it to its tabs.)
 	ui.column {
 		w = 420,
 		grow = 1,
-		provide = { tab = { kind = "droid-agents", title = "Agents", data = { chat = "c-lead" } } },
-		ui.column { id = "slot", class = "plugin-tab plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } },
+		provide = { session = "c-lead", panel = "fixture-panel" },
+		ui.row { id = "chips", gap = 8, chip("chip-agents", "droid-agents", "Agents"), chip("chip-files", "droid-files", "Shared files") },
+		ui.column {
+			w_full = true,
+			grow = 1,
+			provide = { tab = { kind = "droid-agents", title = "Agents", data = { chat = "c-lead" } } },
+			ui.column { id = "slot", class = "plugin-tab plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } },
+		},
+	},
+	-- (The lead's message box as screens/chat/composer.luau:1678-1722 nests
+	-- it: the dock outside, its session-providing `#chat-composer` inside it,
+	-- the head hook first in it, the pill after.)
+	ui.column {
+		id = "chat-composer-dock",
+		w = 420,
+		ui.column {
+			id = "chat-composer",
+			hook = "chat.composer",
+			provide = { session = "c-lead" },
+			w_full = true,
+			ui.div { hook = "chat.composer.head", w_full = true },
+			ui.div { id = "fixture-pill", w_full = true, h = 40 },
+		},
 	},
 }

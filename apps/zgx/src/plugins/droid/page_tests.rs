@@ -1460,6 +1460,11 @@ fn session_commands_act_once_and_open_their_dialogs() {
     publish(&app, json!({ "sessions": { "chat-a": { "events": events }, "chat-b": { "continues": { "chat": "chat-a", "title": "Parser" } } } }));
     let tree = app.tree();
     assert!(tree.contains("This session is a continuation from a compressed session:") && tree.contains("Parser"), "{tree}");
+    // Its link takes the click where the chat page lays it out (over the
+    // transcript, in its flow): beside the hooked column it lay under it.
+    app.click("#droid-continues >> \"Parser\"");
+    app.frames(3);
+    assert_eq!(said(&window, "zeron.open")[1], json!({ "session": "chat-a" }).to_string(), "{:?}", window.borrow());
 
     // `/create-skill`: its dialog, the text trimmed; Start opens the new chat.
     let mut more = events.as_array().unwrap().clone();
@@ -1468,10 +1473,10 @@ fn session_commands_act_once_and_open_their_dialogs() {
     assert!(app.wait_until(|a| a.find("droid-create-skill").is_some()), "{}", app.tree());
     assert!(app.tree().contains("Workflow to capture"), "{}", app.tree());
     app.click("role:button \"Start skill creation\"");
-    assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 2), "{:?}", window.borrow());
+    assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 3), "{:?}", window.borrow());
     let asked: serde_json::Value = serde_json::from_str(&said(&window, "droid_call")[0]).unwrap();
     assert_eq!((&asked["op"], &asked["chat"], &asked["description"]), (&json!("create_skill"), &json!("chat-a"), &json!("Triage CI")));
-    assert_eq!(said(&window, "zeron.open")[1], json!({ "session": "c-skill" }).to_string());
+    assert_eq!(said(&window, "zeron.open")[2], json!({ "session": "c-skill" }).to_string());
     assert!(app.wait_until(|a| a.find("droid-create-skill").is_none()), "closed: {}", app.tree());
 
     // The breakdown: offered on the Droid chats shown; run on chat-a.

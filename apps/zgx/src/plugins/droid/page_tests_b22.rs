@@ -92,7 +92,8 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
 
     app.click("#droid-new-workstream-open");
     assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "{}", app.tree());
-    assert!(app.wait_until(|a| a.tree().contains("The orchestrator starts in C:/work/billing.")), "{}", app.tree());
+    // (The project's path as Windows writes it, whatever slashes it was kept with.)
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t.starts_with(r"The orchestrator starts in C:\work\billing."))), "{:?}", app.texts());
     assert!(app.tree().contains("0/120"), "the count: {}", app.tree());
     app.type_text("role:textbox \"Workstream name\"", "  Port billing ");
     app.frames(5);
@@ -132,6 +133,57 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }
 
+/// The dialog as Zeron draws its own (ds/dialog.luau, Edit project's
+/// `project_editor.luau`), Factory's options in it: the symbol button and
+/// the name's box on one line at a control's height; it starts only when
+/// asked (Start, or Enter: leaving the name changed is a commit too,
+/// node.rs, and must not start it); a page built again doesn't reopen it;
+/// the name stops at 120 as Droid counts it (UTF-16, new_workstream.rs).
+#[test]
+fn new_workstream_lines_up_as_zerons_dialogs_and_starts_only_when_asked() {
+    let told = Told::default();
+    let mut app = page(told.clone());
+    publish(&mut app, &Launches::default());
+    app.click("#droid-new-workstream-open");
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t.starts_with("The orchestrator starts in"))), "{}", app.tree());
+
+    let sym = app.bounds("role:button \"Workstream symbol: Flag\"");
+    let field = app.bounds("role:textbox \"Workstream name\"");
+    let (sym_mid, field_mid) = (sym.y + sym.height / 2., field.y + field.height / 2.);
+    assert!((sym.height - 32.).abs() < 0.5 && (sym.width - 32.).abs() < 0.5, "the symbol button is a control's square: {sym:?}");
+    assert!((sym_mid - field_mid).abs() <= 1., "on the name's line: {sym:?} {field:?}");
+
+    // Typed, then the folder picker pressed: the name left changed starts nothing.
+    app.type_text("role:textbox \"Workstream name\"", "Port billing");
+    app.frames(3);
+    app.click("#droid-new-workstream-folder");
+    app.frames(5);
+    assert!(asked(&told, "ws_start").is_empty(), "nothing starts on leaving the name: {:?}", told.borrow());
+    app.key(zgx::input::Key::Escape);
+    app.frames(5);
+    app.click("role:button \"Cancel\"");
+    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "closed: {}", app.tree());
+
+    // The page built again (left, then opened): the dialog stays closed.
+    app.host.set_state("droid_new_workstream_fixture.page", Value::from("0")).unwrap();
+    app.frames(5);
+    app.host.set_state("droid_new_workstream_fixture.page", Value::from("1")).unwrap();
+    app.frames(10);
+    assert!(app.find("#droid-new-workstream").is_none(), "it doesn't reopen by itself: {}", app.tree());
+
+    // 119 letters and an emoji are 121 of Droid's units: the emoji is cut.
+    app.click("#droid-new-workstream-open");
+    assert!(app.wait_until(|a| a.find("role:textbox \"Workstream name\"").is_some()), "{}", app.tree());
+    let long = format!("{}\u{1F600}", "a".repeat(119));
+    app.type_text("role:textbox \"Workstream name\"", &long);
+    app.frames(5);
+    app.click("role:button \"Start\"");
+    assert!(app.wait_until(|a| !asked(&told, "ws_start").is_empty()), "{:?}", told.borrow());
+    assert_eq!(asked(&told, "ws_start")[0]["title"], json!("a".repeat(119)));
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
 /// Workstream settings (B22d; Factory's `lrc` R:559484 as a page in
 /// Settings under "Daemon"): a row per workstream, its General's Name and
 /// four model fields as Factory words them, agents inheriting the lead's
@@ -141,20 +193,35 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
 fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
     let told = Told::default();
     let mut app = page_in("droid_workstream_settings_fixture.luau", told.clone());
+    // The leads' "Settings" offered with no chat open (Settings at launch).
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&json!({ "workstreams": [{ "id": "w1", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle" }], "launches": {} })));
+    app.frames(5);
+    let offered = told.borrow().iter().any(|(k, v)| k == "menus" && v.to_string().contains("\"workstream_settings\"") && v.to_string().contains("c-lead"));
+    assert!(offered, "Settings on the lead's row: {:?}", told.borrow());
     assert!(app.wait_until(|a| a.find("role:button \"Port billing\"").is_some()), "{}", app.tree());
+    // On the page area's middle, as every Settings page (add_agent.luau
+    // `sub_page`), not at its start.
+    let row = app.bounds("role:button \"Port billing\"");
+    assert!((row.x + row.width / 2. - 650.).abs() <= 2., "centred in the 1300 window: {row:?}");
     app.click("role:button \"Port billing\"");
     assert!(app.wait_until(|a| a.tree().contains("Orchestrator reasoning")), "{}", app.tree());
     let tree = app.tree();
     for text in ["Shown in the sidebar and above the workstream.", "Orchestrator model", "Agent model", "Agent reasoning", "Opus", "Inherit (Opus)", "Inherit (High)"] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
-    app.click("role:button \"Inherit (Opus)\"");
+    // Zeron's Select, named by its row (settings/general.luau).
+    app.click("role:button \"Agent model\"");
     app.frames(5);
-    app.click("role:listbox >> \"Haiku\"");
+    app.click("role:menuitem \"Haiku\"");
     app.frames(5);
     assert_eq!(asked(&told, "ws_pick"), vec![json!({ "op": "ws_pick", "chat": "c-lead", "field": "agent_model", "value": "haiku" })], "{:?}", told.borrow());
+    // Enter saves the name; leaving the field after it saves nothing more.
     app.type_text("role:textbox \"Name\"", " now");
     app.key(zgx::input::Key::Enter);
+    app.frames(5);
+    app.click("role:button \"Agent reasoning\"");
+    app.frames(5);
+    app.key(zgx::input::Key::Escape);
     app.frames(5);
     assert_eq!(asked(&told, "ws_rename"), vec![json!({ "op": "ws_rename", "chat": "c-lead", "title": "Port billing now" })], "{:?}", told.borrow());
     assert_eq!(app.error(), None);

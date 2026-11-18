@@ -3,12 +3,15 @@
 -- by `wnc` R:551171; the launch `AKd` R:861772, its welcome block `vnc`
 -- R:550448; Discard `mKd` R:861726).
 --
--- The dialog: the name with its symbol and its count (120 at most), the
--- working directory (this device's projects, "Add new project" the
--- window's folder dialog; 5.26 Q2) checked by Droid's daemon as it is
--- picked, the location note, then "↵ to start" (Q7: no "Beta"). Start makes
--- the lead's chat and opens it at once, the dialog closed; the launch runs
--- on in the proxy (new_workstream.rs). No branch field yet (Q4).
+-- The dialog: Factory's options (the name with its symbol and its count,
+-- 120 at most; the working directory, this device's projects, "Add new
+-- project" the window's folder dialog, 5.26 Q2, checked by Droid's daemon
+-- as it is picked; where the orchestrator starts) in Zeron's form dialog,
+-- as Edit project's (the user, 2026-11-18): no "↵ to start" (Zeron's
+-- dialog shows only its words and its buttons; Enter is its confirm;
+-- deviation 182). Start makes the lead's chat and opens it at once, the
+-- dialog closed; the launch runs on in the proxy (new_workstream.rs). No
+-- branch field yet (Q4).
 --
 -- The chat, while its launch runs or failed and nothing is in it yet (Q6):
 -- Factory's welcome block over the transcript, its step at its foot, or the
@@ -24,10 +27,14 @@ local Dialog = require("@ds/dialog").Dialog
 local TextField = require("@ds/text_field")
 local Dropdown = require("@ds/dropdown")
 local Text = require("@ds/text")
-local Kbd = require("@ds/kbd")
 local Callout = require("@ds/banner").Callout
 local Icon = require("@ds/icon")
 local StatusIcon = require("@ds/status").StatusIcon
+local FadeText = require("@ds/fade_text")
+local field = require("@ds/field")
+local control = require("@ds/control")
+local motion = require("@ds/motion")
+local material = require("@ds/material")
 
 -- Factory's symbols in its order (`Gge`), Flag the default; each drawn with
 -- the nearest of Zeron's glyphs (the row's substitutions).
@@ -43,10 +50,124 @@ local SYMBOLS = {
 	{ "bot", "Bot", "bot" }, { "factory", "Factory", "action-build" }, { "monitor", "Monitor", "monitor" },
 }
 local MAX = 120
+-- A field the dialog's width: `md` (460, tokens.luau `dialog.md`) less its
+-- padding (`$space.5` each side, ds/dialog.luau).
+local FIELD_W = 420
+
+-- How long a name is as Droid counts it (UTF-16 units, as Factory's
+-- input's `maxLength` and ws_start, new_workstream.rs, count it).
+local function units(s: string): number
+	local n = 0
+	local ok = pcall(function()
+		for _, c in utf8.codes(s) do
+			n += if c >= 0x10000 then 2 else 1
+		end
+	end)
+	return if ok then n else #s
+end
+-- The longest start of `s` within `max` units.
+local function cut(s: string, max: number): string
+	local n, stop = 0, 0
+	for at, c in utf8.codes(s) do
+		local w = if c >= 0x10000 then 2 else 1
+		if n + w > max then
+			return string.sub(s, 1, at - 1)
+		end
+		n += w
+		stop = at
+	end
+	return s
+end
+-- A folder as this system writes it (a drive's path with its own
+-- separators), and its last name.
+local function shown_path(p: string): string
+	if string.match(p, "^%a:[/\]") then
+		return (string.gsub(p, "/", "\\"))
+	end
+	return p
+end
+local function base_name(p: string): string
+	local trimmed = string.gsub(p, "[/\]+$", "")
+	return string.match(trimmed, "([^/\]+)$") or p
+end
+
+-- A field-shaped button opening a Dropdown's panel: ds/select.luau's trigger
+-- (103-197), its fill, edge and ring, at a control's height; `square`, a
+-- control's square (the name's symbol). What it holds is its children.
+local field_button = ui.component(function(props: any): Node
+	local hovered = ui.use_state(false)
+	local menu = props.menu
+	local function invalid(): boolean
+		return props.invalid ~= nil and props.invalid()
+	end
+	return ui.button {
+		id = props.id,
+		label = props.label,
+		h = control.H.md,
+		w = if props.square then control.H.md else nil,
+		w_full = not props.square,
+		px = if props.square then nil else control.PAD.md,
+		pr = if props.square then nil else "$space.2",
+		gap = "$space.2",
+		items = "center",
+		justify = if props.square then "center" else nil,
+		shrink = 0,
+		rounded = control.RADIUS.md,
+		border = 1,
+		cursor = "pointer",
+		expanded = function()
+			return menu.open:get()
+		end,
+		bg = function()
+			local lit = hovered:get() or menu.open:get()
+			if material.see_through() then
+				return if lit then "$zeron.field.glass_hover" else "$zeron.field.glass"
+			end
+			return if lit then "$zeron.field.hover" else "$zeron.field.bg"
+		end,
+		border_color = function()
+			if invalid() then
+				return "$zeron.field.edge_error"
+			elseif menu.open:get() then
+				return "$zeron.field.edge_focus"
+			elseif hovered:get() then
+				return "$zeron.field.edge_hover"
+			end
+			return "$zeron.field.edge"
+		end,
+		hover = {},
+		active = {},
+		focus = {
+			outline = "$zeron.focus.width",
+			outline_offset = "$zeron.focus.offset",
+			outline_color = "$zeron.focus.ring",
+		},
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+			if menu.on_hover then
+				menu.on_hover(inside)
+			end
+		end,
+		on_click = function()
+			menu.toggle()
+		end,
+		on_key = function(e)
+			if not menu.open:peek() and (e.key == "ArrowDown" or e.key == "ArrowUp") then
+				menu.toggle()
+				return true
+			end
+			return false
+		end,
+		table.unpack(props),
+	}
+end)
 
 return function(zeron, droid, parts)
 	local M = {}
 	local opened = ui.state("droid.new_workstream.open", 0)
+	-- The last open acted on: a dialog mounted again later (the Workstreams
+	-- page left, then shown) opens nothing for it.
+	local taken = ui.state("droid.new_workstream.taken", 0)
 	local prefill = ui.state("droid.new_workstream.prefill", nil :: any)
 
 	function M.open(fill: any?)
@@ -74,6 +195,8 @@ return function(zeron, droid, parts)
 		local error = ui.use_state(nil :: string?)
 		local busy = ui.use_state(false)
 
+		-- The folder checked as it is picked; an answer for a folder since
+		-- left (its check slower than the next pick's) says nothing.
 		local function check(p: string?)
 			folder_error:set(nil)
 			if not p then
@@ -86,8 +209,10 @@ return function(zeron, droid, parts)
 					folder_error:set(if type(c.error) == "string" then c.error else nil)
 				end
 			end, function(err: any)
-				checking:set(false)
-				folder_error:set(parts.reason(err))
+				if path:peek() == p then
+					checking:set(false)
+					folder_error:set(parts.reason(err))
+				end
 			end)
 		end
 		droid.new_workstream.folders(zeron.context("session") and zeron.context("session").id or nil):after(function(f: any)
@@ -98,11 +223,12 @@ return function(zeron, droid, parts)
 			check(path:peek())
 		end, parts.fail)
 
-		-- (The name stops at 120, as Factory's input's `maxLength`.)
+		-- (The name stops at 120 of Droid's units, as Factory's input's
+		-- `maxLength` counts them and ws_start checks them.)
 		ui.effect(function()
 			local now = name:get()
-			if utf8.len(now) and (utf8.len(now) :: number) > MAX then
-				name:set(string.sub(now, 1, (utf8.offset(now, MAX + 1) :: number) - 1))
+			if units(now) > MAX then
+				name:set(cut(now, MAX))
 			end
 		end)
 		local function trimmed(): string
@@ -139,23 +265,48 @@ return function(zeron, droid, parts)
 		local items = function(): { any }
 			local out = {}
 			for _, f in folders:get() do
-				table.insert(out, { value = f.path, label = f.name, description = f.path })
+				table.insert(out, { value = f.path, label = f.name, description = shown_path(f.path), icon = "folder" })
 			end
 			local p = path:get()
 			if p and not space_of(p) then
-				table.insert(out, { value = p, label = p })
+				table.insert(out, { value = p, label = base_name(p), description = shown_path(p), icon = "folder" })
 			end
 			return out
+		end
+		-- What the folder field says: the project's name, or the folder's.
+		local function chosen_name(): string?
+			local p = path:get()
+			if not p then
+				return nil
+			end
+			for _, f in folders:get() do
+				if f.path == p then
+					return f.name
+				end
+			end
+			return base_name(p)
 		end
 		local symbol_items = {}
 		for _, s in SYMBOLS do
 			table.insert(symbol_items, { value = s[1], label = s[2], icon = s[3] })
 		end
+		local function symbol_label(): string
+			local s = symbol:get() or "flag"
+			for _, x in SYMBOLS do
+				if x[1] == s then
+					return zeron.s("new_workstream.symbol_trigger", { symbol = x[2] })
+				end
+			end
+			return zeron.s("new_workstream.symbol")
+		end
 
+		-- Zeron's form dialog (Edit project's, screens/shell/project_editor.luau
+		-- 697-760): its words, its fields, its foot; Enter starts it
+		-- (ds/dialog.luau's own confirm), never leaving a field.
 		return Dialog {
 			id = "droid-new-workstream",
 			open = props.open,
-			size = "lg",
+			size = "md",
 			title = zeron.t("new_workstream.title"),
 			confirm = {
 				label = zeron.t("new_workstream.start"),
@@ -172,60 +323,81 @@ return function(zeron, droid, parts)
 			ui.column {
 				w_full = true,
 				gap = "$space.4",
-				ui.row {
-					w_full = true,
-					gap = "$space.2",
-					items = "start",
-					Dropdown {
-						id = "droid-new-workstream-symbol",
-						value = symbol,
-						items = symbol_items,
-						search = false,
-						icon = function(): string
-							return glyph(symbol:get() or "flag")
-						end,
-						label = function(): string
-							local s = symbol:get() or "flag"
-							for _, x in SYMBOLS do
-								if x[1] == s then
-									return zeron.s("new_workstream.symbol_trigger", { symbol = x[2] })
-								end
-							end
-							return zeron.s("new_workstream.symbol")
-						end,
-					},
-					TextField {
-						id = "droid-new-workstream-name",
-						value = name,
-						label = zeron.t("new_workstream.name"),
-						placeholder = zeron.t("new_workstream.placeholder"),
-						autofocus = true,
-						grow = 1,
-						count = {
-							of = function(): number
-								return utf8.len(name:get()) or 0
-							end,
-							max = MAX,
-							say = function(n: number): any
-								return zeron.s("new_workstream.count", { count = n, max = MAX }), false
-							end,
-						},
-						on_commit = function()
-							start()
-						end,
-					},
-				},
+				-- The name with its symbol: one label over the line (ds/field
+				-- `label`), the symbol a control's square at the name box's
+				-- height, the count under the box at its end.
 				ui.column {
 					w_full = true,
-					gap = "$space.1",
-					Text { zeron.t("new_workstream.working_directory"), style = "label" },
-					Dropdown {
-						id = "droid-new-workstream-folder",
+					gap = "$zeron.space.tight",
+					field.label(zeron.t("new_workstream.name")),
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "start",
+						Dropdown {
+							value = symbol,
+							items = symbol_items,
+							search = false,
+							label = symbol_label,
+							trigger = function(menu: any): Node
+								return field_button {
+									id = "droid-new-workstream-symbol",
+									label = symbol_label,
+									menu = menu,
+									square = true,
+									ui.div {
+										color = "$text.secondary",
+										Icon {
+											name = function(): any
+												return glyph(symbol:get() or "flag")
+											end,
+											size = control.ICON.md,
+										},
+									},
+								}
+							end,
+						},
+						TextField {
+							id = "droid-new-workstream-name",
+							value = name,
+							name = zeron.t("new_workstream.name"),
+							placeholder = zeron.t("new_workstream.placeholder"),
+							autofocus = true,
+							grow = 1,
+							min_w = 0,
+							count = {
+								of = function(): number
+									return units(name:get())
+								end,
+								max = MAX,
+								say = function(n: number): any
+									return zeron.s("new_workstream.count", { count = n, max = MAX }), false
+								end,
+							},
+						},
+					},
+				},
+				-- The working directory: Zeron's field (its label, a box the
+				-- width of the dialog, the location or the problem under it).
+				field.wrap {
+					w_full = true,
+					label = zeron.t("new_workstream.working_directory"),
+					hint = function(): string
+						if checking:get() then
+							return zeron.s("new_workstream.checking")
+						end
+						local p = path:get()
+						return if p then zeron.s("new_workstream.location", { path = shown_path(p) }) else ""
+					end,
+					error = function(): string?
+						return folder_error:get()
+					end,
+					box = Dropdown {
 						value = path,
 						items = items,
-						icon = "folder",
-						placeholder = zeron.t("new_workstream.working_directory"),
 						search = zeron.t("new_workstream.search_folders"),
+						label = zeron.t("new_workstream.working_directory"),
+						width = FIELD_W,
 						on_choose = function(p: string)
 							path:set(p)
 							check(p)
@@ -241,63 +413,101 @@ return function(zeron, droid, parts)
 											check(p)
 										end
 									end, function()
-										folder_error:set(zeron.s("new_workstream.picker_failed"))
+										-- (The window's folder dialog failed: said as
+										-- the dialog's own failure, the folder kept.)
+										error:set(zeron.s("new_workstream.picker_failed"))
 									end)
 								end,
 							},
 						},
-					},
-					Text {
-						function(): string
-							local e = folder_error:get()
-							if e then
-								return e
-							end
-							if checking:get() then
-								return zeron.s("new_workstream.checking")
-							end
-							local p = path:get()
-							return if p then zeron.s("new_workstream.location", { path = p }) else ""
-						end,
-						style = "caption",
-						tone = function(): string
-							return if folder_error:get() then "danger" else "tertiary"
+						trigger = function(menu: any): Node
+							return field_button {
+								id = "droid-new-workstream-folder",
+								label = zeron.t("new_workstream.working_directory"),
+								menu = menu,
+								invalid = function(): boolean
+									return folder_error:get() ~= nil
+								end,
+								ui.div { shrink = 0, y = -0.5, color = "$text.secondary", Icon { name = "folder", size = control.ICON.md } },
+								FadeText {
+									function(): string
+										return chosen_name() or zeron.s("new_workstream.working_directory")
+									end,
+									grow = 1,
+									text_size = control.TEXT.md,
+									color = function(): string
+										return if path:get() then "$text.primary" else "$zeron.field.placeholder"
+									end,
+								},
+								ui.switch(function(): string
+									return if checking:get() then "checking" else "idle"
+								end, {
+									checking = ui.div { shrink = 0, StatusIcon { kind = "working", size = 14 } },
+									idle = ui.div {
+										shrink = 0,
+										color = function(): string
+											return if menu.open:get() then "$text.secondary" else "$text.tertiary"
+										end,
+										rotate = motion.spring(menu.open, { from = 0, to = 180, stiffness = 380, damping = 30 }),
+										Icon { name = "alt-arrow-down", size = 14 },
+									},
+								}),
+							}
 						end,
 					},
 				},
+				-- Start refused: Edit project's alert row (project_editor.luau
+				-- 739-758).
 				ui.show(function(): boolean
 					return error:get() ~= nil
-				end, Text { function(): string
-					return error:get() or ""
-				end, style = "caption", tone = "danger", class = "droid-new-workstream-error" }),
-				ui.row {
-					gap = "$space.1",
+				end, ui.row {
+					class = "droid-new-workstream-error",
+					role = "alert",
+					w_full = true,
+					gap = "$space.2",
 					items = "center",
-					Kbd { keys = "enter" },
-					Text { zeron.t("new_workstream.enter_to_start"), style = "caption", tone = "tertiary" },
-				},
+					color = "$danger",
+					Icon { name = "danger-triangle", size = 14 },
+					ui.text {
+						function(): string
+							return error:get() or ""
+						end,
+						text_size = "$font.size.sm",
+						wrap = true,
+						grow = 1,
+					},
+				}),
 			},
 		}
 	end)
 
-	-- Mounted where it opens from (the Workstreams page): a fresh form each
-	-- time it opens (Factory keys the dialog by its prefill).
+	-- Mounted where it opens from (the Workstreams page). Each open makes a
+	-- fresh form (Factory keys the dialog by its prefill); closing leaves it
+	-- in place so the dialog's own leave plays (ds/dialog.luau). An open is
+	-- acted on once, wherever the page is: built again later (left, then
+	-- shown), it opens nothing.
 	function M.Dialog(): Node
 		local open = ui.use_state(false)
+		local form = ui.use_state(0)
 		ui.effect(function()
-			if opened:get() > 0 then
+			local n = opened:get()
+			if n > taken:peek() then
+				taken:set(n)
+				form:set(n)
 				open:set(true)
 			end
 		end)
 		return ui.presence(function(): string
-			return if open:get() then `open{opened:peek()}` else "closed"
+			local n = form:get()
+			return if n > 0 then `form{n}` else "none"
 		end, function(key: string): Node
-			if key == "closed" then
+			if key == "none" then
 				return ui.div {}
 			end
 			return Form { fill = prefill:peek(), open = open }
 		end)
 	end
+
 
 	-- The launch in its chat, over an empty transcript (`vnc`, Q6 (b)): in
 	-- the transcript's flow, the list below it (`chat.transcript.head`;
