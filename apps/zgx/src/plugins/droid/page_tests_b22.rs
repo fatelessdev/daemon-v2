@@ -38,7 +38,7 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
             let answer = match super::call(&v, |p| p == "droid") {
-                Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [{ "space": "sp1", "name": "billing", "path": "C:/work/billing" }], "start": 0 })),
+                Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [{ "space": "sp1", "name": "billing", "path": r"C:\work/billing" }], "start": 0 })),
                 Ok(super::Asked::NewWorkstream(Op::Check { .. })) => Ok(json!({ "error": null, "git": false })),
                 Ok(super::Asked::NewWorkstream(Op::Start(_))) => Ok(json!({ "chat": "c-new" })),
                 Ok(super::Asked::NewWorkstream(Op::Discard { .. })) => Ok(json!({ "title": "Port billing", "symbol": "bug", "path": "C:/work/billing", "space": "sp1" })),
@@ -100,7 +100,7 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     app.click("role:button \"Start\"");
     assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "the dialog closes: {}", app.tree());
     let start = asked(&told, "ws_start");
-    assert_eq!(start, vec![json!({ "op": "ws_start", "title": "Port billing", "symbol": "flag", "path": "C:/work/billing", "space": "sp1" })]);
+    assert_eq!(start, vec![json!({ "op": "ws_start", "title": "Port billing", "symbol": "flag", "path": r"C:\work/billing", "space": "sp1" })]);
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "session": "c-new" })), "{:?}", told.borrow());
 
     // The launch, as the proxy keeps it.

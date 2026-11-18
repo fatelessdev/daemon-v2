@@ -81,14 +81,14 @@ end
 -- A folder as this system writes it (a drive's path with its own
 -- separators), and its last name.
 local function shown_path(p: string): string
-	if string.match(p, "^%a:[/\]") then
+	if string.match(p, "^%a:[/\\]") then
 		return (string.gsub(p, "/", "\\"))
 	end
 	return p
 end
 local function base_name(p: string): string
-	local trimmed = string.gsub(p, "[/\]+$", "")
-	return string.match(trimmed, "([^/\]+)$") or p
+	local trimmed = string.gsub(p, "[/\\]+$", "")
+	return string.match(trimmed, "([^/\\]+)$") or p
 end
 
 -- A field-shaped button opening a Dropdown's panel: ds/select.luau's trigger
