@@ -6,7 +6,14 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-18, session 36: B24a-d committed on zgx (`28199235`); next B24e, read "Do next" 00 first.** Session 35's state, older: **B23 is built, tested headless and committed on zgx (`6d11809a`): New Workstream and Workstream settings in Zeron's form, every confirmed bug fixed, the lead's cards on a new composer hook (`chat.composer.head`), the handoff link in the transcript's flow. R35 passed it in the app (one path bug fixed, `8997886e`). The user then chose what to build next (`decisions.md`, session 35): full Mission Control, models and defaults (Custom Models asked again), full worktrees and branches, the two leftovers; not the PRs tab. The four research agents (5.27 to 5.30) died with the first account's 5-hour limit, were resumed on another account from their files and transcripts, and finished. The user answered every question (`decisions.md`, session 35's three sections; layout choices on HTML mockups, picked on UI/UX alone) and said "build them all": briefs `B24-missions.md`, `B26-models-and-defaults.md`, `B27-worktrees-and-branches.md` are written; B24 was started and stopped mid step 1 (uncommitted work in the zgx worktree; "Do next" 00).** Before that: B17f (the automation hover card), B22a and B22b (New Workstream and its launch in the lead's chat) and B22d (Workstream settings under a "Daemon" Settings heading) are built and committed on the zgx branch. The round's in-app check R33 ran (`briefs/R33-in-app-check.md`, its result in `status-log.md` and the evidence folder `20261118T071305Z-r33-in-app`) and found four bugs. **Session 34 fixed three (`49defac1`, `b118d0ed`) and ran R34: the roster's automation card and the settings' model pass in the app; the auto-open still fails, and R34 showed why it's bigger: the Droid plugin's `lead_cards` draws nothing in the live app (no attention card either). Next: "Do next" step 0.**
+> **State as of 2026-11-18, end of session 36.**
+>
+> - **B24a to B24d are committed on zgx** (`843f1297`, `260c6f2b`, `68af12a7`, `28199235`).
+> - **B24e is built but uncommitted** in the zgx worktree. Its test, New Mission, the deviation row and the readiness buttons are left.
+> - **Next:** finish B24e from `briefs/B24-missions.md` "Where it stands", then B24f, then B26, B27, the Haiku in-app check, and R35's three fixes (`findings/5.31-r35-bugs.md`).
+> - The user's session-36 decisions are in `decisions.md`, its last section. Read "Session 36" below first.
+
+Session 35's state, older: **B23 is built, tested headless and committed on zgx (`6d11809a`): New Workstream and Workstream settings in Zeron's form, every confirmed bug fixed, the lead's cards on a new composer hook (`chat.composer.head`), the handoff link in the transcript's flow. R35 passed it in the app (one path bug fixed, `8997886e`). The user then chose what to build next (`decisions.md`, session 35): full Mission Control, models and defaults (Custom Models asked again), full worktrees and branches, the two leftovers; not the PRs tab. The four research agents (5.27 to 5.30) died with the first account's 5-hour limit, were resumed on another account from their files and transcripts, and finished. The user answered every question (`decisions.md`, session 35's three sections; layout choices on HTML mockups, picked on UI/UX alone) and said "build them all": briefs `B24-missions.md`, `B26-models-and-defaults.md`, `B27-worktrees-and-branches.md` are written; B24 was started and stopped mid step 1 (uncommitted work in the zgx worktree; "Do next" 00).** Before that: B17f (the automation hover card), B22a and B22b (New Workstream and its launch in the lead's chat) and B22d (Workstream settings under a "Daemon" Settings heading) are built and committed on the zgx branch. The round's in-app check R33 ran (`briefs/R33-in-app-check.md`, its result in `status-log.md` and the evidence folder `20261118T071305Z-r33-in-app`) and found four bugs. **Session 34 fixed three (`49defac1`, `b118d0ed`) and ran R34: the roster's automation card and the settings' model pass in the app; the auto-open still fails, and R34 showed why it's bigger: the Droid plugin's `lead_cards` draws nothing in the live app (no attention card either). Next: "Do next" step 0.**
 >
 > - **Repository right now:**
 >   - zgx code: worktree `.claude\worktrees\zgx-upstream-merge-349f10`, branch `claude/zgx-upstream-merge-349f10`, last code commit `6d11809a` (B23), clean, nothing pushed. All implementation happens there. Its builds (`target\debug\zeron-engine.exe`, `apps\zgx\target\debug\zeron-zgx.exe`) are current: zgx rebuilt for `6d11809a` (session 35); the engine unchanged since `6fb097d7`; a Luau change needs no rebuild, a Rust change does.
@@ -23,6 +30,49 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 > - **Built and committed on zgx (all sessions):** B1 to B15 (engine, plugins, autonomy chip, Automations page, status line, background tasks, wallpaper, listeners and data flow, the Ledger's Migration tab, spec review, session actions, rewind, copy/search/trust), B16 (Shared files: explorer, open file, downloads and adding, file links), B17a to B17d (roster rules, the Agents tab, agents as child chats beside their lead, the lead's agent folds), B18 and B19 (in-app check fixes), B21 (proposal results). Commit ids and rows are in `status-log.md` and the sections below.
 > - **Progress:** research 10 of 14 worklist groups ticked (`findings/5-ledger-and-worklist.md` 5.1). Researched but not yet built: B17f and the workstream basics (New Workstream dialog, setup steps in the composer's place, the lead's row menu, the hover-card roster); with them about 61% of Droid's features (by GPUI lines) are on zgx. Still unresearched, held until the user says: missions and Mission Control (~7,900 lines, the largest), models and defaults (~4,000), worktrees and branches (~2,700), the workstream PRs tab and workstream settings (~1,200).
 > - **Session 25's side track (not zgx):** the testing policy is merged on both branches (AGENTS.md "Testing rules"; mutation testing dropped). The paused test cleanup is described in "Testing policy and test cleanup" below; don't resume it unasked.
+
+## Session 36 (2026-11-18; Opus) — read this first
+
+- **Done:**
+  - `4e4ddd7c` reviewed: correct.
+  - B24a to B24d committed by one resumed Opus builder (rows 184-190; `plugins::droid i18n plugins::grants agent_split` 217 passed; nothing seen in the app).
+  - R35's three bugs diagnosed, `findings/5.31-r35-bugs.md`, with each one's decision at its end:
+    - (a) the turn foot shows Factory's waiting words;
+    - (b) the stuck "Sending…" is fixed, and the `/handoff` bubble stays;
+    - (c) Zeron's two-step Enter is kept; its deviation row comes with the fixes.
+- **B24e, uncommitted** in the zgx worktree. These files build and pass:
+  - hook HM1 `chat.composer.modes` in `ui/ds/composer.luau`;
+  - `ui/screens/chat/composer.luau`;
+  - both `ui/locales`;
+  - `mission_bridge.rs` `mission_entry`;
+  - `droid.luau`;
+  - the new `mission_mode.luau`;
+  - `init.luau`;
+  - the plugin's `en.json`.
+
+  **Left:**
+  1. The page test, red first. It also proves a `zeron.place` reaches inside the Dropdown's popover.
+  2. New Mission turning Mission mode on.
+  3. The deviation row.
+  4. The readiness buttons: Droid's `/readiness-report` and `/readiness-fix` with a readable line (the user's Q9). Factory's buttons are web analytics, so they're left out (no-factory-account-concepts).
+
+  **Then B24f:** the header with pause/resume and the way back, and the sidebar mark.
+- **The user's decisions** (`decisions.md`, session 36):
+  - The PRs tab is held, not dropped.
+  - Never-ticked research rows come after this round. For each: does it need implementation, was it researched, research only if not, then build or adjust.
+  - Look choices are never asked.
+  - Row 151 is a reminder.
+  - Code-answerable calls are decided, not asked (memory `decide-from-code-dont-ask`). B26a's default model and row 158 are the planning session's to settle.
+  - The lint banner is left to Zeron. Daemon's own findings (one is in `session_commands.luau`) are fixed at the next upstream merge. Upstream is 161 commits ahead (`b1064c1b`).
+  - The test cleanup and the backlogs come last.
+- **Budget, on a Pro 5-hour window:**
+  - The builder did about 15% per step.
+  - The read-only diagnosis agent cost about 15-20%.
+  - Resuming a builder that already holds the context (SendMessage) is cheaper than a fresh one.
+  - Tell a builder to rewrite "Where it stands" every ~10 minutes and to stop itself near the limit (it can call `get_usage`).
+- **Not yet done:**
+  - Merge `briefs/b24-keep.md` into `reference/`. It was last refreshed at B24d; refresh it after B24f.
+  - 7 `split_tests` fail on HEAD from before B24 (`inset_split_trees`).
 
 ## Session 34 (2026-11-18; Opus) — read this first
 
