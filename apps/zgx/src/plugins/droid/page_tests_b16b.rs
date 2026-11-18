@@ -460,6 +460,9 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     publish(&app, &play);
     pump(&mut app, &play);
     assert!(app.wait_until(|a| a.find("role:button \"README.md\"").is_some()), "{}", app.tree());
+    // Nothing open: no open file's pane under the folder (R30: its empty
+    // tree said "This folder is empty" below the rows).
+    assert!(!app.tree().contains("This folder is empty"), "{}", app.tree());
 
     // Opened: the tree beside it, the file read, Factory's header.
     app.click("role:button \"README.md\"");

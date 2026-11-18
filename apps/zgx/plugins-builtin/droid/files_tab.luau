@@ -928,7 +928,11 @@ return function(zeron: any, droid: any)
 		}
 
 		-- The open file, in the explorer's place (files_open.luau).
-		local function opened(): Node
+		-- (A presence builds for "" too: nothing open, nothing drawn.)
+		local function opened(key: string): Node
+			if key == "" then
+				return ui.div {}
+			end
 			return Open.View {
 				open = function(): any
 					local f = files()
