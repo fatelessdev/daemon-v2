@@ -25,7 +25,8 @@ type Answer = Rc<dyn Fn(&Json) -> Result<Json, String>>;
 fn page_in(fixture: &str, told: Told, answer: Answer, agents: Answer) -> TestApp {
     let entry = crate::ui_dir().join(fixture);
     let item = builtin("droid");
-    let app = TestApp::new(move |runtime| {
+    // (With a clipboard: a message's Copy.)
+    let app = TestApp::with_desktop(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
         expose_surface(&host);
         expose_own(&host, "droid");
@@ -346,7 +347,8 @@ fn mission_mode_asks_a_folder_with_a_gate_once_and_proceeding_acknowledges_it_an
 /// R:791262): a folder with no report offers "Run agent readiness report",
 /// which leaves Mission off and starts a Droid chat in the folder sent
 /// Droid's own `/readiness-report` (the user's Q9), opened; the transcript
-/// shows that command in the button's words (`chat.prompt_lines`).
+/// draws that message in the button's words (`chat.prompt_lines`, which
+/// the plugin fills), and its Copy still copies the command.
 #[test]
 fn a_folder_without_a_readiness_report_offers_one_sent_as_droids_command_in_a_new_chat() {
     let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
@@ -360,8 +362,6 @@ fn a_folder_without_a_readiness_report_offers_one_sent_as_droids_command_in_a_ne
     let told = Told::default();
     let mut app = page_in("droid_mission_mode_fixture.luau", told.clone(), answer, agents);
     assert_eq!(app.error(), None);
-    let lines = value_json(&app.host.shared("chat.prompt_lines", Value::Nil).signal().get());
-    assert_eq!((&lines["/readiness-report"], &lines["/readiness-fix"]), (&json!("Run agent readiness report"), &json!("Fix agent readiness report")));
     app.click("role:button \"Access\"");
     app.frames(20);
     app.click("droid-mission-mode");
@@ -376,6 +376,73 @@ fn a_folder_without_a_readiness_report_offers_one_sent_as_droids_command_in_a_ne
     assert_eq!((&s["prompt"], &s["harness"], &s["model"], &s["cwd"]), (&json!("/readiness-report"), &json!("acp.daemon-droid"), &json!("opus"), &json!("C:/work/app")), "{s}");
     assert_eq!(heard(&told, "zeron.open"), vec![json!({ "session": "c-report" })]);
     assert_ne!(mission_mode_options(&app)["missionMode"], json!("on"), "Mission left off");
+    // The opened chat's transcript, its prompt as the chat holds it: drawn
+    // in the button's words, copied as sent.
+    let prompt = json!([{ "id": "m1", "role": "user", "text": "/readiness-report", "copy": "/readiness-report", "at": "4:12 PM" }]);
+    app.host.shared("droid_mission_mode_fixture.messages", Value::Nil).set(json_value(&prompt));
+    app.frames(20);
+    assert!(app.shown(".message-user >> \"Run agent readiness report\""), "{}", app.tree());
+    assert!(!app.tree().contains("\"/readiness-report\""), "the command's words not drawn: {}", app.tree());
+    app.hover(".message-user");
+    app.frames(10);
+    app.click(".message-user >> role:button \"Copy message\"");
+    app.frames(5);
+    assert_eq!(app.desktop.as_ref().unwrap().clipboard(), "/readiness-report");
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// New Mission (B24e), as Factory's opens a new session in Mission mode
+/// (its onboarding first, `KHd` R:845373): pressed on the Missions page, it
+/// opens a new chat whose access chip reads "Mission"; a new chat whose
+/// model isn't Droid's gets Droid's first listed model first.
+#[test]
+fn new_mission_opens_a_new_chat_in_mission_mode_on_droids_first_model_when_its_own_isnt_droids() {
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(super::Asked::Mission(MissionOp::Entry { .. })) => Ok(json!({})),
+        Ok(_) => Ok(Json::Null),
+        Err(e) => Err(e),
+    });
+    let agents: Answer = Rc::new(|v: &Json| match v["op"].as_str() {
+        Some("models") => Ok(json!([{ "id": "sonnet", "label": "Sonnet 5", "efforts": ["medium", "high"] }, { "id": "opus", "label": "Opus 5.5", "efforts": ["medium", "high"] }])),
+        _ => Ok(json!({})),
+    });
+    let told = Told::default();
+    let mut app = page_in("droid_mission_mode_fixture.luau", told.clone(), answer, agents);
+    assert_eq!(app.error(), None);
+    let set = |app: &mut TestApp, name: &str, value: Json| {
+        app.host.shared(&format!("droid_mission_mode_fixture.{name}"), Value::Nil).set(json_value(&value));
+        app.frames(20);
+    };
+    let model = |app: &TestApp| value_json(&app.host.shared("droid_mission_mode_fixture.model", Value::Nil).signal().get());
+    // New Mission pressed on the page; the host opens home, a new chat.
+    let new_mission = |app: &mut TestApp| {
+        set(app, "route", json!("missions"));
+        app.click("role:button \"New Mission\"");
+        app.frames(10);
+        assert_eq!(heard(&told, "zeron.open").last(), Some(&json!("home")), "{:?}", told.borrow());
+        set(app, "route", json!("chat"));
+        app.frames(30);
+    };
+    let chip_reads_mission = |app: &mut TestApp| app.find("role:button \"Access\" >> \"Mission\"").is_some();
+
+    // A Droid chat: the onboarding, then Mission on.
+    new_mission(&mut app);
+    assert!(app.shown("role:button \"Continue\""), "Mission asked of the new chat, its onboarding first: {}", app.tree());
+    app.click("role:button \"Continue\"");
+    app.frames(30);
+    assert_eq!(mission_mode_options(&app)["missionMode"], json!("on"), "{}", app.tree());
+    assert!(chip_reads_mission(&mut app), "{}", app.tree());
+    assert_eq!(model(&app), json!("acp.daemon-droid/opus"), "its own model kept");
+
+    // Another agent's chat: Droid's first model, then Mission on.
+    set(&mut app, "options", json!({}));
+    set(&mut app, "model", json!("acp.codex/gpt"));
+    assert!(!chip_reads_mission(&mut app));
+    new_mission(&mut app);
+    assert_eq!(model(&app), json!("acp.daemon-droid/sonnet"), "{:?}", told.borrow());
+    assert_eq!(mission_mode_options(&app)["missionMode"], json!("on"), "{}", app.tree());
+    assert!(chip_reads_mission(&mut app), "{}", app.tree());
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
