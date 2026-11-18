@@ -123,3 +123,15 @@ Left: Download (header and the tree's `more_menu`, B16d); the tree's width can't
 | `src/plugins/droid/files_bridge.rs` | A download is abandoned when its workstream's tab is no longer shown (Factory's "Switching tabs cancels the download."). |
 
 Test: `additions_and_downloads_show_factorys_bars_and_ask_for_each_step` (page_tests_b16b; `Play.transfers` keeps the asks, `pump` applies answer/cancel/dismiss to the proxy). Not run against a real daemon: the async runs (`droid_add`, downloads) are untested end to end; check them in the in-app pass.
+
+## File links (B16e, `7f12752e`)
+
+| File | What's there |
+|---|---|
+| `ui/screens/chat/droid_links.luau` (Daemon) | `path_in(target, space)`: Factory's `Vwn` (R:200293): `file://` and a `#…` dropped, `%XX` decoded, backslashes as slashes, "" and "." segments out; the first `spaces/<uuid>/docs`, its uuid the workstream's space in any case; the rest joined unless a segment is "..". `claim(target, chat)`: the chat's lead (itself, or an `agent` child's parent, from `sessions.now.children`) looked up in `chat.droid_spaces`; on a match sets `chat.droid_link = { n, at, lead, workstream, path }` and returns true. |
+| `ui/screens/chat/session.luau`, `lane_tab.luau`, v2's `lane_tab.luau` | The hook: `if DroidLinks.claim(target, chat) then return end` before `FileLinks.resolve` (v2 guard blessed). |
+| `src/plugins/droid/roster_proxy.rs`, `bridge.rs` | `Proxy::lead_spaces()` → `{ chat: { workstream, space } }` for the listing's workstreams with a lead chat here, published as `chat.droid_spaces` beside `chat.droid_leads`. |
+| `src/plugins/grants.rs` | `chat.droid_link` in `SHARED_READ`. |
+| `plugins-builtin/droid/files_link.luau` | `Link.follow()` (called in init.luau): a `hook:chat.transcript` place per chat; when `chat.droid_link.at` is that chat, `opener(panel, lead).path(workstream, path)`: `files_open_path`, then the tab under the lead (`Link.tab(panel, lead)`; an agent's panel is its lead's, H1). |
+
+Test: `page_tests_b17b.rs` `a_link_into_the_leads_shared_folder_opens_shared_files_at_it` (`ui/droid_agents_fixture.luau` gained a `chat.transcript` hook and commands `link_in` (a Windows path, the space upper case), `link_other`, `link_up`). Factory's "an auto-opened link into the folder does nothing" has no counterpart: zgx doesn't auto-open links. No deviation row: the behaviour is Factory's.
