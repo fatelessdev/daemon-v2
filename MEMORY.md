@@ -56,6 +56,7 @@ Rules for this file (the user, 2026-11-10):
 - [ui-choices-as-zgx-mockups](#ui-choices-as-zgx-mockups): Mockups only when there are real options to ask about (2026-11-17): then 1:1 zgx window mockups (Zeron Dark, animated), and AskUserQuestion with 3 options, recommended first
 - [few-high-value-tests](#few-high-value-tests): 2026-11-17 the user dropped mutation testing and wants few, high-value tests to save tokens; the banned list stays
 - [decide-from-code-dont-ask](#decide-from-code-dont-ask): Questions the code can answer (Factory's behaviour, a default, how a row reads) are decided and recorded, not put to the user; look choices aren't asked either (2026-11-18)
+- [follow-ups-to-the-builder](#follow-ups-to-the-builder): Send fixes and missing tests for a step back to the agent that built it (it holds the context), not to a fresh agent
 
 ## pwsh7-audit-gate
 
@@ -696,3 +697,12 @@ On 2026-11-18 (session 36), the user was annoyed at being asked where Create-wit
 **Why:** questions the code already answers cost the user time and make the work look unsure.
 
 **How to apply:** when Factory's code, Droid's code or the research settles a choice, decide it, build it, and record it (a deviation row if it differs from Factory; `docs/zgx/decisions.md` if it was an open item). Ask only for real product choices that Factory's code can't settle, or for departures from Factory ([[check-before-building]] and AGENTS.md still hold for those). Don't put screenshots to the user for judgement on looks. Related: [[ui-choices-as-zgx-mockups]], [[factory-not-gospel]].
+
+## follow-ups-to-the-builder
+
+*feedback*
+
+2026-11-18 (session 37): after B24 the planning session gave B24's two missing tests to a fresh test writer; the user asked why not the agent that built B24, since it had all the context. A fresh agent re-reads the notes and code first, so the same work costs more.
+
+**Why:** the 5-hour window is the constraint; re-deriving context is the expensive path.
+**How to apply:** a fix, missing test or review finding on a step goes to that step's builder via SendMessage while it's resumable; start a fresh agent only when the builder is gone or the work is unrelated. Related: [[research-on-fable-build-on-opus]].
