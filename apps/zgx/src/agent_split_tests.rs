@@ -3,7 +3,9 @@
 //! chat in a split pane beside the lead's, focused, the lead's panel beside
 //! it (ui/screens/panel/state.luau `M.key`, H1); another agent's click
 //! swaps that pane, a shift-click adds one, an agent already in the split
-//! is focused. Mounted headless on the shell's fixture, as split_tests.
+//! is focused; the panel on show published for plugins (H3,
+//! ui/screens/panel/panel_shown.luau). Mounted headless on the shell's
+//! fixture, as split_tests.
 
 use std::path::PathBuf;
 
@@ -73,6 +75,11 @@ fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
     assert_eq!(panes(&mut app), ["a3", "g1"]);
     assert_eq!(route(&app).as_deref(), Some("g1"));
     assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "the agent's pane shows a panel of its own:\n{}", app.tree());
+    // H3: the panel on show, as plugins read it (`zeron.panel_shown()`):
+    // the lead's, open, on its file tab.
+    let shown = app.host.shared("zeron.panel_shown", zgx_script::Value::Nil).signal().get().to_json();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap_or_default();
+    assert_eq!((shown["key"].as_str(), shown["open"].as_bool(), shown["tab"]["kind"].as_str()), (Some("chat:a3"), Some(true), Some("files")), "{shown}");
 
     // Another agent's click swaps that pane; a shift-click adds one.
     run(&mut app, "open_agent_g2");

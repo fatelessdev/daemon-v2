@@ -42,8 +42,14 @@ return function(zeron: any, droid: any, Agents: any)
 				local r = roster()
 				return if r and r.state == "ready" then r.card else nil
 			end
+			-- (Hidden while the Agents tab is the panel's tab on show: `IYd`'s
+			-- `agentsViewFocused`, R:908104; H3.)
 			local function line(): any
 				local r = roster()
+				local p = zeron.panel_shown()
+				if p and p.open and p.key == `chat:{lead}` and p.tab and p.tab.plugin_kind == Agents.KIND then
+					return nil
+				end
 				return if r and r.state == "ready" then r.line else nil
 			end
 			-- (Read as it's built: a context isn't there later, in a click.)

@@ -80,6 +80,7 @@
 --                        true`, its chips kept); the chat shown's draft, or
 --                        `session`'s                                ("compose")
 --   zeron.focus_composer()  the message box given the keys (Daemon)    ("compose")
+--   zeron.panel_shown()  the panel on show: { key, open, tab } (Daemon, H3)
 --   zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }
 --                        a review comment chip on a session's draft, sent as
 --                        Zeron's review comments block (file:line, the note,
@@ -1471,6 +1472,13 @@ return function(id: string): any
 	-- panel gives them back once a spec is sent back (`Plu` R:900984-900987).
 	function M.focus_composer()
 		ui.invoke("zeron.compose.focus", nil)
+	end
+
+	-- Daemon (H3, findings 5.22): the panel on show, `{ key, open, tab }`
+	-- (`key` "chat:<id>", whose tabs; `tab` its active one, `{ kind,
+	-- plugin?, plugin_kind? }`), read as it changes; nil with none.
+	function M.panel_shown(): any
+		return ui.shared("zeron.panel_shown", nil :: any):get()
 	end
 
 	-- A review comment on a file or a diff, as a chip on a session's draft

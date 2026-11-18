@@ -46,6 +46,8 @@ local PrivateText = require("@ds/private_text")
 local state = require("@app/screens/plugins/state")
 local page = require("@app/screens/plugins/page")
 local ChatShared = require("@app/screens/chat/shared")
+-- (Daemon, H3: the panel on show, published for plugins.)
+require("@app/screens/panel/panel_shown")
 local Cargo = require("@ds/composer_cargo")
 
 -- Each plugin's review comments still on a draft (`zeron.compose_comment`),

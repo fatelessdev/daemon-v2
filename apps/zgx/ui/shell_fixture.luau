@@ -1404,6 +1404,9 @@ ui.command {
 		publish()
 	end,
 }
+-- (Daemon, H3: the panel on show published for plugins, as the app's
+-- screens/plugins loads it.)
+require("@app/screens/panel/panel_shown")
 -- Daemon: Tidy the tests as a Droid workstream's lead, with two agents'
 -- child chats (src/agent_split_tests.rs); each opened from the roster as
 -- the Droid plugin opens it (screens/shell/agent_split), or added beside

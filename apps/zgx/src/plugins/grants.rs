@@ -34,6 +34,9 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     ("zeron.locale", None),
     // The session page's session, as an id (what a record is found by).
     ("zeron.page_session", None),
+    // Daemon (H3, findings 5.22): the panel on show, `{ key, open, tab }`
+    // (ui/screens/panel/panel_shown): no more than the route says.
+    ("zeron.panel_shown", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
