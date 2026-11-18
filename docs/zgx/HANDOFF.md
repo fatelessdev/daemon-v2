@@ -159,7 +159,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-18, end of session 36: none runs.** The B24 builder stopped at 80% of the 5-hour limit after committing B24a to B24d. Its handoff is `briefs/B24-missions.md` "Where it stands" (next: B24e; nothing uncommitted). Its keep-file `briefs/b24-keep.md` is not yet merged into `reference/`.
+**As of 2026-11-18, session 37: a fresh Opus 5.5 B24 builder runs (high effort)**, finishing B24e from "Where it stands" then building B24f. The planning session settled the readiness question for it: the readable line may use a small, general Zeron transcript hook filled by a plugin (no Droid patch), with its own deviation row; row 151 untouched. Before it: **none ran at the end of session 36.** The B24 builder stopped at 80% of the 5-hour limit after committing B24a to B24d. Its handoff is `briefs/B24-missions.md` "Where it stands" (next: B24e; nothing uncommitted). Its keep-file `briefs/b24-keep.md` is not yet merged into `reference/`.
 
 ## How the user wants the work done
 
