@@ -132,3 +132,9 @@ Asked through the question dialog, each with Factory's behaviour and its line be
 - The roster's automation mark: shown both side by side, the user chose **Factory's hover card** (`o1o`). To build as B17f (row 170 open; B17e was the dropped Subagents tab).
 - A typed letter on the Agents list only focuses the composer; accepted (row 171).
 - Q5's reading confirmed: Zeron's words for the file viewer's states and for times, Factory's for the explorer's states (row 168).
+
+## 2026-11-18, session 33: Workstream settings live in Settings
+
+- **Workstream settings go in Zeron's Settings, as a "Daemon" group** (the user: "zeron v3 has settings divided into sections so one of the sections should be Daemon and has the workstream settings menu"). Factory opens its Workstream settings (`RFu`: General with the name and models, then Usage) as a dialog from the session banner's menu, "Settings" (`missionSettings`, R:465540). Daemon puts that content on a Settings page under its own "Daemon" heading. Zeron's Settings takes pages from app modules (`screens/shell/settings`'s `settings.add { group }`); a plugin's declared settings only show under Plugins, so the droid plugin needs a small hook to add a grouped page. Deviation row to add with the build.
+- Defaults taken in the same session (not asked; open to change): one row per workstream on that page, each opening Factory's General fields; the lead's row menu keeps Factory's "Settings" item and opens the page at that workstream; Factory's Usage section, account-wide, is left out of a workstream's page.
+- **The "hover-card roster" (finding 5.2/5.3: a lead's agents as rows in Zeron's sidebar session hover card) is not built:** no Factory source, an earlier session's idea, and no yes from the user (who asked what it was).
