@@ -1,26 +1,18 @@
 # B24: Missions and Mission Control on zgx (session 35, not started)
 
-## Where it stands (2026-11-18, session 36's B24 builder, B24e started at 87%, stopped at 95% of the 5-hour limit)
+## Where it stands (2026-11-18, session 37's B24 builder, B24 done)
 
 **Committed on `claude/zgx-upstream-merge-349f10` (zgx worktree, nothing pushed):**
-- `843f1297` B24a: the mission rules and watch (rows 184-187).
-- `260c6f2b` B24b: the Missions page "Mission Control" (row 188, accepted by the planning session).
-- `68af12a7` B24c: the Mission tab "Mission details" (row 189).
-- `28199235` B24d: workers in place with Ctrl+click beside, the Sessions tab, the handoff card, the four one-word Zeron hooks (row 190).
+- `843f1297` B24a, `260c6f2b` B24b, `68af12a7` B24c, `28199235` B24d (rows 184-190).
+- `6f4c32e3` B24e: Mission mode, its onboarding, the readiness report buttons and the transcript's words for them, New Mission (rows 191, 192; row 44 closed on zgx). Tests: two page tests (red with the hook out, green); suites 219 passed; `chat:: composer transcript popups` 135 passed.
+- `dddde3bb` B24f: the mission header over the orchestrator's and workers' chats (`chat.transcript.head`), Pause/Resume/Resuming, the worker's way back, the sidebar mark at `.session-title` (rows 193, 194). Test: one page test (red with the header's require out, green); `plugins::droid i18n plugins::grants agent_split` 220 passed.
+- `b24-keep.md` refreshed (B24e and B24f pieces, Zeron files touched, lessons, tests).
 
-**Uncommitted (B24e, in the zgx worktree; builds, the existing suites pass, no B24e test yet; stopped at 95% of the limit):**
-- `apps/zgx/ui/ds/composer.luau`: prop `modes`; the access Dropdown's `extra` is now `plan_row` + `ui.div { hook = "chat.composer.modes", provide = { modes = props.modes or {} } }`; the chip's `detail` says "Mission" when `options.missionMode == "on"`. Done.
-- `apps/zgx/ui/screens/chat/composer.luau`: passes `modes = { options, plan, new_chat, harness(), folder() }` after `options = options` (about line 1241). Done.
-- `apps/zgx/ui/locales/en.json` and `zh-Hans.json`: `ds.composer.mission.short`. Done.
-- `apps/zgx/src/plugins/droid/mission_bridge.rs`: op `mission_entry { cwd, acknowledge }` → `Op::Entry` → `call("MissionEntry", …)`. Done.
-- `apps/zgx/plugins-builtin/droid/droid.luau`: `droid.mission.entry(cwd, acknowledge?)`. Done.
-- `apps/zgx/plugins-builtin/droid/mission_mode.luau` (new): the Mission row at `hook:chat.composer.modes` (new chat, Droid model; turning it on turns Plan off) and the onboarding Dialog placed at `hook:chat.composer.head`. Never run in a test; `Text` props, toast and glyph fixed to the real APIs.
-- `apps/zgx/plugins-builtin/droid/init.luau`: `require("./mission_mode")(zeron, droid)` after `mission_handoff`. Done.
-- `apps/zgx/plugins-builtin/droid/locales/en.json`: `mission.mode.*` (title "Mission", hint from `w5u`'s title, failed) and `mission.onboarding.*` (`w5u` R:986679 word for word). Done.
-- With all of it in place, `plugins::droid i18n plugins::grants agent_split` 217 passed (after two fixes: a plugin may not use `ui.shared` with its own names, so the dialog's states are `ui.state`; `ui.show`'s content is a node, not a function, so the dialog's body is the Dialog's `build`).
-- Not done: `init.luau`'s `mission_mode.new_mission` still opens home (it should open a new chat with Mission on); a fixture (a composer whose access Dropdown has the modes hook, a Droid model, a folder; `ui/composer_fixture.luau` may serve) and the page test (Mission on in a folder with a gate shows its warning; Continue sends `acknowledge` and turns Mission on; a second switch there goes straight in), red on the old code; whether a `zeron.place` reaches the node inside the Dropdown's popover is still unchecked; a deviation row (the dialog opens after the gate is read, Factory opens it at once with Continue disabled while `XE`; Run/Fix report left out; Plan on doesn't turn Mission off yet). Nothing committed for B24e.
+**Not done / not checked:** nothing seen in the running app. New Mission has no test. The transcript's `chat.prompt_lines` rendering is not tested directly. DISCONNECTED is not built (row 60). Row 194's Factory column: whether Factory's app-wide session row marks a mission chat was not traced.
 
-Tests after B24d: `plugins::droid i18n plugins::grants agent_split` 217 passed. 7 `split_tests` fail, and they fail on HEAD before B24 too (state `inset_split_trees` not found under that name). Where everything is: `docs/zgx/briefs/b24-keep.md`.
+**For the planning session to check:** the report buttons use Factory's labels ("Run agent readiness report" / "Fix agent readiness report"), not "Run report" / "Fix"; New Mission picks Droid's first listed model when the new chat's model isn't Droid's (until B26a's default); the sidebar mark watches each mission orchestrator row's mission; the mark sits at `.session-title`, not `.session-row`.
+
+**B24e, what the next builder must know:** a place `after` a hook is a sibling, so it reads what's provided *above* the hook (the modes are provided on `#chat-composer`, `screens/chat/chat_modes.luau`); a table provided to a plugin arrives as a copy and a provided state read only, and a function can't cross, so a plugin asks a mode of a new chat through the window shared `chat.mode_asked` (`grants.rs` SHARED_WRITE, "compose"); `ds/switch` needs a real `ui.state`; a plugin's write to a window shared as it loads is lost (do it in `ui.after(0, …)`); the access popover stays mounted hidden after a modal (test with `shown`, not `find`).
 
 **B24e findings so far (session 36):**
 - HM1 works as 5.27 designed it (correcting an earlier note): `zeron.luau`'s `unwrap` only calls `:get()` on the provided value itself, so `provide = { modes = { options = <State>, plan = <State>, ... } }` (a plain table) reaches the plugin with its States writable. The hook goes in the access Dropdown's `extra` beside `plan_row` (`ui/ds/composer.luau` line 401, `extra` at about 1470); the screen composer (`ui/screens/chat/composer.luau`, props at about 1236) hands `modes` = options, plan, `new_chat`, the model's harness (`AccessLevels.harness_of(model:get())`) and the folder (`where.plan().cwd`). Still to check in the test: that a place reaches a node inside the Dropdown's popover.
