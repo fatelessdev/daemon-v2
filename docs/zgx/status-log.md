@@ -143,3 +143,5 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-17, session 32: B17c three parts committed on zgx: H2 the dock (`ea59c091`, row 173), H1 and the split beside the lead (`d5e90189`, row 174), H4 the message box words (`74b00b1b`, v2 guard blessed). Left: H3, the attention card and activity line, the auto-open.
 - 2026-11-18, session 32: B17c lead cards (`12f57239`, row 175) and H3 (`ae6f1e39`, row 175 closed) committed on zgx. Left of B17: the auto-open (Q6).
 - 2026-11-18, session 32: B17c's auto-open committed (`6250d11a`, row 176): B17 done. The user asked for B16c to B16e, an in-app check and the workstream basics in this session.
+- 2026-11-18, session 32: B16c committed on zgx (`9805a8e8`, rows 81, 88, 177): the open file beside its folder's tree.
+- 2026-11-18, session 32: B16d committed on zgx (`7b9b4383`, rows 86, 87): adding (pickers, drop, paste, Replace, bars) and downloading (straight to Downloads, folders zipped).

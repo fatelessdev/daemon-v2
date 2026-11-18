@@ -109,3 +109,17 @@ What tripped B16b, for the next builder:
 | `src/plugins/droid/page_tests_b16b.rs` | `an_open_file_shows_beside_its_folders_tree_with_factorys_header`; `pump` answers a `.png` read with a real 1×1 PNG. |
 
 Left: Download (header and the tree's `more_menu`, B16d); the tree's width can't be dragged (row 88's open part, the user's word); zh-Hans has no `files` words at all (B16b's too). Plan pictures (row 143) may hit the same image rule in the real app: `plan_pictures.luau` hands `ui.image` a temp path; check it in the in-app pass.
+
+## Adding and downloading (B16d, `7b9b4383`)
+
+| File | What's there |
+|---|---|
+| `src/plugins/droid/files_transfers.rs` | The state: `Transfers` per workstream, `AddStatus` (Preparing, Confirming {paths}, Running {done, total}, Finished {added, skipped}, Failed) and `DownloadStatus` (Listing, Running, ReadFailed, TooLarge); `view(ws)` words them as Factory's `Doc` (R:555090-555290) and `evo` (R:555328) into the tab's `transfer = { adding, add = {state, text, title?, paths?, more?, details?}, download = {state, text, note?} }`. Ops `files_add {pick | paths, folder}`, `files_answer {answer = cancel/skip/replace}`, `files_cancel`, `files_dismiss {which}`, `files_download {id | folder}`. `saved_path` gives Chromium's `name (1).ext` (proptest `a_download_never_overwrites_and_keeps_its_extension`); `zip_files` (crate `zip` 7.2, deflate only). |
+| `src/plugins/droid/files_transfers_bridge.rs` | The runs (`impl Bridge`): `droid_add` as Factory's `Sau` (collect, check, prepare, list what's there, ask Replace through a oneshot, send text 4 and binaries 2 at a time through `pooled`, honour Cancel, reveal the first file and list again); `droid_download_file`/`_folder` (list all, size limits, read, zip) and `droid_save` straight to Downloads. `off_thread` is `zgx::task::latest()` + a thread. |
+| `plugins-builtin/droid/files_bars.luau` | `Bars.View { transfer, ask }`: the bars at the pane's foot (ids `droid-files-preparing`, `-replace` with `-replace-cancel/-skip/-replace`, `-adding` with `-add-cancel`, `-added` with `-add-details`/`-add-dismiss`, `-add-failed`, `-download` with `-download-cancel`/`-dismiss`). |
+| `plugins-builtin/droid/files_tab.luau` | The + menu asks `add {pick, folder}`; the explorer takes `on_file_drop` and `on_paste` (`e.files`; the plugin's `files` and `clipboard` grants already cover it, so Q12's `files.read` wasn't needed) with the "Drop to add to {folder}" overlay; `can_add` is false while adding. |
+| `plugins-builtin/droid/files_open.luau` | Download in the header (`droid-files-download`) and Download / Download folder in the tree's `more_menu`. |
+| `ui/ds/file_tree.luau` | Daemon `readonly` prop: no rename, create, move or trash, and New, Rename and Trash left out of both menus. |
+| `src/plugins/droid/files_bridge.rs` | A download is abandoned when its workstream's tab is no longer shown (Factory's "Switching tabs cancels the download."). |
+
+Test: `additions_and_downloads_show_factorys_bars_and_ask_for_each_step` (page_tests_b16b; `Play.transfers` keeps the asks, `pump` applies answer/cancel/dismiss to the proxy). Not run against a real daemon: the async runs (`droid_add`, downloads) are untested end to end; check them in the in-app pass.
