@@ -52,3 +52,20 @@ Every other R26 item is not re-checked.
 ## Report
 
 As R26's End. Give the table (item, PASS / FAIL / BLOCKED, one line of proof, screenshot names). Then each bug with how to reproduce it, what you were unsure of, the processes you started and stopped (stop only the zgx, engine and serve.ts you started, by pid; never an engine by path alone), the pid on 37643 before and after, and the downloads you moved. Evidence goes in `.claude/skills/verify-droid-harness/evidence/<UTC stamp>-r30-in-app/` (`NN-<item>.png`, `checks.md`). If you get stuck, `SendMessage` to `main` with the question and end your turn.
+
+## Result
+
+2026-11-18, session 32; run by a Haiku 5.5 checker (the second run; the first stopped because the installed Daemon's engine, pid 9984, was running, and the user had it stopped). Evidence: the zgx worktree's `.claude/skills/verify-droid-harness/evidence/20261118T034111Z-r30-in-app/` (`checks.md`, shots, and the moved downloads `plan.md`, `plan_1.md` and `ledger.zip`). `-Check` passed at the start and the end. Port 37643 was held by the user's droid 25092 before and after. The planning session looked at 01f and 05 itself; the rest are the checker's word plus its quoted tree lines.
+
+| Item | Result | Proof / note |
+|---|---|---|
+| 1 (B21) | **FAIL** | after Approve Mission and `DONE {"accepted":true,…}`, `#review-row-call_8_0` "Propose Mission" still reads "awaiting approval" at about 36, 44, 53 and 65 s (01f checked). B21 `c192c060` did not fix this route in the app. |
+| 2 (B16b) | PASS | home rows G, M, D, A in that order; `ledger` and `listeners`; inside `ledger`, `plan.md` and `promise.md`; the search for "plan" finds 1 result. `progress.json` is hidden on purpose (Factory's `VNo`, files.rs), not a bug. |
+| 2/5 look | **bug, fixed** `d3fff3dd` | "This folder is empty" drew under the rows (05 checked): the open-file pane built for the presence's "" key. |
+| 3 (B16c) | PASS, with one bug | header, Markdown body, tree, opening `promise.md` from the tree, and the menus (no New, Rename or Trash). **Escape doesn't leave the open file in the app** ("Back to files" does). It works headless, so the app's own Escape handling probably takes the key first. Not yet diagnosed. A file row's menu has Download and a folder row's has Download folder: R30's text was wrong to expect both on a file. |
+| 4 (B16d) | PASS | `plan.md`, then `plan (1).md` (no overwrite); "Download folder" on `ledger` gave `ledger.zip` holding `plan.md` and `promise.md`. The bar wasn't caught. |
+| 5 (B16d) | PASS | + menu: "Upload files…", "Upload folder…" |
+| 6 (B16e) | PASS | "the plan" opened Shared files at `plan.md`; "elsewhere" changed nothing |
+| 7 (B17b, B17c) | PASS, one note | Agents: "Idle" with "Runnermwlkn09i", "Builder", "Agent 681df045". The seed's listener shows as "Agent 681df045", not "Sentry triage": a title Droid didn't keep, or the roster's name rule; not traced. Lead "Message the orchestrator…"; Builder opened beside the lead with "Message this agent…". |
+
+Look note from the checker: the tree menu's "Copy Relative" label is cut by its shortcut (Zeron's menu).

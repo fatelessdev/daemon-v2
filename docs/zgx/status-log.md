@@ -146,3 +146,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-18, session 32: B16c committed on zgx (`9805a8e8`, rows 81, 88, 177): the open file beside its folder's tree.
 - 2026-11-18, session 32: B16d committed on zgx (`7b9b4383`, rows 86, 87): adding (pickers, drop, paste, Replace, bars) and downloading (straight to Downloads, folders zipped).
 - 2026-11-18, session 32: B16e committed on zgx (`7f12752e`): file links into a workstream's shared folder open Shared files (Factory's `Vwn`). B16 done. Session stopped with the weekly limit at 98%; the in-app check and the workstream basics are next.
+- 2026-11-18, session 32: R30 in-app check (Haiku): B16b to B16e and B17b/c pass; the empty open-file pane under the list fixed (`d3fff3dd`); open: B21 still fails in the app, Escape in an open shared file.
