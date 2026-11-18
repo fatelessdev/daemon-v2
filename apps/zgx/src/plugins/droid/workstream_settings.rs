@@ -100,8 +100,34 @@ fn models_of(models: &[Model]) -> Vec<Json> {
     models.iter().map(|m| choice(Some(m.id.clone()), m.label.clone())).collect()
 }
 
-fn reasoning_of(models: &[Model], model: Option<&str>) -> Vec<Json> {
-    levels(models, model).iter().map(|l| choice(Some(effort(*l)), reasoning_label(*l).to_string())).collect()
+/// `choices` with `current` first when they lack it, named `label`
+/// (Factory's `Sx`, R:797473): a picker always names what is set.
+fn keep(mut choices: Vec<Json>, current: Option<&str>, label: impl FnOnce(&str) -> String) -> Vec<Json> {
+    if let Some(c) = current.filter(|c| !c.is_empty())
+        && !choices.iter().any(|x| x["value"].as_str() == Some(c))
+    {
+        choices.insert(0, choice(Some(c.to_string()), label(c)));
+    }
+    choices
+}
+
+/// A model's choices with `current` kept, by its id (Factory's `rH`).
+fn models_kept(models: &[Model], current: Option<&str>) -> Vec<Json> {
+    keep(models_of(models), current, str::to_string)
+}
+
+fn effort_label(e: &str) -> String {
+    serde_json::from_value::<ReasoningLevel>(json!(e)).map_or_else(|_| e.to_string(), |l| reasoning_label(l).to_string())
+}
+
+/// A model's efforts, Medium when it names none (Factory's `k5`,
+/// R:797500-797512), `current` kept.
+fn reasoning_of(models: &[Model], model: Option<&str>, current: Option<&str>) -> Vec<Json> {
+    let mut choices: Vec<Json> = levels(models, model).iter().map(|l| choice(Some(effort(*l)), reasoning_label(*l).to_string())).collect();
+    if choices.is_empty() {
+        choices.push(choice(Some(effort(ReasoningLevel::Medium)), reasoning_label(ReasoningLevel::Medium).to_string()));
+    }
+    keep(choices, current, effort_label)
 }
 
 /// A lead chat's four fields, `{ value, choices }` each (`value` "" for
@@ -115,14 +141,14 @@ pub fn fields(config: &Json, models: &[Model]) -> Json {
     let agent_effort = options[zeron_proto::mission::WORKSTREAM_AGENT_REASONING_OPTION].as_str();
     let label_of = |id: &str| models.iter().find(|m| m.id == id).map_or_else(|| id.to_string(), |m| m.label.clone());
     let mut agent_models = vec![inherit(lead_model.map(label_of))];
-    agent_models.extend(models_of(models));
+    agent_models.extend(models_kept(models, agent_model));
     let effective = agent_model.or(lead_model);
     let inherited = lead_effort.and_then(|e| levels(models, effective).iter().find(|l| effort(**l) == e)).map(|l| reasoning_label(*l).to_string());
     let mut agent_reasoning = vec![inherit(inherited)];
-    agent_reasoning.extend(reasoning_of(models, effective));
+    agent_reasoning.extend(reasoning_of(models, effective, agent_effort));
     json!({
-        "orchestrator_model": { "value": lead_model.unwrap_or_default(), "choices": models_of(models) },
-        "orchestrator_reasoning": { "value": lead_effort.unwrap_or_default(), "choices": reasoning_of(models, lead_model) },
+        "orchestrator_model": { "value": lead_model.unwrap_or_default(), "choices": models_kept(models, lead_model) },
+        "orchestrator_reasoning": { "value": lead_effort.unwrap_or_default(), "choices": reasoning_of(models, lead_model, lead_effort) },
         "agent_model": { "value": agent_model.unwrap_or_default(), "choices": agent_models },
         "agent_reasoning": { "value": agent_effort.unwrap_or_default(), "choices": agent_reasoning },
     })
@@ -184,4 +210,42 @@ pub fn model_failure(error: &str) -> String {
         .map(|(_, reason)| reason.trim().to_owned())
         .filter(|reason| !reason.is_empty())
         .unwrap_or_else(|| MODEL_SAVE_FAILED.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn level() -> impl Strategy<Value = ReasoningLevel> {
+        prop_oneof![Just(ReasoningLevel::Low), Just(ReasoningLevel::Medium), Just(ReasoningLevel::High), Just(ReasoningLevel::Max)]
+    }
+
+    proptest! {
+        /// Whatever the lead's config and the models Droid lists, a field's
+        /// value is one of its choices, so its picker names it: Factory
+        /// puts a current model or effort the list lacks first, by its id
+        /// (`Sx` through `rH` and `k5`, R:797476); R33 saw "Choose…" for a
+        /// lead on a model the test daemon didn't list.
+        #[test]
+        fn a_fields_value_is_among_its_choices(
+            listed in prop::collection::vec(("[a-c]", prop::collection::vec(level(), 0..3)), 0..3),
+            lead in prop::option::of("[a-d]"),
+            lead_effort in prop::option::of(level()),
+            agent in prop::option::of("[a-d]"),
+            agent_effort in prop::option::of(level()),
+        ) {
+            let models: Vec<Model> = listed.iter().map(|(id, levels)| serde_json::from_value(json!({ "id": id, "label": id.to_uppercase(), "reasoningLevels": levels })).unwrap()).collect();
+            let mut options = serde_json::Map::new();
+            if let Some(a) = &agent { options.insert(zeron_proto::mission::WORKSTREAM_AGENT_MODEL_OPTION.into(), json!(a)); }
+            if let Some(e) = agent_effort { options.insert(zeron_proto::mission::WORKSTREAM_AGENT_REASONING_OPTION.into(), json!(effort(e))); }
+            let config = json!({ "model": lead, "reasoning": lead_effort.map(effort), "modelOptions": options });
+            let out = fields(&config, &models);
+            for name in ["orchestrator_model", "orchestrator_reasoning", "agent_model", "agent_reasoning"] {
+                let value = out[name]["value"].as_str().unwrap();
+                let choices: Vec<&str> = out[name]["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect();
+                prop_assert!(value.is_empty() || choices.contains(&value), "{name}: {value} not in {choices:?}");
+            }
+        }
+    }
 }
