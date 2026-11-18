@@ -100,6 +100,15 @@ impl Bridge {
                 }
             }
         });
+        // The Missions page shown (missions_page_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_missions"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_missions(&plugin, on.truthy());
+                }
+            }
+        });
         // Daemon: a mission shown (mission_bridge.rs).
         host.action(format!("plugin.{id}.droid_watch_mission"), {
             let (me, plugin) = (me.clone(), plugin.clone());

@@ -60,8 +60,13 @@
 //! } }` by orchestrator chat, its pause, resume and settings asked through
 //! `droid_call`'s `mission_*`.
 //!
-//! Next, not wired yet: `missions` (`ListMissions`), the session state's
-//! loops and returned draft, and `LaunchDroidWorkstream`.
+//! And the Missions page while a plugin shows it (missions_page.rs,
+//! missions_page_bridge.rs, `ListMissions`), published as `missions = {
+//! state, rows?, error? }`, a row opened through `droid_call`'s
+//! `mission_open`.
+//!
+//! Next, not wired yet: the session state's loops and returned draft, and
+//! `LaunchDroidWorkstream`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -84,6 +89,8 @@ mod lead_cards;
 mod mission;
 mod mission_bridge;
 mod mission_watch;
+mod missions_page;
+mod missions_page_bridge;
 mod ledger;
 mod listener_flow;
 mod listeners;
@@ -109,6 +116,8 @@ mod page_tests_b19e;
 mod page_tests_b19g;
 #[cfg(test)]
 mod page_tests_b22;
+#[cfg(test)]
+mod page_tests_b24;
 mod photo_metadata;
 mod progress;
 mod progress_bridge;
@@ -146,6 +155,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         },
         // Daemon: a mission's settings, pause and resume (mission_bridge.rs).
         Some(op) if mission_bridge::OPS.contains(&op) => mission_bridge::ask(op, asked),
+        // The Missions page's row pressed (missions_page.rs).
+        Some(op) if missions_page::OPS.contains(&op) => missions_page::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::MissionsPage),
         // A roster's agent opened (`Proxy::roster_opening`).
         Some("roster_open") => {
             let field = |k: &str| asked[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
@@ -233,6 +244,8 @@ pub enum Asked {
     WorkstreamSettings(workstream_settings::Op),
     /// Daemon: a mission's settings, pause or resume (mission_bridge.rs).
     Mission(mission_bridge::Op),
+    /// The Missions page's row pressed (missions_page.rs).
+    MissionsPage(missions_page::Op),
 }
 
 /// How an engine call's answer reaches the plugin.
@@ -414,6 +427,11 @@ pub struct Proxy<S, W, E> {
     /// The missions (Droid 1.0) plugins show, by orchestrator chat
     /// (mission_watch.rs).
     pub missions: mission_watch::Missions<W>,
+    /// The Missions page (missions_page.rs).
+    pub missions_page: missions_page::MissionsPage<E>,
+    /// The window's chats followed while the Missions page or a mission
+    /// shows (missions_page_bridge.rs).
+    pub mission_follow: Vec<E>,
 }
 
 /// The engine's calls behind it.
@@ -452,6 +470,8 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             roster: Default::default(),
             launches: Default::default(),
             missions: Default::default(),
+            missions_page: Default::default(),
+            mission_follow: Vec::new(),
         }
     }
 }
@@ -582,6 +602,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
             "launches": self.launches.published(),
             "mission": self.missions_published(chrono::Utc::now().timestamp_millis()),
+            "missions": (!self.missions_page.watching.is_empty()).then(|| self.missions_page.published(&self.chats, self.here.as_deref())),
         })
     }
 
@@ -612,6 +633,7 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(self.files.showing.values().flatten())
             .chain(self.roster.showing())
             .chain(self.missions.showing())
+            .chain(&self.missions_page.watching)
             .collect()
     }
 
@@ -1079,7 +1101,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

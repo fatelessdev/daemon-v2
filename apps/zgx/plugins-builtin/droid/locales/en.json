@@ -1,7 +1,8 @@
 {
   "page": {
     "workstreams": "Workstreams",
-    "automations": "Automations"
+    "automations": "Automations",
+    "missions": "Mission Control"
   },
   "status_line": {
     "compacting": "Compressing session history. The session will continue automatically when done.",
@@ -656,5 +657,30 @@
     "agent_model_description": "Model for all agents. Running agents switch at their next turn; Inherit applies only to new agents.",
     "agent_reasoning": "Agent reasoning",
     "agent_reasoning_description": "Reasoning effort for all agents. Running agents switch at their next turn; Inherit applies only to new agents."
+  },
+  "missions": {
+    "title": "Mission Control",
+    "description": "Plan and ship long-horizon projects with a team of Droids working in parallel. Reach for a Mission when the work spans hours or days, multiple features, or more than one session can handle.",
+    "new": "New Mission",
+    "filter": {
+      "all": "All",
+      "running": "Running",
+      "paused": "Paused",
+      "completed": "Completed"
+    },
+    "empty": {
+      "all": "No missions yet",
+      "running": "No running missions",
+      "paused": "No paused missions",
+      "completed": "No completed missions"
+    },
+    "empty_hint": "Create a new mission to start planning and dispatching workers.",
+    "failed": "Failed to load missions",
+    "column": {
+      "title": "Title",
+      "repository": "Repository",
+      "progress": "Progress",
+      "created": "Created"
+    }
   }
 }

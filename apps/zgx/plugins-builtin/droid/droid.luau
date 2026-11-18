@@ -263,6 +263,22 @@
 --                         daemon and kept as a file: { src }, or { error }
 --                         when Droid couldn't read it; a failure is a
 --                         connection's (row 143)
+--   droid.missions()      in a build function: keeps this device's
+--                         missions (Droid 1.0) read while the node shows
+--                         (again as the window comes to the front) and
+--                         returns a function reading them: nil until the
+--                         page is told, then `{ state ("loading" |
+--                         "failed" | "ready"), error?, rows }`, a row `{
+--                         id (the orchestrator's session), chat?, title,
+--                         repository, state, tone ("active" | "done" |
+--                         "paused" | "waiting"), filter ("running" |
+--                         "paused" | "completed"), done?, total?,
+--                         progress ("3/5", "—"), created? }`, newest first
+--                         (apps/zgx/src/plugins/droid/missions_page.rs)
+--   droid.mission.open(id)  a row pressed: a promise of { chat }, the chat
+--                         holding the mission, else a new one in Mission
+--                         mode resumed on it. Failed: the bare reason
+--
 --   droid.folder(title?)  a promise of the folder chosen in the window's
 --                         folder dialog (its path), or nil ("files" too)
 --   and the rules a form asks as it types, answered now (no promise; `{
@@ -590,6 +606,20 @@ return function(id: string): any
 		end,
 		picture = function(chat: string, path: string): any
 			return ask("review_picture", { chat = chat, path = path })
+		end,
+	}
+
+	-- The Missions page (missions_page.rs, missions_page_bridge.rs).
+	local listing_missions = shown("droid_watch_missions")
+	function M.missions(): () -> any
+		listing_missions()
+		return function(): any
+			return (heard:get() or {}).missions
+		end
+	end
+	M.mission = {
+		open = function(id: string): any
+			return ask("mission_open", { id = id })
 		end,
 	}
 

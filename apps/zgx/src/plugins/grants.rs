@@ -97,7 +97,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
 pub const NEVER_REPLACED: &[&str] = &["@app/screens/plugins", "@app/screens/shell/settings"];
 
 /// Each plugin's own actions (`plugin.<id>.<name>`).
-pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "close_tab", "add_page", "github_watch", "github_call", "droid_call", "droid_watch", "droid_watch_automations", "droid_watch_session", "droid_watch_listeners", "droid_watch_progress", "droid_watch_reviews", "droid_watch_files", "droid_watch_roster", "droid_watch_mission", "droid_turn_word", "droid_rule", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "agents", "menu_run", "compose_comment", "file", "block", "palette_source", "draft", "draft_of"];
+pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "close_tab", "add_page", "github_watch", "github_call", "droid_call", "droid_watch", "droid_watch_automations", "droid_watch_session", "droid_watch_listeners", "droid_watch_progress", "droid_watch_reviews", "droid_watch_files", "droid_watch_roster", "droid_watch_mission", "droid_watch_missions", "droid_turn_word", "droid_rule", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "agents", "menu_run", "compose_comment", "file", "block", "palette_source", "draft", "draft_of"];
 /// Each plugin's own shared state, to read (`plugin.<id>.<name>`).
 pub const OWN_SHARED: &[&str] = &["calls", "inbox", "records", "github", "droid", "store", "settings", "locales", "menu_items", "composed", "drafts"];
 

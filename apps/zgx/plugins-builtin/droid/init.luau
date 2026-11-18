@@ -170,6 +170,25 @@ zeron.page {
 	end,
 }
 
+-- The Missions page, "Mission Control" (missions_page.luau, B24b): Droid
+-- 1.0's missions, beside Workstreams (5.27 Q12), with Factory's name and
+-- flag (`uf.MissionControl` R:639236). New Mission opens a new chat
+-- (Mission mode on it: mission_mode.luau, B24e).
+local mission_mode = {
+	new_mission = function()
+		zeron.open("home")
+	end,
+}
+local MissionsPage = require("./missions_page")(zeron, droid, parts, mission_mode)
+zeron.page {
+	id = "missions",
+	title = zeron.t("page.missions"),
+	icon = "flag",
+	build = function(_page: any): Node
+		return MissionsPage {}
+	end,
+}
+
 local PANE = "droid-automations"
 
 zeron.page {

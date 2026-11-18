@@ -54,7 +54,7 @@ impl Bridge {
                 let opening = me.upgrade().ok_or("This plugin isn't on")?.droid.borrow().opening(&id)?;
                 match opening {
                     super::Opening::Held(chat) => Ok(json!({ "chat": chat })),
-                    super::Opening::Resume { session, cwd, title } => resume(&session, &cwd, title.as_deref()).await.map(|chat| json!({ "chat": chat })),
+                    super::Opening::Resume { session, cwd, title } => resume(Bound::Lead, &session, &cwd, title.as_deref()).await.map(|chat| json!({ "chat": chat })),
                 }
             }
             // A roster's agent (roster_bridge.rs).
@@ -96,6 +96,8 @@ impl Bridge {
             Asked::WorkstreamSettings(op) => Bridge::droid_workstream_settings(me.clone(), op).await,
             // Daemon: a mission's (mission_bridge.rs).
             Asked::Mission(op) => Bridge::droid_mission_op(me.clone(), op).await,
+            // The Missions page's row (missions_page_bridge.rs).
+            Asked::MissionsPage(op) => Bridge::droid_missions_op(me.clone(), op).await,
         };
         if let Some(b) = me.upgrade() {
             if let Some((id, _)) = &pausing {
@@ -326,17 +328,18 @@ async fn open_session(session: &str, title: Option<&str>) -> Result<String, Stri
     Ok(chat)
 }
 
-/// Workstream lead `session`, which no chat holds, resumed into a new chat
-/// on this device, as the GPUI shell's `resume_mission` (shell.rs
-/// 12780-12885): a Droid chat that is a Missions 2.0 lead, in the listing's
+/// Workstream lead `session` (or a 1.0 mission's orchestrator, `bound`),
+/// which no chat holds, resumed into a new chat on this device, as the GPUI
+/// shell's `resume_mission` (shell.rs 12780-12885): a Droid chat that is a
+/// Missions 2.0 lead (or in Mission mode), in the listing's
 /// folder `cwd` (in the project whose space is that folder, on this device,
 /// if one is), resumed on the session, named `title`. A failed make or
 /// resume fails it; a failed rename is let go, as there. Its id.
-async fn resume(session: &str, cwd: &str, title: Option<&str>) -> Result<String, String> {
+pub(super) async fn resume(bound: Bound, session: &str, cwd: &str, title: Option<&str>) -> Result<String, String> {
     let here = crate::sessions::with_chats(|here, _| here.map(str::to_string)).ok_or_else(|| "offline".to_string())?;
     let space = space_at(cwd, &here);
     let chat = crate::sessions::new_id();
-    for (method, params) in automations::session_calls(Bound::Lead, session, title, cwd, &chat, &here, space.as_deref()) {
+    for (method, params) in automations::session_calls(bound, session, title, cwd, &chat, &here, space.as_deref()) {
         let renaming = params["op"] == "renameChat";
         match call(method, params).await {
             Err(why) if renaming => eprintln!("zeron-zgx: plugins: a resumed lead's chat wasn't renamed: {why}"),

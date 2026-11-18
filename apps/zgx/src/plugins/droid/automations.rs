@@ -241,6 +241,19 @@ impl Read {
         self.on_way.is_some()
     }
 
+    /// Try `ticket` failed: while tries are left (`RETRIES`), the next try's
+    /// ticket and the wait before it (`retry_delay`); the try again is the
+    /// read anything wanted meanwhile.
+    pub(super) fn retry(&mut self) -> Option<(u64, Duration)> {
+        if self.failures >= RETRIES {
+            return None;
+        }
+        let after = retry_delay(self.failures);
+        self.failures += 1;
+        self.again = false;
+        Some((self.start(), after))
+    }
+
     /// The read done, either way: whether to read once more now.
     pub(super) fn finish(&mut self) -> bool {
         self.on_way = None;
@@ -286,11 +299,8 @@ impl<E> Automations<E> {
         }
         match answer.and_then(|v| serde_json::from_value::<AutomationsListing>(v).map_err(|e| e.to_string())) {
             Err(_) if self.reading.failures < RETRIES && !self.watching.is_empty() => {
-                let after = retry_delay(self.reading.failures);
-                self.reading.failures += 1;
-                // (The try again is the read anything wanted meanwhile.)
-                self.reading.again = false;
-                return Landed::Retry { ticket: self.reading.start(), after };
+                let (ticket, after) = self.reading.retry().expect("tries left");
+                return Landed::Retry { ticket, after };
             }
             Ok(listed) => {
                 self.listed = Some(listed);
@@ -900,6 +910,9 @@ pub fn open_calls(spec: &AutomationRunSpec, host: &str, chat: &str, message: &st
     ]
 }
 
+/// Mission mode's value of `missionMode` (`zeron_proto::mission::mission_mode`).
+pub const MISSION_ON: &str = "on";
+
 /// What a session opened in a new chat is to the chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
@@ -911,6 +924,12 @@ pub enum Bound {
     /// resumed on the session (`RESUME_MISSION`), as the GPUI shell's
     /// `resume_mission` (crates/ui/src/shell.rs 12817-12825, 12862-12872).
     Lead,
+    /// A mission (Droid 1.0) with no chat yet, from the Missions page: a
+    /// chat in Mission mode (`missionMode` "on"), resumed on its
+    /// orchestrator's session (`RESUME_MISSION`), as the GPUI shell's
+    /// `resume_mission` for a 1.0 mission (shell.rs 12790-12885); Factory's
+    /// row opens the session's own page (`G` R:918270).
+    Mission,
 }
 
 /// The calls that open Droid session `session` (in folder `cwd`) as new
@@ -923,8 +942,14 @@ pub enum Bound {
 pub fn session_calls(bound: Bound, session: &str, title: Option<&str>, cwd: &str, chat: &str, host: &str, space: Option<&str>) -> Vec<(&'static str, Json)> {
     use zeron_proto::{AccessMode, ChatConfig, HarnessId, SandboxLevel};
     let mut model_options = serde_json::Map::new();
-    if bound == Bound::Lead {
-        model_options.insert(zeron_proto::mission::MISSION_MODE_OPTION.into(), json!(zeron_proto::mission::MISSION_V2));
+    match bound {
+        Bound::Lead => {
+            model_options.insert(zeron_proto::mission::MISSION_MODE_OPTION.into(), json!(zeron_proto::mission::MISSION_V2));
+        }
+        Bound::Mission => {
+            model_options.insert(zeron_proto::mission::MISSION_MODE_OPTION.into(), json!(MISSION_ON));
+        }
+        Bound::Run => {}
     }
     let config = ChatConfig {
         harness: HarnessId::Droid,
@@ -942,7 +967,7 @@ pub fn session_calls(bound: Bound, session: &str, title: Option<&str>, cwd: &str
     }
     let bind = match bound {
         Bound::Run => BIND_DROID_SESSION,
-        Bound::Lead => RESUME_MISSION,
+        Bound::Lead | Bound::Mission => RESUME_MISSION,
     };
     let mut calls = vec![(MUTATE, create), (bind, json!({ "chatId": chat, "sessionId": session, "cwd": cwd }))];
     if let Some(title) = title {

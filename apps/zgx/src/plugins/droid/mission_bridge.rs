@@ -126,6 +126,8 @@ impl Bridge {
         }
         let watches = self.droid.borrow_mut().missions.show(plugin, chat, on);
         self.droid_mission_watches(watches);
+        // (Its chats: the orchestrator's session, its workers' chats.)
+        self.droid_missions_follow();
         // (Told from the plugin's script: published after it.)
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
