@@ -741,6 +741,26 @@
       "hint": "Autonomous Multi-Agent Execution",
       "failed": "Couldn't check this folder for Mission: {why}"
     },
+    "header": {
+      "mission": "⛬ MISSION",
+      "untitled": "Mission",
+      "time": "Time",
+      "progress": "Progress",
+      "usage": "Usage",
+      "active_time": "Active time: {time}",
+      "avg_milestone": "Avg per milestone: {time}",
+      "avg_feature": "Avg per feature: {time}",
+      "pause": "Pause",
+      "resume": "Resume",
+      "resuming": "Resuming",
+      "back": "Back to {title}",
+      "pause_failed": "Couldn't pause the mission: {why}",
+      "resume_failed": "Couldn't resume the mission: {why}"
+    },
+    "mark": {
+      "title": "Mission",
+      "features": "Mission · {done}/{total} features"
+    },
     "readiness": {
       "run": "Run agent readiness report",
       "fix": "Fix agent readiness report",

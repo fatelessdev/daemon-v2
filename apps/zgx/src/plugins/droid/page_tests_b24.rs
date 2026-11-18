@@ -379,3 +379,91 @@ fn a_folder_without_a_readiness_report_offers_one_sent_as_droids_command_in_a_ne
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
+
+/// The mission's header (B24f), Factory's (`oLo`, `HKd`): over the
+/// orchestrator's chat and its worker's, the worker's leading back to the
+/// orchestrator's; Pause while Running sends `mission_pause`; Resume while
+/// Paused, then "Resuming" (off) until the mission's newest log entry
+/// changes (`_Vd`, kept by the proxy); and the flag with "Mission · n/m
+/// features" on the orchestrator's sidebar row alone.
+#[test]
+fn the_mission_header_pauses_a_running_mission_and_resumes_a_paused_one_resuming_until_the_log_moves() {
+    let feature = |id: &str, status: &str| json!({ "id": id, "description": format!("{id} work"), "status": status, "skillName": "worker", "milestone": "core" });
+    let frame = |state: &str, log: Json| {
+        json!({
+            "state": state,
+            "title": "Offline sync",
+            "workingDirectory": "C:/work/app",
+            "workerSessionIds": ["w-sess"],
+            "features": [feature("a", "completed"), feature("b", "completed"), feature("c", "in_progress"), feature("d", "pending"), feature("e", "pending"), feature("f", "pending")],
+            "progressLog": log,
+        })
+    };
+    let accepted = json!({ "type": "mission_accepted", "timestamp": "2026-11-18T10:00:00Z", "title": "Offline sync" });
+    let mut missions: Missions<()> = Missions::default();
+    let tries = missions.show("droid", "c-orch", true).tries;
+    let ticket = tries[0].ticket;
+    let now = chrono::Utc::now().timestamp_millis();
+    assert!(missions.heard("c-orch", ticket, &frame("running", json!([accepted])), |_| false));
+    let heard_now = |m: &Missions<()>| json!({ "mission_chats": { "c-orch": "c-orch", "c-work": "c-orch" }, "mission_workers": { "c-work": "w-sess" }, "mission": m.published(|_| Some("orch".into()), now) });
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(_) => Ok(json!({ "ok": true })),
+        Err(e) => Err(e),
+    });
+    let told = Told::default();
+    let mut app = page_in("droid_mission_header_fixture.luau", told.clone(), answer, Rc::new(|_: &Json| Ok(json!({}))));
+    assert_eq!(app.error(), None);
+    publish(&mut app, heard_now(&missions));
+    let tree = app.tree();
+    assert_eq!(tree.matches("#droid-mission-header ").count(), 2, "over both chats: {tree}");
+    assert!(tree.contains("\"RUNNING\""), "{tree}");
+    // Each header inside its chat, under the head hook (above the list).
+    let orch = app.bounds("#chat-c-orch");
+    let header = app.bounds("#chat-c-orch >> #droid-mission-header");
+    let inside = |a: zgx::scene::Rect, b: zgx::scene::Rect| a.width > 0. && a.height > 0. && a.x >= b.x - 0.5 && a.y >= b.y - 0.5 && a.x + a.width <= b.x + b.width + 0.5 && a.y + a.height <= b.y + b.height + 0.5;
+    assert!(inside(header, orch), "{header:?} in {orch:?}");
+    // The flag on the orchestrator's row alone, inside it.
+    assert_eq!(tree.matches("#droid-mission-mark ").count(), 1, "{tree}");
+    assert!(tree.contains("\"Mission · 2/6 features\""), "{tree}");
+    let (row, mark) = (app.bounds("#row-c-orch"), app.bounds("#droid-mission-mark"));
+    assert!(inside(mark, row), "{mark:?} in {row:?}");
+    // The worker's way back: its header alone has it, and it opens the
+    // orchestrator's chat.
+    assert_eq!(tree.matches("#droid-mission-header-back ").count(), 1, "{tree}");
+    app.click("#chat-c-work >> #droid-mission-header-back");
+    app.frames(5);
+    assert!(heard(&told, "zeron.open").contains(&json!({ "session": "c-orch" })), "{:?}", told.borrow());
+    // Pause while Running.
+    assert!(app.find("#chat-c-orch >> #droid-mission-resume").is_none());
+    app.click("#chat-c-orch >> #droid-mission-pause");
+    app.frames(5);
+    let asked = |told: &Told, op: &str| heard(told, "droid_call").into_iter().filter(|v| v["op"] == json!(op)).collect::<Vec<_>>();
+    let paused = asked(&told, "mission_pause");
+    assert_eq!(paused.len(), 1, "{:?}", told.borrow());
+    assert!(matches!(super::call(&paused[0], |p| p == "droid"), Ok(super::Asked::Mission(MissionOp::Pause { ref chat })) if chat == "c-orch"), "{}", paused[0]);
+    // Paused: Resume, then Resuming (off) as the proxy keeps it.
+    let log = json!([accepted, { "type": "mission_paused", "timestamp": "2026-11-18T10:05:00Z" }]);
+    assert!(missions.heard("c-orch", ticket, &frame("paused", log.clone()), |_| false));
+    publish(&mut app, heard_now(&missions));
+    assert!(app.find("#chat-c-orch >> #droid-mission-pause").is_none(), "{}", app.tree());
+    app.click("#chat-c-orch >> #droid-mission-resume");
+    app.frames(5);
+    assert_eq!(asked(&told, "mission_resume").len(), 1, "{:?}", told.borrow());
+    missions.resume("c-orch");
+    publish(&mut app, heard_now(&missions));
+    let tree = app.tree();
+    assert!(tree.contains("\"RESUMING\"") && app.find("#chat-c-orch >> #droid-mission-resuming").is_some() && app.find("#chat-c-orch >> #droid-mission-resume").is_none(), "{tree}");
+    // The same log heard again: still resuming.
+    missions.heard("c-orch", ticket, &frame("paused", log.clone()), |_| false);
+    publish(&mut app, heard_now(&missions));
+    assert!(app.find("#chat-c-orch >> #droid-mission-resuming").is_some(), "{}", app.tree());
+    // The newest entry changes: Resuming gone.
+    let mut moved = log.as_array().unwrap().clone();
+    moved.push(json!({ "type": "mission_resumed", "timestamp": "2026-11-18T10:06:00Z" }));
+    assert!(missions.heard("c-orch", ticket, &frame("running", json!(moved)), |_| false));
+    publish(&mut app, heard_now(&missions));
+    let tree = app.tree();
+    assert!(app.find("#chat-c-orch >> #droid-mission-resuming").is_none() && app.find("#chat-c-orch >> #droid-mission-pause").is_some() && tree.contains("\"RUNNING\""), "{tree}");
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}

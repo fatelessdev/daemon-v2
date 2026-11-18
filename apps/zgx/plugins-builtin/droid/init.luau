@@ -261,6 +261,9 @@ local Sessions = require("./mission_sessions")(zeron, droid, Mission)
 zeron.tab(Sessions.KIND, function(tab: any): Node
 	return Sessions.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
+-- The mission's header over its chats, and its flag in the sidebar (B24f;
+-- before the handoff card, which follows it at the transcript's head).
+require("./mission_header")(zeron, droid)
 require("./mission_handoff")(zeron, droid)
 
 -- The panel's empty page: Migration, Shared files and Automations, in the
