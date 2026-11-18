@@ -6,12 +6,11 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-18, end of session 36.**
+> **State as of 2026-11-18, session 37.**
 >
-> - **B24a to B24d are committed on zgx** (`843f1297`, `260c6f2b`, `68af12a7`, `28199235`).
-> - **B24e is built but uncommitted** in the zgx worktree. Its test, New Mission, the deviation row and the readiness buttons are left.
-> - **Next:** finish B24e from `briefs/B24-missions.md` "Where it stands", then B24f, then B26, B27, the Haiku in-app check, and R35's three fixes (`findings/5.31-r35-bugs.md`).
-> - The user's session-36 decisions are in `decisions.md`, its last section. Read "Session 36" below first.
+> - **B24 is done on zgx:** B24a-d (`843f1297`, `260c6f2b`, `68af12a7`, `28199235`), B24e `6f4c32e3`, B24f `dddde3bb`, row 192 rewritten `66168077`; rows 184-194. Its notes: `reference/zgx-droid-missions.md`.
+> - **Next:** B26 (models and defaults, `briefs/B26-models-and-defaults.md`), then B27, the Haiku in-app check, and R35's three fixes (`findings/5.31-r35-bugs.md`).
+> - Read "Session 37" below first, then `decisions.md`'s last two sections.
 
 Session 35's state, older: **B23 is built, tested headless and committed on zgx (`6d11809a`): New Workstream and Workstream settings in Zeron's form, every confirmed bug fixed, the lead's cards on a new composer hook (`chat.composer.head`), the handoff link in the transcript's flow. R35 passed it in the app (one path bug fixed, `8997886e`). The user then chose what to build next (`decisions.md`, session 35): full Mission Control, models and defaults (Custom Models asked again), full worktrees and branches, the two leftovers; not the PRs tab. The four research agents (5.27 to 5.30) died with the first account's 5-hour limit, were resumed on another account from their files and transcripts, and finished. The user answered every question (`decisions.md`, session 35's three sections; layout choices on HTML mockups, picked on UI/UX alone) and said "build them all": briefs `B24-missions.md`, `B26-models-and-defaults.md`, `B27-worktrees-and-branches.md` are written; B24 was started and stopped mid step 1 (uncommitted work in the zgx worktree; "Do next" 00).** Before that: B17f (the automation hover card), B22a and B22b (New Workstream and its launch in the lead's chat) and B22d (Workstream settings under a "Daemon" Settings heading) are built and committed on the zgx branch. The round's in-app check R33 ran (`briefs/R33-in-app-check.md`, its result in `status-log.md` and the evidence folder `20261118T071305Z-r33-in-app`) and found four bugs. **Session 34 fixed three (`49defac1`, `b118d0ed`) and ran R34: the roster's automation card and the settings' model pass in the app; the auto-open still fails, and R34 showed why it's bigger: the Droid plugin's `lead_cards` draws nothing in the live app (no attention card either). Next: "Do next" step 0.**
 >
@@ -31,7 +30,17 @@ Session 35's state, older: **B23 is built, tested headless and committed on zgx 
 > - **Progress:** research 10 of 14 worklist groups ticked (`findings/5-ledger-and-worklist.md` 5.1). Researched but not yet built: B17f and the workstream basics (New Workstream dialog, setup steps in the composer's place, the lead's row menu, the hover-card roster); with them about 61% of Droid's features (by GPUI lines) are on zgx. Still unresearched, held until the user says: missions and Mission Control (~7,900 lines, the largest), models and defaults (~4,000), worktrees and branches (~2,700), the workstream PRs tab and workstream settings (~1,200).
 > - **Session 25's side track (not zgx):** the testing policy is merged on both branches (AGENTS.md "Testing rules"; mutation testing dropped). The paused test cleanup is described in "Testing policy and test cleanup" below; don't resume it unasked.
 
-## Session 36 (2026-11-18; Opus) — read this first
+## Session 37 (2026-11-18; Opus) — read this first
+
+- **B24e and B24f committed** by a fresh Opus 5.5 builder (about 40% of a Pro 5-hour window for both plus the fix round):
+  - `6f4c32e3` B24e: Mission mode under Plan in the access chip (hook `chat.composer.modes` in `ui/ds/composer.luau`; the modes read through `ui/screens/chat/chat_modes.luau`, asked through the shared `chat.mode_asked`), Factory's onboarding (`KHd`/`ZOd`/`$l`), the readiness buttons (Factory's labels; they open a new Droid chat sent `/readiness-report` or `/readiness-fix`), New Mission, transcript hook `chat.prompt_lines`. Rows 191, 192; row 44 closed on zgx.
+  - `dddde3bb` B24f: `plugins-builtin/droid/mission_header.luau`, the header at `chat.transcript.head` (Pause, Resume, Resuming until the log moves; a worker's title leads back), the sidebar mark at `.session-title`. Rows 193, 194.
+  - Tests red then green; `plugins::droid i18n plugins::grants agent_split` 220 passed, `chat:: composer transcript popups` 135. Nothing seen in the app.
+- **Review found the readiness line's real path** (`decisions.md`, session 37): Droid stores the expanded prompt wrapped whole in `<system-reminder>`, so Daemon drops it as Factory does and the echo goes once Droid answers; Droid's notice "Starting agent readiness evaluation for: …" then stands as a person's message (Factory's `xYi`/`EYi` too). Confirmed live (evidence `2026-11-18T17-30-55-118Z-b24-readiness`). Row 192 rewritten `66168077`. Gap noted: `/readiness-report` typed into an existing chat may fold its notice into the previous turn (the buttons always open a new chat).
+- **Decided from the code** (`decisions.md`, session 37): B26a's default model is the local Droid's (its `modelId`, else the first custom model); row 158 accepted.
+- **Not covered by a test:** New Mission; the transcript's drawing of `chat.prompt_lines`. DISCONNECTED in the header not built (row 60 stands).
+
+## Session 36 (2026-11-18; Opus)
 
 - **Done:**
   - `4e4ddd7c` reviewed: correct.
@@ -121,7 +130,7 @@ Session 35's state, older: **B23 is built, tested headless and committed on zgx 
 
 ## Do next, in this order
 
-00. **B24: steps a to d committed on zgx in session 36** (`843f1297` rules and watch, `260c6f2b` Missions page, `68af12a7` Mission tab, `28199235` workers in place, the Sessions tab, the handoff card; rows 184-190; `plugins::droid i18n plugins::grants agent_split` 217 passed; nothing seen in the app). **Next: finish B24e (code uncommitted in the zgx worktree, builds, 217 passed; its test, New Mission, the deviation row and the readiness buttons left), then B24f** with a fresh Opus 5.5 builder at high effort, from `briefs/B24-missions.md` "Where it stands". Then merge `briefs/b24-keep.md` into `reference/`, then B26, B27 (one builder at a time), then the round's Haiku in-app check, then R35's fixes (`findings/5.31-r35-bugs.md`, all three decided; (c) needs its deviation row). Session 36's budget lesson: one builder did four steps in about 55 minutes and about 50% of a Pro 5-hour window; the read-only diagnosis agent cost about 15 to 20%. Known: 7 `split_tests` fail on HEAD before B24 too (state `inset_split_trees` not found), the same leftover as below, now 7 not 1. The orchestrator's lock on Orchestrator turn follows Factory (`dYd`/`gre`): decided, not a question for the user.
+00. **B24 done (session 37). Now B26** with a fresh Opus 5.5 builder at high effort, from `briefs/B26-models-and-defaults.md` (B26a's default model decided: `decisions.md`, session 37). Then B27 (one builder at a time), then the round's Haiku in-app check (add B24's screens: Mission mode and onboarding, the header's Pause/Resume, the sidebar mark, the Missions page, the Mission and Sessions tabs), then R35's fixes (`findings/5.31-r35-bugs.md`, all three decided; (c) needs its deviation row). Known: 7 `split_tests` fail on HEAD before B24 too (state `inset_split_trees` not found). The older items below are history.
    - **(a) Discard took no click: FIXED** `49defac1`. The chat page's `ui.presence` is boxed, a one-cell grid (zgx `lower.rs` `presence`), so a node placed beside `hook:chat.transcript` stacks under the hooked column (`before`) or falls below the view (`after`). New small hook in Zeron's `ui/screens/chat/session.luau`: `chat.transcript.head`, an empty div first in the hooked column; the launch view is placed `after` it, in the transcript's flow. **Known, not fixed:** session_commands.luau's handoff "continues" note is placed `before` `hook:chat.transcript` too, so its link likely takes no click; move it to the new hook (check it in R34 first).
    - **(b) The automation mark was empty until the Automations page opened: FIXED** `49defac1`. Factory's roster runs the automations query itself (`acu` R:901627, `kun` refetched every 60 s); the Agents tab now holds `droid.automations()` while it shows.
    - **(d) Settings' pickers read "Choose…": FIXED** `b118d0ed`. Factory keeps a current value the list lacks first, by its id (`Sx` R:797473 via `rH`/`k5`), and offers Medium when a model names no efforts. The folder line's mixed slashes are the project's stored path (Zeron's space, likely the seed's), shown verbatim; not the dialog's bug.
@@ -159,7 +168,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-18, session 37: a fresh Opus 5.5 B24 builder runs (high effort)**, finishing B24e from "Where it stands" then building B24f. The planning session settled the readiness question for it: the readable line may use a small, general Zeron transcript hook filled by a plugin (no Droid patch), with its own deviation row; row 151 untouched. Before it: **none ran at the end of session 36.** The B24 builder stopped at 80% of the 5-hour limit after committing B24a to B24d. Its handoff is `briefs/B24-missions.md` "Where it stands" (next: B24e; nothing uncommitted). Its keep-file `briefs/b24-keep.md` is not yet merged into `reference/`.
+**As of 2026-11-18, session 37: the B26 builder runs** (fresh Opus 5.5, high), from `briefs/B26-models-and-defaults.md`. The B24 builder finished (B24e, B24f, row 192) and its keep-file is merged as `reference/zgx-droid-missions.md`. The B24 builder stopped at 80% of the 5-hour limit after committing B24a to B24d. Its handoff is `briefs/B24-missions.md` "Where it stands" (next: B24e; nothing uncommitted). Its keep-file `briefs/b24-keep.md` is not yet merged into `reference/`.
 
 ## How the user wants the work done
 
@@ -270,6 +279,7 @@ ust-baseline.log`, `EXIT 3`, "1813 mutants tested in 9h"), but only its first 65
 | `reference/zgx-chat-wallpaper.md` | B10: wallpaper in chats, headless test recipes | From B10's keep-file |
 | `reference/zgx-plugin-snapshots.md` | B18d: who writes and sweeps `.loaded`, the 60 s start rule, the windowless-engine gap | From B18d's keep-file |
 | `reference/zgx-droid-shared-files.md` | B16a and B16b: the Shared files tab, its proxy side (rules, reader, asks, published shape) and the plugin's tab, keys and openers | From B16a's and B16b's notes |
+| `reference/zgx-droid-missions.md` | B24: missions' rules, watch, bridge, pages, tabs, Mission mode, header, the hooks it added | From B24's keep-file |
 | `reference/zgx-droid-roster.md` | B17a: the roster's rules, proxy, bridge and engine frames; what B17b to B17d call | From B17a's keep-file |
 | `reference/zgx-droid-commands-and-wakes.md` | B18a: wake turns and `note_wake`, the Failed card's cause, the `/` list from engine to driver (`Offer::of`), how to run the headless R26 checks | From B18a's keep-file |
 | `reference/zgx-test-launch.md` | B8: the engine's keeper guard and the test zgx launch script | From B8's keep-file |
