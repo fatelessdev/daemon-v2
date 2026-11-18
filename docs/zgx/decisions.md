@@ -124,3 +124,11 @@ Asked through the question dialog, each with Factory's behaviour and its line be
 - **B19g's brightness on see-through faces (session 29, the planning session under the user's standing rule of session 28):** option B of `briefs/B19g-handoff.md` 4: a lit face is drawn so that the face *as seen* against the theme's background is 1.18x brighter (dark about +11 levels, light about white), since `brightness(1.18)` applied literally to Daemon's translucent ink would not show. Factory's rule, mapped onto Daemon's glass; no deviation row.
 - **B19e note (c), `left_plan` (session 29):** no user decision behind it (searched `decisions.md`, `MEMORY.md`, `factory-deviations.md`, 5.23, `references/droid-port-review.md`, the GPUI harness; it came in with the driver's first commit `06621b74` from Zeron's Claude model). So Factory's way, per the user's rules: the chat's Plan switch and access level follow Droid's `settings_updated` after an approval.
 - **Row 140, where an answered review card reads its call (session 29, the user, 2026-11-17: "cool" to Factory's order):** the chat's Droid session first (Factory's source, `Wjn` R:408508, `ktl` R:408483), the run journal second. Replaces the session 22 choice of the journal alone; it fixes R28's B2 (a reload's blank journal record) and B5 (a forked chat has no journal). Built by B20a, uncommitted.
+
+## 2026-11-18, session 32: B16b's and B17b's calls (asked with R32)
+
+- Panel home letters and order kept: Agents **G** first, Migration M, Shared files **D**, Automations A (rows 167, 169).
+- The Agents waiting badge shows on the tab's chip only while the tab is open (row 169).
+- The roster's automation mark: shown both side by side, the user chose **Factory's hover card** (`o1o`). To build as B17e (row 170 open).
+- A typed letter on the Agents list only focuses the composer; accepted (row 171).
+- Q5's reading confirmed: Zeron's words for the file viewer's states and for times, Factory's for the explorer's states (row 168).
