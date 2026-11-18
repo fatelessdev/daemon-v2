@@ -36,6 +36,14 @@ The round's in-app check (memory `in-app-check-by-haiku`): a Haiku 5.5 subagent 
 
 As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screenshot names), each bug with how to reproduce it, the new stderr lines, what you were unsure of, the processes you started and stopped (by pid, only yours), and the pid on 37643 before and after. Evidence goes in the zgx worktree's `.claude/skills/verify-droid-harness/evidence/<UTC stamp>-r35-in-app/` (`NN-<item>.png`, `checks.md`).
 
-## Result
+## Result (checked by session 35)
 
-Not run yet.
+Evidence `20261118T113707Z-r35-in-app`. **PASS 1a, 1b, 1c, 2a-2e, 3a-3e, 4; BLOCKED 2f** (the Windows folder picker again). Screenshots checked by session 35: 03-1a-30s (the attention card "Asker Has 1 question for you · View Agent" over the message box, the panel open on Agents by itself: R33 c fixed), 17-2b (New Workstream in Zeron's form, no hint), 33-3b (the workstream's page centred, `custom:scripted-0`), 48-4 (the handoff link opened the old chat). Seen in 17-2b: the location line read `C:\Users\dashi/Downloads` (a Luau `[/\]` is no backslash class): fixed `8997886e`, test red then green.
+
+Bugs reported, not yet diagnosed:
+- (b) the source chat keeps `/handoff` "Sending…" after the handoff (49-4).
+- the stderr loop: "Droid session watch for chat d02a43d5-… ended (… Session not found: 1b3cf338-…); again in 2s", 31 times (`zgx-stderr-end.txt`).
+- (a) a waiting Asker's chat is headed "Interrupted" while its question is open (11, 12).
+- (c) the first Enter on a typed slash command picks the menu item, the second sends (likely Zeron's own composer; to check).
+- The checker turned the sidebar's "Activity" view off in the test data and couldn't restore it.
+- Card bounds against the transcript (1a) were not recorded.

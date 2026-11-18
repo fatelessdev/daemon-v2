@@ -140,3 +140,14 @@ Asked through the question dialog, each with Factory's behaviour and its line be
 - **The "hover-card roster" (finding 5.2/5.3: a lead's agents as rows in Zeron's sidebar session hover card) is not built:** no Factory source, an earlier session's idea, and no yes from the user (who asked what it was).
 
 - **5.26's eleven questions (the user, 2026-11-18: "Yes, all eleven"):** every recommendation in 5.26 section 7 taken. (1) Start closes the dialog at once and the lead's chat shows the launch (Factory's). (2) The dialog offers this device's Zeron projects plus "Add new project", starting on the open chat's project, else the first (a row). (3) The lead's folder is trusted silently in the launch (row 156 extended). (4) The branch field waits for the held worktrees research (B22c later). (5) The model and access pickers stay off after a failed start too (a row). (6) The welcome block only while the chat is empty, Factory's words, no machine row; the whole block after the PRs tab (a row). (7) "Beta" dropped, "↵ to start" kept (a row). (8) The Settings page holds Name and Models; PR auto-fix with the held PRs research. (9) The lead starts on Droid's default model (Factory's). (10) "New Workstream" opens from the Workstreams page's head and empty state for now. (11) The symbol picker is kept.
+
+## 2026-11-18, session 35: what to build next
+
+Asked what is left (the four unbuilt groups split into pieces M1-M6, D1-D7, W1-W3, P1-P3), the user answered:
+
+- **Missions: the full Mission Control** ("we want the full mission control"): M1 the Missions page, M2 the Mission tab, M3 Mission Control's views, M4 the mission sidebar, M5 the header, M6 onboarding.
+- **Models and defaults: "we do need the rest"**: D2 Session defaults, D3 subagent task models, D4 per-mode defaults, D5 Workstream defaults, D6 the OpenCode Go ring, D7 the cache-hit row. **D1 Custom Models: asked again** (the user read it as Factory's models: "we'll never use them"); it is the page for the user's own bring-your-own-key models with Daemon's presets (deviations 106, 107, 109; memory `opencode-providers`).
+- **Worktrees and branches in full** ("we want full worktrees and branches"): W1 New Workstream's branch field, W2 the Worktrees settings page, W3 archive clean-up.
+- **Not the workstream PRs tab yet** (P1-P3 held).
+- **"The two small leftovers"**, read as: the welcome block's ready line and its cards' buttons (row 181's open part, the Pull requests card held with P1), and the two shell tests failing since before session 33. The lint banner stays not now.
+- Each group is researched first (the rule: build only on ticked research; research on Opus 5.5).
