@@ -19,6 +19,7 @@ type Plain = super::Proxy<(), (), ()>;
 struct Play {
     proxy: RefCell<Plain>,
     watches: RefCell<Vec<Json>>,
+    automations: RefCell<Vec<bool>>,
 }
 
 fn lead_rows() -> Json {
@@ -53,6 +54,10 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
                 heard.borrow_mut().push(("droid_watch_roster".into(), v.to_json()));
                 play.watches.borrow_mut().push(value_json(&v));
             });
+        }
+        {
+            let play = play.clone();
+            host.action("plugin.droid.droid_watch_automations", move |v: Value| play.automations.borrow_mut().push(v.truthy()));
         }
         {
             // (Storage as the host keeps it: written, then published.)
@@ -100,6 +105,11 @@ fn pump(app: &mut TestApp, play: &Play) {
         let watches: Vec<Json> = play.watches.borrow_mut().drain(..).collect();
         for w in &watches {
             play.proxy.borrow_mut().roster_show("droid", w["workstream"].as_str().unwrap(), w["on"] == true);
+        }
+        // (The automations watch, as automations_bridge.rs keeps it.)
+        for on in play.automations.borrow_mut().drain(..) {
+            let watching = &mut play.proxy.borrow_mut().automations.watching;
+            if on { watching.insert("droid".into()) } else { watching.remove("droid") };
         }
         publish(app, play);
     }
@@ -268,7 +278,10 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
 /// Active, its description, its schedule and next run, "Open automation"
 /// and the filter; on an agent it started, the item it was started for, a
 /// web link opening it. A click on a mark with an automation behind it
-/// opens that automation on the Automations page, as Factory's does.
+/// opens that automation on the Automations page, as Factory's does. The
+/// tab reads the automations itself while it shows, as Factory's roster
+/// runs their query (`acu` R:901627), not only once the Automations page has
+/// been opened (R33).
 #[test]
 fn the_automation_mark_shows_factorys_card_and_opens_its_automation() {
     let play = Rc::new(Play::default());
@@ -293,6 +306,7 @@ fn the_automation_mark_shows_factorys_card_and_opens_its_automation() {
                 { "sessionId": "a2", "status": "idle", "title": "Docs", "updatedAt": ago(3) },
             ] }])),
         );
+        assert!(p.automations.watching.contains("droid"), "the tab reads the automations itself");
         let ticket = p.automations.read_wanted().unwrap();
         p.automations.read_answered(
             ticket,

@@ -265,6 +265,11 @@ local function Session(id: Id?): Node
 				min_h = 0,
 				-- Under the composer, to its footer's line.
 				pb = Dock.page_pad(),
+				-- Daemon: a place over the transcript in its flow, the list
+				-- below it (B22b). A node placed beside `chat.transcript`
+				-- shares the page's presence cell and lies under the list,
+				-- which takes its clicks (R33's Discard).
+				ui.div { hook = "chat.transcript.head", w_full = true },
 				ui.column {
 					w_full = true,
 					grow = 1,

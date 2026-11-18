@@ -299,10 +299,12 @@ return function(zeron, droid, parts)
 		end)
 	end
 
-	-- The launch in its chat, over an empty transcript (`vnc`, Q6 (b)).
+	-- The launch in its chat, over an empty transcript (`vnc`, Q6 (b)): in
+	-- the transcript's flow, the list below it (`chat.transcript.head`;
+	-- beside `chat.transcript` it lay under the list, R33's Discard).
 	zeron.place {
-		at = "hook:chat.transcript",
-		before = function(): Node
+		at = "hook:chat.transcript.head",
+		after = function(): Node
 			local session = zeron.context("session")
 			if not session or type(session.id) ~= "string" then
 				return ui.div {}

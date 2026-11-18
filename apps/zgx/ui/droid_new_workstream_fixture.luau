@@ -29,7 +29,35 @@ return ui.row {
 		grow = 1,
 		h_full = true,
 		provide = { session = CHAT },
-		ui.column { hook = "chat.transcript", w_full = true, grow = 1, ui.text { "transcript" } },
+		-- (As screens/chat/session.luau has it: the hooked column inside the
+		-- page's presence, filled by the transcript's list.)
+		ui.column {
+			w_full = true,
+			grow = 1,
+			min_h = 0,
+			ui.presence(function(): string
+				return "session"
+			end, function(_k: string): Node
+				return ui.column {
+					hook = "chat.transcript",
+					w_full = true,
+					h_full = true,
+					min_h = 0,
+					ui.div { hook = "chat.transcript.head", w_full = true },
+					ui.list {
+						id = "transcript",
+						label = "Conversation",
+						w_full = true,
+						h_full = true,
+						data = ui.state("fixture.messages", {} :: { any }),
+						key = "id",
+						row = function(_m: any): Node
+							return ui.div {}
+						end,
+					},
+				}
+			end, { w_full = true, h_full = true }),
+		},
 		ds.Composer {
 			value = draft,
 			model = ui.state("fixture.model", "m" :: string?),

@@ -465,6 +465,10 @@ return function(zeron: any, droid: any, nav: any?)
 		local workstream = workstream_of(teams, chat)
 		local roster = droid.roster(workstream)
 		local listeners = droid.listeners(workstream)
+		-- The automations read while the tab shows, for its marks' cards:
+		-- Factory's roster runs their query itself (`acu` R:901627), not
+		-- only once the Automations page has opened (R33).
+		droid.automations()
 		local query = ui.use_state("")
 		local selected = ui.use_state("")
 
