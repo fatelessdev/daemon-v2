@@ -70,7 +70,7 @@ The full field list is `files_bridge.rs`'s module comment. In short: `key` (redr
 ## For the next parts
 
 - **B16b**: built (below).
-- **B16c**: the open file's bytes are in the proxy (`Folders::contents`); `doc.state == "binary"` carries `content_type` and `size`. Images through temp files and PDF/HTML in the web view are yours; `kind` says which. `reloading` drives "Reloading file…".
+- **B16c**: built (below, "The open file").
 - **B16d**: `shared_upload.rs` and `photo_metadata.rs` are here with their tests; `Files::reveal(workstream, folder, path)` is `m` (pendingReveal); `can_add` should also go false while an addition runs (`Ye`). Not built: transfers, `files_download`, `files_add`, `files_answer`, `files_cancel`, `files_dismiss`, zip, Downloads (Q14).
 - **B16e**: call `files_open_path` with the `<rest>` of a `…/spaces/<space>/docs/<rest>` link and open the tab.
 - Deviation rows: B16b added 167 (Q2, the separate row, letter D) and 168 (Q5, the time words; the sort chip, the prose link chip), and updated 126 (Open skills built) and 134 (chips and folder links open the tab). Still due: Q5 for the file viewer (B16c), row 81 narrowed (Q3, B16c), row 87 closed (Q14, B16d), row 88's width/folders closed and search rewritten (Q11, Q14, B16c). B16a added row 162 (Q8) and extended row 130 (the find and the tab are bounded too).
@@ -97,3 +97,15 @@ What tripped B16b, for the next builder:
 - The tree hides a button's text when it equals its label: measure a row's indent by its icon (`page_tests_b16b.rs` `icon_x`).
 - `files_set` fields: `kind = ""` clears the filter (nil can't travel), `active = ""` is no row, `column` toggles as `Qic`. Toggle makes the folder active; entering a child leaves none; Parent makes the folder you left active; a crumb makes the child on the way active.
 - `files_add` and `files_download` are B16d's: until then "+" and the row menu's Download answer with the proxy's unknown-op error, shown as a toast.
+
+## The open file (B16c, `9805a8e8`)
+
+| File | What's there |
+|---|---|
+| `plugins-builtin/droid/files_open.luau` | `Open.View { open, ask, back }`: Zeron's `ds/files_pane` with the read-only tree (`FileTree.lines` of `open.tree`, rebuilt in place on a listing change and moved by `revision`; `active` = the open path; `on_open` asks `files_open {id, from_tree = true}`) and Zeron's viewer (`start` = Back, `actions` = View source/preview for HTML, Reload, Copy; `own` draws `none` (banner only), `html` (sandboxed iframe in `ui.webview`'s `html`) and `pdf` (`ui.webview`'s `src`, a `file://` URL)); the deleted/missing banners above; Escape / Alt+Left / Cmd+[ back. Tree shown kept as `zeron.store("files_tree_shown")`. |
+| `ui/ds/file_viewer.luau` | Daemon props `start` (a node before the name), `actions` (nodes before the menu), `own = { when(doc), view(doc) }` (a body the caller draws; kind `"own"`). |
+| `src/plugins/droid/files.rs` | `open.tree = [{ path, id }]` (the folder's files, progress file left out); `doc.file` for an image or PDF (`shown_file`: the bytes in `%TEMP%/zeron-droid-files/<hash>-<len>.<ext>`, written once). |
+| `src/plugins/droid/bridge.rs` | `host_pictures`: an open picture's file decoded once (`zgx_gpu::assets::decode_image`) and lent as `host:droid-file-<stem>`, put in `doc.image` (zgx refuses a plugin's images from outside its folder: `zgx-script` `lower.rs` `resolve_path`). Uses `get_mut` (indexing a `Json` would make an `open` where none is). |
+| `src/plugins/droid/page_tests_b16b.rs` | `an_open_file_shows_beside_its_folders_tree_with_factorys_header`; `pump` answers a `.png` read with a real 1×1 PNG. |
+
+Left: Download (header and the tree's `more_menu`, B16d); the tree's width can't be dragged (row 88's open part, the user's word); zh-Hans has no `files` words at all (B16b's too). Plan pictures (row 143) may hit the same image rule in the real app: `plan_pictures.luau` hands `ui.image` a temp path; check it in the in-app pass.
