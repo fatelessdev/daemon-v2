@@ -42,7 +42,8 @@
 -- panel in the chat panel of the mission's orchestrator and workers,
 -- opened every time one of their chats is, and from the panel's empty page
 -- (letter M: a mission chat is never a Ledger lead, whose Migration row M
--- is).
+-- is). Its Sessions tab (mission_sessions.luau, B24d), letter W, and a
+-- finished worker's handoff card first in its chat (mission_handoff.luau).
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
@@ -259,6 +260,11 @@ zeron.tab(Mission.KIND, function(tab: any): Node
 	return Mission.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
 Mission.opener()
+local Sessions = require("./mission_sessions")(zeron, droid, Mission)
+zeron.tab(Sessions.KIND, function(tab: any): Node
+	return Sessions.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
+require("./mission_handoff")(zeron, droid)
 
 -- The panel's empty page: Migration, Shared files and Automations, in the
 -- order of Factory's right pane launcher (`nMd`, R:784876: progress, then
@@ -313,6 +319,10 @@ zeron.place {
 				ui.after(0, function()
 					Mission.tab(panel, mission_of() :: string)
 				end)
+			elseif letter == "W" and mission_of() then
+				ui.after(0, function()
+					Sessions.tab(panel, mission_of() :: string)
+				end)
 			elseif letter == "A" and lead() then
 				ui.after(0, open)
 			elseif letter == "M" and ledgered() then
@@ -341,6 +351,20 @@ zeron.place {
 					local orchestrator = mission_of()
 					if orchestrator then
 						Mission.tab(panel, orchestrator)
+					end
+				end,
+			}),
+			ui.show(function(): boolean
+				return mission_of() ~= nil
+			end, PanelHome.Choice {
+				id = "droid-open-mission-sessions",
+				icon = "list",
+				label = zeron.t("mission.sessions.tab") :: any,
+				key = "W",
+				on_click = function()
+					local orchestrator = mission_of()
+					if orchestrator then
+						Sessions.tab(panel, orchestrator)
 					end
 				end,
 			}),

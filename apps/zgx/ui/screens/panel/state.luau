@@ -65,12 +65,13 @@ M.NO_PROJECT = "no-project"
 -- Daemon (H1, findings 5.22 Q1): a Droid workstream agent's chat (a child
 -- chat of kind "agent") shows its lead's panel, the roster with it, as
 -- Factory's right pane belongs to the lead's page (`xdu` R:903709, `Cko`
--- R:903909).
+-- R:903909). And a mission's worker's chat (kind "worker", B24d) its
+-- orchestrator's: the Mission and Sessions tabs with it (findings 5.27 HW1).
 local function lead_of(id: string): string
 	for parent, list in (sessions.now:get().children or {}) :: any do
 		for _, c in list do
 			if c.id == id then
-				return if c.child_kind == "agent" then parent else id
+				return if c.child_kind == "agent" or c.child_kind == "worker" then parent else id
 			end
 		end
 	end

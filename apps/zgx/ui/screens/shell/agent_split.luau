@@ -17,11 +17,12 @@ local sessions = require("@account/sessions")
 
 local M = {}
 
--- Whether `id` is one of `lead`'s agents' chats (`child_kind` "agent").
+-- Whether `id` is one of `lead`'s agents' chats (`child_kind` "agent"), or
+-- one of a mission orchestrator's workers' ("worker", B24d's Ctrl+click).
 local function agent_of(id: string, lead: string): boolean
 	for _, c in sessions.children(lead) do
 		if c.id == id then
-			return c.child_kind == "agent"
+			return c.child_kind == "agent" or c.child_kind == "worker"
 		end
 	end
 	return false

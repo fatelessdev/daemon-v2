@@ -286,10 +286,11 @@ local function chat_of(id: string?): sessions.Chat?
 	end
 	-- (Daemon: a Droid lead's agent's chat, a child chat its roster opens in
 	-- the centre beside the lead: screens/shell/agent_split, findings 5.22
-	-- Q1.)
+	-- Q1; and a mission's worker's chat, opened in place of its
+	-- orchestrator or beside it, B24d.)
 	for _, list in (now.children or {}) :: any do
 		for _, c in list do
-			if c.id == id and c.child_kind == "agent" then
+			if c.id == id and (c.child_kind == "agent" or c.child_kind == "worker") then
 				return c
 			end
 		end

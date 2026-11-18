@@ -14,7 +14,12 @@
 //!   (`t2` R:905712), the chat's own interrupt (`QueueCommand`);
 //! - `mission_resume { chat }`: Factory's Resume, `addUserMessage(root,
 //!   "[resume the mission]")` (`vPo` R:856401), "resuming" until the newest
-//!   log entry changes (`_Vd` R:856397).
+//!   log entry changes (`_Vd` R:856397);
+//! - `mission_worker_open { chat, worker }`: a worker or validator opened
+//!   (Factory's `xve`, `?worker=` R:909109): its chat under the
+//!   orchestrator's, made by the engine when it has none (`OpenDroidChild`
+//!   kind "worker", titled "Worker #3: Retry backoff" as GPUI's
+//!   `show_mission_worker`), its unread mark cleared (`PHo`); `{ chat }`.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -39,7 +44,7 @@ const LOCKS: &str = "chat.droid_locks";
 pub const RESUME_PROMPT: &str = "[resume the mission]";
 
 /// The ops a plugin asks of a mission.
-pub const OPS: &[&str] = &["mission_settings", "mission_pause", "mission_resume"];
+pub const OPS: &[&str] = &["mission_settings", "mission_pause", "mission_resume", "mission_worker_open"];
 
 /// What a plugin asked of a mission.
 #[derive(Debug, PartialEq)]
@@ -47,6 +52,7 @@ pub enum Op {
     Settings { chat: String, settings: MissionModelSettings },
     Pause { chat: String },
     Resume { chat: String },
+    WorkerOpen { chat: String, worker: String },
 }
 
 /// `op` as asked, or why it can't be.
@@ -55,6 +61,10 @@ pub fn ask(op: &str, asked: &Json) -> Result<Asked, String> {
     Ok(Asked::Mission(match op {
         "mission_settings" => Op::Settings { chat, settings: settings_patch(&asked["patch"])? },
         "mission_pause" => Op::Pause { chat },
+        "mission_worker_open" => Op::WorkerOpen {
+            chat,
+            worker: asked["worker"].as_str().map(str::trim).filter(|w| !w.is_empty()).ok_or("Which worker?")?.to_string(),
+        },
         _ => Op::Resume { chat },
     }))
 }
@@ -101,6 +111,30 @@ impl<S, W, E> Proxy<S, W, E> {
     /// The window's `chat.droid_locks`.
     pub fn mission_locks(&self, now_ms: i64) -> HashMap<String, String> {
         self.missions.locks(|c| self.mission_root(c), |c| self.worker_chats(c), now_ms)
+    }
+
+    /// Worker `worker` of orchestrator chat `chat`'s mission opened:
+    /// `OpenDroidChild`'s params (the orchestrator's chat the parent;
+    /// another device's names it, as `roster_opening`), titled as the
+    /// mission names it; its unread mark cleared. Only a session the
+    /// mission lists opens.
+    pub fn mission_worker_opening(&mut self, chat: &str, worker: &str) -> Result<Json, String> {
+        let root = self.mission_root(chat);
+        let snapshot = self.missions.snapshot(chat).ok_or("The mission isn't shown")?;
+        let session = super::mission::sessions(snapshot, root.as_deref(), now_ms()).into_iter().find(|s| s.session == worker).ok_or("not listed")?;
+        let mut params = json!({
+            "parentChatId": chat,
+            "sessionId": worker,
+            "kind": "worker",
+            "title": super::mission::chat_title(&session),
+        });
+        if let Some(c) = self.chats.iter().find(|c| c.id == chat)
+            && self.here.as_deref() != Some(c.device.as_str())
+        {
+            params["targetDeviceId"] = json!(c.device);
+        }
+        self.missions.read(worker);
+        Ok(params)
     }
 
     /// Worker sessions whose chat is on show (a completion they get isn't
@@ -218,6 +252,16 @@ impl Bridge {
                     return Err("The mission's session isn't running here".into());
                 }
                 Ok(json!({ "ok": true }))
+            }
+            Op::WorkerOpen { chat, worker } => {
+                let params = {
+                    let b = me.upgrade().ok_or("This plugin isn't on")?;
+                    let params = b.droid.borrow_mut().mission_worker_opening(&chat, &worker)?;
+                    b.droid_publish();
+                    params
+                };
+                let opened = call("OpenDroidChild", params).await?;
+                Ok(json!({ "chat": opened["id"] }))
             }
             Op::Pause { chat } => {
                 call(super::automations::QUEUE_COMMAND, json!({ "chatId": chat, "command": { "kind": "interrupt" } })).await?;

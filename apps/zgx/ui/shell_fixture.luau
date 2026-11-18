@@ -1434,6 +1434,34 @@ for _, g in { "g1", "g2" } do
 		}
 	end
 end
+-- Daemon (B24d): Tidy the tests as a mission's orchestrator, with a
+-- worker's child chat (src/agent_split_tests.rs): opened in place, as the
+-- Droid plugin's Sessions tab opens it, or beside (a Ctrl+click).
+ui.command {
+	id = "mission_worker",
+	title = "Tidy the tests runs a mission with a worker",
+	run = function()
+		local kids = (model :: any).children or {}
+		kids.a3 = kids.a3 or {}
+		table.insert(kids.a3, { id = "w1", parent = "a3", title = "Worker #1: Delta upload", device = "mac", updated = NOW - 40, created = NOW - HOUR, agent = "droid", child_kind = "worker" })
+		;(model :: any).children = kids
+		publish()
+	end,
+}
+ui.command {
+	id = "open_worker_w1",
+	title = "The Sessions tab opens w1 in place",
+	run = function()
+		require("@app/screens/shell/route").open_session("w1")
+	end,
+}
+ui.command {
+	id = "beside_worker_w1",
+	title = "The Sessions tab opens w1 beside its orchestrator",
+	run = function()
+		require("@app/screens/shell/agent_split").open("w1", "a3", false)
+	end,
+}
 -- Atlas crowded: six more sessions under its three, older than them
 -- ("Atlas 1" the newest), so it shows its first five and "Show 4 more".
 ui.command {

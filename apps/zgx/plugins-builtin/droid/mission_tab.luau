@@ -33,6 +33,9 @@
 --   Mission.opener()                         placed once, at load: the tab
 --                                            opened every time a mission
 --                                            chat is
+--   Mission.open_worker(chat, worker)        a worker of orchestrator chat
+--                                            `chat` opened in place, beside
+--                                            it with Ctrl (⌘ on macOS) held
 
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
@@ -195,6 +198,25 @@ return function(zeron: any, droid: any)
 		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
 	end
 
+	-- A worker (its session) of orchestrator chat `chat` opened (Factory's
+	-- `xve`, the worker shown in the mission's page, `?worker=` R:909109):
+	-- its chat in place of the orchestrator's, the mission's panel and
+	-- header kept; with Zeron's ⌘ (Ctrl off macOS) held, beside it in the
+	-- split (decisions.md session 35; row 190).
+	function M.open_worker(chat: string, worker: string)
+		local held = (ui :: any).modifiers
+		local mac = string.find(ui.shortcut_text("cmd"), "⌘", 1, true) ~= nil
+		local key = if held then (if mac then held.meta else held.control) else nil
+		local beside = key ~= nil and key:peek() == true
+		droid.mission.worker(chat, worker):after(function(answer: any)
+			if type(answer) == "table" and type(answer.chat) == "string" then
+				zeron.open(if beside then { session = answer.chat, beside = chat } else { session = answer.chat })
+			end
+		end, function(err: any)
+			zeron.toast(zeron.s("mission.open_failed", { err = if type(err) == "table" and err.message then tostring(err.message) else tostring(err) }))
+		end)
+	end
+
 	local function section(title: Node, ...: Node): Node
 		return ui.column {
 			w_full = true,
@@ -259,7 +281,7 @@ return function(zeron: any, droid: any)
 	end
 
 	-- The feature page (`XWd`, `JWd`) inside the tab.
-	local function feature_page(f: any, back: () -> ()): Node
+	local function feature_page(chat: string, f: any, back: () -> ()): Node
 		local function list(title: string, items: { string }?): Node?
 			if not items or #items == 0 then
 				return nil
@@ -305,12 +327,21 @@ return function(zeron: any, droid: any)
 			for _, w in f.workers do
 				table.insert(
 					rows,
-					ui.row {
-						w_full = true,
-						gap = "$space.2",
-						items = "center",
-						Text { w.title, style = "caption", grow = 1, min_w = 0, truncate = true },
-						if w.run then Text { w.run, style = "caption", tone = "tertiary" } else ui.div {},
+					ListRow {
+						class = "droid-mission-feature-worker",
+						label = w.title,
+						on_click = function()
+							M.open_worker(chat, w.session)
+						end,
+						ui.row {
+							w_full = true,
+							px = "$space.2",
+							py = "$space.1",
+							gap = "$space.2",
+							items = "center",
+							Text { w.title, style = "caption", grow = 1, min_w = 0, truncate = true },
+							if w.run then Text { w.run, style = "caption", tone = "tertiary" } else ui.div {},
+						},
 					}
 				)
 			end
@@ -515,24 +546,34 @@ return function(zeron: any, droid: any)
 				end
 				local rows: { Node } = {}
 				for _, e in m.log do
+					-- (An entry naming a worker opens it: `TKd`'s `onWorkerClick`.)
+					local row = ui.row {
+						class = "droid-mission-log-row",
+						w_full = true,
+						px = "$space.2",
+						gap = "$space.3",
+						items = "baseline",
+						Text { e.text, style = "caption", tone = "secondary", grow = 1, min_w = 0, truncate = true },
+						Text {
+							function(): string
+								local at = if e.at then status.ago(status.since(e.at / 1000)) else ""
+								return if e.run then zeron.s("mission.log.run", { ago = at, run = e.run }) else at
+							end,
+							style = "caption",
+							tone = "tertiary",
+						},
+					}
 					table.insert(
 						rows,
-						ui.row {
-							class = "droid-mission-log-row",
-							w_full = true,
-							px = "$space.2",
-							gap = "$space.3",
-							items = "baseline",
-							Text { e.text, style = "caption", tone = "secondary", grow = 1, min_w = 0, truncate = true },
-							Text {
-								function(): string
-									local at = if e.at then status.ago(status.since(e.at / 1000)) else ""
-									return if e.run then zeron.s("mission.log.run", { ago = at, run = e.run }) else at
+						if type(e.worker) == "string"
+							then ListRow {
+								label = e.text,
+								on_click = function()
+									M.open_worker(chat, e.worker)
 								end,
-								style = "caption",
-								tone = "tertiary",
-							},
-						}
+								row,
+							}
+							else row
 					)
 				end
 				return section(
@@ -567,7 +608,7 @@ return function(zeron: any, droid: any)
 				local body: Node
 				if string.sub(s, 1, 8) == "feature:" then
 					local m = ready()
-					body = feature_page(m.feature[open:peek() or ""], function()
+					body = feature_page(chat, m.feature[open:peek() or ""], function()
 						open:set(nil)
 					end)
 				else

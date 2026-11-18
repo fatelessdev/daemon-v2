@@ -283,6 +283,11 @@
 --                         validator_model?, validator_effort?,
 --                         skip_scrutiny?, skip_user_testing? }): { ok }
 --   droid.mission.pause(chat), .resume(chat)  { ok }
+--   droid.mission.worker(chat, worker)  a worker or validator (its session)
+--                         opened: a promise of { chat }, its chat under the
+--                         orchestrator's, made when it has none
+--   droid.mission_worker(chat)  in a build function: a function reading a
+--                         worker chat's session, nil for another chat
 --   droid.mission_of(chat)  in a build function: a function reading the
 --                         orchestrator chat of a mission chat (itself, or a
 --                         worker chat's parent), nil for another chat
@@ -647,6 +652,9 @@ return function(id: string): any
 		resume = function(chat: string): any
 			return ask("mission_resume", { chat = chat })
 		end,
+		worker = function(chat: string, worker: string): any
+			return ask("mission_worker_open", { chat = chat, worker = worker })
+		end,
 	}
 
 	-- A mission (mission.rs, mission_watch.rs, mission_bridge.rs): its
@@ -666,6 +674,13 @@ return function(id: string): any
 		return function(): string?
 			local c = if type(chat) == "function" then (chat :: () -> string?)() else chat :: string
 			return ((heard:get() or {}).mission_chats or {})[c or ""]
+		end
+	end
+	-- A worker chat's session (nil for any other chat).
+	function M.mission_worker(chat: string): () -> string?
+		workstreams()
+		return function(): string?
+			return ((heard:get() or {}).mission_workers or {})[chat]
 		end
 	end
 

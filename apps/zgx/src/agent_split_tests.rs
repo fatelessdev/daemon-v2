@@ -92,3 +92,56 @@ fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
     assert_eq!(panes(&mut app), ["a3", "g2", "g1"]);
     assert_eq!(route(&app).as_deref(), Some("g2"));
 }
+
+/// Daemon (B24d, findings 5.27 HW1-HW4): a mission's worker opened in
+/// place of its orchestrator (the Sessions tab's click, decisions.md
+/// session 35) shows the orchestrator's panel, as Factory's worker view
+/// sits in the mission's page beside its panel (`?worker=` R:909109); a
+/// Ctrl+click opens it beside the orchestrator instead. And once the worker
+/// is done its Send is held with Factory's words (`dYd` R:864261, the
+/// mission watch's `chat.droid_locks`), while the orchestrator's isn't.
+#[test]
+fn a_mission_worker_opens_in_place_with_its_orchestrators_panel_and_is_held_once_done() {
+    let storage = std::env::temp_dir().join(format!("zgx-mission-worker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&storage);
+    std::fs::create_dir_all(&storage).unwrap();
+    let fixture = ui().join("shell_fixture.luau");
+    let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, fixture).storage(storage));
+    app.ui.scene.borrow_mut().resize(1400., 860.);
+    app.frames(30);
+    run(&mut app, "mission_worker");
+    app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
+    app.frames(20);
+    run(&mut app, "fixture.open_file");
+    assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "no file tab on the orchestrator's panel:\n{}", app.tree());
+
+    // In place: the worker's chat alone, the orchestrator's panel with it.
+    run(&mut app, "open_worker_w1");
+    assert_eq!(route(&app).as_deref(), Some("w1"));
+    assert_eq!(panes(&mut app), Vec::<String>::new(), "in place, not split");
+    assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "the worker's chat shows a panel of its own:\n{}", app.tree());
+    let shown = app.host.shared("zeron.panel_shown", zgx_script::Value::Nil).signal().get().to_json();
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap_or_default();
+    assert_eq!(shown["key"].as_str(), Some("chat:a3"), "{shown}");
+
+    // Done: with words typed, its Send held (Factory's words on it); the
+    // orchestrator's not.
+    let done = "Worker has completed. Return to the orchestrator to continue.";
+    app.host.shared("chat.droid_locks", zgx_script::Value::Nil).set(zgx_script::Value::record([("w1", zgx_script::Value::from(done))]));
+    app.frames(30);
+    let send_off = |app: &mut TestApp| full_tree(app).lines().any(|l| l.contains("button \"Send message\"") && l.trim_end().ends_with("disabled"));
+    app.type_text("#chat-composer >> role:textbox", "carry on");
+    app.frames(10);
+    assert!(send_off(&mut app), "the finished worker's Send isn't held:\n{}", full_tree(&mut app));
+
+    // Beside: a Ctrl+click splits it off the orchestrator, whose Send isn't
+    // held.
+    app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
+    app.frames(20);
+    app.type_text("#chat-composer >> role:textbox", "carry on");
+    app.frames(10);
+    assert!(!send_off(&mut app), "the orchestrator's Send is held:\n{}", full_tree(&mut app));
+    run(&mut app, "beside_worker_w1");
+    assert_eq!(panes(&mut app), ["a3", "w1"]);
+    assert_eq!(route(&app).as_deref(), Some("w1"));
+}

@@ -423,6 +423,7 @@ fn session_row(snapshot: &MissionSnapshot, s: &Session, unread: &HashSet<String>
         "run_ms": s.run_ms,
         "run_from": s.run_from_ms,
         "done": s.done,
+        "run": s.run_ms.filter(|_| s.done).map(run_time),
     })
 }
 
@@ -720,6 +721,7 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
                 c["label"] = json!(label(s));
                 c["name"] = json!(name(s));
                 c["run_ms"] = json!(s.run_ms);
+                c["run"] = json!(s.run_ms.map(run_time));
                 c
             });
             let lock = match (s.done, s.role) {

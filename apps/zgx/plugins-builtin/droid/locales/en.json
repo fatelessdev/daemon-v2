@@ -716,6 +716,25 @@
       "title": "Progress Log",
       "none": "No progress entries yet",
       "run": "{ago} · {run} run"
+    },
+    "open_failed": "Couldn't open the worker: {err}",
+    "sessions": {
+      "tab": "Sessions",
+      "filter_label": "Filter mission sessions by type",
+      "filter": {
+        "all": "All",
+        "workers": "Workers",
+        "validators": "Validators"
+      },
+      "orchestrator": "Orchestrator",
+      "none": "No sessions match this filter."
+    },
+    "handoff": {
+      "title": "Handoff",
+      "done_in": "Done in {run}",
+      "left_undone": "Left undone",
+      "issues": "Issues found",
+      "blocking": "Blocking"
     }
   }
 }
