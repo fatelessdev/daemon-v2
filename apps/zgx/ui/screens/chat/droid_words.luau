@@ -12,7 +12,12 @@
 --                                   failed to (`chat.droid_launches`, the
 --                                   Droid plugin's launches), why nothing
 --                                   can be sent: hook C1, Factory's `Cve`
---                                   R:878923 and placeholders R:880236
+--                                   R:878923 and placeholders R:880236;
+--                                   in a mission's chat, Factory's lock
+--                                   (`dYd` R:864261: the orchestrator's
+--                                   while it runs, a worker's once done),
+--                                   from `chat.droid_locks`, set by the
+--                                   plugin's mission watch (mission_bridge.rs)
 
 local sessions = require("@account/sessions")
 
@@ -20,6 +25,7 @@ local M = {}
 
 local leads = ui.shared("chat.droid_leads", {} :: { string })
 local launches = ui.shared("chat.droid_launches", {} :: { [string]: any })
+local locks = ui.shared("chat.droid_locks", {} :: { [string]: string })
 
 local function launch(chat: string?): any
 	if chat == nil then
@@ -30,7 +36,12 @@ local function launch(chat: string?): any
 end
 
 function M.hold(chat: string?): string?
-	return if launch(chat) then ui.t("chat.composer.droid_launch_hold"):get() else nil
+	if launch(chat) then
+		return ui.t("chat.composer.droid_launch_hold"):get()
+	end
+	local now = locks:get()
+	local why = if chat ~= nil and type(now) == "table" then now[chat] else nil
+	return if type(why) == "string" then why else nil
 end
 
 function M.placeholder(chat: string?): string?

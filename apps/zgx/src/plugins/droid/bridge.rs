@@ -100,6 +100,15 @@ impl Bridge {
                 }
             }
         });
+        // Daemon: a mission shown (mission_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_mission"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_mission(&plugin, &asked);
+                }
+            }
+        });
         // A workstream's roster shown (roster_bridge.rs).
         host.action(format!("plugin.{id}.droid_watch_roster"), {
             let (me, plugin) = (me.clone(), plugin.clone());
@@ -391,6 +400,8 @@ impl Bridge {
         // (A launching lead's message box holds its Send: hook C1.)
         let launches = self.droid.borrow().launches.published();
         self.host.shared(LAUNCHES, json_value(&json!({}))).set(json_value(&launches));
+        // (A mission chat's message box holds its Send: `dYd`.)
+        self.droid_mission_locks();
         let spaces = self.droid.borrow().lead_spaces();
         self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
         let (value, to): (Value, Vec<Shared>) = {
