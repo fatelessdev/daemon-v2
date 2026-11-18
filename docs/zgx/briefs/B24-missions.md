@@ -1,6 +1,6 @@
 # B24: Missions and Mission Control on zgx (session 35, not started)
 
-## Where it stands (2026-11-18, session 36's B24 builder, stopped at 80% of the 5-hour limit)
+## Where it stands (2026-11-18, session 36's B24 builder, B24e started at 87%, stopped at 95% of the 5-hour limit)
 
 **Committed on `claude/zgx-upstream-merge-349f10` (zgx worktree, nothing pushed):**
 - `843f1297` B24a: the mission rules and watch (rows 184-187).
@@ -8,9 +8,31 @@
 - `68af12a7` B24c: the Mission tab "Mission details" (row 189).
 - `28199235` B24d: workers in place with Ctrl+click beside, the Sessions tab, the handoff card, the four one-word Zeron hooks (row 190).
 
-**Uncommitted: nothing.** Tests after B24d: `plugins::droid i18n plugins::grants agent_split` 217 passed. 7 `split_tests` fail, and they fail on HEAD before B24 too (state `inset_split_trees` not found under that name). Where everything is: `docs/zgx/briefs/b24-keep.md`.
+**Uncommitted (B24e, in the zgx worktree; builds, the existing suites pass, no B24e test yet; stopped at 95% of the limit):**
+- `apps/zgx/ui/ds/composer.luau`: prop `modes`; the access Dropdown's `extra` is now `plan_row` + `ui.div { hook = "chat.composer.modes", provide = { modes = props.modes or {} } }`; the chip's `detail` says "Mission" when `options.missionMode == "on"`. Done.
+- `apps/zgx/ui/screens/chat/composer.luau`: passes `modes = { options, plan, new_chat, harness(), folder() }` after `options = options` (about line 1241). Done.
+- `apps/zgx/ui/locales/en.json` and `zh-Hans.json`: `ds.composer.mission.short`. Done.
+- `apps/zgx/src/plugins/droid/mission_bridge.rs`: op `mission_entry { cwd, acknowledge }` → `Op::Entry` → `call("MissionEntry", …)`. Done.
+- `apps/zgx/plugins-builtin/droid/droid.luau`: `droid.mission.entry(cwd, acknowledge?)`. Done.
+- `apps/zgx/plugins-builtin/droid/mission_mode.luau` (new): the Mission row at `hook:chat.composer.modes` (new chat, Droid model; turning it on turns Plan off) and the onboarding Dialog placed at `hook:chat.composer.head`. Never run in a test; `Text` props, toast and glyph fixed to the real APIs.
+- `apps/zgx/plugins-builtin/droid/init.luau`: `require("./mission_mode")(zeron, droid)` after `mission_handoff`. Done.
+- `apps/zgx/plugins-builtin/droid/locales/en.json`: `mission.mode.*` (title "Mission", hint from `w5u`'s title, failed) and `mission.onboarding.*` (`w5u` R:986679 word for word). Done.
+- With all of it in place, `plugins::droid i18n plugins::grants agent_split` 217 passed (after two fixes: a plugin may not use `ui.shared` with its own names, so the dialog's states are `ui.state`; `ui.show`'s content is a node, not a function, so the dialog's body is the Dialog's `build`).
+- Not done: `init.luau`'s `mission_mode.new_mission` still opens home (it should open a new chat with Mission on); a fixture (a composer whose access Dropdown has the modes hook, a Droid model, a folder; `ui/composer_fixture.luau` may serve) and the page test (Mission on in a folder with a gate shows its warning; Continue sends `acknowledge` and turns Mission on; a second switch there goes straight in), red on the old code; whether a `zeron.place` reaches the node inside the Dropdown's popover is still unchecked; a deviation row (the dialog opens after the gate is read, Factory opens it at once with Continue disabled while `XE`; Run/Fix report left out; Plan on doesn't turn Mission off yet). Nothing committed for B24e.
+
+Tests after B24d: `plugins::droid i18n plugins::grants agent_split` 217 passed. 7 `split_tests` fail, and they fail on HEAD before B24 too (state `inset_split_trees` not found under that name). Where everything is: `docs/zgx/briefs/b24-keep.md`.
+
+**B24e findings so far (session 36):**
+- HM1 works as 5.27 designed it (correcting an earlier note): `zeron.luau`'s `unwrap` only calls `:get()` on the provided value itself, so `provide = { modes = { options = <State>, plan = <State>, ... } }` (a plain table) reaches the plugin with its States writable. The hook goes in the access Dropdown's `extra` beside `plan_row` (`ui/ds/composer.luau` line 401, `extra` at about 1470); the screen composer (`ui/screens/chat/composer.luau`, props at about 1236) hands `modes` = options, plan, `new_chat`, the model's harness (`AccessLevels.harness_of(model:get())`) and the folder (`where.plan().cwd`). Still to check in the test: that a place reaches a node inside the Dropdown's popover.
+- Factory's behaviour, decoded (renderer-index.js): Mission is selected on a new session only (`YHd({ enabled: ke && !Te })` R:851744). The dialog `ZOd` (R:791262) opens by `KHd` (R:845373): Mission selected, not dismissed for this machine+folder, and (onboarding never seen, or the gate not Ok). Body: the onboarding lists (`showOnboarding: !go`, `go` = persisted `has-seen-mission-onboarding` `Dyd` R:719250) and, when the gate isn't Ok, "Repository not agent-ready" + the warning. Footer: Cancel, Run/Fix agent readiness report, then "Continue" or "Proceed anyway" when the gate isn't Ok, disabled while the gate is evaluated (`XE`). Continue (`$l` R:851772): dismiss for that folder (in memory), set has-seen, acknowledge the warning. Cancel: interaction mode back to Auto (Mission off; Factory also goes to the sessions list). Mission is an `interactionMode` beside Auto/Spec, so it excludes Plan. Words: `w5u` R:986679.
+- Factory's Run/Fix report buttons do not send `/readiness-report`: Run calls `refreshReport(repoUrl, true)` (`Gdn`), Fix navigates to `/analytics/readiness/$repoId` (R:853493-853506), both web analytics features. Left out for the planning session to decide.
+- Readiness buttons: not built, left for the planning session. Droid resolves `/readiness-report` / `/readiness-fix` in `droid/src/commands/readiness-report.ts` (`resolveReadinessReportPrompt` returns `{handled, shouldRunAgent: true, messageText: prompt}` plus UserOnly system notifications), so the chat would show the whole expanded prompt as the user's message. A readable line needs no Droid patch but a Zeron transcript display hook, which overlaps row 151 (the user's reminder).
+- The Rust side exists: `crates/harness/src/droid/readiness.rs` `MissionEntry` / `mission_entry_at`, engine RPC `methods::MISSION_ENTRY` (`crates/engine/src/rpc.rs:4132`).
 
 **Next: B24e, Mission mode and onboarding** (findings 5.27 section 5 and B24e; decisions.md session 35 Q8, Q9):
+
+**Planning session, end of session 36 (overrides the builder's open questions below):** (1) the orchestrator's lock on Orchestrator turn is decided, Factory's `dYd`/`gre`; not a question. (2) The readiness buttons are built as the user chose (decisions.md, session 35, Q9): "Run report" and "Fix" send Droid's own `/readiness-report` and `/readiness-fix`, with a readable line in the chat. Factory's buttons call its web analytics (R:853493-853506), which Daemon has no use for (memory `no-factory-account-concepts`); add that difference to B24e's deviation row. If the readable line needs a Droid patch, stop and ask the planning session.
+
 - Hook HM1 in `ui/ds/composer.luau`: after `plan_row` in the access dropdown's `extra` (about lines 398-428, 1470), a `ui.div { hook = "chat.composer.modes", provide = { modes = { session, options, plan } } }`. The chip's `detail` also says "Mission" when `options.missionMode == "on"` (Factory's `$pa` R:336213). Check first that a place reaches into a Dropdown's popover and that a plugin can write `zeron.context("modes")`.
 - The plugin's Mission row is placed there only on a Droid chat that isn't a child chat. Onboarding opens when Mission is switched on (words `w5u` I:1680-1707). It is dismissed per folder for the run. Continue sends `mission_entry { cwd, acknowledge }` (`MissionEntry` → `{ gate? }`). Cancel leaves Mission off.
 - Readiness buttons "Run report" / "Fix" send `/readiness-report` / `/readiness-fix`. The chat must show a readable line. First read how Droid draws a deferred command's message. If that needs a Droid patch, stop and ask the planning session.
