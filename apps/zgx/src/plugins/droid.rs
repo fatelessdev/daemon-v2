@@ -82,6 +82,8 @@ mod listeners_bridge;
 mod new_chat;
 mod new_workstream;
 mod new_workstream_bridge;
+mod workstream_settings;
+mod workstream_settings_bridge;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
@@ -150,6 +152,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         Some(op) if session_search::OPS.contains(&op) => session_search::call(op, asked),
         // Daemon: New Workstream (new_workstream.rs).
         Some(op) if new_workstream::OPS.contains(&op) => new_workstream::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::NewWorkstream),
+        // Daemon: Workstream settings (workstream_settings.rs).
+        Some(op) if workstream_settings::OPS.contains(&op) => workstream_settings::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::WorkstreamSettings),
         // A workstream's Shared files tab (files.rs).
         Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
         // Its additions and downloads (files_transfers.rs).
@@ -214,6 +218,8 @@ pub enum Asked {
     /// Daemon: New Workstream's folders, check, Start and Discard
     /// (new_workstream.rs, new_workstream_bridge.rs).
     NewWorkstream(new_workstream::Op),
+    /// Daemon: Workstream settings (workstream_settings.rs).
+    WorkstreamSettings(workstream_settings::Op),
 }
 
 /// How an engine call's answer reaches the plugin.

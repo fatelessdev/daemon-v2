@@ -1959,6 +1959,7 @@
         "workspace": "Workspace",
         "cloud": "Cloud",
         "customize": "Customize",
+        "daemon": "Daemon",
         "plugins": "Plugins",
         "browser": "Browser"
       }

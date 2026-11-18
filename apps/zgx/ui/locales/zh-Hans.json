@@ -1959,6 +1959,7 @@
         "workspace": "工作区",
         "cloud": "Cloud",
         "customize": "自定义",
+        "daemon": "Daemon",
         "plugins": "插件",
         "browser": "浏览器"
       }

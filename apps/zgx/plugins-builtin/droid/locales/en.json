@@ -640,5 +640,22 @@
       "connect": "Connecting to this computer",
       "start": "Starting your workstream"
     }
+  },
+  "ws_settings": {
+    "title": "Workstream settings",
+    "menu": "Settings",
+    "all": "All workstreams",
+    "general": "General",
+    "name": "Name",
+    "name_description": "Shown in the sidebar and above the workstream.",
+    "models": "Models",
+    "orchestrator_model": "Orchestrator model",
+    "orchestrator_model_description": "Plans the workstream and coordinates its agents. Applies from its next turn.",
+    "orchestrator_reasoning": "Orchestrator reasoning",
+    "orchestrator_reasoning_description": "Reasoning effort for the orchestrator's next turns.",
+    "agent_model": "Agent model",
+    "agent_model_description": "Model for all agents. Running agents switch at their next turn; Inherit applies only to new agents.",
+    "agent_reasoning": "Agent reasoning",
+    "agent_reasoning_description": "Reasoning effort for all agents. Running agents switch at their next turn; Inherit applies only to new agents."
   }
 }

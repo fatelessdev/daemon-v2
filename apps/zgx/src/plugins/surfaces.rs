@@ -82,8 +82,17 @@ pub fn page(asked: &Json) -> Result<Json, String> {
     if let Some(icon) = name(&asked["icon"], 40) {
         out["icon"] = json!(icon);
     }
+    // Daemon (hook S1): a Settings heading the page is listed under in
+    // place of the sidebar; kept for a built-in plugin's alone (add_page).
+    if let Some(group) = asked["settings"].as_str().filter(|g| SETTINGS_GROUPS.contains(g)) {
+        out["settings"] = json!(group);
+    }
     Ok(out)
 }
+
+/// Daemon: the Settings headings a built-in plugin's page may be listed
+/// under (findings 5.26, Workstream settings: the user, 2026-11-18).
+pub const SETTINGS_GROUPS: &[&str] = &["Daemon"];
 
 fn data(value: &Json) -> Result<Json, String> {
     if value.is_null() {

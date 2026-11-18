@@ -617,6 +617,19 @@ return function(id: string): any
 			return ask("ws_discard", { chat = chat })
 		end,
 	}
+	-- Daemon: Workstream settings (workstream_settings.rs): the window's
+	-- workstreams with their fields, a rename, a field picked ("" Inherit).
+	M.workstream_settings = {
+		list = function(): any
+			return ask("ws_settings", {})
+		end,
+		rename = function(chat: string, title: string): any
+			return ask("ws_rename", { chat = chat, title = title })
+		end,
+		pick = function(chat: string, field: string, value: string): any
+			return ask("ws_pick", { chat = chat, field = field, value = value })
+		end,
+	}
 	function M.launches(): any
 		workstreams()
 		return (heard:get() or {}).launches

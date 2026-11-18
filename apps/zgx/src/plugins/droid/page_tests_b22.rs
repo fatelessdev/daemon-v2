@@ -14,7 +14,11 @@ use super::new_workstream::{Form, Launches, Op, Step};
 type Told = Rc<RefCell<Vec<(String, Json)>>>;
 
 fn page(told: Told) -> TestApp {
-    let entry = crate::ui_dir().join("droid_new_workstream_fixture.luau");
+    page_in("droid_new_workstream_fixture.luau", told)
+}
+
+fn page_in(fixture: &str, told: Told) -> TestApp {
+    let entry = crate::ui_dir().join(fixture);
     let item = builtin("droid");
     let mut app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
@@ -38,6 +42,16 @@ fn page(told: Told) -> TestApp {
                 Ok(super::Asked::NewWorkstream(Op::Check { .. })) => Ok(json!({ "error": null, "git": false })),
                 Ok(super::Asked::NewWorkstream(Op::Start(_))) => Ok(json!({ "chat": "c-new" })),
                 Ok(super::Asked::NewWorkstream(Op::Discard { .. })) => Ok(json!({ "title": "Port billing", "symbol": "bug", "path": "C:/work/billing", "space": "sp1" })),
+                // Workstream settings: the proxy's own rules over a lead's config.
+                Ok(super::Asked::WorkstreamSettings(super::workstream_settings::Op::List)) => {
+                    let models: Vec<zeron_proto::Model> = serde_json::from_value(json!([
+                        { "id": "opus", "label": "Opus", "reasoningLevels": ["low", "high"] },
+                        { "id": "haiku", "label": "Haiku", "reasoningLevels": ["low"] },
+                    ])).unwrap();
+                    let config = json!({ "harness": "droid", "model": "opus", "reasoning": "high", "modelOptions": { "missionMode": "v2" } });
+                    Ok(json!({ "workstreams": [{ "chat": "c-lead", "title": "Port billing", "fields": super::workstream_settings::fields(&config, &models) }] }))
+                }
+                Ok(super::Asked::WorkstreamSettings(_)) => Ok(Json::Null),
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
@@ -114,6 +128,35 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     assert_eq!(asked(&told, "ws_discard"), vec![json!({ "op": "ws_discard", "chat": "c-new" })]);
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "plugin": "droid", "page": "workstreams" })));
     assert!(app.wait_until(|a| a.tree().contains("\"Port billing\"")), "filled in again: {}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// Workstream settings (B22d; Factory's `lrc` R:559484 as a page in
+/// Settings under "Daemon"): a row per workstream, its General's Name and
+/// four model fields as Factory words them, agents inheriting the lead's
+/// model and effort ("Inherit (Opus)", "Inherit (High)"); a pick is asked
+/// as the proxy's `ws_pick`, a rename as `ws_rename`.
+#[test]
+fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
+    let told = Told::default();
+    let mut app = page_in("droid_workstream_settings_fixture.luau", told.clone());
+    assert!(app.wait_until(|a| a.find("role:button \"Port billing\"").is_some()), "{}", app.tree());
+    app.click("role:button \"Port billing\"");
+    assert!(app.wait_until(|a| a.tree().contains("Orchestrator reasoning")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Shown in the sidebar and above the workstream.", "Orchestrator model", "Agent model", "Agent reasoning", "Opus", "Inherit (Opus)", "Inherit (High)"] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.click("role:button \"Inherit (Opus)\"");
+    app.frames(5);
+    app.click("role:listbox >> \"Haiku\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "ws_pick"), vec![json!({ "op": "ws_pick", "chat": "c-lead", "field": "agent_model", "value": "haiku" })], "{:?}", told.borrow());
+    app.type_text("role:textbox \"Name\"", " now");
+    app.key(zgx::input::Key::Enter);
+    app.frames(5);
+    assert_eq!(asked(&told, "ws_rename"), vec![json!({ "op": "ws_rename", "chat": "c-lead", "title": "Port billing now" })], "{:?}", told.borrow());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

@@ -120,6 +120,8 @@
 --                                                            ("panel.tabs")
 --   zeron.page { id, title, icon?, build = function(page) return <node> end }
 --       a page of your own, listed in the sidebar           ("pages.add")
+--       (Daemon: a built-in plugin's page with `settings = "Daemon"` is
+--       listed in Settings under that heading instead: hook S1.)
 --       (What a place gives, `page` and `tab` among it, is read-only: hand
 --       a component props of its own, `Board { page = page }`, not `page`.)
 --   zeron.store(key, default)  what it keeps between runs: :get(), :set(v)
@@ -565,11 +567,11 @@ return function(id: string): any
 				local now = title()
 				if now ~= said then
 					said = now
-					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon })
+					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon, settings = page.settings })
 				end
 			end)
 		else
-			ui.invoke(`{prefix}.add_page`, { id = page.id, title = page.title, icon = page.icon })
+			ui.invoke(`{prefix}.add_page`, { id = page.id, title = page.title, icon = page.icon, settings = page.settings })
 		end
 		if pages_placed then
 			return

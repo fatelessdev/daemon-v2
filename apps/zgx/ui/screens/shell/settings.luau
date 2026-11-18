@@ -177,6 +177,8 @@ local GROUP_KEYS: { [string]: string } = {
 	Cloud = "settings.shell.group.cloud",
 	Customize = "settings.shell.group.customize",
 	Plugins = "settings.shell.group.plugins",
+	-- Daemon (hook S1): its built-in plugins' pages (Workstream settings).
+	Daemon = "settings.shell.group.daemon",
 }
 local function title_of(id: string, title: string): string
 	local known = TITLE_KEYS[id]

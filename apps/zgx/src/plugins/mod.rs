@@ -2916,10 +2916,14 @@ impl Bridge {
             eprintln!("zeron-zgx: plugin {plugin}: add_page without \"pages.add\"");
             return;
         }
-        let page = match surfaces::page(asked) {
+        let mut page = match surfaces::page(asked) {
             Ok(page) => page,
             Err(why) => return eprintln!("zeron-zgx: plugin {plugin}: {why}"),
         };
+        // (Daemon, hook S1: a page in Settings is Zeron's own plugins' alone.)
+        if item.json["builtin"].as_bool() != Some(true) {
+            page.as_object_mut().map(|o| o.remove("settings"));
+        }
         {
             let mut pages = self.pages.borrow_mut();
             let list = pages.entry(plugin.to_string()).or_default();

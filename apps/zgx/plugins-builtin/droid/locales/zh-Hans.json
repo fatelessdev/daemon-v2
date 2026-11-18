@@ -136,5 +136,22 @@
       "connect": "正在连接这台电脑",
       "start": "正在启动你的工作流"
     }
+  },
+  "ws_settings": {
+    "title": "工作流设置",
+    "menu": "设置",
+    "all": "所有工作流",
+    "general": "通用",
+    "name": "名称",
+    "name_description": "显示在侧边栏和工作流上方。",
+    "models": "模型",
+    "orchestrator_model": "编排者模型",
+    "orchestrator_model_description": "规划工作流并协调其智能体。从下一轮开始生效。",
+    "orchestrator_reasoning": "编排者推理",
+    "orchestrator_reasoning_description": "编排者后续轮次的推理强度。",
+    "agent_model": "智能体模型",
+    "agent_model_description": "所有智能体的模型。运行中的智能体在下一轮切换；继承只适用于新智能体。",
+    "agent_reasoning": "智能体推理",
+    "agent_reasoning_description": "所有智能体的推理强度。运行中的智能体在下一轮切换；继承只适用于新智能体。"
   }
 }

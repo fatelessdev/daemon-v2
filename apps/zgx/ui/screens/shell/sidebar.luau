@@ -1637,7 +1637,16 @@ M.Sidebar = ui.component(function(props: Props): Node
 		on_unarchive = function(id: string)
 			sessions.unarchive(id)
 		end,
-		pages = ui.shared("plugins.pages", {} :: { any }),
+		-- (Daemon, hook S1: a page listed in Settings isn't listed here.)
+		pages = ui.computed(function(): { any }
+			local out = {}
+			for _, p in (ui.shared("plugins.pages", {} :: { any }):get() or {}) :: { any } do
+				if p.settings == nil then
+					table.insert(out, p)
+				end
+			end
+			return out
+		end),
 		on_page = function(page: any)
 			route.plugin_page(page.plugin, page.id)
 		end,

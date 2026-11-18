@@ -36,6 +36,8 @@ local about = require("@app/screens/settings/about")
 local cloud_page = require("@app/screens/settings/cloud")
 local billing_page = require("@app/screens/settings/billing")
 local cloud = require("@account/cloud")
+-- Daemon (hook S1): built-in plugins' pages under their Settings heading.
+require("@app/screens/settings/plugin_pages")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 

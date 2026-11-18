@@ -54,6 +54,9 @@ local ledger = require("./ledger_pane")(zeron, droid, parts)
 -- (5.26 Q10), and the launch in the lead's chat (new_workstream.luau).
 local new_workstream = require("./new_workstream")(zeron, droid, parts)
 local Button = require("@ds/button")
+-- Workstream settings, in Settings under "Daemon", and the leads' "Settings"
+-- (workstream_settings.luau; B22d).
+require("./workstream_settings")(zeron, droid, parts)
 
 -- Droid's status line in a Droid chat's turn's working word's place
 -- (status_line.luau; deviation 43).

@@ -93,6 +93,7 @@ impl Bridge {
             Asked::Transfer(ask) => me.upgrade().ok_or("This plugin isn't on")?.droid_transfer(ask),
             // Daemon: New Workstream (new_workstream_bridge.rs).
             Asked::NewWorkstream(op) => Bridge::droid_new_workstream(me.clone(), op).await,
+            Asked::WorkstreamSettings(op) => Bridge::droid_workstream_settings(me.clone(), op).await,
         };
         if let Some(b) = me.upgrade() {
             if let Some((id, _)) = &pausing {
