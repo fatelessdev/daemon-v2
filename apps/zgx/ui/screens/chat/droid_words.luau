@@ -8,16 +8,38 @@
 --
 --   droid_words.placeholder(chat)   the locale key for `chat`, or nil for
 --                                   the chat page's own
+--   droid_words.hold(chat)          while a lead's workstream sets up or
+--                                   failed to (`chat.droid_launches`, the
+--                                   Droid plugin's launches), why nothing
+--                                   can be sent: hook C1, Factory's `Cve`
+--                                   R:878923 and placeholders R:880236
 
 local sessions = require("@account/sessions")
 
 local M = {}
 
 local leads = ui.shared("chat.droid_leads", {} :: { string })
+local launches = ui.shared("chat.droid_launches", {} :: { [string]: any })
+
+local function launch(chat: string?): any
+	if chat == nil then
+		return nil
+	end
+	local now = launches:get()
+	return if type(now) == "table" then now[chat] else nil
+end
+
+function M.hold(chat: string?): string?
+	return if launch(chat) then ui.t("chat.composer.droid_launch_hold"):get() else nil
+end
 
 function M.placeholder(chat: string?): string?
 	if chat == nil then
 		return nil
+	end
+	local l = launch(chat)
+	if l then
+		return if type(l.failed) == "string" then "chat.composer.droid_launch_failed" else "chat.composer.droid_launching"
 	end
 	for _, list in (sessions.now:get().children or {}) :: any do
 		for _, c in list do

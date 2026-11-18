@@ -608,5 +608,37 @@
       "open_automation_named": "Open automation {name}",
       "open_item_in": "Open {item} in {source}"
     }
+  },
+  "new_workstream": {
+    "title": "New Workstream",
+    "name": "Workstream name",
+    "placeholder": "What should this workstream accomplish?",
+    "count": "{count}/{max}",
+    "symbol": "Workstream symbol",
+    "symbol_trigger": "Workstream symbol: {symbol}",
+    "working_directory": "Working directory",
+    "search_folders": "Search projects…",
+    "add_project": "Add new project",
+    "picker_failed": "The folder picker could not be opened.",
+    "checking": "Checking the folder…",
+    "location": "The orchestrator starts in {path}. Agents on this machine start there too.",
+    "enter_to_start": "to start",
+    "cancel": "Cancel",
+    "start": "Start"
+  },
+  "launch": {
+    "title": "Welcome to your workstream!",
+    "setting_up": "Your environment is getting set up. Here's how this workstream works while you wait.",
+    "how": "How this workstream works",
+    "agents_title": "Agents work on their own",
+    "agents_body": "Each owns a piece of the work and reports back to me. Answer their questions here.",
+    "files_title": "Shared notes and plans",
+    "files_body": "What I and the agents write goes into the workstream's shared folder.",
+    "failed_title": "This workstream could not start.",
+    "discard": "Discard",
+    "step": {
+      "connect": "Connecting to this computer",
+      "start": "Starting your workstream"
+    }
   }
 }

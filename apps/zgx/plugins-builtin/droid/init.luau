@@ -50,6 +50,10 @@ type Row = { id: string, chat: string?, title: string?, agents: number, state: s
 local automations = require("./auto_page")(zeron, droid)
 local parts = automations.parts
 local ledger = require("./ledger_pane")(zeron, droid, parts)
+-- New Workstream, opened from this page's head and its empty state for now
+-- (5.26 Q10), and the launch in the lead's chat (new_workstream.luau).
+local new_workstream = require("./new_workstream")(zeron, droid, parts)
+local Button = require("@ds/button")
 
 -- Droid's status line in a Droid chat's turn's working word's place
 -- (status_line.luau; deviation 43).
@@ -110,7 +114,21 @@ zeron.page {
 			h_full = true,
 			p = "$space.6",
 			gap = "$space.4",
-			Text { zeron.t("page.workstreams"), style = "title", heading = 1 },
+			ui.row {
+				w_full = true,
+				items = "center",
+				justify = "between",
+				Text { zeron.t("page.workstreams"), style = "title", heading = 1 },
+				Button {
+					id = "droid-new-workstream-open",
+					size = "sm",
+					on_click = function()
+						new_workstream.open(nil)
+					end,
+					zeron.t("new_workstream.title"),
+				},
+			},
+			new_workstream.Dialog(),
 			-- (Drawn again as a row moves: its words are the key.)
 			ui.presence(function(): string
 				local now = rows()
@@ -128,7 +146,16 @@ zeron.page {
 					return ui.column {}
 				end
 				if #now == 0 then
-					return EmptyState { icon = "list", title = zeron.t("workstreams.empty") }
+					return EmptyState {
+						icon = "list",
+						title = zeron.t("workstreams.empty"),
+						action = {
+							label = zeron.t("new_workstream.title"),
+							on_click = function()
+								new_workstream.open(nil)
+							end,
+						},
+					}
 				end
 				local list: { Node } = {}
 				for _, w in now :: { Row } do

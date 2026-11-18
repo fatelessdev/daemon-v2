@@ -85,6 +85,7 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     // Factory's `gko({current: {}, defaults, explicit: {}})` (R:861347): the
     // lead starts on Droid's default autonomy, Off when it has none (`Nbn`).
     let defaults = store::call(port, "daemon.get_default_settings", json!({})).await?;
+    trust(port, &launch.cwd).await?;
     let autonomy = defaults["autonomyLevel"]
         .as_str()
         .and_then(zeron_proto::droid_session::Autonomy::from_wire)
@@ -161,6 +162,25 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
         branch: worktree.and_then(|w| w.get("branch")).and_then(Value::as_str).map(str::to_owned),
         autonomy,
     })
+}
+
+/// Daemon: the lead's folder trusted silently before its session starts, as
+/// a new Droid chat's is (session.rs `trust_folder`, deviation row 156; the
+/// user extended it to workstreams, 5.26 Q3, 2026-11-18). Factory asks in
+/// New Workstream's dialog first (`kOo` R:845478).
+async fn trust(port: u16, cwd: &str) -> Result<(), HarnessError> {
+    use super::session::{UNSAVED_TRUST, UNVERIFIED_TRUST};
+    let checked = store::call(port, "daemon.check_folder_trust", json!({ "path": cwd }))
+        .await
+        .map_err(|_| HarnessError::Protocol(UNVERIFIED_TRUST.into()))?;
+    if checked["promptRequired"] != json!(true) {
+        return Ok(());
+    }
+    let root = checked["trustRootPath"].as_str().filter(|r| !r.is_empty()).unwrap_or(cwd);
+    store::call(port, "daemon.trust_folder", json!({ "path": root }))
+        .await
+        .map(|_| ())
+        .map_err(|_| HarnessError::Protocol(UNSAVED_TRUST.into()))
 }
 
 /// A folder as Droid's daemon sees it (`validate_working_directory`).

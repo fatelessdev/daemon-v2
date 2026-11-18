@@ -1224,6 +1224,10 @@ local function Composer(): Node
 				local droid = require("@app/screens/chat/droid_words").placeholder(session_id:get())
 				return ui.t(droid or "chat.composer.placeholder"):get()
 			end),
+			-- (Daemon: a Droid workstream setting up holds its Send, C1.)
+			hold = function(): string?
+				return require("@app/screens/chat/droid_words").hold(session_id:get())
+			end,
 			expanded = shown_new,
 			snap = snap,
 			menus_below = shown_new,

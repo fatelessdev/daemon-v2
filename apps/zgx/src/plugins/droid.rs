@@ -80,6 +80,8 @@ mod listener_flow;
 mod listeners;
 mod listeners_bridge;
 mod new_chat;
+mod new_workstream;
+mod new_workstream_bridge;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
@@ -94,6 +96,8 @@ mod page_tests_b19d;
 mod page_tests_b19e;
 #[cfg(test)]
 mod page_tests_b19g;
+#[cfg(test)]
+mod page_tests_b22;
 mod photo_metadata;
 mod progress;
 mod progress_bridge;
@@ -144,6 +148,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // Daemon: Droid's sessions searched for the palette, and a hit opened
         // (session_search.rs).
         Some(op) if session_search::OPS.contains(&op) => session_search::call(op, asked),
+        // Daemon: New Workstream (new_workstream.rs).
+        Some(op) if new_workstream::OPS.contains(&op) => new_workstream::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::NewWorkstream),
         // A workstream's Shared files tab (files.rs).
         Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
         // Its additions and downloads (files_transfers.rs).
@@ -205,6 +211,9 @@ pub enum Asked {
     /// An addition to or a download from a Shared files tab
     /// (files_transfers.rs, files_transfers_bridge.rs).
     Transfer(files_transfers::Ask),
+    /// Daemon: New Workstream's folders, check, Start and Discard
+    /// (new_workstream.rs, new_workstream_bridge.rs).
+    NewWorkstream(new_workstream::Op),
 }
 
 /// How an engine call's answer reaches the plugin.
@@ -375,6 +384,8 @@ pub struct Proxy<S, W, E> {
     /// The workstreams whose roster plugins show, and what every roster
     /// reads (roster.rs).
     pub roster: roster::Rosters<W>,
+    /// Daemon: New Workstream's launches, by chat (new_workstream.rs).
+    pub launches: new_workstream::Launches,
 }
 
 /// The engine's calls behind it.
@@ -411,6 +422,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             files: Default::default(),
             transfers: Default::default(),
             roster: Default::default(),
+            launches: Default::default(),
         }
     }
 }
@@ -539,6 +551,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
             "files": self.files_published(),
             "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
+            "launches": self.launches.published(),
         })
     }
 
@@ -1035,7 +1048,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

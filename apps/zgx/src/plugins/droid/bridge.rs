@@ -23,6 +23,8 @@ const LEADS: &str = "chat.droid_leads";
 /// Those chats' workstreams and spaces, for file links into a shared folder
 /// (ui/screens/chat/droid_links, B16e).
 const SPACES: &str = "chat.droid_spaces";
+/// Daemon: the lead chats whose launch runs or failed (new_workstream.rs).
+const LAUNCHES: &str = "chat.droid_launches";
 
 impl Bridge {
     /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
@@ -386,6 +388,9 @@ impl Bridge {
         // (The message box's words in a lead's chat: H4.)
         let leads = self.droid.borrow().lead_chats();
         self.host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
+        // (A launching lead's message box holds its Send: hook C1.)
+        let launches = self.droid.borrow().launches.published();
+        self.host.shared(LAUNCHES, json_value(&json!({}))).set(json_value(&launches));
         let spaces = self.droid.borrow().lead_spaces();
         self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
         let (value, to): (Value, Vec<Shared>) = {

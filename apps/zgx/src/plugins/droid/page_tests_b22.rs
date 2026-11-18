@@ -1,0 +1,119 @@
+//! Daemon: New Workstream and its launch (B22a, B22b; findings 5.26) on the
+//! Workstreams page beside a lead's chat (ui/droid_new_workstream_fixture.
+//! luau): the plugin's asks answered as the proxy's ops would be, the
+//! launches published as the proxy publishes them.
+
+use std::{cell::RefCell, rc::Rc};
+
+use serde_json::{Value as Json, json};
+use zgx_script::{ScriptHost, Value, testing::TestApp};
+
+use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::new_workstream::{Form, Launches, Op, Step};
+
+type Told = Rc<RefCell<Vec<(String, Json)>>>;
+
+fn page(told: Told) -> TestApp {
+    let entry = crate::ui_dir().join("droid_new_workstream_fixture.luau");
+    let item = builtin("droid");
+    let mut app = TestApp::new(move |runtime| {
+        let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+        expose_surface(&host);
+        expose_own(&host, "droid");
+        locales::publish(&host, "droid", &builtin_dir().join("droid"));
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations", "droid_watch_listeners", "droid_watch_progress", "droid_watch_files", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
+            let (heard, key) = (told.clone(), name.to_string());
+            host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), value_json(&v))));
+        }
+        for name in ["zeron.open", "fixture.sent"] {
+            let (heard, key) = (told.clone(), name.to_string());
+            host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), value_json(&v))));
+        }
+        let heard = told.clone();
+        host.async_action("plugin.droid.droid_call", move |v: Value| {
+            let v = value_json(&v);
+            heard.borrow_mut().push(("droid_call".into(), v.clone()));
+            let answer = match super::call(&v, |p| p == "droid") {
+                Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [{ "space": "sp1", "name": "billing", "path": "C:/work/billing" }], "start": 0 })),
+                Ok(super::Asked::NewWorkstream(Op::Check { .. })) => Ok(json!({ "error": null, "git": false })),
+                Ok(super::Asked::NewWorkstream(Op::Start(_))) => Ok(json!({ "chat": "c-new" })),
+                Ok(super::Asked::NewWorkstream(Op::Discard { .. })) => Ok(json!({ "title": "Port billing", "symbol": "bug", "path": "C:/work/billing", "space": "sp1" })),
+                Ok(_) => Ok(Json::Null),
+                Err(e) => Err(e),
+            };
+            async move { answer.map(|a| json_value(&a)) }
+        });
+        host.set_plugins(item.plugin().into_iter().collect());
+        host
+    });
+    app.ui.scene.borrow_mut().resize(1300., 800.);
+    app.frames(10);
+    app
+}
+
+/// The proxy's launches published, to the plugin and the window.
+fn publish(app: &mut TestApp, launches: &Launches) {
+    let out = json!({ "workstreams": [], "launches": launches.published() });
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
+    app.host.shared("chat.droid_launches", Value::Nil).set(json_value(&launches.published()));
+    app.frames(5);
+}
+
+fn asked(told: &Told, op: &str) -> Vec<Json> {
+    told.borrow().iter().filter(|(k, v)| k == "droid_call" && v["op"] == op).map(|(_, v)| v.clone()).collect()
+}
+
+/// Factory's Start (`dKd` R:861225): the dialog closes and the lead's chat
+/// opens at once, the launch shown in it: the step over the transcript,
+/// Send held with "Available once your workstream is ready." and the
+/// placeholder "Setting up your workstream…" (`Cve`, R:880236). A failure
+/// says "This workstream could not start." with Discard, which reopens the
+/// dialog with what was typed (`mKd` R:861726).
+#[test]
+fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
+    let told = Told::default();
+    let mut app = page(told.clone());
+    let mut launches = Launches::default();
+    publish(&mut app, &launches);
+
+    app.click("#droid-new-workstream-open");
+    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.tree().contains("The orchestrator starts in C:/work/billing.")), "{}", app.tree());
+    assert!(app.tree().contains("0/120"), "the count: {}", app.tree());
+    app.type_text("role:textbox \"Workstream name\"", "  Port billing ");
+    app.frames(5);
+    app.click("role:button \"Start\"");
+    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "the dialog closes: {}", app.tree());
+    let start = asked(&told, "ws_start");
+    assert_eq!(start, vec![json!({ "op": "ws_start", "title": "Port billing", "symbol": "flag", "path": "C:/work/billing", "space": "sp1" })]);
+    assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "session": "c-new" })), "{:?}", told.borrow());
+
+    // The launch, as the proxy keeps it.
+    launches.begin("c-new", Form { title: "Port billing".into(), symbol: Some("flag".into()), path: "C:/work/billing".into(), space: Some("sp1".into()) });
+    launches.step("c-new", Step::Start);
+    publish(&mut app, &launches);
+    let tree = app.tree();
+    for text in ["Welcome to your workstream!", "Starting your workstream", "Setting up your workstream…"] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.type_text("role:textbox \"Message\"", "go");
+    app.key(zgx::input::Key::Enter);
+    app.frames(5);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "fixture.sent"), "nothing is sent while it sets up");
+
+    // It failed: said, with Discard.
+    launches.fail("c-new", "");
+    publish(&mut app, &launches);
+    let tree = app.tree();
+    for text in ["This workstream could not start.", "The workstream could not start."] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    assert!(!tree.contains("Starting your workstream"), "{tree}");
+    app.click("role:button \"Discard\"");
+    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "the dialog again: {}", app.tree());
+    assert_eq!(asked(&told, "ws_discard"), vec![json!({ "op": "ws_discard", "chat": "c-new" })]);
+    assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "plugin": "droid", "page": "workstreams" })));
+    assert!(app.wait_until(|a| a.tree().contains("\"Port billing\"")), "filled in again: {}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}

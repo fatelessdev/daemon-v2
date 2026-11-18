@@ -61,9 +61,9 @@ pub(super) type Input =
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Factory's `cwdValidation.unableToVerifyFolderTrust` (I:3741-3742).
-const UNVERIFIED_TRUST: &str = "Unable to verify folder trust. Please try again.";
+pub(super) const UNVERIFIED_TRUST: &str = "Unable to verify folder trust. Please try again.";
 /// Factory's `settings.trustFolderDialog` save failure (I:3746).
-const UNSAVED_TRUST: &str = "Failed to save trust decision.";
+pub(super) const UNSAVED_TRUST: &str = "Failed to save trust decision.";
 /// Image types Droid inlines from a path.
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// Droid's subagent tools (by tool id): off when Zeron's side chats replace them.

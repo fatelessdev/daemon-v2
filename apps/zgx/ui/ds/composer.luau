@@ -282,6 +282,10 @@ export type Props = {
 	-- Nothing can be written (a chat archived, an agent gone): dimmed, the
 	-- notice saying why.
 	disabled: (boolean | () -> boolean)?,
+	-- Daemon: while it says why, nothing is sent (Send takes no click and
+	-- no Enter, its tooltip saying why) and the model and access pickers
+	-- are off; typing goes on (a Droid workstream setting up, hook C1).
+	hold: (() -> string?)?,
 	-- What `@`, `/` and `$` offer.
 	mentions: any?,
 	-- Short of room (the caller knows; else the pill's own width says).
@@ -1069,6 +1073,9 @@ return ui.component(function(props: Props): Node
 	local function disabled(): boolean
 		return read(props.disabled) == true
 	end
+	local function held(): string?
+		return if props.hold then props.hold() else nil
+	end
 	local function dictating(): boolean
 		return props.dictating ~= nil and props.dictating:get()
 	end
@@ -1127,6 +1134,9 @@ return ui.component(function(props: Props): Node
 			return
 		end
 		if not string.find(text, "%S") and not has_cargo() then
+			return
+		end
+		if held() then
 			return
 		end
 		if props.on_send then
@@ -1479,7 +1489,8 @@ return ui.component(function(props: Props): Node
 		on_click = props.on_dictate,
 		Icon { name = "microphone", size = 18 },
 	})
-	local send_button = Button {
+	local function make_send(): Node
+		return Button {
 		shape = "pill",
 		size = "sm",
 		icon = true,
@@ -1487,12 +1498,37 @@ return ui.component(function(props: Props): Node
 			return locale.s(if running and running:get() then "ds.composer.queue_message" else "ds.composer.send_message")
 		end,
 		disabled = function()
-			return disabled() or not (has_text() or has_cargo() or dictating())
+			return disabled() or held() ~= nil or not (has_text() or has_cargo() or dictating())
 		end,
 		on_press = if spoken then spoken.on_send_press else nil,
 		on_click = send,
 		Icon { name = "arrow-up", size = 14 },
 	}
+	end
+	local send_button = make_send()
+	-- (Daemon: why it's held, over it, hook C1.)
+	if props.hold then
+		send_button = ui.presence(function(): string
+			return held() or ""
+		end, function(why: string): Node
+			return if why == "" then make_send() else ui.div { tooltip = why, tooltip_delay = 0, make_send() }
+		end)
+	end
+	-- (Daemon: the pickers off while held, hook C1.)
+	local function held_off(node: Node): Node
+		if not props.hold then
+			return node
+		end
+		return ui.div {
+			pointer_events = function(): string?
+				return if held() then "none" else nil
+			end,
+			opacity = function(): number
+				return if held() then (ui.theme.get("zeron.disabled") :: number?) or 0.4 else 1
+			end,
+			node,
+		}
+	end
 	local stop_button = Button {
 		shape = "pill",
 		size = "sm",
@@ -2045,7 +2081,7 @@ return ui.component(function(props: Props): Node
 		-- The access mode first, then where it works.
 		if access then
 			-- (Out of plugins' reach: it says what the agent may do unasked.)
-			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, hook = false, access })
+			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, hook = false, held_off(access) })
 		end
 		if props.branch then
 			local checkout = props.checkout
@@ -2267,7 +2303,7 @@ return ui.component(function(props: Props): Node
 				on_resize = measure(right_w, "w"),
 				items = "center",
 				shrink = 0,
-				ui.row { on_resize = measure(model_w, "w"), items = "center", shrink = 0, model },
+				ui.row { on_resize = measure(model_w, "w"), items = "center", shrink = 0, held_off(model) },
 				if props.usage
 					then ui.show(function(): boolean
 						local u = (props.usage :: () -> Usage?)()

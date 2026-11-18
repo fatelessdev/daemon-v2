@@ -1,0 +1,224 @@
+//! Daemon: New Workstream and its launch (findings 5.26, B22a and B22b), as
+//! the Factory desktop app starts one (`Kef` R:1057169, `dKd` R:861225,
+//! `uKd` R:861281, `mKd` R:861726). The dialog's folders, its folder check,
+//! Start and Discard come here as `droid_call` ops; the launch's state, the
+//! step it is on or why it failed, is kept per chat and published as
+//! `launches = { [chat] = { step, failed? } }` (and to the window as
+//! `chat.droid_launches`, which the message box reads: hook C1).
+//!
+//! Start makes the lead's chat and answers with it at once, so the dialog
+//! closes and the chat opens while the launch runs (`dKd`: the optimistic
+//! session, then the navigation, then the dialog closed); the launch goes on
+//! in the background (new_workstream_bridge.rs), wherever the window is
+//! (`hKd` R:1047427). Its two steps are this computer's (row 69: no
+//! computers): "connect" reads Droid's defaults, "start" initializes the
+//! lead (`LaunchDroidWorkstream`). Discard deletes the chat (nothing
+//! started) and hands back what was typed, for the dialog to reopen with.
+//!
+//! The user's calls (5.26 section 7, 2026-11-18): the folders are this
+//! device's projects (Q2), the lead's folder is trusted silently (Q3, in the
+//! engine), no branch field yet (Q4), the lead starts on Droid's default
+//! model (Q9).
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value as Json, json};
+use zeron_proto::{AccessMode, ChatConfig, HarnessId, SandboxLevel};
+
+use super::automations::{BIND_DROID_SESSION, MUTATE};
+
+pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
+pub const DROID_DEFAULTS: &str = "DroidDefaults";
+pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
+
+pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_start", "ws_discard"];
+
+/// Factory's name limit (`zui`, R:1056556).
+pub const NAME_MAX: usize = 120;
+
+/// `missionLaunch.startFailed` (R:861498): a failure with no words of its own.
+pub const START_FAILED: &str = "The workstream could not start.";
+
+/// What New Workstream's form holds as Start is pressed (its prefill again
+/// after Discard).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Form {
+    pub title: String,
+    pub symbol: Option<String>,
+    pub path: String,
+    /// The project it is in, when it is one of this device's.
+    pub space: Option<String>,
+}
+
+impl Form {
+    pub fn json(&self) -> Json {
+        json!({ "title": self.title, "symbol": self.symbol, "path": self.path, "space": self.space })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Op {
+    /// This device's projects, and the one to start from (the open chat's).
+    Folders { chat: Option<String> },
+    Check { path: String },
+    Start(Form),
+    Discard { chat: String },
+}
+
+pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
+    let field = |k: &str| asked[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    Some(match op {
+        "ws_folders" => Ok(Op::Folders { chat: field("chat") }),
+        "ws_check_folder" => field("path").map(|path| Op::Check { path }).ok_or_else(|| "Which folder?".to_string()),
+        "ws_start" => {
+            let title = field("title").unwrap_or_default();
+            // (`rt` R:1057350: a trimmed name of 1 to 120.)
+            if title.is_empty() || title.encode_utf16().count() > NAME_MAX {
+                return Some(Err("Name the workstream (120 characters at most)".into()));
+            }
+            match field("path") {
+                Some(path) => Ok(Op::Start(Form { title, symbol: field("symbol"), path, space: field("space") })),
+                None => Err("Choose a working directory".into()),
+            }
+        }
+        "ws_discard" => field("chat").map(|chat| Op::Discard { chat }).ok_or_else(|| "Which workstream?".to_string()),
+        _ => return None,
+    })
+}
+
+/// This device's projects as the dialog offers them, `{ folders: [{ space,
+/// name, path }], start }`: `start` the open chat's project, else the first.
+pub fn folders(spaces: &Json, chats: &Json, here: &str, chat: Option<&str>) -> Json {
+    let mine: Vec<&Json> = spaces
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["deviceId"].as_str() == Some(here) && s["path"].as_str().is_some_and(|p| !p.is_empty()))
+        .collect();
+    let open = chat.and_then(|c| chats.as_array()?.iter().find(|x| x["id"].as_str() == Some(c))).and_then(|c| c["spaceId"].as_str());
+    let start = open.and_then(|o| mine.iter().position(|s| s["id"].as_str() == Some(o))).unwrap_or(0);
+    let rows: Vec<Json> = mine
+        .iter()
+        .map(|s| {
+            let path = s["path"].as_str().unwrap_or_default();
+            let name = s["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| last_part(path));
+            json!({ "space": s["id"], "name": name, "path": path })
+        })
+        .collect();
+    json!({ "folders": rows, "start": if rows.is_empty() { Json::Null } else { json!(start) } })
+}
+
+fn last_part(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// The folder check's answer as the dialog reads it, `{ error?, git }`.
+pub fn checked(reply: Result<Json, String>) -> Json {
+    match reply {
+        Ok(check) => json!({ "error": check["error"], "git": check["isGitRepository"] == true }),
+        Err(why) => json!({ "error": why, "git": false }),
+    }
+}
+
+/// The lead's chat config: a Droid chat in workstream mode on Droid's
+/// default model (no model: Factory's `j` sends none, R:861355; Q9), its
+/// autonomy Droid's default once the launch reports it.
+pub fn lead_config() -> ChatConfig {
+    let mut options = serde_json::Map::new();
+    options.insert(zeron_proto::mission::MISSION_MODE_OPTION.into(), zeron_proto::mission::MISSION_V2.into());
+    ChatConfig {
+        harness: HarnessId::Droid,
+        model: None,
+        reasoning: None,
+        model_options: options,
+        sandbox: SandboxLevel::WorkspaceWrite,
+        access: AccessMode::default(),
+        plan: false,
+    }
+}
+
+/// The engine calls that make the lead's chat `chat` before the launch: the
+/// chat in its project (else on this device) at the folder, then its name
+/// (`dKd`'s optimistic session, listed at once with its title).
+pub fn chat_calls(chat: &str, form: &Form, here: &str) -> Vec<(&'static str, Json)> {
+    let mut create = json!({ "op": "createChat", "chatId": chat, "cwd": form.path, "config": lead_config() });
+    match &form.space {
+        Some(space) => create["spaceId"] = json!(space),
+        None => create["deviceId"] = json!(here),
+    }
+    vec![(MUTATE, create), (MUTATE, json!({ "op": "renameChat", "chatId": chat, "title": form.title }))]
+}
+
+/// The launch's call (`uKd`'s `initialize_session`, through the engine).
+pub fn launch_params(form: &Form) -> Json {
+    json!({ "cwd": form.path, "title": form.title, "config": lead_config(), "symbol": form.symbol })
+}
+
+/// The engine calls after the lead started (`lead`, the launch's answer):
+/// the chat bound to its session at its folder, and its autonomy taken
+/// (`gko`: Droid's default), as the GPUI dialog's Start did.
+pub fn started_calls(chat: &str, form: &Form, lead: &Json) -> Vec<(&'static str, Json)> {
+    let session = lead["sessionId"].as_str().unwrap_or_default();
+    let cwd = lead["cwd"].as_str().unwrap_or(&form.path);
+    let mut calls = vec![(BIND_DROID_SESSION, json!({ "chatId": chat, "sessionId": session, "cwd": cwd }))];
+    if let Some(level) = lead["autonomyLevel"].as_str().and_then(zeron_proto::droid_session::Autonomy::from_wire) {
+        let mut config = lead_config();
+        config.model_options.insert(zeron_proto::droid_session::AUTONOMY_OPTION.into(), json!(level.wire()));
+        config.access = level.access();
+        calls.push((MUTATE, json!({ "op": "setChatConfig", "chatId": chat, "config": config })));
+    }
+    calls
+}
+
+/// Where a launch is (`oKd`'s two local steps).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Connect,
+    Start,
+}
+
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub step: Step,
+    pub failed: Option<String>,
+    pub form: Form,
+}
+
+/// The launches under way or failed, by chat (`goe`, R:861123).
+#[derive(Debug, Default)]
+pub struct Launches {
+    by_chat: BTreeMap<String, Launch>,
+}
+
+impl Launches {
+    pub fn begin(&mut self, chat: &str, form: Form) {
+        self.by_chat.insert(chat.to_string(), Launch { step: Step::Connect, failed: None, form });
+    }
+    pub fn step(&mut self, chat: &str, step: Step) {
+        if let Some(l) = self.by_chat.get_mut(chat) {
+            l.step = step;
+        }
+    }
+    /// The launch failed: its words, or Factory's when it has none.
+    pub fn fail(&mut self, chat: &str, why: &str) {
+        if let Some(l) = self.by_chat.get_mut(chat) {
+            let why = why.trim();
+            l.failed = Some(if why.is_empty() { START_FAILED.to_string() } else { why.to_string() });
+        }
+    }
+    /// Done (the launch deleted, R:861527), or discarded: what was typed.
+    pub fn end(&mut self, chat: &str) -> Option<Form> {
+        self.by_chat.remove(chat).map(|l| l.form)
+    }
+    pub fn published(&self) -> Json {
+        let mut out = serde_json::Map::new();
+        for (chat, l) in &self.by_chat {
+            let step = match l.step {
+                Step::Connect => "connect",
+                Step::Start => "start",
+            };
+            out.insert(chat.clone(), json!({ "step": step, "failed": l.failed }));
+        }
+        Json::Object(out)
+    }
+}

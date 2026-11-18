@@ -599,6 +599,29 @@ return function(id: string): any
 		end,
 	}
 
+	-- Daemon: New Workstream (apps/zgx/src/plugins/droid/new_workstream.rs):
+	-- this device's projects and the one to start on, a folder checked
+	-- ({ error?, git }), Start ({ chat }, the launch running on) and Discard
+	-- (what was typed); and the launches, `{ [chat] = { step, failed? } }`.
+	M.new_workstream = {
+		folders = function(chat: string?): any
+			return ask("ws_folders", { chat = chat or ui.null })
+		end,
+		check = function(path: string): any
+			return ask("ws_check_folder", { path = path })
+		end,
+		start = function(form: { [string]: any }): any
+			return ask("ws_start", form)
+		end,
+		discard = function(chat: string): any
+			return ask("ws_discard", { chat = chat })
+		end,
+	}
+	function M.launches(): any
+		workstreams()
+		return (heard:get() or {}).launches
+	end
+
 	function M.folder(title: string?): any
 		return ask("folder", { title = title or "" })
 	end

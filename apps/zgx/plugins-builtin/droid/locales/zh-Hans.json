@@ -104,5 +104,37 @@
     "section": "在会话中",
     "untitled": "未命名会话",
     "matches": "{n, plural, other {# 处匹配}}"
+  },
+  "new_workstream": {
+    "title": "新建工作流",
+    "name": "工作流名称",
+    "placeholder": "这个工作流要完成什么？",
+    "count": "{count}/{max}",
+    "symbol": "工作流图标",
+    "symbol_trigger": "工作流图标：{symbol}",
+    "working_directory": "工作目录",
+    "search_folders": "搜索项目…",
+    "add_project": "添加新项目",
+    "picker_failed": "无法打开文件夹选择器。",
+    "checking": "正在检查文件夹…",
+    "location": "编排者从 {path} 开始。此机器上的智能体也从这里开始。",
+    "enter_to_start": "开始",
+    "cancel": "取消",
+    "start": "开始"
+  },
+  "launch": {
+    "title": "欢迎来到你的工作流！",
+    "setting_up": "你的环境正在设置中。等待时，先了解这个工作流如何运作。",
+    "how": "这个工作流如何运作",
+    "agents_title": "智能体各自工作",
+    "agents_body": "每个智能体负责一部分工作并向我汇报。在这里回答它们的问题。",
+    "files_title": "共享笔记和计划",
+    "files_body": "我和智能体写下的内容会放进工作流的共享文件夹。",
+    "failed_title": "这个工作流无法启动。",
+    "discard": "放弃",
+    "step": {
+      "connect": "正在连接这台电脑",
+      "start": "正在启动你的工作流"
+    }
   }
 }

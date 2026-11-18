@@ -91,6 +91,8 @@ impl Bridge {
             // A workstream's Shared files tab (files_bridge.rs).
             Asked::Files(op) => me.upgrade().ok_or("This plugin isn't on")?.droid_files_op(op),
             Asked::Transfer(ask) => me.upgrade().ok_or("This plugin isn't on")?.droid_transfer(ask),
+            // Daemon: New Workstream (new_workstream_bridge.rs).
+            Asked::NewWorkstream(op) => Bridge::droid_new_workstream(me.clone(), op).await,
         };
         if let Some(b) = me.upgrade() {
             if let Some((id, _)) = &pausing {
