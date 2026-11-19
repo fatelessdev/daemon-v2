@@ -24,6 +24,12 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >   - The seed's folder isn't a project for New Workstream.
 >
 >   Then rerun the BLOCKED items (2 loops, 5 worktree lead and palette, 6a-c).
+>
+> - **R39's fixes stopped mid-way on the user's word (session 42); continue from `briefs/R39-fixes-handoff.md`.**
+>   - Bug A's cause is found. A chat opened beside its lead (a split) gets no `chat.transcript`/`chat.transcript.head` hooks: they live only on the chat page, not in `lane_tab.luau`. So every Droid plugin place is missing in a split: the status line (hence "Interrupted"), the mission header, the Plan opener.
+>   - Its fix is in `briefs/r39fix-wip.patch` (applies cleanly). It's untested: write the red test, then apply.
+>   - B, C and D are not started. C and D may share A's cause.
+>   - The rig builder (front.ps1, the Loop tool for `MAKE_LOOPS`, the seed folder as a project) was still running at this point. Its notes go into the R39 brief's "Rig changes for R40".
 > - **Older next steps (R39 has run them):** the round's in-app check (Haiku), with these items:
 >   - B28's pill and section, and 5.32's "after A/B" items;
 >   - R38 bug 2 with the fitted window: Approve Mission, then the mission starts;
