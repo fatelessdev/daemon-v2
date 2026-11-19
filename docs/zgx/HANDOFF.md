@@ -6,18 +6,18 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-20, session 44: the upstream Zeron merge is done (`0ffdd38d`, 169 commits to `e393c4a8`), GPUI retired. Its in-app check R44 (`briefs/R44-in-app-check.md`) is next, then R43's small leftovers.**
+> **State as of 2026-11-20, session 44: the upstream Zeron merge is done (`0ffdd38d`, 169 commits to `e393c4a8`), GPUI retired, and R44 passed it in the app (`20261119T191641Z-r44-in-app`). R43's small leftovers are next.**
 >
 > **Next, in this order:**
 >
-> 1. **R44, the in-app check after the merge** (Haiku 5.5 at high, `briefs/R44-in-app-check.md`): a lead and its card, the autonomy chip (no Auto row on Droid), a mission after a relaunch, the review card in both layouts, the loops pill, Mission Control, stderr. Check its key shots; fix what fails.
-> 2. **Small leftovers** (R43's Result):
->    - The attention card and the Agents list name a fresh agent "Agent <id>" (Factory's fallback; does Factory's card take the spawn's title later? Read its card name source first).
+> 1. **Small leftovers** (R43's and R44's Results):
+>    - The attention card named a fresh agent "Agent <id>" in R43 and "Asker" in R44: the name follows the spawn's title once it lands. Check against Factory's card name source only if it shows again.
+>    - R44's rig notes: tell two same-named leads apart (the test data keeps old ones), run `zgx-test.ps1`'s launch in the background, and name serve.ts's `mcp-proxy` children in the teardown.
 >    - Mission on a new-chat page, then a plugin page, then New chat keeps Mission (`e95ffc0e`'s note).
 >    - `wider/zgx-workstreams.ts` still checks the retired Workstreams page.
 >    - The test data holds 20-odd "Release train" chats from old runs.
 >    - The journeys' shared-folder check runs `droid space write` with the `droid` on PATH (`C:\Users\dashi\bin\droid`), which has no `space`: 2 checks fail. Point the rig's sessions at the built Droid.
-> 3. Then "Do next" below: the never-ticked items, the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
+> 2. Then "Do next" below: the never-ticked items, the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
 >
 > **Done in session 44 (the merge, `0ffdd38d`):**
 >
@@ -28,6 +28,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >   - idle stop and warm starts are per-driver opt-ins Droid doesn't take: a Droid run keeps its 30-minute window and starts nothing early (warming Droid would be new behaviour, not built);
 >   - the background band lists Zeron's `run_command` commands beside Droid's own (B9).
 > - AGENTS.md's GPUI paragraph rewritten (GPUI code read with `git show b81032c7:crates/ui/...`); `briefs/README.md` "Every brief" rule 4 says the same; MEMORY.md `install-new-builds` on hold until zgx is packaged; the skill's GPUI-only `features/app-drive.md` deleted and its pointers moved to `zgx-app.md`. `scripts/package-daemon-windows.ps1` still packs the GPUI `zeron.exe`: rewrite it when zgx is packaged (its Droid and keys parts carry over).
+> - R44 in the app (Haiku, shots 05, 08, 14 checked): a lead and its card, the autonomy chip (Droid's four levels, no Auto; Zeron's modes with Auto on a Claude model), a mission after a relaunch (PLANNING, Mission details by itself), the loops pill, Mission Control, no droid-plugin lint.
 > - Tests: zgx wide run 427 passed, the 2 known failures; engine droid/titles 56; proto droid 6; harness droid 141 passed, the 6 known `workstream_launch`; journeys 160 passed, 2 failed (the rig's `droid space`, above).
 >
 > **Repository and rig right now:**
