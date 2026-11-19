@@ -1,10 +1,12 @@
 # B26: Models and defaults on zgx (session 35; building since session 37)
 
-## Where it stands (session 37, the B26 builder; rewritten after each step)
+## Where it stands (the B26 builder; rewritten after each step)
 
-- **B26a done**, `b40a6c85` on `claude/zgx-upstream-merge-349f10`: the engine marks Droid's default model (`catalog::models(result, default_id)`, `discover_models` also reads `daemon.get_default_settings`); the engine lists Droid's catalog again after `UpdateDroidDefaults` with `modelId` and after `DroidDaemonCall` upsert/delete custom model (`EngineRpc::list_models`, `relist_droid` in `crates/engine/src/rpc.rs`). Rows 125 (reworded) and 195 (new). Test: journey `default-model` (worktree's untracked `.claude/skills/verify-droid-harness/journeys/default-model.ts` + `wider/b26_engine.rs`), red then green. Engine and zgx exes rebuilt from the clean tree after the commit.
-- **Paused** at the planning session's word for B24's in-app check; to resume with **B26b** (Session Defaults: General and Spec Mode). Nothing uncommitted.
-- Known for B26b on: zgx's composer re-reads a catalog only on `chat.catalog` or `crate::chat::accounts_changed("", "acp.daemon-droid")`, so the zgx proxy must call that after a default-model or custom-model save. The engine's harness id for Droid is `acp.daemon-droid`, not `droid` (`workstream_settings_bridge.rs` asks `ListModels {harness: "droid"}`, which the engine refuses: check). The rig's Droid refuses every `daemon.update_session_defaults`, so a save can't be checked E2E on it until that is understood.
+- **B26a done**, `b40a6c85`: the engine marks Droid's default model and lists Droid's catalog again after a default-model or custom-model save. Rows 125 (reworded), 195. Test: journey `default-model` (worktree's untracked `.claude/skills/verify-droid-harness/journeys/default-model.ts` + `wider/b26_engine.rs`), red then green.
+- **B22d bug fixed**, `46096c46`: Workstream settings asked `ListModels {harness: "droid"}`; now `HarnessId::Droid`. Test `every_harness_the_proxy_names_is_one_the_engine_knows`, red then green.
+- **B26b done**, `73d70392`: Settings › Session Defaults (General, Spec Mode) under "Daemon" (`session_defaults.luau`, proxy `session_defaults.rs` + `_bridge.rs`, ops `sd_get`/`sd_set`). Rows 196, 197. Test: property `a_saved_key_reads_back_and_leaves_the_rest` (red with a shallow merge). The save-and-read-back journey is skipped: the rig's Droid refuses every `daemon.update_session_defaults`. Not driven in the app yet.
+- **Next:** B26c (Compaction, Subagent Task Models on the same page), then B26d-i in 5.29's order; and one small commit fixing the Droid plugin's lint findings (`mission_tab.luau` 429/446/455 and `new_workstream.luau` 344/425 component-id; `mission_header.luau:34` `$accent/success/warning.solid`; `auto_flow.luau:42` `$border.strong` as outline; `new_workstream.luau:567` `$space.0_5`; the fixture `ui/droid_new_workstream_fixture.luau:62` state-in-builder).
+- How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs/README.md`, "Every brief". The user's go-ahead: "Okay i like them build them all" (2026-11-18).
