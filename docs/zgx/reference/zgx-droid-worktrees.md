@@ -1,6 +1,6 @@
 ---
 title: Worktrees and branches on zgx (B27a-f)
-kind: builder's reference (B27's keep-file)
+kind: builder's reference (from B27's keep-file)
 checked: afd92939
 sources:
   - apps/zgx/src/plugins/droid/branch_choice.rs
@@ -11,6 +11,10 @@ sources:
   - apps/zgx/plugins-builtin/droid/branch_field.luau
   - apps/zgx/plugins-builtin/droid/worktrees_page.luau
   - apps/zgx/plugins-builtin/droid/worktree_delete.luau
+  - apps/zgx/plugins-builtin/droid/archive_guard.luau
+  - apps/zgx/plugins-builtin/droid/menu_row.luau
+  - apps/zgx/ui/screens/shell/droid_archive.luau
+  - apps/zgx/ui/screens/shell/sidebar.luau
   - apps/zgx/src/plugins/droid/new_workstream.rs
   - apps/zgx/src/plugins/droid/new_workstream_bridge.rs
   - crates/engine/src/droid_session.rs
@@ -18,6 +22,8 @@ sources:
 ---
 
 # Worktrees and branches on zgx (B27a-f)
+
+Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Merged from B27's keep-file in session 41. Hook A1 is also described in `apps/zgx/docs/plugins.md`.
 
 Map for whoever touches these next. Factory lines: R = `references/re/factory-re/extracted/pretty/renderer-index.js`, I = `i18n-en.js` (main checkout). The decodes are also a row of `references/re/factory-map.md` ("New Workstream's branch field and worktree").
 
