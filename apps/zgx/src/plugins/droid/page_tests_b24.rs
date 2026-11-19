@@ -491,6 +491,18 @@ fn the_mission_header_pauses_a_running_mission_and_resumes_a_paused_one_resuming
     let told = Told::default();
     let mut app = page_in("droid_mission_header_fixture.luau", told.clone(), answer, Rc::new(|_: &Json| Ok(json!({}))));
     assert_eq!(app.error(), None);
+    // R41 bug C: the mission's chats first heard, then another publish
+    // before the next frame (a relaunch's burst: the listing, the rosters):
+    // the header still asks for the mission. (Its ask, deferred in the
+    // effect that follows the chat, went with that effect's next run.)
+    let droid = app.host.shared("plugin.droid.droid", Value::Nil);
+    let chats = json!({ "mission_chats": { "c-orch": "c-orch", "c-work": "c-orch" }, "mission_workers": { "c-work": "w-sess" }, "mission": {} });
+    droid.set(json_value(&chats));
+    let mut listed = chats.clone();
+    listed["workstreams"] = json!([]);
+    droid.set(json_value(&listed));
+    app.frames(5);
+    assert!(heard(&told, "droid_watch_mission").contains(&json!({ "chat": "c-orch", "on": true })), "the mission asked for: {:?}", told.borrow());
     publish(&mut app, heard_now(&missions));
     let tree = app.tree();
     assert_eq!(tree.matches("#droid-mission-header ").count(), 2, "over both chats: {tree}");
