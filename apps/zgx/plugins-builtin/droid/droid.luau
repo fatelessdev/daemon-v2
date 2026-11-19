@@ -775,6 +775,33 @@ return function(id: string): any
 			return ask("md_close", {})
 		end,
 	}
+	-- Settings › Daemon › Worktrees (worktrees.rs; B27d): the folder and
+	-- the limit, a project's setup profiles, and the editor's rule.
+	M.worktrees = {
+		settings = function(): any
+			return ask("wt_settings", {})
+		end,
+		limit = function(value: any): any
+			return ask("wt_limit", { value = value })
+		end,
+		profiles = function(path: string): any
+			return ask("wt_profiles", { path = path })
+		end,
+		rule = function(draft: { [string]: any }): any
+			return ask("wt_profile_rule", draft)
+		end,
+		save = function(path: string, draft: { [string]: any }): any
+			local asked = table.clone(draft)
+			asked.path = path
+			return ask("wt_profile_save", asked)
+		end,
+		delete = function(path: string, id: string): any
+			return ask("wt_profile_delete", { path = path, id = id })
+		end,
+		copy = function(profile: { [string]: any }): any
+			return ask("wt_profile_copy", profile)
+		end,
+	}
 	-- Daemon: Settings › Custom Models (custom_models.rs): Droid's custom
 	-- models as rows; one removed by its index and model, as the list
 	-- (`revision`) had it, answered with the list again.

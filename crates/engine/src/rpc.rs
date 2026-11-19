@@ -988,6 +988,8 @@ impl EngineRpc {
             build: Some(crate::build_id().to_owned()),
         };
         let github = GitHubCli::new().with_store(repos.data_dir());
+        // Daemon (findings 5.30 Q8): Droid's worktrees go in Zeron's folder.
+        crate::droid_session::follow_worktree_folder(repos.worktree_settings().effective_directory);
         Self {
             voice: sessions.voice_manager(),
             sessions,
@@ -5580,6 +5582,8 @@ impl RpcService for EngineRpc {
                     .set_worktree_settings(settings)
                     .await
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
+                // Daemon (findings 5.30 Q8): Droid's follows Zeron's folder.
+                crate::droid_session::follow_worktree_folder(status.effective_directory.clone());
                 RpcReply::value(&status)
             }
             methods::LIST_FOLDERS => {

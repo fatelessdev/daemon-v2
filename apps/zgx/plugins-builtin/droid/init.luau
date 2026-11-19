@@ -70,6 +70,8 @@ require("./mission_defaults")(zeron, droid, parts)
 require("./workstream_defaults")(zeron, droid, parts)
 -- Then Custom Models (custom_models.luau; B26e).
 require("./custom_models")(zeron, droid, parts)
+-- Then Worktrees (worktrees_page.luau; B27d).
+require("./worktrees_page")(zeron, droid, parts)
 -- The model picker's "Set defaults for {mode} Mode", asked by its gear on
 -- the Droid tab (mode_defaults.luau; B26h, hook M1).
 require("./mode_defaults")(zeron, droid, parts)

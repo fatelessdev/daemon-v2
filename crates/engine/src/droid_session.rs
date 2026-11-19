@@ -46,6 +46,39 @@ pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_j
     .map_err(|e| RpcError::Failed(e.to_string()))
 }
 
+/// Whether this engine keeps Droid's worktree folder in step with Zeron's:
+/// only the app's own engine (`run_managed`), never one a test builds, which
+/// would write to whatever Droid answers on the port.
+static FOLLOWS_WORKTREES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The app's engine starts keeping Droid's worktree folder in step.
+pub(crate) fn follow_worktrees() {
+    FOLLOWS_WORKTREES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Daemon (findings 5.30 Q8, the user's option C, one folder for both):
+/// Droid's worktrees go where Zeron's do. Droid's `worktreeDirectory` is set
+/// to Zeron's worktree folder (`GetWorktreeSettings`' effective directory)
+/// as the engine starts, tried every 5 s for two minutes while Droid's
+/// daemon comes up, and again whenever Settings › General › Git changes it.
+pub(crate) fn follow_worktree_folder(dir: String) {
+    if !FOLLOWS_WORKTREES.load(std::sync::atomic::Ordering::Relaxed) || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        for _ in 0..24 {
+            match defaults(Some(serde_json::json!({ "worktreeDirectory": dir }))).await {
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::debug!(%error, "Droid's worktree folder not set yet");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
+        }
+        tracing::warn!("Droid's worktree folder couldn't follow Zeron's");
+    });
+}
+
 /// `DroidSessionAction`: one of the session's own actions, run on a task of
 /// its own (B19a), whose stack starts at the top of a runtime worker's. In a
 /// debug build `EngineRpc::handle`'s frame alone takes about 1.5 MiB of a

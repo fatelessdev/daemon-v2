@@ -101,6 +101,9 @@ mod new_chat;
 mod new_workstream;
 mod new_workstream_bridge;
 mod workstream_settings;
+mod worktree_rules;
+mod worktrees;
+mod worktrees_bridge;
 mod workstream_settings_bridge;
 mod session_defaults;
 mod session_defaults_bridge;
@@ -193,6 +196,7 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         // Daemon: the model picker's "Set defaults for {mode} Mode" (B26h).
         Some(op) if mode_defaults::OPS.contains(&op) => mode_defaults::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::ModeDefaults),
         Some(op) if custom_models::OPS.contains(&op) => custom_models::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::CustomModels),
+        Some(op) if worktrees::OPS.contains(&op) => worktrees::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Worktrees),
         // A workstream's Shared files tab (files.rs).
         Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
         // Its additions and downloads (files_transfers.rs).
@@ -263,6 +267,8 @@ pub enum Asked {
     SessionDefaults(session_defaults::Op),
     /// Daemon: Settings › Custom Models (custom_models.rs).
     CustomModels(custom_models::Op),
+    /// Daemon: Settings › Daemon › Worktrees (worktrees.rs, worktrees_bridge.rs).
+    Worktrees(worktrees::Op),
     /// Daemon: "Set defaults for {mode} Mode" (mode_defaults.rs).
     ModeDefaults(mode_defaults::Op),
     /// Daemon: a mission's settings, pause or resume (mission_bridge.rs).

@@ -172,6 +172,38 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         }
                     }
                 }
+                // Worktrees (B27d): the proxy's answers over Droid's limit
+                // (saved ones recorded) and the shop's profiles, one local
+                // and one shared, a save adding its profile.
+                Ok(super::Asked::Worktrees(op)) => {
+                    use super::worktrees::{self as wt, Op as Wt};
+                    let settings = |limit: u64| wt::settings(&json!({ "effectiveDirectory": "C:/Users/me/.zeron/worktrees" }), &json!({ "worktreeAutoDeleteLimit": limit }));
+                    let listed = |extra: &[Json]| {
+                        let mut all = vec![
+                            json!({ "id": "p1", "name": "Node install", "script": "npm ci", "source": "local" }),
+                            json!({ "id": "p2", "name": "Repo setup", "script": "make", "initialPrompt": "Read AGENTS.md", "source": "repository" }),
+                        ];
+                        all.extend_from_slice(extra);
+                        wt::profiles(&json!({ "profiles": all }))
+                    };
+                    let added = || -> Vec<Json> { heard.borrow().iter().filter(|(k, _)| k == "wt_profile_saved").map(|(_, v)| json!({ "id": "p3", "name": v["name"], "cleanupScript": v["cleanupScript"], "source": "local" })).collect() };
+                    match op {
+                        Wt::Settings => Ok(settings(15)),
+                        Wt::Limit(None) => Ok(json!({ "limit": null })),
+                        Wt::Limit(Some(n)) => {
+                            heard.borrow_mut().push(("wt_limit_saved".into(), json!(n)));
+                            Ok(settings(n))
+                        }
+                        Wt::Profiles { .. } => Ok(listed(&added())),
+                        Wt::Rule(draft) => Ok(json!({ "blocker": draft.blocker().map(|b| if b == super::worktree_rules::NAME_REQUIRED { "name" } else { "content" }) })),
+                        Wt::Save { path, draft } => {
+                            heard.borrow_mut().push(("wt_profile_saved".into(), draft.params(&path)));
+                            Ok(listed(&added()))
+                        }
+                        Wt::Delete { .. } => Ok(listed(&[])),
+                        Wt::Copy(draft) => Ok(json!({ "text": wt::copy_text(&draft) })),
+                    }
+                }
                 // Set defaults (B26h): the proxy's own panel over Droid's
                 // defaults; a Confirm records its saves and its chat, and
                 // answers what a new chat takes.
@@ -699,4 +731,55 @@ fn set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat() {
     assert!(app.shown("role:tab \"Codex\""), "opened out: {}", app.tree());
     assert!(app.find("#model-picker-defaults").is_none(), "{}", app.tree());
     assert_eq!(app.error(), None);
+}
+
+/// Settings › Daemon › Worktrees (B27d; Factory's `Z$o`, `ONd`, `akc`):
+/// Factory's words over Zeron's folder and Droid's limit; a limit typed
+/// outside 1-100 goes back and nothing is saved, one inside is saved as
+/// `worktreeAutoDeleteLimit`. The shop's profiles Local then Shared, a
+/// shared one viewed, not deleted; Add profile's Save stays off while
+/// `akc`'s rule says why, and sends only the fields filled.
+#[test]
+fn worktrees_saves_a_limit_droid_takes_and_a_profile_akc_allows() {
+    let told = Told::default();
+    let mut app = page_in("droid_worktrees_fixture.luau", told.clone());
+    assert!(app.wait_until(|a| a.tree().contains("Node install")), "{}", app.tree());
+    let tree = app.tree();
+    for text in [
+        "Worktree Settings", "Worktree directory", "C:/Users/me/.zeron/worktrees", "Ephemeral worktrees limit", "worktrees", "Setup profiles",
+        "Configure how new worktrees are set up for a project.", "Local", "Shared", "Setup script", "Repo setup", "Setup script · Droid prompt",
+    ] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    assert!(app.find("role:button \"View Repo setup\"").is_some() && app.find("role:button \"Delete Repo setup\"").is_none(), "{tree}");
+    let limit = "role:spinbutton \"Ephemeral worktrees limit\"";
+    let saved = |told: &Told| -> Vec<Json> { told.borrow().iter().filter(|(k, _)| k == "wt_limit_saved").map(|(_, v)| v.clone()).collect() };
+    app.fill(limit, "0");
+    app.keys("Enter");
+    app.frames(10);
+    assert!(saved(&told).is_empty(), "nothing saved: {:?}", told.borrow());
+    assert_eq!(app.text(limit), "15", "put back: {}", app.tree());
+    app.fill(limit, "30");
+    app.keys("Enter");
+    assert!(app.wait_until(|_| !saved(&told).is_empty()), "{:?}", told.borrow());
+    assert_eq!(saved(&told), vec![json!(30)]);
+    assert_eq!(app.text(limit), "30");
+
+    app.click("#droid-wt-add");
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Add worktree setup profile\"")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.text("#droid-wt-blocker") == "Profile name required"), "{}", app.tree());
+    app.type_text("role:textbox \"Profile name (required)\"", "Docker");
+    assert!(app.wait_until(|a| a.text("#droid-wt-blocker").starts_with("A setup script")), "{}", app.tree());
+    app.click("role:button \"Save\"");
+    app.frames(5);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "wt_profile_saved"), "Save is off: {:?}", told.borrow());
+    app.type_text("role:textbox \"Cleanup script\"", "docker compose down");
+    assert!(app.wait_until(|a| a.text("#droid-wt-blocker").is_empty()), "{}", app.tree());
+    app.click("role:button \"Save\"");
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"Add worktree setup profile\"")), "{}", app.tree());
+    let sent: Vec<Json> = told.borrow().iter().filter(|(k, _)| k == "wt_profile_saved").map(|(_, v)| v.clone()).collect();
+    assert_eq!(sent, vec![json!({ "cwd": r"C:\work/billing", "name": "Docker", "cleanupScript": "docker compose down" })]);
+    assert!(app.wait_until(|a| a.tree().contains("Docker")), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

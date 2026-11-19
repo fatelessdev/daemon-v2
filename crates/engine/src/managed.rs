@@ -235,6 +235,9 @@ impl Engine {
         // by the one engine holding the lock, because its first check replaces
         // whatever daemon is on the port.
         zeron_harness::droid::keep_daemon_running();
+        // Daemon (findings 5.30 Q8): this engine keeps Droid's worktree
+        // folder in step with Zeron's.
+        crate::droid_session::follow_worktrees();
         desktop_notify::enable();
 
         let mut engine = deferred::DeferredEngine::prepare(&config).await?;
