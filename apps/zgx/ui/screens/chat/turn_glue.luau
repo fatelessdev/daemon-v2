@@ -12,8 +12,11 @@ local M = {}
 
 -- Daemon: what a plugin says in a chat's working word's place, by chat (the
 -- window's, from the Droid plugin's status line: apps/zgx/src/plugins/droid/
--- session_watch_bridge.rs).
-local INSTEAD = ui.shared("chat.turn_word", {} :: { [string]: TurnState.State })
+-- session_watch_bridge.rs): `{ text?, spinner, live? }`. `live`, the turn is
+-- live by what the plugin knows (Droid works or waits in a chat with no run
+-- on this device, R35); its text, when it has one, stands in the word's place.
+type Word = { text: string?, spinner: boolean?, live: boolean? }
+local INSTEAD = ui.shared("chat.turn_word", {} :: { [string]: Word })
 
 -- Moved once a just-begun reply's grace is over, so it's judged again then;
 -- nothing ticks otherwise.
@@ -82,10 +85,11 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 				end
 			end
 		end
+		local word = INSTEAD:get()[s.id]
 		return TurnState.of {
 			streaming = true,
 			sending = sending,
-			live = s.running == true,
+			live = s.running == true or (word ~= nil and word.live == true),
 			started = started,
 			now = now,
 			cloud = machine,
@@ -94,7 +98,7 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			setup = type(m.id) == "string" and string.sub(m.id, -12) == ".cloud-setup",
 			host_unreachable = unreachable,
 			host = host,
-			instead = INSTEAD:get()[s.id],
+			instead = if word and word.text then word :: any else nil,
 		}
 	end
 end

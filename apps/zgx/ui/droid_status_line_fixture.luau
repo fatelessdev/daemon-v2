@@ -5,14 +5,18 @@
 -- word or what's said in its place): for the plugin's tests
 -- (src/plugins/droid/page_tests.rs). The host plays the proxy's
 -- `plugin.droid.droid` and the window's `chat.turn_word`.
+--
+-- chat-c is one Droid works in with no run on this device (a workstream's
+-- agent, R35): its engine session isn't running, and its reply began a
+-- minute ago, past the turn rule's grace.
 
 local ds = require("@ds")
 ds.setup()
 local TurnGlue = require("@app/screens/chat/turn_glue")
 
-local function chat(id: string): Node
+local function chat(id: string, running: boolean?, ago: number?): Node
 	local said = TurnGlue.of(function(): any
-		return { id = id, state = "ready", running = true }
+		return { id = id, state = "ready", running = running ~= false }
 	end)
 	-- (As screens/chat/session.luau:261-300 lays a chat out: the page's boxed
 	-- presence, the hooked column filling it, its head hook first, then the
@@ -38,7 +42,7 @@ local function chat(id: string): Node
 					ui.text {
 						id = `foot-{id}`,
 						function(): string
-							local s = said({ id = `reply-{id}`, started = os.time() }, false)
+							local s = said({ id = `reply-{id}`, started = os.time() - (ago or 0) }, false)
 							-- (Whether it spins first: the tree cuts a long text short.)
 							return `{id}: {if s and s.spinner then "(spins) " else ""}{if s then s.text else "working"}`
 						end,
@@ -76,4 +80,5 @@ return ui.column {
 		return if key == "1" then ui.div {} else chat("chat-a")
 	end, { w_full = true }),
 	chat("chat-b"),
+	chat("chat-c", false, 60),
 }

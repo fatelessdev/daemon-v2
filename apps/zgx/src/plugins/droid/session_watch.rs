@@ -17,7 +17,9 @@
 //! Daemon: and `rewind = { idle }` where Rewind is offered (rewind.rs,
 //! Factory's `nb`), `idle` whether Droid's working state is idle; and
 //! `missionAgent = true` on a mission's agent, which isn't offered "Copy as
-//! Markdown" (copy_markdown.rs, Factory's `isMissionAgent`).
+//! Markdown" (copy_markdown.rs, Factory's `isMissionAgent`); `working = true`
+//! while Droid works and `waiting = true` while it waits on the person
+//! (R35: the turn foot's liveness and Factory's waiting line).
 //! Room is left for the queue's loops and the returned draft (findings 5.16).
 //!
 //! And what the plugin says of a chat in its turn's working word's place
@@ -346,7 +348,7 @@ impl<W, E> Sessions<W, E> {
         self.chats.get(chat).is_some_and(|w| w.plugins.contains(plugin))
     }
 
-    /// Plugin `plugin` says `word` (`{ text, spinner }`, or none) in chat
+    /// Plugin `plugin` says `word` (`{ text?, spinner, live? }`, or none) in chat
     /// `chat`'s working word's place: taken only while it shows the chat.
     /// Whether the window's `chat.turn_word` moved.
     pub fn say(&mut self, plugin: &str, chat: &str, word: Option<Json>) -> bool {
@@ -356,7 +358,7 @@ impl<W, E> Sessions<W, E> {
         self.words.say(plugin, chat, word)
     }
 
-    /// The window's `chat.turn_word`: `{ [chat] = { text, spinner } }`,
+    /// The window's `chat.turn_word`: `{ [chat] = { text?, spinner, live? } }`,
     /// from plugins that `may` say it.
     pub fn words(&self, may: impl Fn(&str) -> bool) -> Json {
         self.words.published(may)
@@ -392,6 +394,18 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     // Daemon: a mission's agent, not offered "Copy as Markdown".
     if w.agent {
         e.insert("missionAgent".into(), json!(true));
+    }
+    // Daemon (R35): Droid works (any state but idle), and waits on the
+    // person (Factory's `Svl` R:446657 reads Waiting first, from
+    // `WaitingForToolConfirmation`, the state a permission or an AskUser
+    // puts the session in). The plugin's word tells the turn foot the turn
+    // is live, so a chat Droid works in with no run here (a workstream's
+    // agent) isn't called cut off.
+    if state.working() {
+        e.insert("working".into(), json!(true));
+    }
+    if state.working_state == "waiting_for_tool_confirmation" {
+        e.insert("waiting".into(), json!(true));
     }
     Some(Json::Object(e))
 }
@@ -444,13 +458,24 @@ impl Words {
     }
 }
 
-/// A word a plugin says (`droid_turn_word`'s `{ text, spinner }`), checked:
-/// none for a null or empty `text` (it says nothing now), else its text,
-/// bounded, and whether it spins.
+/// A word a plugin says (`droid_turn_word`'s `{ text?, spinner, live? }`),
+/// checked: none when it has neither text nor `live` (it says nothing now),
+/// else its text, bounded, whether it spins, and `live` when the turn is
+/// live by what the plugin knows (Droid working or waiting, R35).
 pub fn word_of(asked: &Json) -> Option<Json> {
-    let text = asked["text"].as_str().map(str::trim).filter(|t| !t.is_empty())?;
-    let text: String = text.chars().take(MAX_WORD).collect();
-    Some(json!({ "text": text, "spinner": asked["spinner"].as_bool() == Some(true) }))
+    let text = asked["text"].as_str().map(str::trim).filter(|t| !t.is_empty());
+    let live = asked["live"].as_bool() == Some(true);
+    if text.is_none() && !live {
+        return None;
+    }
+    let mut word = json!({ "spinner": asked["spinner"].as_bool() == Some(true) });
+    if let Some(text) = text {
+        word["text"] = json!(text.chars().take(MAX_WORD).collect::<String>());
+    }
+    if live {
+        word["live"] = json!(true);
+    }
+    Some(word)
 }
 
 /// At most this many characters said in a working word's place.
@@ -514,9 +539,9 @@ mod tests {
         let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
         assert_eq!(s.started("droid", t.ticket, "w"), None);
         assert!(s.heard("droid", t.ticket, &frame("thinking", None)), "its first frame publishes the chat");
-        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }));
         assert!(s.heard("droid", t.ticket, &frame("compacting_conversation", None)));
-        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false } } }));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false }, "working": true } }));
         assert!(!s.heard("droid", t.ticket, &frame("compacting_conversation", None)), "the same line: nothing moved");
         assert!(!s.heard("droid", t.ticket, &json!({ "garbled": true, "workingState": 3 })), "a bad frame is skipped");
         assert!(!s.heard("droid", t.ticket + 7, &frame("idle", None)), "another try's frame is stale");
@@ -532,12 +557,12 @@ mod tests {
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }));
         assert!(s.heard("droid", t.ticket, &frame("executing_tool", None)));
-        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }));
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }));
         // (In Mission mode since: not offered.)
         let mut c = chats("here");
         c[0]["config"]["modelOptions"] = json!({ "missionMode": "on" });
         assert!(s.chats_read(Some("here"), &c).publish);
-        assert_eq!(s.published(), json!({ "droid": {} }));
+        assert_eq!(s.published(), json!({ "droid": { "working": true } }));
     }
 
     #[test]
@@ -545,7 +570,7 @@ mod tests {
         let mut s = S::default();
         let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
         s.heard("droid", t.ticket, &frame("thinking", Some(3)));
-        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "retrying", "attempt": 3, "spins": false }, "rewind": { "idle": false } } }));
+        assert_eq!(s.published(), json!({ "droid": { "status": { "key": "retrying", "attempt": 3, "spins": false }, "rewind": { "idle": false }, "working": true } }));
         assert!(s.heard("droid", t.ticket, &frame("idle", Some(3))), "idle: the retry is over");
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }));
     }
@@ -579,7 +604,7 @@ mod tests {
         assert_eq!(s.ended("droid", t.ticket), (Some(Duration::from_secs(2)), Some("w")));
         assert_eq!(
             s.published(),
-            json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false } } }),
+            json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false }, "working": true } }),
             "kept through the end, as GPUI keeps it"
         );
         let again = s.again("droid", t.ticket).expect("tried again");
@@ -666,7 +691,7 @@ mod tests {
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "continues": { "chat": "src", "title": "Parser" }, "rewind": { "idle": true } } }));
         assert!(s.heard("droid", t.ticket, &frame("thinking", None)));
-        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false } } }), "working: it has messages now");
+        assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }), "working: it has messages now");
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }), "and the note doesn't come back");
     }

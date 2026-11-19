@@ -796,6 +796,26 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     let new = apply(&app, &mut words);
     assert_eq!(new, vec![json!({ "chat": "chat-a", "text": null, "spinner": false })]);
     assert!(app.tree().contains("\"chat-a: working\""), "{}", app.tree());
+
+    // R35 (a): a chat Droid works in with no run here (chat-c: its engine
+    // session not running, its reply begun past the grace) reads Zeron's
+    // "Interrupted" until its session is heard. Droid waiting on the user:
+    // Factory's waiting words, with its spinner (`Svl` R:446657, `xla`
+    // R:317070, `kla`'s `y1` R:317256), never "Interrupted".
+    assert!(app.tree().contains("\"chat-c: Interrupted\""), "{}", app.tree());
+    publish(&app, json!({ "sessions": { "chat-c": { "working": true, "waiting": true } } }));
+    let new = apply(&app, &mut words);
+    let waiting = "Waiting for your input...";
+    assert_eq!(new, vec![json!({ "chat": "chat-c", "text": waiting, "spinner": true, "live": true })]);
+    let tree = app.tree();
+    assert!(tree.contains(&format!("\"chat-c: (spins) {waiting}\"")), "{tree}");
+    assert!(!tree.contains("Interrupted"), "{tree}");
+    // Working on: live, with Zeron's own working word.
+    publish(&app, json!({ "sessions": { "chat-c": { "working": true } } }));
+    apply(&app, &mut words);
+    let tree = app.tree();
+    assert!(tree.contains("\"chat-c: working\""), "{tree}");
+    assert!(!tree.contains("Interrupted"), "{tree}");
     assert_eq!(app.error(), None);
 }
 

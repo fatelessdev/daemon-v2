@@ -7,7 +7,8 @@
   "status_line": {
     "compacting": "Compressing session history. The session will continue automatically when done.",
     "retrying": "Retrying the model request (attempt {attempt})...",
-    "compressing": "Compressing history..."
+    "compressing": "Compressing history...",
+    "waiting": "Waiting for your input..."
   },
   "workstreams": {
     "empty": "No workstreams yet",

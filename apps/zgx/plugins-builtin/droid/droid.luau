@@ -139,10 +139,12 @@
 --   droid.roster_open(workstream, session)  an agent's row pressed: a
 --                         promise of { chat }, its child chat under the lead's
 --
---   droid.turn_word(chat, line?)  says `line` (`{ text, spinner }`, or nil:
---                         nothing now) in the chat's turn's working word's
---                         place, for as long as this plugin shows the chat
---                         (status_line.luau; deviation 43)
+--   droid.turn_word(chat, line?)  says `line` (`{ text?, spinner, live? }`,
+--                         or nil: nothing now) in the chat's turn's working
+--                         word's place, for as long as this plugin shows the
+--                         chat (status_line.luau; deviation 43); `live`: the
+--                         turn is live (Droid works or waits), with or
+--                         without words
 --
 --   droid.workstream.open(id)  a row pressed: a promise of { chat }, the
 --                         chat to open: the one that holds its lead, else a
@@ -510,11 +512,12 @@ return function(id: string): any
 		end
 	end
 
-	function M.turn_word(chat: string, line: { text: string, spinner: boolean? }?)
+	function M.turn_word(chat: string, line: { text: string?, spinner: boolean?, live: boolean? }?)
 		ui.invoke(`{prefix}.droid_turn_word`, {
 			chat = chat,
-			text = if line then line.text else ui.null,
+			text = if line and line.text then line.text else ui.null,
 			spinner = line ~= nil and line.spinner == true,
+			live = if line and line.live == true then true else nil,
 		})
 	end
 
