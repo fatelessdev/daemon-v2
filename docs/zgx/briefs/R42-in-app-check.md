@@ -21,4 +21,26 @@ As R26's End. Evidence goes in `.claude/skills/verify-droid-harness/evidence/<UT
 
 ## Result
 
-(not run yet)
+2026-11-19, Haiku 5.5 at high. Evidence `.claude/skills/verify-droid-harness/evidence/20261119T171853Z-r42-in-app/` (`checks.md`, shots 00-20, `zgx-stderr.log`). 37643 kept by 26896 (`-Check` PASS after each launch and at the end). Teardown: zgx and engine twice (mine), serve.ts's tree; nothing from the checkout left running. Nothing fixed in session 43.
+
+| Item | Result | Proof |
+|---|---|---|
+| Start: compact mode off | PASS | Settings › General, "Compact mode" unchecked (02); loops proof `loops d258f2a8… 2`, find "Loops proof mwntf34f" (loops-proof.txt); `front.ps1`: "cursor parked 960,26" (front-1.txt) |
+| 1 lead's row in Workstreams | **FAIL** | palette "Runnermwntewdf" row under In Sessions opened the chat (04). Its sidebar row is NOT in Workstreams: it sits under Projects › FATELESS › Chats (05, 06). Rechecked after 5 s |
+| 1 attention card, View Agent, A | BLOCKED | no row to open it from. Variant from the open tab: `WS_SPAWN_ASKER` gave "Failed to start 1 agent" and Droid's "Tool SpawnAgent is registered but is not available for the active model or session" (07). No card |
+| 2 new chat has no Mission (before relaunch) | **FAIL** | Mission Control › New Mission (not sent), then New chat: the access chip reads "Low Autonomy Mission" (09, 10) |
+| 2 new chat after relaunch | **FAIL** | same steps after the relaunch: chip "Low Autonomy Mission" (17, 18) |
+| 3 mission header and Mission details tab (`C`), before relaunch | PASS | Approve Mission (12); 5 s later header "Lighthouse rollout / AWAITING INPUT" and Mission details tab open by itself (13) |
+| 3 after relaunch (`C`, `2e454282`) | PASS | the restored tab set showed the mission chat already active (14), so I switched chats first; then palette `PROPOSE_MISSION` › "Scripted title": header "Lighthouse rollout / PLANNING" (Droid's state) and the Mission details tab, opened by itself (16). R41's FAIL is fixed |
+| 4 loops pill and list | PASS | palette "Loops proof mwntf34f" › In Sessions: pill "2 loops active · next 11:04pm" (19). List "SCHEDULED LOOPS 2": "Check the build · every 5m · next 11:04pm · ran 3×", "Summarise new issues · every 2h · next 11:19pm · ran 1×" (20) |
+| 5 stderr: design lint | **FAIL** | `plugins-builtin/droid/loops.luau` lines 76, 78, 131, 138 (`rounded = 1`, `gap = 3`, `gap = 2` ×2). Not droid: `screens\shell\updates.luau:861`, `ds\command_palette.luau:1940` and `:1956` (zgx-stderr.log lines 70, 77-78, 88-91) |
+
+**For the next session (not fixed, the user's word):**
+- **The seeded lead is not a workstream lead to the app, and it can't spawn.** Opening it from its In Sessions row (as R41 A asked) doesn't list it in Workstreams: it is a plain chat under FATELESS, and `WS_SPAWN_ASKER` fails with "SpawnAgent is registered but is not available for the active model or session". So A's card and View Agent are still unchecked. Check how `r26_seed.ts` makes the lead (its session kind and the workstream bind) against deviation 218 and what the app lists as a workstream, before the next recheck. Shots 05, 06, 07.
+- **A new chat starts with Mission on** (chip "Low Autonomy Mission"), after a New Mission press, before and after a relaunch. Check Factory's default for a new chat, and whether the New Mission press leaks its mode into the next New chat (the test doesn't separate the two). Shots 10, 18.
+- **After a relaunch the app reopens the last chat active**, so item 3's "open the mission's chat" step needs another chat active first (the brief doesn't say so). The header's subtitle also changes after the relaunch: before, "MISSION"; after, "MISSION · C:\Users\dashi\.daemon-zgx-…" (the mission's folder). Check Factory's header line. Shots 13, 14, 16.
+- **Stderr:** the droid plugin's own `loops.luau` has four design-lint hard-codes (lines 76, 78, 131, 138); fix them with theme tokens (`$radius.sm`, `$space.1`). `ds\sidebar.luau:4300` overflow (27.3 ×9) and the github plugin's "Git repository context is unavailable" also repeat.
+- **Rig:** `zgx-test.ps1` (without `-Check`) keeps the caller's stdout open while zgx runs, so the tool call stalled for its whole timeout both times. Redirect its output to a file (`> file 2>&1`), or run it in the background. Escape closes the palette's text but leaves its overlay node in the tree; a `role:button` click then reports "covered by @35"; press Escape a second time. The palette keeps its query between opens ("Settings" was still there).
+- **Not reached:** item 1's A (the waiting words after View Agent, 30 s later), the Pause/Resume/Stop of the loops list (not in the brief), and the look of any shot (the user judges).
+
+**Planning session (session 43), shots 10 and 16 checked:** 16 confirms C fixed (header "Lighthouse rollout / PLANNING" and Mission details after a relaunch). 10 confirms the Mission chip after New Mission then New chat: the restore fix (`04f8cd8a`) doesn't cover New chat pressed while the Mission new-chat page is shown; sent back to the B builder with the `loops.luau` lint. Item 1: opening a Droid-made session from the palette binds it as a plain chat (`Bound::Run`, no `mission_v2`, R41 A's own note), so it is never a lead and can't spawn. R41 A's rig advice was wrong; the next recheck makes the lead through New Workstream in the app (the user's path, as R39 did with project W), then spawns Asker from it.
