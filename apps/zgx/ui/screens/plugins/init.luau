@@ -300,25 +300,32 @@ end)
 -- those already done are skipped (a reload of the scripts keeps `done`).
 local requests = ui.shared("plugins.request", {} :: { any })
 local done = ui.state("plugins_request_done", 0)
+-- Where a plugin asks to go (`zeron.open`, and a toast's button: hook T1).
+local function open_route(to: any)
+	if to == "home" then
+		route.new_chat(nil)
+	elseif type(to) == "table" and type(to.session) == "string" and type(to.beside) == "string" then
+		-- (Daemon: a Droid lead's agent, from its roster: beside the
+		-- lead, screens/shell/agent_split.)
+		require("@app/screens/shell/agent_split").open(to.session, to.beside, to.add == true)
+	elseif type(to) == "table" and type(to.session) == "string" then
+		route.open_session(to.session)
+	elseif type(to) == "table" and type(to.settings) == "string" and to.settings ~= "account" then
+		route.settings(to.settings)
+	-- (Daemon: a plugin's page, `{ plugin, page }`: the Droid plugin's
+	-- workstream tab opening its Automations page, Factory's "Open in
+	-- Automations".)
+	elseif type(to) == "table" and type(to.plugin) == "string" and type(to.page) == "string" then
+		route.plugin_page(to.plugin, to.page)
+	end
+end
+
+-- (Daemon, hook T1: a plugin toast's button.)
+ds.toast.action("plugins.toast_open", open_route)
+
 local function run(r: any)
 	if r.kind == "open" then
-		local to = r.value
-		if to == "home" then
-			route.new_chat(nil)
-		elseif type(to) == "table" and type(to.session) == "string" and type(to.beside) == "string" then
-			-- (Daemon: a Droid lead's agent, from its roster: beside the
-			-- lead, screens/shell/agent_split.)
-			require("@app/screens/shell/agent_split").open(to.session, to.beside, to.add == true)
-		elseif type(to) == "table" and type(to.session) == "string" then
-			route.open_session(to.session)
-		elseif type(to) == "table" and type(to.settings) == "string" and to.settings ~= "account" then
-			route.settings(to.settings)
-		-- (Daemon: a plugin's page, `{ plugin, page }`: the Droid plugin's
-		-- workstream tab opening its Automations page, Factory's "Open in
-		-- Automations".)
-		elseif type(to) == "table" and type(to.plugin) == "string" and type(to.page) == "string" then
-			route.plugin_page(to.plugin, to.page)
-		end
+		open_route(r.value)
 	elseif r.kind == "compose" and (type(r.value) == "string" or (type(r.value) == "table" and type(r.value.text) == "string")) then
 		-- `zeron.compose(text, { replace, session })` (the host checked
 		-- "compose"; its words alone come as a string): the words put in a
@@ -391,7 +398,15 @@ local function run(r: any)
 			require("@ds/links").open(url)
 		end)
 	elseif r.kind == "toast" then
-		ds.toast.show { title = r.title, body = r.value }
+		-- (Daemon, hook T1: a toast with a button that opens a place,
+		-- `{ text, action = { label, open } }`: the Droid plugin's "Go
+		-- there".)
+		local v = r.value
+		if type(v) == "table" and type(v.action) == "table" then
+			ds.toast.show { title = r.title, body = v.text, action = { label = v.action.label, run = "plugins.toast_open", value = v.action.open } }
+		else
+			ds.toast.show { title = r.title, body = r.value }
+		end
 	elseif r.kind == "plugin_failed" then
 		ds.toast.show {
 			title = ui.t("plugins.init.failed", { name = r.title }),

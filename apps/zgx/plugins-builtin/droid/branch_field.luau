@@ -1,27 +1,34 @@
--- Daemon: New Workstream's branch field (findings 5.30 W1, B27b), as the
+-- Daemon: New Workstream's branch field (findings 5.30 W1, B27b-c), as the
 -- Factory desktop app's (`Vef` R:1056822 with `fpn` R:844420, `KOo`
 -- R:849253, the dropdown `Vnc` R:552010) in the layout the user chose
--- (decisions.md session 35, 5.30 Q1 "D"): the search and the branches
--- first, then "Create branch", then a "Run in a worktree" switch whose
--- settings unfold under it (Worktree branch, Lifecycle, Setup profile,
--- Default, Worktree Setup Settings), each showing its value. No submenu
--- for the settings themselves; each row opens its choices beside it.
+-- (decisions.md session 35, 5.30 Q1 "D"): the search (with the origin-sync
+-- button, `PCl` R:457322) and the branches first, then "Create branch",
+-- then a "Run in a worktree" switch whose settings unfold under it
+-- (Worktree branch, Lifecycle, Setup profile, Default, Worktree Setup
+-- Settings), each showing its value. No submenu for the settings
+-- themselves; each row opens its choices beside it.
 --
--- Every rule is the proxy's (branch_choice.rs, `ws_branch_rule`): the
--- trigger's words, the note under the field, the list, and whether
--- "Use existing branch" may stand. This file draws and remembers.
+-- Outside a worktree a pick, or a branch created, checks the folder out on
+-- it now (`fpn`'s `F`): running chats there are asked about first (`mYe`
+-- R:628256), uncommitted changes may need a choice (`AYe` R:628438), and
+-- a refusal is a toast, "Go there" in it for a branch another worktree
+-- holds (`pOo` R:843860). In a worktree nothing is switched: a pick is the
+-- worktree's base and Create names its new branch (`KOo`).
 --
--- Not yet (B27c): a pick outside a worktree switches the folder's
--- checkout, and Create branch outside one creates it there; the
--- origin-sync button; Start's "still switching" line. "Worktree Setup
--- Settings" opens Settings › Daemon › Worktrees, a page B27d adds.
+-- Every rule is the proxy's (branch_choice.rs `ws_branch_rule`,
+-- branch_switch.rs `ws_checkout`): the trigger's words, the note under the
+-- field, the list, whether "Use existing branch" may stand, and what a
+-- switch comes to. This file draws and remembers.
+--
+-- "Worktree Setup Settings" opens Settings › Daemon › Worktrees, a page
+-- B27d adds.
 --
 --   local BranchField = require("./branch_field")(zeron, droid, parts)
 --   BranchField {
 --     path = function() -> string?,   the folder (as kept)
 --     shown = function(p) -> string,   the folder as the note names it
 --     title = function() -> string,    the workstream's name
---     out = State<any>,                set to { choice, branches } for Start
+--     out = State<any>,                set to { choice, branches, switching } for Start
 --     button = field_button,           new_workstream.luau's field trigger
 --     width = number,
 --   }
@@ -32,19 +39,37 @@ local TextField = require("@ds/text_field")
 local Switch = require("@ds/switch")
 local Menu = require("@ds/menu")
 local Icon = require("@ds/icon")
+local IconButton = require("@ds/icon_button").IconButton
 local FadeText = require("@ds/fade_text")
 local field = require("@ds/field")
 local control = require("@ds/control")
+
+-- `IHd` (R:843921): origin branches read again every 2 s while Droid is
+-- still fetching them (`originBranchesPending`, `kHd`).
+local PENDING_MS = 2000
+
+local function has(list: { string }?, b: string): boolean
+	for _, x in list or {} do
+		if x == b then
+			return true
+		end
+	end
+	return false
+end
 
 return function(zeron, droid, parts)
 	local MenuRow = require("./menu_row")
 	-- Factory's remembered choices (`Jl` atoms): "run-in-worktree" `Iko`
 	-- (its Default, off), "mission-worktree-lifecycle" `Gef` (Persistent,
-	-- R:1056821), and the setup profile per repository root `p2d` ("" not
-	-- chosen: Droid's `lastUsedProfileId`; "none": without one).
+	-- R:1056821), "include-origin-branches" `wko` and
+	-- "pull-from-origin-at-session-start" `xko` (both off), and the setup
+	-- profile per repository root `p2d` ("" not chosen: Droid's
+	-- `lastUsedProfileId`; "none": without one).
 	local by_default = zeron.store("worktree.default", false)
 	local lifecycle_kept = zeron.store("worktree.lifecycle", "persistent")
 	local profiles_kept = zeron.store("worktree.profiles", {})
+	local include_origin = zeron.store("worktree.include_origin", false)
+	local pull_origin = zeron.store("worktree.pull_from_origin", false)
 
 	return ui.component(function(props: { [string]: any }): Node
 		local data = ui.use_state(nil :: any)
@@ -60,6 +85,14 @@ return function(zeron, droid, parts)
 		local creating = ui.use_state(false)
 		local new_name = ui.use_state("")
 		local default_on = ui.use_state(if by_default:peek() == true then "on" else "off" :: string?)
+		-- A checkout on its way (`isSwitching`), and the two dialogs a
+		-- switch may ask with: the running chats (`h`) and the uncommitted
+		-- changes (`u`), each holding the checkout it answers.
+		local switching = ui.use_state(false)
+		local asking = ui.use_state(nil :: any)
+		local asking_open = ui.use_state(false)
+		local resolving = ui.use_state(nil :: any)
+		local resolving_open = ui.use_state(false)
 		local rows_open: { State<boolean> } = {}
 
 		-- `qOo`'s selection: a base pick starts it over (`y`), a new branch
@@ -72,44 +105,65 @@ return function(zeron, droid, parts)
 			mode:set("copy")
 		end
 
-		-- The folder's branches and profiles, read as the folder changes.
+		-- The folder's branches and profiles, read as the folder changes
+		-- (the pick started over), as "Include origin branches" turns, after
+		-- a switch, and every 2 s while origin branches are on their way.
 		local asked_for: string? = nil
+		local loads = 0
+		local function load(p: string, fresh: boolean)
+			loads += 1
+			local mine = loads
+			droid.new_workstream.branches(p, include_origin:peek() == true):after(function(d: any)
+				if mine ~= loads then
+					return
+				end
+				if fresh then
+					if d.profilesFailed then
+						zeron.toast(zeron.s("new_workstream.failed_profiles"))
+					end
+					if d.managedFailed then
+						zeron.toast(zeron.s("new_workstream.failed_managed"))
+					end
+					-- The profile: the one kept for this repository, else
+					-- Droid's last used (`Ce`, R:849452).
+					local kept = (profiles_kept:peek() or {})[d.repoRoot or ""]
+					local id = if kept == "none" then nil elseif type(kept) == "string" and kept ~= "" then kept else d.lastUsedProfileId
+					local found = nil
+					for _, pr in d.profiles or {} do
+						if pr.id == id then
+							found = pr.id
+						end
+					end
+					profile:set(found)
+				end
+				data:set(d)
+				if d.branches and d.branches.originBranchesPending == true then
+					ui.after(PENDING_MS, function()
+						if mine == loads then
+							load(p, false)
+						end
+					end)
+				end
+			end, function(err: any)
+				if mine == loads then
+					parts.fail(err)
+				end
+			end)
+		end
 		ui.effect(function()
 			local p = props.path()
+			include_origin:get()
+			if p == asked_for and p ~= nil then
+				load(p, false)
+				return
+			end
 			data:set(nil)
 			rule:set(nil)
 			clear()
 			asked_for = p
-			if not p then
-				return
+			if p then
+				load(p, true)
 			end
-			droid.new_workstream.branches(p):after(function(d: any)
-				if asked_for ~= p then
-					return
-				end
-				if d.profilesFailed then
-					zeron.toast(zeron.s("new_workstream.failed_profiles"))
-				end
-				if d.managedFailed then
-					zeron.toast(zeron.s("new_workstream.failed_managed"))
-				end
-				-- The profile: the one kept for this repository, else
-				-- Droid's last used (`Ce`, R:849452).
-				local kept = (profiles_kept:peek() or {})[d.repoRoot or ""]
-				local id = if kept == "none" then nil elseif type(kept) == "string" and kept ~= "" then kept else d.lastUsedProfileId
-				local found = nil
-				for _, pr in d.profiles or {} do
-					if pr.id == id then
-						found = pr.id
-					end
-				end
-				profile:set(found)
-				data:set(d)
-			end, function(err: any)
-				if asked_for == p then
-					parts.fail(err)
-				end
-			end)
 		end)
 
 		local function chosen_profile(): any
@@ -131,7 +185,7 @@ return function(zeron, droid, parts)
 				mode = mode:get(),
 				lifecycle = lifecycle:get(),
 				profile = chosen_profile(),
-				pullFromOrigin = false,
+				pullFromOrigin = pull_origin:get() == true,
 			}
 		end
 
@@ -165,7 +219,7 @@ return function(zeron, droid, parts)
 				props.out:set(nil)
 				return
 			end
-			props.out:set({ choice = c, branches = d.branches })
+			props.out:set({ choice = c, branches = d.branches, switching = switching:get() })
 			seq += 1
 			local mine = seq
 			droid.new_workstream.branch_rule({ path = props.shown(p), title = t, query = "", choice = c, branches = d.branches }):after(function(r: any)
@@ -182,22 +236,74 @@ return function(zeron, droid, parts)
 		end
 		local items = function(): { any }
 			local r = rule:get()
-			local current = listing().currentBranch
+			local l = listing()
 			local out = {}
 			for _, b in (r and r.branches) or {} do
+				local origin = has(l.originBranches, b)
 				table.insert(out, {
 					value = b,
 					label = b,
-					icon = "git-branch",
-					tag = if b == current then zeron.s("new_workstream.current") else nil,
+					icon = if origin then "cloud" else "git-branch",
+					tag = if b == l.currentBranch then zeron.s("new_workstream.current") elseif origin then zeron.s("new_workstream.origin") else nil,
 				})
 			end
 			return out
 		end
 
+		-- A refusal said: a toast, with "Go there" when Daemon holds a chat
+		-- in the worktree that has the branch (5.30 Q7).
+		local function say(words: string, chat: string?)
+			if type(chat) == "string" then
+				zeron.toast(words, { label = zeron.s("new_workstream.go_there"), open = { session = chat } })
+			else
+				zeron.toast(words)
+			end
+		end
+
+		-- A checkout outside a worktree (`F`): the proxy asks first about
+		-- running chats, then Droid; what it answers opens a dialog, says a
+		-- refusal, or reads the branches again on the new checkout.
+		local function checkout(args: { [string]: any })
+			local p = args.path
+			switching:set(true)
+			droid.new_workstream.checkout(args):after(function(r: any)
+				switching:set(false)
+				if props.path() ~= p then
+					return
+				end
+				if r.ask == "sessions" then
+					asking:set({ args = args, count = r.count })
+					asking_open:set(true)
+				elseif r.needsResolution then
+					resolving:set({ args = args, n = r.needsResolution })
+					resolving_open:set(true)
+				elseif r.checkedOut then
+					if type(r.toast) == "string" then
+						zeron.toast(r.toast)
+					end
+					load(p, false)
+				elseif type(r.toast) == "string" then
+					say(r.toast, r.goThere)
+				end
+			end, function(err: any)
+				switching:set(false)
+				parts.fail(err)
+			end)
+		end
+		-- The checkout again, the warning answered (`skipActiveSessionsCheck`)
+		-- and the changes' choice made (`resolution`).
+		local function again(held: any, resolution: string?)
+			local args = table.clone(held.args)
+			args.confirmed = true
+			if resolution then
+				args.resolution = resolution
+			end
+			checkout(args)
+		end
+
 		-- "Use existing branch" asked: the proxy's verdict (`onModeChange`);
 		-- refused, the row goes back and the reason is a toast, "Go there"
-		-- in it for a branch another worktree holds (B27c opens it).
+		-- in it for a branch another worktree holds.
 		local mode_shown = ui.use_state("copy" :: string?)
 		ui.effect(function()
 			mode_shown:set(mode:get())
@@ -215,9 +321,7 @@ return function(zeron, droid, parts)
 				else
 					mode_shown:set(mode:peek())
 					if type(verdict.toast) == "string" then
-						zeron.toast(verdict.toast)
-					elseif verdict.goThere ~= nil then
-						zeron.toast(zeron.s("new_workstream.occupied"))
+						say(verdict.toast, verdict.goThere)
 					end
 				end
 			end, function(err: any)
@@ -368,16 +472,89 @@ return function(zeron, droid, parts)
 			end, setting_rows()),
 		}
 
+		-- The origin-sync button at the search's end (`PCl`): its glyph says
+		-- whether sessions pull from origin; its menu sets that and whether
+		-- the list includes origin branches.
+		local function choice_row(label: string, icon: string, on: () -> boolean, set: () -> ()): Node
+			return Menu.Row {
+				role = "menuitemradio",
+				label = label,
+				icon = icon,
+				checked = on,
+				on_click = set,
+			}
+		end
+		local origin_value = ui.use_state(nil :: string?)
+		local function origin_sync(): Node
+			return Dropdown {
+				value = origin_value,
+				items = {},
+				search = false,
+				list_when = function(): boolean
+					return false
+				end,
+				label = zeron.s("new_workstream.origin_sync"),
+				width = 230,
+				submenu = true,
+				placement = { side = "right", align = "start", offset = 7 },
+				head = ui.column {
+					w_full = true,
+					Menu.Heading { zeron.t("new_workstream.on_session_start"), first = true },
+					choice_row(zeron.s("new_workstream.pull_from_origin"), "cloud", function(): boolean
+						return pull_origin:get() == true
+					end, function()
+						pull_origin:set(true)
+					end),
+					choice_row(zeron.s("new_workstream.stay_on_local"), "laptop", function(): boolean
+						return pull_origin:get() ~= true
+					end, function()
+						pull_origin:set(false)
+					end),
+					Menu.Rule {},
+					Menu.Heading { zeron.t("new_workstream.branch_list") },
+					choice_row(zeron.s("new_workstream.include_origin"), "cloud", function(): boolean
+						return include_origin:get() == true
+					end, function()
+						include_origin:set(true)
+					end),
+					choice_row(zeron.s("new_workstream.local_only"), "git-branch", function(): boolean
+						return include_origin:get() ~= true
+					end, function()
+						include_origin:set(false)
+					end),
+				},
+				trigger = function(menu: any): Node
+					return IconButton {
+						id = "droid-new-workstream-origin-sync",
+						icon = function(): any
+							return if pull_origin:get() == true then "cloud" else "laptop"
+						end,
+						label = zeron.s("new_workstream.origin_sync"),
+						size = "sm",
+						on_click = menu.toggle,
+					}
+				end,
+			}
+		end
+
 		-- "Create branch" (`Luo` R:458128): in a worktree it names the
-		-- worktree's new branch, cut from the base.
+		-- worktree's new branch, cut from the base; outside one it creates
+		-- the branch and checks the folder out on it (`create: !0`).
 		local function create()
 			local name = string.match(new_name:peek(), "^%s*(.-)%s*$") or ""
 			if name == "" then
 				return
 			end
-			new_branch:set(name)
-			mode:set("copy")
 			creating:set(false)
+			if worktree:peek() then
+				new_branch:set(name)
+				mode:set("copy")
+			else
+				local p = props.path()
+				if p and not switching:peek() then
+					checkout({ path = p, branch = name, create = true })
+				end
+			end
 		end
 		local create_dialog = Dialog {
 			id = "droid-create-branch",
@@ -398,7 +575,7 @@ return function(zeron, droid, parts)
 				ui.text {
 					function(): string
 						local r = rule:get()
-						local b = r and r.base
+						local b = r and r.branch
 						if type(b) == "string" then
 							return zeron.s("new_workstream.base_branch", { branch = b })
 						end
@@ -408,7 +585,9 @@ return function(zeron, droid, parts)
 					color = "$text.secondary",
 					wrap = true,
 				},
-				ui.text { zeron.t("new_workstream.created_in_worktree"), text_size = "$font.size.sm", color = "$text.tertiary", wrap = true },
+				ui.show(function(): boolean
+					return worktree:get()
+				end, ui.text { zeron.t("new_workstream.created_in_worktree"), text_size = "$font.size.sm", color = "$text.tertiary", wrap = true }),
 				TextField {
 					id = "droid-create-branch-name",
 					value = new_name,
@@ -419,9 +598,127 @@ return function(zeron, droid, parts)
 			},
 		}
 
+		-- `mYe` (R:628256): running chats in the folder would switch with it.
+		local sessions_dialog = Dialog {
+			id = "droid-switch-sessions",
+			open = asking_open,
+			size = "sm",
+			icon = "danger-triangle",
+			title = zeron.t("new_workstream.active_sessions"),
+			confirm = {
+				label = zeron.t("new_workstream.continue"),
+				on_click = function()
+					local held = asking:peek()
+					if held then
+						again(held)
+					end
+				end,
+			},
+			cancel = zeron.t("new_workstream.cancel"),
+			ui.column {
+				w_full = true,
+				gap = "$space.3",
+				ui.text {
+					function(): string
+						local held = asking:get()
+						if not held then
+							return ""
+						end
+						return zeron.s("new_workstream.sessions_affected", { count = held.count, branch = held.args.branch })
+					end,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
+					wrap = true,
+				},
+				ui.text { zeron.t("new_workstream.would_you_continue"), text_size = "$font.size.sm", color = "$text.secondary", wrap = true },
+			},
+		}
+
+		-- `AYe` (R:628438): the changes on the current branch, stashed or
+		-- committed as WIP before the switch.
+		local resolve_dialog = Dialog {
+			id = "droid-switch-uncommitted",
+			open = resolving_open,
+			size = "sm",
+			title = zeron.t("new_workstream.uncommitted"),
+			confirm = {
+				label = zeron.t("new_workstream.commit_wip"),
+				on_click = function()
+					local held = resolving:peek()
+					if held then
+						again(held, "commit")
+					end
+				end,
+			},
+			aside = {
+				label = zeron.t("new_workstream.stash"),
+				on_click = function()
+					local held = resolving:peek()
+					if held then
+						again(held, "stash")
+					end
+				end,
+			},
+			cancel = zeron.t("new_workstream.cancel"),
+			ui.column {
+				w_full = true,
+				gap = "$space.2",
+				ui.text {
+					function(): string
+						local held = resolving:get()
+						return if held then zeron.s("new_workstream.choose_before_switching", { branch = held.args.branch }) else ""
+					end,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
+					wrap = true,
+				},
+				ui.row {
+					gap = "$space.2",
+					items = "center",
+					ui.text {
+						function(): string
+							local held = resolving:get()
+							return if held then zeron.s("new_workstream.files_changed", { count = held.n.changedFiles }) else ""
+						end,
+						text_size = "$font.size.sm",
+						color = "$text.primary",
+					},
+					ui.text {
+						function(): string
+							local held = resolving:get()
+							return if held then `+{held.n.additions}` else ""
+						end,
+						text_size = "$font.size.sm",
+						color = "$zeron.diff.added",
+					},
+					ui.text {
+						function(): string
+							local held = resolving:get()
+							return if held then `−{held.n.deletions}` else ""
+						end,
+						text_size = "$font.size.sm",
+						color = "$zeron.diff.removed",
+					},
+				},
+				ui.show(function(): boolean
+					local held = resolving:get()
+					return held ~= nil and (held.n.untrackedFiles or 0) > 0
+				end, ui.text {
+					function(): string
+						local held = resolving:get()
+						return if held then zeron.s("new_workstream.untracked_files", { count = held.n.untrackedFiles }) else ""
+					end,
+					text_size = "$font.size.sm",
+					color = "$text.primary",
+				}),
+			},
+		}
+
 		return ui.column {
 			w_full = true,
 			create_dialog,
+			sessions_dialog,
+			resolve_dialog,
 			field.wrap {
 				w_full = true,
 				label = zeron.t("new_workstream.branch"),
@@ -433,6 +730,9 @@ return function(zeron, droid, parts)
 					value = shown,
 					items = items,
 					search = zeron.t("new_workstream.search"),
+					search_trail = function(_close: () -> ()): Node?
+						return origin_sync()
+					end,
 					label = function(): string
 						local r = rule:get()
 						return (r and r.aria) or zeron.s("new_workstream.branch")
@@ -445,27 +745,28 @@ return function(zeron, droid, parts)
 					on_choose = function(b: string)
 						if worktree:peek() then
 							-- (`y`: a base pick starts the selection over.)
-							local origin = false
-							for _, o in listing().originBranches or {} do
-								if o == b then
-									origin = true
-								end
-							end
 							base:set(b)
-							from_origin:set(origin)
+							from_origin:set(has(listing().originBranches, b))
 							new_branch:set(nil)
 							mode:set("copy")
+							return
 						end
-						-- (Outside a worktree a pick switches the folder's
-						-- checkout: B27c.)
+						-- Outside a worktree the trigger keeps the folder's
+						-- checkout until the switch is done (`onSelectBranch`:
+						-- the current one again does nothing).
+						local r = rule:peek()
+						shown:set(r and r.branch)
+						local p = props.path()
+						local l = listing()
+						if not p or switching:peek() or b == l.currentBranch then
+							return
+						end
+						checkout({ path = p, branch = b, fromOrigin = has(l.originBranches, b) })
 					end,
 					actions = {
 						{
 							label = zeron.t("new_workstream.create_branch"),
 							icon = "plus",
-							shown = function(): boolean
-								return worktree:get()
-							end,
 							on_click = function()
 								new_name:set("")
 								creating:set(true)

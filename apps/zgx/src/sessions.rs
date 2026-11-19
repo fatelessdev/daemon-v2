@@ -974,6 +974,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
 /// Daemon's: this device and every chat known, archived ones too, as the engine sent them (plugins/droid/bridge.rs).
 pub(crate) fn with_chats<R>(f: impl FnOnce(Option<&str>, &Json) -> R) -> R { SESSIONS.with(|s| f(s.here.borrow().as_deref(), &s.chats.borrow())) }
 
+/// Daemon's: the chats whose rows show them working or waiting on you (GPUI's `active_sessions_in`): New Workstream counts those in a folder before switching its branch (plugins/droid/branch_switch.rs, findings 5.30 Q11).
+pub(crate) fn busy_chats() -> Vec<String> {
+    SESSIONS.with(|s| s.rows.borrow().iter().filter(|(_, r)| matches!(r.with.status, Some("working" | "input"))).map(|(id, _)| id.clone()).collect())
+}
+
 /// Daemon's: chat `from`'s pin given to chat `to`, in its place, if `from` is pinned (a Droid rewind's fork, plugins/droid/session_actions_bridge.rs), through the sidebar's own queue (`want`).
 pub(crate) fn move_pin(from: &str, to: &str) {
     SESSIONS.with(|s| {

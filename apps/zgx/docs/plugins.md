@@ -223,6 +223,7 @@ Zeron draws that row on your settings page: "Use as wallpaper", and while it's o
 | `zeron.drafts()` | in a build: what Zeron keeps for you, by key: `{ session?, text, attachments, at }` | `draft` |
 | `zeron.draft_of(session)` | a promise of chat `session`'s draft as it is now, as `zeron.draft()` says it (`""`: a new chat's) | `draft` |
 | `zeron.toast(text)` | a short note at the window's foot | (always) |
+| `zeron.toast(text, { label, open })` | the same, with a button that opens a place as `zeron.open` does (Daemon, hook T1) | (always) |
 | `zeron.need("panel").open_tab { kind, title, icon?, data? }` | a tab of yours in the chat's panel; asked again, the one there is brought forward (found by `data.key` when you give one, else by its title) | `panel.tabs` |
 | `zeron.tab(kind, function(tab) return node end)` | how a kind of your tabs draws (`tab` = `{ kind, title, data }`) | `panel.tabs` |
 | `zeron.page { id, title, icon?, build = function(page) … end }` | a page of yours, in the sidebar (`title` may be `zeron.t("…")`, following the language) | `pages.add` |

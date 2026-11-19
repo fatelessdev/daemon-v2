@@ -606,6 +606,21 @@ pub async fn daemon_call(method: &str, params: serde_json::Value) -> Result<serd
     defaults_call(method, params).await
 }
 
+/// One of [`CLIENT_CALLS`], Droid's refusal answered rather than failed:
+/// `{ result }`, or `{ failure: { code, message, data } }`, as the desktop
+/// app reads a refusal's code and data (New Workstream's branch switch: the
+/// occupied worktree's conflict, `pOo` R:843860; METHOD_NOT_FOUND, `gOo`).
+pub async fn daemon_call_answered(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    if !CLIENT_CALLS.contains(&method) {
+        return Err(HarnessError::Protocol(format!("not a client call: {method}")));
+    }
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    Ok(match connection.call(method, params).await? {
+        Ok(result) => serde_json::json!({ "result": result }),
+        Err(f) => serde_json::json!({ "failure": { "code": f.code, "message": f.message, "data": f.data } }),
+    })
+}
+
 async fn defaults_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
     let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
     connection

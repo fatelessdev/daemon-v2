@@ -496,6 +496,7 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
                 Some(error) => Err(Failure {
                     code: error["code"].as_i64().unwrap_or(0),
                     message: error["message"].as_str().unwrap_or("request failed").into(),
+                    data: error.get("data").cloned().unwrap_or(Value::Null),
                 }),
                 None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
             };

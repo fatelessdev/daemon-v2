@@ -102,6 +102,7 @@
 --                        a promise of another chat's draft, as `draft()`
 --                        says it, read once ("" a new chat's)     ("draft")
 --   zeron.toast(text)    a short note at the window's foot   (always)
+--   zeron.toast(text, { label, open })  with a button that opens a place (Daemon, T1)
 --   zeron.notify { title, body?, session? }  a notification, as Zeron's
 --                        own (Settings → Notifications)     ("notifications")
 --   zeron.open_url(url)  a web link, where you open links (Settings →
@@ -1561,8 +1562,14 @@ return function(id: string): any
 		return ui.call(`{prefix}.draft_of`, session)
 	end
 
-	function M.toast(text: string)
-		ui.invoke(`{prefix}.toast`, text)
+	-- (Daemon, hook T1: `action = { label, open }`, a button that opens a
+	-- place as `M.open` does: New Workstream's "Go there".)
+	function M.toast(text: string, action: { label: string, open: any }?)
+		if action then
+			ui.invoke(`{prefix}.toast`, { text = text, action = action })
+		else
+			ui.invoke(`{prefix}.toast`, text)
+		end
 	end
 
 	made[id] = M

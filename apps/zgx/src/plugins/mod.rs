@@ -2310,7 +2310,14 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |message| {
                 if let Some(b) = me.upgrade() {
-                    b.toast(&plugin, &text(&message));
+                    // Daemon (hook T1): `{ text, action = { label, open } }`,
+                    // a toast whose button opens a place (the Droid plugin's
+                    // "Go there", findings 5.30 Q7).
+                    let asked = value_json(&message);
+                    match asked["action"]["open"].is_null() {
+                        true => b.toast(&plugin, &text(&message), None),
+                        false => b.toast(&plugin, asked["text"].as_str().unwrap_or_default(), Some(json_value(&asked["action"]))),
+                    }
                 }
             }
         });
@@ -2663,7 +2670,7 @@ impl Bridge {
             if let Err(why) = store::save(plugin, &next) {
                 drop(stores);
                 let name = self.item(plugin).map(|i| i.name().to_string()).unwrap_or_else(|| plugin.to_string());
-                self.toast(plugin, &format!("{name} couldn't keep that: {why}"));
+                self.toast(plugin, &format!("{name} couldn't keep that: {why}"), None);
                 return;
             }
             *held = next;
@@ -3092,7 +3099,7 @@ impl Bridge {
         self.publish_menus();
     }
 
-    fn toast(&self, plugin: &str, message: &str) {
+    fn toast(&self, plugin: &str, message: &str, action: Option<Value>) {
         let Some(item) = self.item(plugin) else { return };
         // One a second, each plugin.
         let now = Instant::now();
@@ -3103,7 +3110,11 @@ impl Bridge {
         }
         self.toasted.borrow_mut().insert(plugin.into(), now);
         let message: String = message.chars().take(200).collect();
-        self.request("toast", item.name(), Value::from(message.as_str()));
+        let value = match action {
+            Some(action) => Value::record([("text", Value::from(message.as_str())), ("action", action)]),
+            None => Value::from(message.as_str()),
+        };
+        self.request("toast", item.name(), value);
     }
 
     /// The main window's actions (its scripts', never a plugin's: none is

@@ -77,6 +77,7 @@ use super::github::Retry;
 
 mod automations;
 mod branch_choice;
+mod branch_switch;
 mod automations_bridge;
 mod bridge;
 mod context_breakdown;

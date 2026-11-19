@@ -709,11 +709,17 @@ return function(id: string): any
 		-- The branch field (B27, branch_choice.rs): a git folder's branches
 		-- and setup profiles, and the rules' answer for a choice (its
 		-- trigger, note, list, and the verdict on a mode asked for).
-		branches = function(path: string): any
-			return ask("ws_branches", { path = path })
+		branches = function(path: string, origin: boolean?): any
+			return ask("ws_branches", { path = path, origin = origin == true })
 		end,
 		branch_rule = function(asked: { [string]: any }): any
 			return ask("ws_branch_rule", asked)
+		end,
+		-- A branch picked or created outside a worktree, checked out now
+		-- (branch_switch.rs): { path, branch, create?, fromOrigin?,
+		-- resolution?, confirmed? }.
+		checkout = function(asked: { [string]: any }): any
+			return ask("ws_checkout", asked)
 		end,
 		start = function(form: { [string]: any }): any
 			return ask("ws_start", form)

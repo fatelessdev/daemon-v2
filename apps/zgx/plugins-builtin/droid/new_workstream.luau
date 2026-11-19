@@ -265,6 +265,9 @@ return function(zeron, droid, parts)
 			if git:peek() and b then
 				form.choice = b.choice
 				form.branches = b.branches
+				-- (Start while the folder switches branch: refused with
+				-- Factory's line, `Vef` prepareSubmit.)
+				form.switching = b.switching == true
 			end
 			droid.new_workstream.start(form):after(function(answer: any)
 				busy:set(false)

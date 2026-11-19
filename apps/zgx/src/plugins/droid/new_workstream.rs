@@ -28,13 +28,14 @@ use serde_json::{Value as Json, json};
 use zeron_proto::{AccessMode, ChatConfig, HarnessId, SandboxLevel};
 
 use super::automations::{BIND_DROID_SESSION, MUTATE};
-use super::branch_choice::{BranchMode, Choice, Listing};
+use super::branch_choice::{BranchMode, Choice, Listing, SWITCHING};
+use super::branch_switch::Switch;
 
 pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
 pub const DROID_DEFAULTS: &str = "DroidDefaults";
 pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
 
-pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branches", "ws_branch_rule", "ws_start", "ws_discard"];
+pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branches", "ws_branch_rule", "ws_checkout", "ws_start", "ws_discard"];
 
 /// `DroidDaemonCall`'s three reads behind the branch field (`fpn`, `WOo`,
 /// `hpn`; R:844420, R:849253).
@@ -74,10 +75,14 @@ pub enum Op {
     /// This device's projects, and the one to start from (the open chat's).
     Folders { chat: Option<String> },
     Check { path: String },
-    /// The folder's branches and setup profiles (`ws_branches`).
-    Branches { path: String },
+    /// The folder's branches and setup profiles (`ws_branches`), origin
+    /// branches with them while "Include origin branches" is on (`wko`).
+    Branches { path: String, origin: bool },
     /// The branch field's words, list and guard (`ws_branch_rule`).
     BranchRule { path: String, title: String, query: String, mode: Option<BranchMode>, choice: Choice, listing: Listing },
+    /// A branch picked or created outside a worktree, checked out now
+    /// (`ws_checkout`, branch_switch.rs).
+    Checkout(Switch),
     Start(Form),
     Discard { chat: String },
 }
@@ -87,7 +92,8 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
     Some(match op {
         "ws_folders" => Ok(Op::Folders { chat: field("chat") }),
         "ws_check_folder" => field("path").map(|path| Op::Check { path }).ok_or_else(|| "Which folder?".to_string()),
-        "ws_branches" => field("path").map(|path| Op::Branches { path }).ok_or_else(|| "Which folder?".to_string()),
+        "ws_branches" => field("path").map(|path| Op::Branches { path, origin: asked["origin"] == true }).ok_or_else(|| "Which folder?".to_string()),
+        "ws_checkout" => Switch::from_json(asked).map(Op::Checkout),
         "ws_branch_rule" => Ok(Op::BranchRule {
             path: field("path").unwrap_or_default(),
             title: asked["title"].as_str().unwrap_or_default().to_string(),
@@ -97,6 +103,11 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             listing: Listing::from_json(&asked["branches"]),
         }),
         "ws_start" => {
+            // (`Vef` prepareSubmit R:1056920: Start stays on while the
+            // folder switches branch, and says so when pressed.)
+            if asked["switching"] == true {
+                return Some(Err(SWITCHING.into()));
+            }
             let title = field("title").unwrap_or_default();
             // (`rt` R:1057350: a trimmed name of 1 to 120.)
             if title.is_empty() || title.encode_utf16().count() > NAME_MAX {

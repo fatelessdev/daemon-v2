@@ -135,6 +135,9 @@ pub(super) enum Inbound {
 pub(super) struct Failure {
     pub code: i64,
     pub message: String,
+    /// The error's `data`, when it has any (an occupied worktree's
+    /// conflict, `checkout_git_branch`); null otherwise.
+    pub data: serde_json::Value,
 }
 
 impl Failure {

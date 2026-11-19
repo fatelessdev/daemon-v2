@@ -306,8 +306,15 @@ pub(crate) async fn daemon_call(params: serde_json::Value) -> Result<serde_json:
         method: String,
         #[serde(default)]
         params: serde_json::Value,
+        /// Droid's refusal as an answer, `{ result }` or `{ failure }`
+        /// (New Workstream's branch switch reads its code and data).
+        #[serde(default)]
+        answered: bool,
     }
-    let Params { method, params } = zeron_rpc::parse_params(params)?;
+    let Params { method, params, answered } = zeron_rpc::parse_params(params)?;
+    if answered {
+        return zeron_harness::droid::daemon_call_answered(&method, params).await.map_err(|e| RpcError::Failed(e.to_string()));
+    }
     zeron_harness::droid::daemon_call(&method, params)
         .await
         .map_err(|e| RpcError::Failed(e.to_string()))

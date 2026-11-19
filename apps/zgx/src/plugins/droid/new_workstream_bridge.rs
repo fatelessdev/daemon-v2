@@ -9,6 +9,7 @@ use serde_json::{Value as Json, json};
 
 use super::super::{Bridge, call};
 use super::automations::MUTATE;
+use super::branch_switch as bs;
 use super::new_workstream::{self as nw, Form, Op, Step};
 
 impl Bridge {
@@ -19,20 +20,30 @@ impl Bridge {
                 crate::sessions::with_spaces(|spaces| nw::folders(spaces, chats, here.unwrap_or_default(), chat.as_deref()))
             })),
             Op::Check { path } => Ok(nw::checked(call(nw::CHECK_DROID_FOLDER, json!({ "path": path })).await)),
-            Op::Branches { path } => {
+            Op::Branches { path, origin } => {
                 let cwd = json!({ "cwd": path });
                 let read = |method: &'static str, params: Json| async move {
                     call(super::custom_models::DAEMON_CALL, json!({ "method": method, "params": params })).await
                 };
                 // (One after another: the window's tasks run on one thread,
                 // and each is a quick local read.)
-                let listing = read(nw::LIST_GIT_BRANCHES, cwd.clone()).await;
+                let listing = read(nw::LIST_GIT_BRANCHES, json!({ "cwd": path, "includeOriginBranches": origin })).await;
                 let profiles = read(nw::LIST_SETUP_PROFILES, cwd).await;
                 let managed = read(nw::LIST_MANAGED_WORKTREES, json!({})).await;
                 nw::branches(&path, listing, profiles, managed)
             }
             Op::BranchRule { path, title, query, mode, choice, listing } => {
-                Ok(choice.rule(&listing, &path, &title, &query, mode))
+                let rule = choice.rule(&listing, &path, &title, &query, mode);
+                Ok(crate::sessions::with_chats(|_, chats| bs::with_go_there(rule, chats)))
+            }
+            Op::Checkout(switch) => {
+                let busy = crate::sessions::busy_chats();
+                let running = crate::sessions::with_chats(|_, chats| bs::running(chats, &busy, &switch.path));
+                if let Some(ask) = switch.ask_first(running) {
+                    return Ok(ask);
+                }
+                let reply = call(super::custom_models::DAEMON_CALL, json!({ "method": bs::CHECKOUT, "params": switch.params(), "answered": true })).await;
+                Ok(crate::sessions::with_chats(|_, chats| switch.answer(reply, chats)))
             }
             Op::Start(form) => {
                 let here = crate::sessions::with_chats(|here, _| here.unwrap_or_default().to_string());

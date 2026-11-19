@@ -38,6 +38,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
         let editor: std::rc::Rc<std::cell::RefCell<Option<super::custom_model_editor::Editor>>> = Default::default();
         // "Set defaults for {mode} Mode", kept as the bridge keeps it.
         let panel: std::rc::Rc<std::cell::RefCell<Option<super::mode_defaults::Panel>>> = Default::default();
+        // The shop's checkout, as its switches leave it (B27c).
+        let checkout: Rc<RefCell<String>> = Rc::new(RefCell::new("main".into()));
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
@@ -50,16 +52,35 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                 Ok(super::Asked::NewWorkstream(Op::Check { path })) => Ok(json!({ "error": null, "git": path.ends_with("shop") })),
                 // B27b: the proxy's own answer from Droid's three reads, and
                 // its rules; Start's launch recorded as the engine gets it.
-                Ok(super::Asked::NewWorkstream(Op::Branches { path })) => super::new_workstream::branches(
+                Ok(super::Asked::NewWorkstream(Op::Branches { path, .. })) => super::new_workstream::branches(
                     &path,
-                    Ok(json!({ "isGitRepository": true, "branches": ["main", "dev", "feature/tags"], "currentBranch": "main", "defaultBranch": "main", "checkedOutBranches": [] })),
+                    Ok(json!({ "isGitRepository": true, "branches": ["main", "dev", "feature/tags"], "currentBranch": checkout.borrow().clone(), "defaultBranch": "main", "checkedOutBranches": [] })),
                     Ok(json!({ "profiles": [
                         { "id": "p1", "name": "Node install", "script": "npm ci", "source": "local" },
                         { "id": "p2", "name": "Docs only", "initialPrompt": "Read the docs", "source": "repository" },
                     ], "repoRoot": "C:/work/shop" })),
                     Ok(json!({ "worktrees": [] })),
                 ),
-                Ok(super::Asked::NewWorkstream(Op::BranchRule { path, title, query, mode, choice, listing })) => Ok(choice.rule(&listing, &path, &title, &query, mode)),
+                Ok(super::Asked::NewWorkstream(Op::BranchRule { path, title, query, mode, choice, listing })) => {
+                    Ok(super::branch_switch::with_go_there(choice.rule(&listing, &path, &title, &query, mode), &json!([])))
+                }
+                // B27c: the proxy's own switch rules, two chats running in
+                // the shop, and a Droid whose checkout first finds
+                // uncommitted changes, then switches with a resolution.
+                Ok(super::Asked::NewWorkstream(Op::Checkout(switch))) => Ok(match switch.ask_first(2) {
+                    Some(ask) => ask,
+                    None => {
+                        heard.borrow_mut().push((super::branch_switch::CHECKOUT.into(), switch.params()));
+                        let reply = match &switch.resolution {
+                            None => json!({ "result": { "status": "needs_resolution", "message": "uncommitted", "changedFiles": 3, "additions": 12, "deletions": 4, "untrackedFiles": 1 } }),
+                            Some(_) => {
+                                *checkout.borrow_mut() = switch.branch.clone();
+                                json!({ "result": { "status": "checked_out", "currentBranch": switch.branch } })
+                            }
+                        };
+                        switch.answer(Ok(reply), &json!([]))
+                    }
+                }),
                 Ok(super::Asked::NewWorkstream(Op::Start(form))) => {
                     heard.borrow_mut().push((super::new_workstream::LAUNCH_DROID_WORKSTREAM.into(), super::new_workstream::launch_params(&form)));
                     Ok(json!({ "chat": "c-new" }))
@@ -380,6 +401,49 @@ fn new_workstream_launches_in_the_worktree_its_branch_field_chose() {
         "{launch}"
     );
     assert!(launch.get("pullFromOrigin").is_none(), "{launch}");
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// New Workstream's branch switch (B27c; findings 5.30 W1, `fpn`
+/// R:844420): outside a worktree a branch picked checks the folder out on
+/// it. With chats running there the warning asks first (`mYe`) and nothing
+/// is sent until Continue; Droid's answer that changes are uncommitted asks
+/// how (`AYe`, "{n} files changed +a −d"); Commit as WIP sends the checkout
+/// again with `resolution: "commit"`, and the field then names the new
+/// branch.
+#[test]
+fn new_workstream_switches_the_folders_branch_as_factory_asks() {
+    let told = Told::default();
+    let mut app = page(told.clone());
+    publish(&mut app, &Launches::default());
+    app.click("#droid-new-workstream-open");
+    app.click("#droid-new-workstream-folder");
+    assert!(app.wait_until(|a| a.find("role:option ~\"shop\"").is_some()), "{}", app.tree());
+    app.click("role:option ~\"shop\"");
+    let on = |b: &str| format!(r"The orchestrator starts in C:\work\shop on {b}. Agents on this machine share that checkout.");
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| *t == on("main"))), "{:?}", app.texts());
+
+    app.click("#droid-new-workstream-branch");
+    assert!(app.wait_until(|a| a.find("role:option \"dev\"").is_some()), "{}", app.tree());
+    app.click("role:option \"dev\"");
+    let warning = "Warning: there are 2 sessions currently running that would be affected by switching branches. Switching to dev will change the working directory's branch for those sessions.";
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t == warning)), "{:?}", app.texts());
+    assert!(app.texts().iter().any(|t| t == "Active sessions in this project"), "{:?}", app.texts());
+    let sent = |told: &Told| told.borrow().iter().filter(|(k, _)| k == super::branch_switch::CHECKOUT).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+    assert!(sent(&told).is_empty(), "nothing switched before Continue: {:?}", sent(&told));
+
+    app.click("role:button \"Continue\"");
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t == "Uncommitted changes on current branch")), "{:?}", app.texts());
+    for line in ["Please choose how to handle them before switching to dev.", "3 files changed", "+12", "−4", "1 untracked file"] {
+        assert!(app.texts().iter().any(|t| t == line), "{line}: {:?}", app.texts());
+    }
+    app.click("role:button \"Commit as WIP\"");
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| *t == on("dev"))), "the field on the new branch: {:?}", app.texts());
+    assert_eq!(
+        sent(&told),
+        vec![json!({ "cwd": "C:/work/shop", "branch": "dev" }), json!({ "cwd": "C:/work/shop", "branch": "dev", "resolution": "commit" })]
+    );
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }
