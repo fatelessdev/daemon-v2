@@ -3,6 +3,7 @@
 //! `references/ui-map/automations-factory.md`): the list, an automation's
 //! Overview / Dashboard / Edit, the templates, the wizard, Create with
 //! Droid, Review & Improve and the welcome cards.
+mod data_flow;
 mod detail;
 mod dialogs;
 mod gallery;

@@ -263,6 +263,17 @@ pub mod methods {
     // its host's runtime: `{chatId, taskId}`, relay-forwardable.
     pub const STOP_BACKGROUND_TASK: &str = "StopBackgroundTask";
     pub const READ_BACKGROUND_TASK_OUTPUT: &str = "ReadBackgroundTaskOutput";
+    /// `{chatId, taskIds, waiting?}` → `{matched, unmatched}`: the agent says
+    /// it waits on these of its background processes (or, `waiting` false,
+    /// no longer), so its turn's end reads as a wait (Zeron's MCP
+    /// `wait_on_background`). An agent's always names its own chat. Refused
+    /// where the runtime doesn't wake its agent when the work ends. Local:
+    /// an agent's MCP server dials its chat's host.
+    pub const AWAIT_BACKGROUND: &str = "AwaitBackground";
+    /// `{chatId}` → `{stopped}`: the person's Stop waiting: the processes the
+    /// agent said it waits on no longer hold the chat (its background agents
+    /// still do). Relay-forwardable, to the chat's host.
+    pub const STOP_WAITING: &str = "StopWaiting";
     /// `{chatId, toolId, offset}` → `ToolOutputChunk`: one command's whole
     /// output, from the run journal of the device that ran it, redacted;
     /// relay-forwardable (target the chat's host).
@@ -516,10 +527,47 @@ pub mod methods {
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";
+    /// `{targetDeviceId?, cwd, title, config, worktree?: {baseBranch?,
+    /// promptSlug}}` → `{sessionId, cwd, branch?}`: New Workstream's Start.
+    /// The lead's Droid session is initialized at once, Droid's daemon
+    /// cutting the worktree; its chat is made and bound after.
+    pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
+    /// `{targetDeviceId?, path}` → `{error?, isGitRepository, resolvedPath?}`:
+    /// a folder as Droid's daemon sees it (`validate_working_directory`).
+    pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
+    /// `{method, params}` -> the answer: one of the calls the desktop app
+    /// makes for branches and worktrees to Droid's daemon, as they are
+    /// (`zeron_harness::droid::daemon_call` lists them).
+    pub const DROID_DAEMON_CALL: &str = "DroidDaemonCall";
+    /// `{targetDeviceId?, spaceId}` → `{documents, truncated}`: a workstream's
+    /// shared folder, as its Files tab lists it (Droid's daemon serves it).
+    pub const LIST_SHARED_FILES: &str = "ListSharedFiles";
+    /// `{targetDeviceId?, spaceId, documentId}` → `{document, text?} | {document,
+    /// contentType, base64}`: one shared-folder file with its contents, or
+    /// `notFound: true`.
+    pub const READ_SHARED_FILE: &str = "ReadSharedFile";
+    /// `{targetDeviceId?, spaceId, path}` → `{document?}`: the live
+    /// shared-folder document at a path.
+    pub const FIND_SHARED_FILE: &str = "FindSharedFile";
+    /// `{targetDeviceId?, spaceId, path, text? | contentType + base64, replace?}`
+    /// → `{added: true} | {refused: {status, code?}}`: add a file to a
+    /// workstream's shared folder.
+    pub const ADD_SHARED_FILE: &str = "AddSharedFile";
     /// `{path, trust?}` → `{isTrusted, trustRootPath, promptRequired}`:
     /// whether this device's Droid trusts a folder; `trust: true` trusts it
     /// first.
     pub const DROID_FOLDER_TRUST: &str = "DroidFolderTrust";
+    /// `{}` → `{configured, usage: {meters: [{label, percent, limited,
+    /// resetsAt}]} | null, error?}`: the OpenCode Go allowance behind this
+    /// device's OpenCode Go custom models (5 hours, weekly, monthly).
+    pub const OPENCODE_GO_USAGE: &str = "OpenCodeGoUsage";
+    /// `{apiKey?, env?}` → `{}`: the Go credential the allowance is read
+    /// with, kept when Settings › Custom Models saves an OpenCode Go model;
+    /// neither field forgets it. This device's alone.
+    pub const SET_OPENCODE_GO_KEY: &str = "SetOpenCodeGoKey";
+    /// `{url, apiKey?}` → `{models: [id]}`: an OpenCode endpoint's model
+    /// list, for the custom model editor's suggestions.
+    pub const LIST_PROVIDER_MODELS: &str = "ListProviderModels";
 
     // ── Plugins (the plugins contract; local IPC only but PluginDeliver) ──
     /// `{}` → `{dirs: {plugins, templates}, plugins: PluginItem[]}`, by name.
@@ -745,6 +793,9 @@ pub fn local_only(method: &str) -> bool {
             | methods::SET_BUILTIN_PLUGINS
             | methods::POST_NOTIFICATION
             | methods::EXPORT_PLUGIN
+            // An OpenCode key, and what it can see.
+            | methods::SET_OPENCODE_GO_KEY
+            | methods::OPENCODE_GO_USAGE
     )
 }
 
@@ -795,6 +846,8 @@ pub fn agent_allowed(method: &str) -> bool {
             // Showing the person something in the calling chat.
             | methods::PUBLISH_VISUAL
             | methods::PUBLISH_IMAGE
+            // Saying what the calling chat's agent waits on.
+            | methods::AWAIT_BACKGROUND
             // Plugins: authoring, installing (lands waiting for the person),
             // checking for updates, and their tools.
             | methods::LIST_PLUGINS

@@ -22,6 +22,7 @@ pub mod links;
 pub(crate) mod math;
 pub use zeron_markdown::{mend, parser};
 pub mod render;
+pub mod marks;
 pub mod selection;
 pub mod veil;
 

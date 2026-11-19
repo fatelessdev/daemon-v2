@@ -158,7 +158,7 @@ pub(super) fn relative_target(document: &str, target: &str) -> Option<(String, O
     Some((parts.join("/"), anchor.and_then(|a| decode(&a))))
 }
 
-pub(super) struct MarkdownPreview {
+pub(crate) struct MarkdownPreview {
     pub focus: FocusHandle,
     pub version: Option<(u64, u64, Option<String>)>,
     path: String,
@@ -170,6 +170,8 @@ pub(super) struct MarkdownPreview {
     comment_owner: Option<gpui::WeakEntity<super::FilesSurface>>,
     comments: Vec<crate::comments::ReviewComment>,
     comment_draft: Option<(u32, gpui::Entity<crate::composer::ComposerInput>, bool)>,
+    /// Extra room under the last block (see [`Self::set_bottom_room`]).
+    bottom_room: f32,
     pub editor: Option<gpui::WeakEntity<super::editor::FileEditorState>>,
     list: ListState,
     cache: Rc<RefCell<RenderCache>>,
@@ -412,6 +414,7 @@ impl MarkdownPreview {
             comment_owner: None,
             comments: Vec::new(),
             comment_draft: None,
+            bottom_room: 0.0,
             editor: None,
             image_generation: 0,
             media_dirty: true,
@@ -858,7 +861,33 @@ impl MarkdownPreview {
         cx.notify();
     }
 
-    fn owns_selection(&self) -> bool {
+    /// The prefix of this preview's element keys.
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// Scroll for a wheel turned over something beside the preview.
+    pub(crate) fn scroll_wheel(&mut self, event: &gpui::ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        self.list.scroll_by(-delta.y);
+        cx.notify();
+    }
+
+    /// Room under the last block, for what sits beside the document to be
+    /// scrolled into reach.
+    pub(crate) fn set_bottom_room(&mut self, room: f32, cx: &mut Context<Self>) {
+        if self.bottom_room == room {
+            return;
+        }
+        self.bottom_room = room;
+        let blocks = self.tree.len();
+        if blocks > 0 {
+            self.list.remeasure_items(blocks - 1..blocks);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn owns_selection(&self) -> bool {
         crate::markdown::selection::anchor_key().is_some_and(|key| key.starts_with(&self.scope))
     }
 
@@ -1267,7 +1296,8 @@ impl MarkdownPreview {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .pb(px(render::MD_BLOCK_GAP))
+                        .pb(px(render::MD_BLOCK_GAP
+                            + if ix + 1 == self.tree.len() { self.bottom_room } else { 0.0 }))
                         // Include the comment gutter so moving from the block to
                         // its button never leaves the hover group.
                         .group(group.clone())

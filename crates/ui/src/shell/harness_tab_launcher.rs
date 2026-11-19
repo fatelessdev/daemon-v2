@@ -3,13 +3,41 @@
 //! labels `l6u` I:3697). Factory's order is Agents, PRs, then the common
 //! surfaces, then Automations.
 use super::*;
-use crate::harness::tabs::HarnessTab;
+use crate::harness::tabs::{HarnessTab, LauncherRow};
+
+/// A launcher row's name, with its description beneath when it has one.
+pub(super) fn launcher_label(title: &'static str, description: Option<&'static str>, theme: &Theme) -> gpui::Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(SharedString::from(title))
+        .when_some(description, |el, line| {
+            el.child(
+                div()
+                    .text_size(crate::typography::ui_rems(11.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(line)),
+            )
+        })
+}
 
 impl Shell {
     /// The tabs this session kind offers, `Automations` last among them.
     pub(super) fn harness_launcher_tabs(&self, cx: &App) -> Vec<HarnessTab> {
-        if self.mission_v2_chat(cx).is_some() {
-            return HarnessTab::WORKSTREAM.to_vec();
+        if let Some(chat) = self.mission_v2_chat(cx) {
+            // A Ledger workstream's Migration tab comes first (`l2`, R:906508).
+            let ledger = self
+                .mission_v2
+                .as_ref()
+                .filter(|view| view.chat_id == chat)
+                .and_then(|view| view.listing.as_ref())
+                .is_some_and(|listing| listing.ledger);
+            return ledger
+                .then_some(HarnessTab::Progress)
+                .into_iter()
+                .chain(HarnessTab::WORKSTREAM)
+                .collect();
         }
         let state = self.state.read(cx);
         let mission = self.mission_chat(cx).is_some()
@@ -24,6 +52,14 @@ impl Shell {
             return vec![HarnessTab::Subagents];
         }
         Vec::new()
+    }
+
+    /// The line under each launcher row: Factory's in harness mode, none in
+    /// Zeron mode ([`crate::harness::tabs::launcher_description`]).
+    pub(super) fn launcher_describer(&self, cx: &App) -> impl Fn(LauncherRow) -> Option<&'static str> + use<> {
+        let harness = self.state.read(cx).mode.is_harness();
+        let workstream = self.mission_v2_chat(cx).is_some();
+        move |row| harness.then(|| crate::harness::tabs::launcher_description(row, workstream)).flatten()
     }
 
     /// Show `tab`, adding it back if it was closed.
@@ -59,6 +95,6 @@ impl Shell {
                 this.close_right_plus(cx);
             }))
             .child(icon(tab.icon()).size(px(13.0)).text_color(theme.text_muted))
-            .child(SharedString::from(tab.label()))
+            .child(launcher_label(tab.label(), self.launcher_describer(cx)(LauncherRow::Harness(tab)), theme))
     }
 }

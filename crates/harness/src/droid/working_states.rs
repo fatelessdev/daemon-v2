@@ -27,9 +27,15 @@ pub async fn watch(port: u16) -> Result<BoxStream<'static, WorkingStateBroadcast
                         return Some((change, events));
                     }
                 }
-                // A missed broadcast is superseded by the next one for that
-                // session; the stream goes on.
-                Err(RecvError::Lagged(_)) => {}
+                // Daemon: frames were missed, and one of them may have been a
+                // session's last word (its `idle`), which nothing would then
+                // correct. The stream ends as it does when the connection
+                // drops, so its reader forgets what it held as current
+                // (`markBroadcastWorkingStatesStale`) and follows afresh.
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(target: "zeron_harness::droid", missed, "working-state broadcasts missed; following afresh");
+                    return None;
+                }
                 Err(RecvError::Closed) => return None,
             }
         }

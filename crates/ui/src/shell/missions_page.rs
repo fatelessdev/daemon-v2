@@ -152,6 +152,8 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .flex_col()
+                // Apart like the session rows, so two lit rows never touch.
+                .gap(px(SIDEBAR_LIST_GAP))
                 .px(px(Theme::SPACE_SM))
                 .pb(px(4.0))
                 .child(missions)

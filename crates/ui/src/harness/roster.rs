@@ -71,6 +71,60 @@ pub struct Agent {
     pub pull_request: Option<(String, String)>,
     /// What it is doing now, from its own messages (`latestActivity`).
     pub step: Option<String>,
+    /// The listener that started it; a listener agent's is its own session.
+    pub listener: Option<String>,
+    /// What that listener started it for.
+    pub listener_item: Option<zeron_proto::mission::ListenerItem>,
+}
+
+/// A data source as Factory names it (`eRe`): its key and its label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub key: String,
+    pub label: String,
+}
+
+impl Source {
+    pub fn of(kind: &str) -> Source {
+        let key = kind.trim().to_lowercase().split(|c: char| c.is_whitespace() || c == '-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("_");
+        let key = if key.is_empty() { "integration".to_owned() } else { key };
+        let known = match key.as_str() {
+            "amazon_s3" => Some("Amazon S3"),
+            "bitbucket" => Some("Bitbucket"),
+            "datadog" => Some("Datadog"),
+            "email" => Some("Email"),
+            "git" => Some("Git"),
+            "github" => Some("GitHub"),
+            "gitlab" => Some("GitLab"),
+            "google_drive" => Some("Google Drive"),
+            "jira" => Some("Jira"),
+            "linear" => Some("Linear"),
+            "microsoft_teams" => Some("Microsoft Teams"),
+            "notion" => Some("Notion"),
+            "pager_duty" | "pagerduty" => Some("PagerDuty"),
+            "sentry" => Some("Sentry"),
+            "slack" => Some("Slack"),
+            "stripe" => Some("Stripe"),
+            _ => None,
+        };
+        let label = known.map(str::to_owned).unwrap_or_else(|| {
+            key.split('_')
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        Source { key, label }
+    }
+}
+
+/// The roster's automation filter (`filter.listenerId`): only the agents a
+/// listener started, and the listener itself.
+pub fn matches_listener(agent: &Agent, filter: Option<&str>) -> bool {
+    filter.is_none_or(|id| agent.listener.as_deref() == Some(id))
 }
 
 /// An agent's newest pull request, and its badge: `#12`, or `#12 +2` when
@@ -102,7 +156,27 @@ pub struct Inputs<'a> {
     pub lead_working: bool,
     /// When the person last opened each agent, in Unix milliseconds.
     pub seen: &'a HashMap<String, i64>,
+    /// When each spawn (by tool call id) was first seen returned, from
+    /// [`stamp_returned`]; the grace counts from it (`returnedAtMs`).
+    pub returned: &'a HashMap<String, i64>,
     pub now_ms: i64,
+}
+
+/// Stamps the lead's spawns that came back since the last look. Only while
+/// the lead works: a spawn already back when the roster first opens has no
+/// live return time, and [`pending_spawns`] then counts from the end of its
+/// turn instead.
+pub fn stamp_returned(lead: &[SessionMessageEntry], lead_working: bool, returned: &mut HashMap<String, i64>, now_ms: i64) {
+    if !lead_working {
+        return;
+    }
+    for part in lead.iter().flat_map(|e| &e.parts) {
+        if let MessagePart::Tool { id, call: ToolCall::Unknown { name, .. }, resolved: true, .. } = part
+            && name == SPAWN_TOOL
+        {
+            returned.entry(id.clone()).or_insert(now_ms);
+        }
+    }
 }
 
 /// Every agent of the workstream, then its pending spawns.
@@ -139,8 +213,6 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             || live.is_some_and(|a| a.state == "waiting_for_tool_confirmation")
         {
             Status::WaitingOnYou
-        } else if listed.status == MissionV2AgentStatus::Archived {
-            Status::Archived
         } else {
             match live.map(|a| a.state.as_str()) {
                 Some("idle") => Status::Idle,
@@ -152,13 +224,22 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                 },
             }
         };
+        // An archived agent reads Archived once it's idle; one still working
+        // or waiting shows that (R:902231).
+        let status = if status == Status::Idle && listed.status == MissionV2AgentStatus::Archived {
+            Status::Archived
+        } else {
+            status
+        };
         let updated_ms = listed.updated_at.as_deref().and_then(epoch_ms);
-        let changed_at_ms = live
-            .map(|a| a.changed_at_ms)
+        let attention_since_ms = snapshot.and_then(|s| s.agent_attention_since.get(session).copied());
+        // Since when it's been in this state: an open prompt's own time
+        // first (`attention.sinceMs`, R:902248), else the live state's.
+        let changed_at_ms = attention_since_ms
+            .or(live.map(|a| a.changed_at_ms))
             .or(updated_ms)
             .unwrap_or_default();
         let seen = inputs.seen.get(session).copied();
-        let attention_since_ms = snapshot.and_then(|s| s.agent_attention_since.get(session).copied());
         let unread = status == Status::WaitingOnYou
             && seen.is_none_or(|seen| attention_since_ms.or(updated_ms).is_some_and(|since| since > seen));
         agents.push(Agent {
@@ -180,6 +261,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
             updated_at: listed.updated_at.clone(),
             pull_request: pull_request_badge(&listed.pull_requests),
             step: snapshot.and_then(|s| s.worker_step.get(session).cloned()),
+            listener: listed.listener_id.clone(),
+            listener_item: listed.listener_item.clone(),
         });
     }
     // Live agents the listing doesn't have yet.
@@ -222,6 +305,8 @@ pub fn agents(inputs: &Inputs) -> Vec<Agent> {
                 updated_at: None,
                 pull_request: None,
                 step: snapshot.worker_step.get(session).cloned(),
+                listener: None,
+                listener_item: None,
             });
         }
     }
@@ -434,9 +519,20 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
             if in_flight && (!inputs.lead_working || title.is_empty()) {
                 continue;
             }
+            // Factory counts from `returnedAtMs ?? calledAtMs` (R:864477). The
+            // doc keeps no return time, so the roster stamps it on first
+            // sight; a spawn it never saw come back counts from the end of
+            // its turn, which is no earlier than the return. Counting from
+            // the call instead would hide a spawn that returned more than a
+            // minute into a long turn before its agent is listed.
+            let returned_at = inputs
+                .returned
+                .get(id)
+                .copied()
+                .unwrap_or(entry.created_at + entry.duration_ms.unwrap_or_default());
             if let Some(session) = &session
                 && (agents.iter().any(|a| &a.session == session)
-                    || inputs.now_ms - entry.created_at > SPAWN_GRACE_MS)
+                    || inputs.now_ms - returned_at > SPAWN_GRACE_MS)
             {
                 continue;
             }
@@ -459,6 +555,8 @@ fn pending_spawns(inputs: &Inputs, agents: &[Agent]) -> Vec<Agent> {
                 updated_at: None,
                 pull_request: None,
                 step: None,
+                listener: None,
+                listener_item: None,
             });
         }
     }
@@ -517,6 +615,8 @@ mod tests {
             pending_questions: 0,
             pending_permissions: 0,
             pull_requests: Vec::new(),
+            listener_id: None,
+            listener_item: None,
         }
     }
 
@@ -563,6 +663,10 @@ mod tests {
     fn grouped_and_sorted_as_the_desktop_roster() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -615,6 +719,7 @@ mod tests {
             lead_working: true,
             broadcast: &HashMap::new(),
             seen: &seen,
+            returned: &HashMap::new(),
             now_ms: 0,
         };
         let grouped = groups(agents(&inputs));
@@ -644,6 +749,10 @@ mod tests {
     fn live_state_wins_over_the_listing() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -678,6 +787,7 @@ mod tests {
             lead: &[],
             lead_working: false,
             seen: &seen,
+            returned: &HashMap::new(),
             now_ms: 0,
         });
         let of = |s: &str| all.iter().find(|a| a.session == s).unwrap().status;
@@ -693,6 +803,10 @@ mod tests {
     fn a_current_broadcast_is_live_and_the_newer_report_wins() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -717,6 +831,7 @@ mod tests {
             lead: &[],
             lead_working: false,
             seen: &seen,
+            returned: &HashMap::new(),
             now_ms: 0,
         });
         let of = |s: &str| all.iter().find(|a| a.session == s).unwrap();
@@ -728,6 +843,10 @@ mod tests {
     fn a_spawn_shows_as_a_new_agent_until_its_agent_is_listed() {
         let listing = MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
             session_id: "lead".into(),
             title: None,
             cwd: None,
@@ -755,6 +874,7 @@ mod tests {
         ];
         let seen = HashMap::new();
         let broadcast = HashMap::new();
+        let returned = HashMap::new();
         let inputs = |working| Inputs {
             listing: Some(&listing),
             snapshot: None,
@@ -762,6 +882,7 @@ mod tests {
             lead: &lead,
             lead_working: working,
             seen: &seen,
+            returned: &returned,
             now_ms: 2_000,
         };
         let pending: Vec<(String, String, Option<bool>)> = agents(&inputs(true))
@@ -781,6 +902,84 @@ mod tests {
                 .iter()
                 .all(|a| a.pending_spawn != Some(true))
         );
+    }
+
+    #[test]
+    fn archived_reads_only_when_idle_and_waiting_dates_from_the_ask() {
+        let listing = MissionV2Listing {
+            pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
+            session_id: "lead".into(),
+            title: None,
+            cwd: None,
+            updated_at: None,
+            agents: vec![
+                listed("busy", "Busy", MissionV2AgentStatus::Archived, "2026-11-03T10:00:00Z"),
+                listed("done", "Done", MissionV2AgentStatus::Archived, "2026-11-03T10:00:00Z"),
+                listed("asks", "Asks", MissionV2AgentStatus::Working, "2026-11-03T10:00:00Z"),
+            ],
+        };
+        let activity = |state: &str, changed_at_ms| WorkerActivity { state: state.into(), changed_at_ms };
+        let mut snapshot = MissionSnapshot::default();
+        snapshot.agent_attention.insert("asks".into(), AgentAttention::Permission);
+        snapshot.agent_attention_since.insert("asks".into(), 42);
+        let broadcast = HashMap::from([
+            ("busy".to_owned(), activity("executing_tool", 7)),
+            ("asks".to_owned(), activity("executing_tool", 99)),
+        ]);
+        let seen = HashMap::new();
+        let all = agents(&Inputs {
+            listing: Some(&listing),
+            snapshot: Some(&snapshot),
+            broadcast: &broadcast,
+            lead: &[],
+            lead_working: false,
+            seen: &seen,
+            returned: &HashMap::new(),
+            now_ms: 0,
+        });
+        let of = |s: &str| all.iter().find(|a| a.session == s).unwrap();
+        // R:902231: Archived only when the agent would otherwise read Idle.
+        assert_eq!(of("busy").status, Status::Working);
+        assert_eq!(of("done").status, Status::Archived);
+        // R:902248: `attention.sinceMs` first.
+        assert_eq!((of("asks").status, of("asks").changed_at_ms), (Status::WaitingOnYou, 42));
+    }
+
+    #[test]
+    fn a_spawn_counts_its_grace_from_its_return_not_its_call() {
+        let lead = vec![spawn("t1", "Late", true, Some(r#"{"sessionId":"s-1"}"#), 0)];
+        let (seen, broadcast) = (HashMap::new(), HashMap::new());
+        let mut returned = HashMap::new();
+        // The spawn comes back 90 s into the lead's turn; the roster sees it then.
+        stamp_returned(&lead, true, &mut returned, 90_000);
+        let shown = |returned: &HashMap<String, i64>, now_ms| {
+            agents(&Inputs {
+                listing: None,
+                snapshot: None,
+                broadcast: &broadcast,
+                lead: &lead,
+                lead_working: true,
+                seen: &seen,
+                returned,
+                now_ms,
+            })
+            .iter()
+            .any(|a| a.session == "s-1")
+        };
+        assert!(shown(&returned, 100_000), "a minute from the return, not the call");
+        assert!(!shown(&returned, 160_000));
+        // Never seen returning, nor the turn's end known: counts from the call.
+        assert!(!shown(&HashMap::new(), 100_000));
+        // Stamping waits for a working lead and keeps the first sighting.
+        stamp_returned(&lead, true, &mut returned, 150_000);
+        assert_eq!(returned["t1"], 90_000);
+        let mut idle = HashMap::new();
+        stamp_returned(&lead, false, &mut idle, 1);
+        assert!(idle.is_empty());
     }
 
     #[test]
@@ -806,6 +1005,8 @@ mod tests {
             updated_at: None,
             pull_request: None,
             step: None,
+            listener: None,
+            listener_item: None,
         };
         assert_eq!(activity_line(&agent(Status::Working, None, Some(true))), Some(("Starting".into(), true)));
         assert_eq!(
@@ -855,6 +1056,8 @@ mod tests {
             updated_at: None,
             pull_request: None,
             step: None,
+            listener: None,
+            listener_item: None,
         };
         assert!(matches_search(&agent, "asker"));
         assert!(matches_search(&agent, "ABC1"));
@@ -866,6 +1069,47 @@ mod tests {
         assert!(!LastActivity::OneHour.admits(0, hour + 1));
         assert!(LastActivity::SevenDays.admits(0, 7 * 24 * hour));
         assert_eq!(LastActivity::ALL.map(LastActivity::label).join(", "), "All, 1 hour, 4 hours, 8 hours, 1 day, 2 days, 7 days");
+    }
+
+    #[test]
+    fn listeners_and_what_they_started_carry_factorys_marks() {
+        let base = Agent {
+            session: "listener-1".into(),
+            name: "Triage".into(),
+            status: Status::Idle,
+            attention: None,
+            waiting_on: None,
+            attention_since_ms: None,
+            live: false,
+            changed_at_ms: 0,
+            spawn_index: 0,
+            unread: false,
+            pending_spawn: None,
+            updated_at: None,
+            pull_request: None,
+            step: None,
+            listener: Some("listener-1".into()),
+            listener_item: None,
+        };
+        let started = Agent {
+            session: "agent-2".into(),
+            listener_item: Some(zeron_proto::mission::ListenerItem {
+                source: "pager-duty".into(),
+                label: Some("P1".into()),
+                id: "INC-7".into(),
+                title: "Checkout is down".into(),
+                url: Some("javascript:alert(1)".into()),
+                details: None,
+            }),
+            ..base.clone()
+        };
+        let source = Source::of("pager-duty");
+        assert_eq!((source.key.as_str(), source.label.as_str()), ("pager_duty", "PagerDuty"));
+        assert_eq!(Source::of("custom feed").label, "Custom Feed");
+        let other = Agent { session: "agent-3".into(), listener: None, listener_item: None, ..base.clone() };
+        assert!(matches_listener(&started, Some("listener-1")));
+        assert!(!matches_listener(&other, Some("listener-1")));
+        assert!(matches_listener(&other, None));
     }
 
     #[test]

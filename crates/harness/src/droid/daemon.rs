@@ -4,8 +4,7 @@
 //!   hosts a daemon core of its own that never does. So [`keep_running`]
 //!   starts one when Zeron's engine starts, on Factory's default daemon port,
 //!   and starts it again if it goes away. It is started detached and outlives
-//!   Zeron, like the model proxy ([`super::proxy`]), so automations fire on
-//!   schedule while Zeron is closed too.
+//!   Zeron, so automations fire on schedule while Zeron is closed too.
 //! - Zeron drives it as a client ([`super::daemon_client`]), as the Factory
 //!   desktop app does: chats, workstreams and automations all go through it.
 //! - Like the desktop app, Zeron tells its daemon from another program on the
@@ -240,7 +239,7 @@ fn start(exe: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    super::proxy::detach(&mut cmd);
+    detach(&mut cmd);
     cmd.spawn()?;
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
@@ -277,6 +276,28 @@ pub fn keep_running() {
                 std::thread::sleep(CHECK_EVERY);
             }
         });
+}
+
+/// A hidden console, and not in Zeron's process group: the process outlives
+/// Zeron. The console is there but has no window, as the Factory desktop
+/// app starts its daemon (`windowsHide`, which Node turns into
+/// `CREATE_NO_WINDOW`): what the process starts shares that console, so a
+/// console program it runs without asking to be hidden (Droid's ripgrep
+/// for Glob and Grep, `grep-utils.ts`) opens no window. `DETACHED_PROCESS`
+/// would leave it no console at all, and each such program a visible one.
+fn detach(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 }
 
 #[cfg(test)]

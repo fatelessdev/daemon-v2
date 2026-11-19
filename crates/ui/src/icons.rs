@@ -244,6 +244,22 @@ icon_assets![
     (ANTIGRAVITY_MARK, "antigravity-mark"),
     // Muse Code's mark (Meta's infinity), tinted its brand blue at call sites.
     (MUSE_MARK, "muse-mark"),
+    (SYMBOL_TARGET, "symbol-target"),
+    (SYMBOL_FLAG, "symbol-flag"),
+    (SYMBOL_SPARKLES, "symbol-sparkles"),
+    (SYMBOL_BUG, "symbol-bug"),
+    (SYMBOL_CODE, "symbol-code"),
+    (SYMBOL_WORKFLOW, "symbol-workflow"),
+    (SYMBOL_LAYERS, "symbol-layers"),
+    (SYMBOL_SHIELD, "symbol-shield"),
+    (SYMBOL_LOCK, "symbol-lock"),
+    (SYMBOL_FLASK, "symbol-flask"),
+    (SYMBOL_ACTIVITY, "symbol-activity"),
+    (SYMBOL_WRENCH, "symbol-wrench"),
+    (SYMBOL_CHART, "symbol-chart"),
+    (SYMBOL_BOOK, "symbol-book"),
+    (SYMBOL_PALETTE, "symbol-palette"),
+    (SYMBOL_FACTORY, "symbol-factory"),
 ];
 
 /// Serves both the compact control-icon set and the complete file-identity

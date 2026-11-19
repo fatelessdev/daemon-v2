@@ -296,9 +296,14 @@ fn agent_attention_is_set_cleared_and_recovered_from() {
     assert_eq!(mission.agent_attention.get("a"), Some(&AgentAttention::Question));
     mission.apply(attention("a", None));
     assert_eq!(mission.agent_attention.get("a"), None);
+    mission.apply(MissionUpdate::WorkerStep {
+        worker_session_id: "b".into(),
+        step: Some("Running 2 commands".into()),
+    });
     // A snapshot from Droid carries no Zeron maps: ours are kept.
     mission.apply(MissionUpdate::Snapshot {
         snapshot: Box::new(MissionSnapshot::default()),
     });
     assert_eq!(mission.agent_attention.get("b"), Some(&AgentAttention::Permission));
+    assert_eq!(mission.worker_step.get("b").map(String::as_str), Some("Running 2 commands"));
 }

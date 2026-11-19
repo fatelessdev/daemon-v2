@@ -452,6 +452,49 @@ fn lead_agent_calls(tools: &[ToolItem]) -> Vec<crate::harness::agent_group::Call
         .collect()
 }
 
+/// A Droid spec's card, for an `ExitSpecMode` call.
+fn spec_card(tool: &ToolItem, state: &AppState) -> Option<crate::harness::spec_review::Card> {
+    use crate::harness::spec_review::{CallState, SPEC_TOOL, card};
+    let ToolCall::Unknown { name, input } = &tool.call else {
+        return None;
+    };
+    if name != SPEC_TOOL {
+        return None;
+    }
+    // `isPendingReview` (`Ze.has(ti.id)`, R:445088): a question names its spec
+    // by the plan it carries.
+    let plan = input.as_ref().and_then(|input| input["plan"].as_str());
+    let pending_review = crate::composer::pending_input_request(&state.transcript)
+        .and_then(|(_, questions)| questions.first().and_then(zeron_harness::droid::SpecRequest::of))
+        .is_some_and(|spec| Some(spec.plan.as_str()) == plan);
+    let call = CallState { is_error: tool.is_error, resolved: tool.resolved, pending_review };
+    Some(card(input.as_ref(), tool_output_text(tool).as_deref(), call))
+}
+
+/// The tool's output, whole.
+fn tool_output_text(tool: &ToolItem) -> Option<String> {
+    match tool.detail.as_deref() {
+        Some(ToolDetail::Output { lines, .. }) => Some(lines.iter().map(|l| l.as_ref()).collect::<Vec<&str>>().join("\n")),
+        _ => None,
+    }
+}
+
+/// A workstream agent tool's own row in Factory's words, naming agents as
+/// the workstream's roster does ([`crate::harness::agent_group::Peers`]).
+fn lead_agent_row(tool: &ToolItem, cx: &gpui::App) -> Option<(&'static str, String)> {
+    let result = tool_output_text(tool);
+    let none = crate::harness::agent_group::Peers::default();
+    let peers = cx.try_global::<crate::harness::agent_group::Peers>().unwrap_or(&none);
+    let row = crate::harness::agent_group::row_label(&tool.call, tool.resolved, tool.is_error, result.as_deref(), peers)?;
+    // Factory sets the preview quietly beside the name (`s$a`).
+    let detail = match row.preview {
+        Some(preview) if !row.name.is_empty() => format!("{} \u{00b7} {preview}", row.name),
+        Some(preview) => preview.to_owned(),
+        None => row.name,
+    };
+    Some((row.verb, detail))
+}
+
 /// The folded line of a lead's agent-tool run, in Factory's words.
 fn lead_agent_summary(tools: &[ToolItem], lead_working: bool) -> Option<String> {
     crate::harness::agent_group::summary(&lead_agent_calls(tools), lead_working)
@@ -3628,6 +3671,8 @@ enum BlobFetch {
 /// Shell-facing events (the transcript itself hosts no surfaces).
 #[derive(Debug, Clone)]
 pub enum TranscriptEvent {
+    /// A spec's card: open the spec in the Plan tab.
+    OpenSpecReview { plan: String, title: Option<String> },
     /// An error card's "Log in": sign in to the provider this chat's run
     /// was refused by (signed out, or out of usage).
     SignIn { chat_id: String },
@@ -8170,6 +8215,28 @@ impl Transcript {
         )
     }
 
+    /// The gap a row leaves above its content.
+    fn row_top_gap(&self, ix: usize, row: &Row) -> f32 {
+        if ix == 0 {
+            if self.doc_override.is_some() {
+                Theme::SPACE_LG
+            } else {
+                Theme::TITLEBAR_HEIGHT + self.top_extra + Theme::SPACE_LG + 10.0
+            }
+        } else {
+            top_gap_for(ix.checked_sub(1).and_then(|i| self.rows.get(i)), row)
+        }
+    }
+
+    /// The room the last row leaves under its content.
+    fn row_bottom_pad(&self, ix: usize) -> f32 {
+        if ix + 1 == self.rows.len() {
+            self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND + 8.0
+        } else {
+            0.0
+        }
+    }
+
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
             return gpui::Empty.into_any_element();
@@ -8182,25 +8249,12 @@ impl Transcript {
         // rests below the chrome it fades under. The right pane already pads
         // for the titlebar — an override instance's first row keeps only the
         // ordinary turn gap, or the content sits double-chrome low.
-        let top_gap = if ix == 0 {
-            if self.doc_override.is_some() {
-                Theme::SPACE_LG
-            } else {
-                Theme::TITLEBAR_HEIGHT + self.top_extra + Theme::SPACE_LG + 10.0
-            }
-        } else {
-            top_gap_for(ix.checked_sub(1).and_then(|i| self.rows.get(i)), &row)
-        };
+        let top_gap = self.row_top_gap(ix, &row);
         // The last row must clear the composer/status stack the transcript
         // scrolls under PLUS the fade band above it, or the timestamp strip
         // (the row's lowest content) renders half-faded (or hidden) when the
         // transcript is pinned to the bottom.
-        let is_last = ix + 1 == self.rows.len();
-        let bottom_pad = if is_last {
-            self.bottom_clearance + Theme::TRANSCRIPT_FADE_BAND + 8.0
-        } else {
-            0.0
-        };
+        let bottom_pad = self.row_bottom_pad(ix);
         // Live-run loader rides under the LAST row's content (above its
         // clearance pad), so it sits right beneath the working reply.
         let trailer = (ix + 1 == self.rows.len())
@@ -9367,6 +9421,18 @@ impl Transcript {
                 let continuation_reveal =
                     tool_connector_continuation(connector_progress.get(ix + 1).copied());
                 let row_height = row_heights[ix];
+                // A spec's card opens the spec in the Plan tab (`Wjn`).
+                if let Some(card) = spec_card(tool, self.state.read(cx)) {
+                    let (plan, title) = (card.plan.clone(), card.title.clone());
+                    return crate::harness::spec_review_view::card(
+                        SharedString::from(format!("{row_id}#s{ix}")),
+                        &card,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(TranscriptEvent::OpenSpecReview { plan: plan.clone(), title: Some(title.clone()) });
+                        }),
+                        theme,
+                    );
+                }
                 // Spawn chips are LINKS, not accordions: the click opens the
                 // subagent's transcript as a right-pane tab (the shell hosts
                 // the surface — the chip only announces which doc it indexes).
@@ -10815,8 +10881,7 @@ fn chip_header_row(
     let (label, detail) = match tool.kind {
         ToolItemKind::Thought => ("Thought process", String::new()),
         ToolItemKind::Note => ("Wrote", note_chip_detail(tool)),
-        ToolItemKind::Call => crate::harness::agent_group::row_label(&tool.call, tool.resolved, tool.is_error)
-            .unwrap_or_else(|| tool_chip_content(&tool.call)),
+        ToolItemKind::Call => lead_agent_row(tool, cx).unwrap_or_else(|| tool_chip_content(&tool.call)),
     };
     let activity = !is_agent_tool(tool);
     let file_path = match &tool.call {
@@ -13919,6 +13984,7 @@ mod tests {
             space_id: None,
             last_seen_at: None,
             room_gen: None,
+            sleep: None,
         };
         let state = cx.new(|_| {
             let mut state = AppState::new();
@@ -15794,6 +15860,7 @@ mod tests {
                             terminal_activity: None,
                             running_subagents: 0,
                             background_tasks: Vec::new(),
+                            waiting: None,
                             chat_id: "chat".into(),
                             device_id: "test".into(),
                             status: zeron_proto::SessionStatus::Working,

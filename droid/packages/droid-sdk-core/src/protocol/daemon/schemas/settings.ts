@@ -77,6 +77,12 @@ const GeneralSettingsSchema = z.object({
   imageGenerationModel: z.string().optional(),
   worktreeDirectory: z.string().optional(),
   worktreeAutoDeleteLimit: z.number().int().min(1).optional(),
+  orchestratorCompactionTokenLimit: z
+    .number()
+    .int()
+    .positive()
+    .max(2_000_000)
+    .optional(),
 });
 const GeneralSettingsResponseSchema = GeneralSettingsSchema.extend({
   subagentAutonomyLevel:
@@ -348,6 +354,10 @@ export const DaemonUpdateSessionDefaultsRequestParamsSchema = z.object({
   worktreeDirectory: GeneralSettingsSchema.shape.worktreeDirectory
     .nullable()
     .optional(),
+  orchestratorCompactionTokenLimit:
+    GeneralSettingsSchema.shape.orchestratorCompactionTokenLimit
+      .nullable()
+      .optional(),
   worktreeAutoDeleteLimit: GeneralSettingsSchema.shape.worktreeAutoDeleteLimit
     .nullable()
     .optional(),
@@ -572,6 +582,8 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
   worktreeDirectory: z.string().optional(),
   worktreeAutoDeleteLimit:
     GeneralSettingsResponseSchema.shape.worktreeAutoDeleteLimit,
+  orchestratorCompactionTokenLimit:
+    GeneralSettingsResponseSchema.shape.orchestratorCompactionTokenLimit,
   management:
     DaemonSessionDefaultsManagementMapSchema.optional().catch(undefined),
   subagentAutonomyLevel:

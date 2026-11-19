@@ -139,6 +139,8 @@ mod tests {
             updated_at: None,
             pull_request: None,
             step: None,
+            listener: None,
+            listener_item: None,
         }
     }
 

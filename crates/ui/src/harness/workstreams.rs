@@ -44,10 +44,14 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
             })
         })
         .filter(|row| {
-            // An archived lead's workstream leaves the list with it.
-            row.chat
-                .as_ref()
-                .is_none_or(|id| chats.iter().any(|chat| &chat.id == id && !chat.archived))
+            // An archived lead's workstream leaves the list with it: archived
+            // in Droid (`!archivedAt`, the desktop app's `utf`, R:1058106) or
+            // its chat archived here.
+            !row.listing.archived
+                && row
+                    .chat
+                    .as_ref()
+                    .is_none_or(|id| chats.iter().any(|chat| &chat.id == id && !chat.archived))
         })
         .collect();
     // A lead whose Droid session hasn't started yet (a new workstream waits
@@ -63,6 +67,10 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
         rows.push(Row {
             listing: MissionV2Listing {
                 pull_requests: Vec::new(),
+                space_id: None,
+                ledger: false,
+                symbol: None,
+                archived: false,
                 session_id: chat.harness_session_id.clone().unwrap_or_default(),
                 title: chat.title.clone(),
                 cwd: chat.cwd.clone(),
@@ -75,6 +83,31 @@ pub fn rows(listings: &HashMap<String, Vec<MissionV2Listing>>, chats: &[Chat]) -
     }
     rows.sort_by(|a, b| b.listing.updated_at.cmp(&a.listing.updated_at));
     rows
+}
+
+/// Whether a workstream belongs to the sidebar's selected project, by the
+/// rule the Sessions list uses (`chat_in_project`, from
+/// `AppState::project_filter`). One whose lead has no chat or no project yet
+/// answers by its folder: inside one of the project's `checkouts`, each
+/// (device, path). Factory's section has no project to follow (deviation 90).
+pub fn in_project(
+    row: &Row,
+    chats: &[Chat],
+    chat_in_project: impl Fn(&Chat) -> bool,
+    checkouts: &[(&str, &str)],
+) -> bool {
+    let chat = row.chat.as_ref().and_then(|id| chats.iter().find(|chat| &chat.id == id));
+    if let Some(chat) = chat.filter(|chat| chat.space_id.is_some()) {
+        return chat_in_project(chat);
+    }
+    let norm = |path: &str| path.trim_end_matches(['/', '\\']).replace('\\', "/").to_lowercase();
+    let Some(cwd) = row.listing.cwd.as_deref().map(norm) else {
+        return false;
+    };
+    checkouts.iter().any(|(device, path)| {
+        let path = norm(path);
+        row.device == *device && (cwd == path || cwd.starts_with(&format!("{path}/")))
+    })
 }
 
 /// What a row's corner shows.
@@ -149,27 +182,6 @@ pub fn worktree_branch(title: &str) -> String {
     format!("{PREFIX}{slug}")
 }
 
-/// Factory's live note under the form's location (`newMissionDialog`,
-/// I:1740-1751, chosen as R:860900-860930 chooses it): `worktree` is the base
-/// branch a new worktree is cut from, `None` for the current checkout.
-pub fn location_note(path: &str, branch: Option<&str>, worktree: Option<&str>, title: &str) -> String {
-    match (worktree, branch) {
-        (None, Some(branch)) => format!(
-            "The orchestrator starts in {path} on {branch}. Agents on this machine share that checkout."
-        ),
-        (None, None) => format!(
-            "The orchestrator starts in {path} on its current checkout. Agents on this machine share it."
-        ),
-        (Some(base), _) if title.trim().is_empty() => format!(
-            "The orchestrator starts in a new worktree of {path}, cut from {base} on a branch named after the workstream. Agents on this machine share it."
-        ),
-        (Some(base), _) => format!(
-            "The orchestrator starts in a new worktree of {path} on {}, cut from {base}. Agents on this machine share it.",
-            worktree_branch(title)
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +190,10 @@ mod tests {
     fn listing(id: &str, updated: &str, agents: &[(MissionV2AgentStatus, u32, u32)]) -> MissionV2Listing {
         MissionV2Listing {
             pull_requests: Vec::new(),
+            space_id: None,
+            ledger: false,
+            symbol: None,
+            archived: false,
             session_id: id.into(),
             title: Some(format!("ws {id}")),
             cwd: None,
@@ -194,6 +210,8 @@ mod tests {
                     pending_questions: *questions,
                     pending_permissions: *permissions,
                     pull_requests: Vec::new(),
+                    listener_id: None,
+                    listener_item: None,
                 })
                 .collect(),
         }
@@ -228,6 +246,8 @@ mod tests {
                 listing("new", "2026-11-04", &[]),
                 listing("gone", "2026-11-05", &[]),
                 listing("tui", "2026-11-02", &[]),
+                // Archived in Droid, its chat deleted here: gone too.
+                MissionV2Listing { archived: true, ..listing("deleted", "2026-11-06", &[]) },
             ],
         )]);
         let chats = vec![chat("c-old", "old", false), chat("c-new", "new", false), chat("c-gone", "gone", true)];
@@ -253,6 +273,35 @@ mod tests {
     }
 
     #[test]
+    fn a_workstream_follows_its_leads_project_else_its_folder() {
+        let row = |session: &str, device: &str, cwd: Option<&str>, chat: Option<&str>| Row {
+            listing: MissionV2Listing { cwd: cwd.map(str::to_owned), ..listing(session, "1", &[]) },
+            device: device.into(),
+            chat: chat.map(str::to_owned),
+        };
+        let mut mine = chat("c-mine", "mine", false);
+        mine.space_id = Some("lisbon".into());
+        let mut other = chat("c-other", "other", false);
+        other.space_id = Some("porto".into());
+        let spaceless = chat("c-none", "none", false);
+        let chats = [mine, other, spaceless];
+        let in_lisbon = |chat: &Chat| chat.space_id.as_deref() == Some("lisbon");
+        let checkouts = [("d", r"C:\Work\Lisbon\")];
+        let check = |row: &Row| in_project(row, &chats, in_lisbon, &checkouts);
+
+        // A lead's project decides, wherever its folder is (a worktree may be elsewhere).
+        assert!(check(&row("mine", "d", Some(r"C:\wt\mine"), Some("c-mine"))));
+        assert!(!check(&row("other", "d", Some(r"c:\work\lisbon"), Some("c-other"))));
+        // With no chat, or a chat with no project, the folder decides: Windows
+        // spelling aside, the checkout or inside it, on the checkout's device.
+        assert!(check(&row("tui", "d", Some("c:/work/LISBON"), None)));
+        assert!(check(&row("none", "d", Some(r"C:\Work\Lisbon\sub"), Some("c-none"))));
+        assert!(!check(&row("tui", "d", Some(r"C:\Work\Lisbon-old"), None)));
+        assert!(!check(&row("tui", "other-device", Some(r"C:\Work\Lisbon"), None)));
+        assert!(!check(&row("tui", "d", None, None)));
+    }
+
+    #[test]
     fn a_worktree_branch_is_named_as_factory_names_it() {
         assert_eq!(worktree_branch("Landing page refresh"), "droid/landing-page-refresh");
         assert_eq!(worktree_branch("Fix"), "droid/fix-worktree-task");
@@ -261,14 +310,4 @@ mod tests {
         assert!(worktree_branch("A very-long-title-with-many-words here").len() <= 32);
     }
 
-    #[test]
-    fn the_location_note_says_where_the_orchestrator_starts() {
-        assert_eq!(
-            location_note("~/app", Some("main"), None, "x"),
-            "The orchestrator starts in ~/app on main. Agents on this machine share that checkout."
-        );
-        assert!(location_note("~/app", Some("main"), Some("main"), "Billing cleanup")
-            .contains("new worktree of ~/app on droid/billing-cleanup-task, cut from main"));
-        assert!(location_note("~/app", Some("main"), Some("main"), " ").contains("named after the workstream"));
-    }
 }

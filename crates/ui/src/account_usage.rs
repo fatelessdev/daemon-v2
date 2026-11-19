@@ -148,10 +148,7 @@ impl AccountUsage {
         target: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        // Daemon: Droid has no sign-in of its own; its proxy's Antigravity
-        // quota lists as its account (engine `droid_quota`).
-        let harness = harness
-            .filter(|h| *h == HarnessId::Droid || (signs_in(*h) && reports_usage(*h)));
+        let harness = harness.filter(|h| signs_in(*h) && reports_usage(*h));
         self.harness = harness;
         self.model = model;
         if self.target != target {

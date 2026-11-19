@@ -3800,6 +3800,11 @@ impl ComposerInput {
         self.replace_text_in_range(None, newline, window, cx);
     }
 
+    /// A new line at the cursor, for a field whose Enter means that.
+    pub(crate) fn insert_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.newline(&Newline, window, cx);
+    }
+
     fn message_newline_or_accept(
         &mut self,
         _: &MessageNewlineOrAccept,
@@ -6523,6 +6528,7 @@ pub struct Composer {
     /// The footer's rings: plan usage of the session harness's live
     /// account, and context occupancy — each opening a popover.
     account_usage: Entity<crate::account_usage::AccountUsage>,
+    go_usage: Entity<crate::harness::go_usage_ring::GoUsageRing>,
     /// A side chat's composer: its footer keeps only the context ring.
     side_chat: bool,
     _picker_focus: Subscription,
@@ -6609,6 +6615,7 @@ impl Composer {
         });
         let pickers = cx.new(|cx| Pickers::new(state.clone(), cx));
         let account_usage = cx.new(|cx| crate::account_usage::AccountUsage::new(state.clone(), cx));
+        let go_usage = cx.new(|cx| crate::harness::go_usage_ring::GoUsageRing::new(state.clone(), cx));
         // The footer toolbar (checkout kind + ref picker) is rendered INLINE
         // by the composer from picker state — a pickers-side notify (refs
         // loaded, popover toggled, pick made) must repaint the composer too.
@@ -6793,6 +6800,7 @@ impl Composer {
             _observe: observe,
             _pickers_observe: pickers_observe,
             account_usage,
+            go_usage,
             side_chat: false,
             _picker_focus: picker_focus,
             _input_events: input_events,
@@ -8904,7 +8912,11 @@ impl Composer {
             let s = self.state.read(cx);
             (
                 s.selected_chat.clone().unwrap_or_default(),
-                pending_input_request(&s.transcript),
+                // A spec's question is the Plan tab's alone
+                // (`getComposerPendingPermissions`, R:870771).
+                pending_input_request(&s.transcript).filter(|(_, questions)| {
+                    !questions.first().is_some_and(|q| zeron_harness::droid::SpecRequest::of(q).is_some())
+                }),
                 editing_id
                     .as_ref()
                     .is_none_or(|id| s.queue.iter().any(|item| item.id == *id)),
@@ -12369,6 +12381,7 @@ impl Render for Composer {
                 let resolved = (!self.side_chat).then(|| self.pickers.read(cx).resolved(cx));
                 let harness = resolved.as_ref().and_then(|run| run.harness);
                 let model = resolved.and_then(|run| run.model);
+                self.go_usage.update(cx, |ring, cx| ring.track(harness, model.clone(), cx));
                 let target = {
                     let state = self.state.read(cx);
                     state
@@ -12417,6 +12430,9 @@ impl Render for Composer {
                                         .flex_none()
                                         .pl(px(4.0))
                                         .pr(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(self.go_usage.clone())
                                         .child(self.account_usage.clone()),
                                 ),
                         )
@@ -13519,6 +13535,7 @@ mod tests {
                 terminal_activity: None,
                 running_subagents: 0,
                 background_tasks: Vec::new(),
+                waiting: None,
             }];
             state.selected_chat = Some("c".into());
             state.watch_clock_transitions(cx);

@@ -782,6 +782,8 @@ export async function getDefaultSettings(
       worktreeAutoDeleteLimit:
         settings.general?.worktreeAutoDeleteLimit ??
         DEFAULT_WORKTREE_AUTO_DELETE_LIMIT,
+      orchestratorCompactionTokenLimit:
+        settings.general?.orchestratorCompactionTokenLimit,
       subagentAutonomyLevel: settings.general?.subagentAutonomyLevel,
       includeCoAuthoredByDroid:
         settings.general?.includeCoAuthoredByDroid ?? false,
@@ -1179,6 +1181,19 @@ export async function updateSessionDefaults(
       : { worktreeDirectory: undefined };
   }
 
+  let orchestratorCompactionPatch:
+    | { orchestratorCompactionTokenLimit?: number }
+    | undefined;
+  if (params.orchestratorCompactionTokenLimit === null) {
+    orchestratorCompactionPatch = {
+      orchestratorCompactionTokenLimit: undefined,
+    };
+  } else if (params.orchestratorCompactionTokenLimit !== undefined) {
+    orchestratorCompactionPatch = {
+      orchestratorCompactionTokenLimit: params.orchestratorCompactionTokenLimit,
+    };
+  }
+
   let worktreeAutoDeleteLimitPatch:
     | { worktreeAutoDeleteLimit?: number }
     | undefined;
@@ -1431,6 +1446,7 @@ export async function updateSessionDefaults(
       ...(specSaveDirPatch ?? {}),
       ...(worktreeDirectoryPatch ?? {}),
       ...(worktreeAutoDeleteLimitPatch ?? {}),
+      ...(orchestratorCompactionPatch ?? {}),
       ...(subagentAutonomyLevelPatch ?? {}),
       ...(imageGenerationModelPatch ?? {}),
       ...(droidCoreModelPatch ?? {}),

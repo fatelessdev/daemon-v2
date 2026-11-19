@@ -13,18 +13,43 @@ pub(super) const TAG: &str = "mission-v2";
 
 /// The session's tags with it made the lead of its own Missions 2.0 mission
 /// (Droid's `getMissionLeadTags`); its agents run on `agents.model` and
-/// `agents.reasoning` when set (the desktop app's `W7r`).
+/// `agents.reasoning` when set (the desktop app's `W7r`). What the tag
+/// already holds stays (its symbol, shared folder, Ledger, listener), as
+/// `Vit` overlays the new values on it (R:200367); an agent pick that's
+/// unset now goes, as `G7r` removes a key.
 pub(super) fn lead_tags(tags: &Value, session: &str, agents: &AgentSettings) -> Value {
-    let mut metadata = serde_json::json!({"kind": "orchestrator", "missionId": session});
-    if let Some(model) = &agents.model {
-        metadata["agentModel"] = Value::String(model.clone());
+    let mut metadata = tags
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|tag| tag["name"] == TAG && tag["metadata"]["kind"] == "orchestrator")
+        .and_then(|tag| tag["metadata"].as_object().cloned())
+        .unwrap_or_default();
+    metadata.insert("kind".into(), Value::String("orchestrator".into()));
+    metadata.insert("missionId".into(), Value::String(session.to_owned()));
+    for (key, value) in [("agentModel", &agents.model), ("agentReasoningEffort", &agents.reasoning)] {
+        match value {
+            Some(value) => metadata.insert(key.into(), Value::String(value.clone())),
+            None => metadata.remove(key),
+        };
     }
-    if let Some(effort) = &agents.reasoning {
-        metadata["agentReasoningEffort"] = Value::String(effort.clone());
-    }
+    let metadata = Value::Object(metadata);
     let mut tags = without_tag(tags);
     if let Value::Array(list) = &mut tags {
         list.push(serde_json::json!({"name": TAG, "metadata": metadata}));
+    }
+    tags
+}
+
+/// A lead's tags with `symbol` set; any other session's unchanged (`V7r`,
+/// R:200391).
+pub(super) fn with_symbol(tags: &Value, symbol: &str) -> Value {
+    let mut tags = tags.clone();
+    let lead = tags.as_array_mut().and_then(|list| {
+        list.iter_mut().find(|tag| tag["name"] == TAG && tag["metadata"]["kind"] == "orchestrator")
+    });
+    if let Some(lead) = lead {
+        lead["metadata"]["symbol"] = Value::String(symbol.to_owned());
     }
     tags
 }
@@ -46,6 +71,30 @@ pub(super) fn without_tag(tags: &Value) -> Value {
 pub(super) struct AgentSettings {
     pub model: Option<String>,
     pub reasoning: Option<String>,
+}
+
+impl AgentSettings {
+    /// A lead chat's picks for its agents, with what "Inherit" means filled
+    /// in. The settings dialog labels an unset agent model "Inherit (<the
+    /// lead's model>)" and an unset effort "Inherit (<the lead's effort>)"
+    /// (R:1056280-1056300), but Droid spawns an untagged agent on the
+    /// computer's default model (`spawn-agent.ts:147`), so the tags carry
+    /// the lead's own. The lead's effort comes along only with its model: a
+    /// model picked for the agents may not offer that effort, and then
+    /// Droid's default for that model applies.
+    pub fn inheriting(
+        options: &serde_json::Map<String, Value>,
+        lead_model: Option<&str>,
+        lead_effort: Option<&str>,
+    ) -> Self {
+        let picked = zeron_proto::mission::workstream_agent_model(options);
+        Self {
+            model: picked.or(lead_model).map(str::to_owned),
+            reasoning: zeron_proto::mission::workstream_agent_reasoning(options)
+                .or(lead_effort.filter(|_| picked.is_none() && lead_model.is_some()))
+                .map(str::to_owned),
+        }
+    }
 }
 
 /// What the lead's tags give its agents.
@@ -91,10 +140,14 @@ pub(super) async fn list_live(
         if let Some(cursor) = end_before.take() {
             params["endBefore"] = cursor;
         }
+        let sent = params.get("endBefore").cloned();
         let page = answer(connection.call("daemon.list_available_sessions", params).await?)?;
         sessions.extend(page["sessions"].as_array().cloned().unwrap_or_default());
+        // A cursor that doesn't move would page forever (R:855503).
         match (page["hasMore"].as_bool(), page.get("nextCursor")) {
-            (Some(true), Some(cursor)) if !cursor.is_null() => end_before = Some(cursor.clone()),
+            (Some(true), Some(cursor)) if !cursor.is_null() && sent.as_ref() != Some(cursor) => {
+                end_before = Some(cursor.clone())
+            }
             _ => break,
         }
     }
@@ -103,13 +156,36 @@ pub(super) async fn list_live(
             .call("daemon.list_opened_sessions", serde_json::json!({"includeArchived": true}))
             .await?,
     )?;
-    let working: HashMap<String, String> = opened["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| Some((s["sessionId"].as_str()?.to_owned(), s["workingState"].as_str()?.to_owned())))
-        .collect();
-    Ok(listings_from_daemon(&sessions, &working))
+    let opened: Vec<Value> = opened["sessions"].as_array().cloned().unwrap_or_default();
+    Ok(listings_from_daemon(&with_opened(sessions, &opened)))
+}
+
+/// The listed sessions with the opened ones laid over them, as `ZGd`
+/// merges them (R:855458-855463): an opened session's fields win, its tags
+/// only when it has some, and one opened but not listed yet joins.
+fn with_opened(sessions: Vec<Value>, opened: &[Value]) -> Vec<Value> {
+    let mut merged = sessions;
+    for live in opened {
+        let Some(id) = live["sessionId"].as_str() else {
+            continue;
+        };
+        let Some(fields) = live.as_object() else {
+            continue;
+        };
+        match merged.iter_mut().find(|s| s["sessionId"] == id) {
+            Some(listed) => {
+                let tags = listed["tags"].take();
+                if let Some(listed) = listed.as_object_mut() {
+                    listed.extend(fields.clone());
+                }
+                if listed["tags"].is_null() {
+                    listed["tags"] = tags;
+                }
+            }
+            None => merged.push(live.clone()),
+        }
+    }
+    merged
 }
 
 fn answer(
@@ -127,6 +203,31 @@ fn role(session: &Value) -> Option<(&str, &str)> {
                 tag["metadata"]["missionId"].as_str().unwrap_or_default(),
             )
         })
+    })
+}
+
+/// The shared folder on a lead's tag (`U7r`: `metadata.spaceId`).
+fn space_id(session: &Value) -> Option<String> {
+    tag_text(session, "spaceId")
+}
+
+/// The lead runs on the Ledger (`isMissionV2LedgerOn`,
+/// `droid/packages/utils/src/session/index.ts`). Droid writes the tag's
+/// values as strings (`ledger: 'true'`); the desktop app takes either
+/// (`lbr`, R:168487).
+fn ledger(session: &Value) -> bool {
+    session["tags"].as_array().is_some_and(|tags| {
+        tags.iter().any(|tag| {
+            let ledger = &tag["metadata"]["ledger"];
+            tag["name"] == TAG && (*ledger == true || *ledger == "true")
+        })
+    })
+}
+
+/// A text field of the session's mission tag's metadata, when not empty.
+fn tag_text(session: &Value, key: &str) -> Option<String> {
+    session["tags"].as_array()?.iter().find(|tag| tag["name"] == TAG).and_then(|tag| {
+        tag["metadata"][key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
     })
 }
 
@@ -199,8 +300,11 @@ fn pull_requests<'a>(artifacts: impl IntoIterator<Item = &'a Value>) -> Vec<Work
     merged
 }
 
-fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -> Vec<MissionV2Listing> {
-    let mut agents: HashMap<&str, Vec<(f64, MissionV2Agent)>> = HashMap::new();
+fn listings_from_daemon(sessions: &[Value]) -> Vec<MissionV2Listing> {
+    /// An agent, when it was made (`createdAt ?? updatedAt`, `ZGd`), and when
+    /// it last changed.
+    type Member = ((f64, String), f64, MissionV2Agent);
+    let mut agents: HashMap<&str, Vec<Member>> = HashMap::new();
     let mut artifacts: HashMap<&str, Vec<&Value>> = HashMap::new();
     for session in sessions {
         let Some(("agent", mission)) = role(session) else {
@@ -212,7 +316,7 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
         };
         let count = |key: &str| session[key].as_u64().unwrap_or_default() as u32;
         let (questions, permissions) = (count("pendingAskUserRequestCount"), count("pendingPermissionRequestCount"));
-        let state = working.get(id).map(String::as_str);
+        let state = session["workingState"].as_str();
         let status = if questions > 0 || permissions > 0 || state == Some("waiting_for_tool_confirmation") {
             MissionV2AgentStatus::WaitingOnYou
         } else if state.is_some_and(|s| s != "idle") {
@@ -231,9 +335,13 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
             pending_questions: questions,
             pending_permissions: permissions,
             pull_requests: pull_requests(std::iter::once(&session["artifacts"])),
+            listener_id: tag_text(session, "listenerId"),
+            // `abr`: the item travels as JSON in a string.
+            listener_item: tag_text(session, "listenerItem").and_then(|item| serde_json::from_str(&item).ok()),
         };
         let updated = session["updatedAt"].as_f64().unwrap_or_default();
-        agents.entry(mission).or_default().push((updated, agent));
+        let created = session["createdAt"].as_f64().unwrap_or(updated);
+        agents.entry(mission).or_default().push(((created, id.to_owned()), updated, agent));
     }
     let mut leads: Vec<(f64, MissionV2Listing)> = sessions
         .iter()
@@ -243,11 +351,12 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
                 Some(("orchestrator", mission)) if mission == id => {}
                 _ => return None,
             }
+            // In the order they were made, then by id (`ZGd`, R:855484).
             let mut team = agents.remove(id).unwrap_or_default();
-            team.sort_by(|a, b| b.0.total_cmp(&a.0));
+            team.sort_by(|a, b| a.0.0.total_cmp(&b.0.0).then_with(|| a.0.1.cmp(&b.0.1)));
             let updated = team
                 .iter()
-                .map(|(t, _)| *t)
+                .map(|(_, t, _)| *t)
                 .fold(session["updatedAt"].as_f64().unwrap_or_default(), f64::max);
             Some((
                 updated,
@@ -256,11 +365,15 @@ fn listings_from_daemon(sessions: &[Value], working: &HashMap<String, String>) -
                     title: session["title"].as_str().map(str::to_owned),
                     cwd: session["cwd"].as_str().map(str::to_owned),
                     updated_at: epoch(&serde_json::json!(updated)),
-                    agents: team.into_iter().map(|(_, a)| a).collect(),
+                    agents: team.into_iter().map(|(_, _, a)| a).collect(),
                     pull_requests: pull_requests(
                         std::iter::once(&session["artifacts"])
                             .chain(artifacts.get(id).into_iter().flatten().copied()),
                     ),
+                    space_id: space_id(session),
+                    ledger: ledger(session),
+                    symbol: tag_text(session, "symbol"),
+                    archived: !session["archivedAt"].is_null(),
                 },
             ))
         })
@@ -274,6 +387,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inherit_carries_the_leads_model_and_its_effort_together() {
+        use zeron_proto::mission::{WORKSTREAM_AGENT_MODEL_OPTION as MODEL, WORKSTREAM_AGENT_REASONING_OPTION as EFFORT};
+        let options = |pairs: &[(&str, &str)]| {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>()
+        };
+        let of = |o: &[(&str, &str)]| {
+            let s = AgentSettings::inheriting(&options(o), Some("lead-m"), Some("high"));
+            (s.model, s.reasoning)
+        };
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(of(&[]), (some("lead-m"), some("high")), "Inherit: the lead's model at the lead's effort");
+        assert_eq!(of(&[(MODEL, "m2")]), (some("m2"), None), "a picked model: Droid's default effort for it");
+        assert_eq!(of(&[(MODEL, "m2"), (EFFORT, "low")]), (some("m2"), some("low")));
+        assert_eq!(of(&[(EFFORT, "low")]), (some("lead-m"), some("low")));
+        let none = AgentSettings::inheriting(&options(&[]), None, Some("high"));
+        assert_eq!((none.model, none.reasoning), (None, None), "no lead model: Droid's defaults");
+    }
+
+    #[test]
     fn daemon_listing_groups_agents_as_the_desktop_roster_does() {
         let tag = |kind: &str, mission: &str| {
             serde_json::json!([{"name": "mission-v2", "metadata": {"kind": kind, "missionId": mission}}])
@@ -281,30 +413,35 @@ mod tests {
         let sessions = vec![
             serde_json::json!({"sessionId": "lead", "title": "Ship it", "cwd": "C:/w", "updatedAt": 100, "tags": tag("orchestrator", "lead")}),
             serde_json::json!({"sessionId": "asks", "title": "Asker", "updatedAt": 110, "pendingAskUserRequestCount": 1, "tags": tag("agent", "lead")}),
-            serde_json::json!({"sessionId": "busy", "updatedAt": 120, "tags": tag("agent", "lead")}),
+            serde_json::json!({"sessionId": "busy", "createdAt": 50, "updatedAt": 120, "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "gone", "updatedAt": 90, "archivedAt": "2026-11-01T00:00:00Z", "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "rest", "updatedAt": 95, "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "other", "updatedAt": 1, "tags": tag("agent", "elsewhere")}),
         ];
-        let working = HashMap::from([
-            ("busy".to_owned(), "executing_tool".to_owned()),
-            ("rest".to_owned(), "idle".to_owned()),
-        ]);
-        let listings = listings_from_daemon(&sessions, &working);
+        let opened = vec![
+            serde_json::json!({"sessionId": "busy", "updatedAt": 130, "workingState": "executing_tool"}),
+            serde_json::json!({"sessionId": "rest", "updatedAt": 96, "workingState": "idle"}),
+            // Spawned a moment ago: opened, not listed yet.
+            serde_json::json!({"sessionId": "new", "updatedAt": 140, "workingState": "streaming_assistant_message", "tags": tag("agent", "lead")}),
+        ];
+        let listings = listings_from_daemon(&with_opened(sessions, &opened));
         assert_eq!(listings.len(), 1);
         let lead = &listings[0];
         assert_eq!(lead.title.as_deref(), Some("Ship it"));
         let status: Vec<_> = lead.agents.iter().map(|a| (a.session_id.as_str(), a.status)).collect();
+        // `ZGd`: in the order they were made (`createdAt ?? updatedAt`).
         assert_eq!(
             status,
             [
                 ("busy", MissionV2AgentStatus::Working),
-                ("asks", MissionV2AgentStatus::WaitingOnYou),
-                ("rest", MissionV2AgentStatus::Idle),
                 ("gone", MissionV2AgentStatus::Archived),
+                ("rest", MissionV2AgentStatus::Idle),
+                ("asks", MissionV2AgentStatus::WaitingOnYou),
+                ("new", MissionV2AgentStatus::Working),
             ]
         );
-        assert_eq!(lead.agents[1].pending_questions, 1);
+        assert_eq!(lead.agents[3].pending_questions, 1);
+        assert_eq!(lead.updated_at, epoch(&serde_json::json!(140)), "the opened session's fresher time");
     }
 
     #[test]

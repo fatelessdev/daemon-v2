@@ -3,7 +3,7 @@
 //! screens Factory's area moves between (list, an automation, templates,
 //! the wizard) with its dialogs. The screens draw in `list`, `detail`,
 //! `gallery` and `dialogs`.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task, Window};
 use zeron_proto::automation::{
@@ -25,6 +25,23 @@ pub enum AutomationsPageEvent {
     OpenSession { session_id: String, title: Option<String> },
     /// Create with Droid: a new Droid session with the composer filled.
     NewChatWithDraft(String),
+    /// Open in Automations: the Automations page on this automation, as the
+    /// workstream pane's ExternalLink button navigates to
+    /// `/automations/$automationId` (R:883311, `missionAutomationsPane.openInAutomations`).
+    OpenAutomation { device: String, id: String },
+    /// The Listener card and data flow on a workstream's automation.
+    Listener(ListenerAction),
+}
+
+/// What the workstream pane's Listener card and data flow ask of the
+/// workstream (`Ncc`, `Occ`; `n.onOpenAgentChat`, `onShowAgents`,
+/// `onShowPullRequests`, `R.openFolder` + `onShowFiles`, R:883888).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerAction {
+    OpenAgent(String),
+    OpenSkills(String),
+    ShowAgents(String),
+    ShowPullRequests(String),
 }
 
 /// Which screen of Factory's area shows.
@@ -188,7 +205,6 @@ pub struct AutomationsPage {
     pub(super) menu: crate::popover::Popup<(String, String)>,
     /// Pauses and resumes on their way (the row's spinner).
     pub(super) pausing: HashMap<(String, String), bool>,
-    pub(super) busy: HashSet<(String, String)>,
     pub(super) dialog: Option<Dialog>,
     pub(super) runs: Runs,
     pub(super) edit: Option<EditForm>,
@@ -210,7 +226,6 @@ pub struct AutomationsPage {
     _store: Subscription,
     _poll: Task<()>,
     pub(super) _models: Option<Task<()>>,
-    pub(super) _action: Option<Task<()>>,
 }
 
 impl EventEmitter<AutomationsPageEvent> for AutomationsPage {}
@@ -244,7 +259,6 @@ impl AutomationsPage {
             trigger_menu: Default::default(),
             menu: Default::default(),
             pausing: HashMap::new(),
-            busy: HashSet::new(),
             dialog: (!welcome_seen).then_some(Dialog::Welcome(0)),
             runs: Runs::default(),
             edit: None,
@@ -260,7 +274,6 @@ impl AutomationsPage {
             _store: observe,
             _poll: Self::poll(cx),
             _models: None,
-            _action: None,
         };
         page.refresh(cx);
         page
@@ -343,6 +356,12 @@ impl AutomationsPage {
         }
         self.screen = screen;
         cx.notify();
+    }
+
+    /// Show one automation's Overview, as `/automations/$automationId` does.
+    pub fn open_automation(&mut self, device: String, id: String, cx: &mut Context<Self>) {
+        self.wizard = None;
+        self.show(Screen::Detail { device, id, tab: DetailTab::Overview }, cx);
     }
 
     /// The page's own back: from an automation or templates to the list.
@@ -477,12 +496,11 @@ impl AutomationsPage {
         };
         let target = self.target(&row.device, cx);
         let id = row.id.clone();
-        let key = (row.device.clone(), row.id.clone());
-        self.busy.insert(key.clone());
-        self._action = Some(cx.spawn(async move |this, cx| {
+        // Each action is its own task, as each is its own mutation in Factory's
+        // row menu (`Z1e`): one row's action never cancels another's.
+        cx.spawn(async move |this, cx| {
             let opened = crate::harness::automation_run::run_now(&engine, &id, target.as_deref(), &host).await;
             this.update(cx, |page, cx| {
-                page.busy.remove(&key);
                 match opened {
                     Ok(chat) => cx.emit(AutomationsPageEvent::OpenChat(chat)),
                     Err(error) => page.error = Some(format!("Failed to run automation: {error}")),
@@ -490,7 +508,7 @@ impl AutomationsPage {
                 cx.notify();
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -515,13 +533,11 @@ impl AutomationsPage {
         if action != "delete" {
             self.pausing.insert(key.clone(), action == "pause");
         }
-        self.busy.insert(key.clone());
         let params = self.params(&row.device, serde_json::json!({"id": row.id, "action": action}), cx);
         let leave = action == "delete" && matches!(&self.screen, Screen::Detail { device, id, .. } if *device == key.0 && *id == key.1);
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let done = engine.client().call(methods::AUTOMATION_ACTION, params).await;
             this.update(cx, |page, cx| {
-                page.busy.remove(&key);
                 page.pausing.remove(&key);
                 if let Err(error) = done {
                     page.error = Some(error.to_string());
@@ -532,7 +548,7 @@ impl AutomationsPage {
                 page.refresh(cx);
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -649,7 +665,7 @@ impl AutomationsPage {
             form.saving = true;
         }
         let params = self.params(&device, serde_json::json!({"id": id, "update": update}), cx);
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let saved = engine.client().call(methods::UPDATE_AUTOMATION, params).await;
             this.update(cx, |page, cx| {
                 match saved {
@@ -664,7 +680,7 @@ impl AutomationsPage {
                 page.refresh(cx);
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -804,7 +820,7 @@ impl AutomationsPage {
             memory_strategy: text(&wizard.memory),
             template_id: (template.id != super::templates::CUSTOM_SCHEDULED.id).then(|| template.id.to_owned()),
         };
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let opened = crate::harness::automation_run::open_setup(&engine, &setup, &host).await;
             this.update(cx, |page, cx| {
                 page.wizard = None;
@@ -819,7 +835,7 @@ impl AutomationsPage {
                 cx.notify();
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 
@@ -887,7 +903,7 @@ impl AutomationsPage {
         form.starting = true;
         let focus = form.focus.text(cx).trim().to_owned();
         let target = self.target(&row.device, cx);
-        self._action = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let opened = crate::harness::automation_run::open_review(
                 &engine,
                 &row.id,
@@ -906,7 +922,7 @@ impl AutomationsPage {
                 cx.notify();
             })
             .ok();
-        }));
+        }).detach();
         cx.notify();
     }
 

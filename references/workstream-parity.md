@@ -8,7 +8,8 @@ This list compares harness mode's Workstreams with the Factory desktop app in ge
 
 - It comes from reading code and searching strings. Nobody ran Factory's app to make it, and nobody has walked its screens one by one, so a screen could still be missing.
 - "Built" means the code exists. `references/ui-map/checklist.md` §2 has not been run live on Windows.
-- It reflects commit `fea531b1` plus the uncommitted working tree on 2026-11-05. That tree was still changing while this was written.
+- It reflects commit `a753c8bb`. The first pass read features. A second pass checked every English string Factory ships for a workstream screen against Daemon's code (`workstream-parity-sweep.md`) and found items 21-31.
+- Neither pass used REA. Its run on Droid's bundle timed out, so the Droid study read the recovered TypeScript instead (`Documents/Reverse ENgineer/droid-re/notes/rea/README.md`). The Factory study has only grep notes. Factory's fuses turn off Node's inspector and lock the app to its signed `app.asar` (REA `inspect_electron_fuses`, 2026-11-05), so a live walk would have to go through Chromium's remote-debugging port, which no one has tried yet.
 
 ## The short version
 
@@ -36,9 +37,22 @@ Four large areas are still missing, and the second and third depend on the first
 | Automations tab | `automations/pane.rs` | R:562799-567000 |
 | Rename and archive a workstream; archive and stop an agent | ranks 15, 32 | I:2957, I:3082 |
 | Readiness check | rank 12 | `daemon.inspect_mission_readiness` |
-| Reopening closed tabs from the right pane's launcher (uncommitted) | `shell/harness_tab_launcher.rs` | R:784890-784909, I:3697 |
+| Reopening closed tabs from the right pane's launcher | `shell/harness_tab_launcher.rs` | R:784890-784909, I:3697 |
 
 Terminal and Browser come from Zeron's own panes rather than Factory's workstream versions (I:3704-3712). No one has compared the two yet.
+
+## State, 2026-11-05
+
+Built, not committed, waiting for the user's test in the app: shared folder (1), Files tab with upload, download, tree and keys (2), Ledger with `/migrate` (3), the Migration tab (4), listener screens and origin marks (7, 29), the Plan tab (8), Delete's dialog in the Automations tab (20), and the small items 13, 21-27, 30, 31. Where these differ from Factory: deviations 79-89.
+
+Held by the user's decision, not built: PR auto-fix (9), side-by-side tiles (10), Inbox (11), PR live status (28).
+
+Built 2026-11-06, not committed, not yet used in the app: branch choice (12), symbol (16), Workstream Defaults (17, budget only, deviation 91), worktree settings (18, deviation 92), the isometric listener diagram (deviation 85).
+
+Not built, and the user's "do the rest" covers them:
+
+- **Session menu (19).** Fork is on the session card, not in the menu. Mark as Unread needs an unread state on chats, which Zeron's sidebar doesn't have. Open in New Window needs a second window with its own selection, and Zeron has one main window.
+- **Welcome card and first-run intro (14, 15).** Waiting on the wording decision below.
 
 ## Missing: large
 
@@ -49,7 +63,7 @@ Terminal and Browser come from Zeron's own panes rather than Factory's workstrea
 | 3 | **Ledger** | The lead agrees an outcome with you, then proves it: `ledger/promise.md`, `plan.md`, `validation-strategy.md`, `evidence/`, `progress.json` (`droid/builtin-skills/mission-ledger/SKILL.md`). `/migrate` turns it on (`mission_ledger` flag). | The shared folder (1) and the flag | M after 1 |
 | 4 | **Progress tab** | Labelled "Migration": documents, estimate, timeline, agents per step, and its loading, empty, unreadable and unavailable states (I:16369-16399) | Ledger (3), then a new tab | L |
 | 5 | **Listeners** | A permanent agent that polls a source, triages what it finds and hands it to the lead (`droid/builtin-skills/listener/SKILL.md`, `CreateListener`) | The shared folder (1), the `listeners` flag, delivery into a session (6) and something to poll. Most of Factory's sources sign in through connectors (rank 49). | L after 1 |
-| 6 | **Automations delivered into a session** | A lead's automation runs inside its session, which is also how listeners poll (`deliverToSessionId`) | **In progress, uncommitted:** airgap now accepts the session `HEARTBEAT.md` names, and the flag is pinned (`shared-session-delivery.ts`, `feature-flags/src/service.ts`). Still needs a live run. | S |
+| 6 | **Automations delivered into a session** | A lead's automation runs inside its session, which is also how listeners poll (`deliverToSessionId`) | **Committed in `5c1e8ed4`:** airgap now accepts the session `HEARTBEAT.md` names, and the flag is pinned (`shared-session-delivery.ts`, `feature-flags/src/service.ts`). Still needs a live run. | S |
 | 7 | **Listener screens** | Setup card (data sources, Open skills, Open listener agent, R:566355-566425), Triage → Agents flow (I:11101), listener-marked signal card (R:507617) | Listeners (5) | M |
 | 8 | **Spec review, the Plan tab** | Spec card, rendered spec, line comments, editing, Keep iterating, Approve Spec, build in a new session | Rank 40, brief §6. Not workstream-only, but leads and agents use it. | L |
 | 9 | **PR auto-fix and update limit** | Failed checks, reviews, comments and conflicts go to the agent as follow-ups, up to a limit (I:16341-16345, I:1937-1956). Factory's backend does the watching. | Daemon would watch each PR itself. **Conflict: brief §9 says no (user), but feature complete needs it.** | L |
@@ -60,15 +74,33 @@ Terminal and Browser come from Zeron's own panes rather than Factory's workstrea
 
 | # | Feature | What Factory has | Daemon today | Tier |
 |---|---|---|---|---|
-| 12 | Branch choice in New Workstream | Branch selector, "Worktree branch", five location notes, a guard while the folder switches branch (I:1744-1754, I:16301-16307) | Name, folder and a worktree toggle: always the default branch, named `droid/<title>`. Deviation 76. | S |
+| 12 | Branch choice in New Workstream | Branch selector, "Worktree branch", five location notes, a guard while the folder switches branch (I:1744-1754, I:16301-16307) | Built (`shell/workstream_branch.rs`). | S |
 | 13 | Session starts at once | Start initializes the lead's session (R:861300-861400) | It starts with the first message. Deviation 54. | S |
 | 14 | Welcome card in a new lead's chat | "Welcome to your workstream!", working directory, branch, "How this workstream works" (I:11514-11536) | None. Deviation 77. | S |
 | 15 | First-run intro | Four "Hand off a project, not a task" cards (I:13536-13553) | None. Deviation 77. | S |
-| 16 | Workstream symbol | A picker of symbols shown for the workstream (I:16298, R:464032) | None. Deviation 78. | S |
-| 17 | Workstream Defaults page | Orchestrator compaction budget, which also applies to running leads, and defaults (I:6887-6905) | Models only, on Settings → Droid. | M |
-| 18 | Worktree settings | Directory, ephemeral limit, setup profiles, managed worktrees (I:8820-8826, I:9453-9472) | None. | M |
+| 16 | Workstream symbol | A picker of symbols shown for the workstream (I:16298, R:464032) | Built (`shell/workstream_symbol.rs`). | S |
+| 17 | Workstream Defaults page | Orchestrator compaction budget, which also applies to running leads, and defaults (I:6887-6905) | Budget on its own page; the rest needs Factory's cloud. Deviation 91. | M |
+| 18 | Worktree settings | Directory, ephemeral limit, setup profiles, managed worktrees (I:8820-8826, I:9453-9472) | Built (`harness/worktrees_page.rs`). Deviation 92. | M |
 | 19 | Session menu | Mark as Unread, Fork, Open in New Window | Not there yet (deviation 56). | S to M |
 | 20 | Delete in the Automations tab | Factory's own confirmation, not yet read | Asks inline (deviation 67, open). | XS |
+
+## Missing: found by the string sweep
+
+Sources and conditions: `workstream-parity-sweep.md`, N1-N11.
+
+| # | Feature | Daemon today | Tier |
+|---|---|---|---|
+| 21 | **Run now guard in a workstream's Automations tab.** Factory disables Run now for a local automation that delivers into a session, with "Manual runs can't be delivered into the workstream session yet" (R:883346-883378). It also has "Open in Automations" (R:883451). | Run now is always on (`automations/pane.rs:600`), so Daemon starts a run Factory forbids. This is a behaviour bug, not just a missing label. | XS |
+| 22 | ListAgents row in the lead's chat (`sHa` R:390788) | A raw tool card | XS |
+| 23 | "Didn't interrupt", with the detail "already idle", when the agent was idle (`g$a` R:389210) | Always "Interrupted" | XS |
+| 24 | "Sent message back to" when an agent messages its lead (`k9e.messageBack` R:389990) | "Messaged Agent xxxxxxxx" | XS |
+| 25 | Tool rows name the agent from the roster (`LFe` R:389169) | Always `Agent <8 chars>` | S |
+| 26 | "Could not load agents" (R:896970-896985) | A failed read looks like "No agents yet" | XS |
+| 27 | A description under each launcher row (I: `l6u`) | Names only | XS |
+| 28 | PRs tab: loading state, "Status unknown", and the merge-status popover (`Mgo` R:500474) | No live status. Needs `daemon.resolve_pull_request_statuses` or `gh`. | M |
+| 29 | Listener origin on agents and PRs: "Started by", "Started in response to", the automation popover and its filter chip (R:507650-509040) | None. Comes with listeners (5, 6). | M |
+| 30 | New Workstream: "Checking the folder…" and a message when the folder picker fails (R:1056716-1056749) | Neither | XS |
+| 31 | Worktree creation card, sent by Droid's daemon when it cuts the worktree (`droid-request-handler.ts:12966`) | Daemon cuts it through Zeron's `CREATE_WORKTREE`, so no card arrives. Goes with deviation 54 and item 13. | S |
 
 ## Left out on purpose
 
@@ -86,18 +118,25 @@ These don't count against feature complete, because you dropped them or they onl
 
 ## Order to build it in
 
-1. Run `checklist.md` §2 live, because nothing above has been proven in the app yet.
-2. Finish delivery into a session (6), since the work is already in the tree.
-3. Do the small items (12-20). None of them needs a new server, though Factory keeps item 17's settings on its backend, so Daemon must store them itself. Whether Droid honours the compaction budget locally hasn't been checked.
-4. Build the shared folder (1), then the Files tab (2).
-5. Build Ledger and the Progress tab (3, 4).
-6. Build listeners and their screens (5, 7).
-7. Build the Plan tab (8) at any point. It depends on none of the above.
-8. Take the rest as decided below (9, 10, 11).
+1. Run `checklist.md` §2 live, because nothing above has been proven in the app yet. Include a live run of delivery into a session (6).
+2. Fix the Run now guard (21) first. It's the only item where Daemon does something Factory forbids.
+3. The lead's tool rows (22-25), all in `harness/agent_group.rs`. Item 25 makes it one module: the rows read the roster's names through one lookup, as `LFe` does, instead of each row formatting an id.
+4. The other small items (12-20, 26, 27, 30). None of them needs a new server, though Factory keeps item 17's settings on its backend, so Daemon must store them itself. Whether Droid honours the compaction budget locally hasn't been checked.
+5. Let Droid's daemon start the session and cut the worktree (13, 31, with 12). One change closes deviation 54 and brings the creation card.
+6. The PRs tab's live status (28). It needs a status source; `daemon.resolve_pull_request_statuses` is the Factory way.
+7. The shared folder (1), then the Files tab (2). **Seam:** Droid already reaches the folder through one host, `getPremBaseHost` (`droid/src/services/space-sync/api.ts:45`), and the protocol is typed in `droid/packages/droid-sdk-core/src/protocol/context/`. A local Context API behind that host is one deep module: Droid's space sync, its tools and Daemon's Files tab all become its clients, and nothing else changes. Where it runs is your call (below).
+8. Ledger and the Progress tab (3, 4).
+9. Listeners, their screens and their origin marks (5, 7, 29).
+10. The Plan tab (8) at any point. It depends on none of the above.
+11. The rest, as decided below (9, 10, 11).
 
 ## Decisions only you can make
 
 - **PR auto-fix (9).** Brief §9 says no. Either the no stands and this stops being a gap, or it comes back.
 - **Side-by-side scope (10).** Factory's four tiles, the brief's parent and one child, or leaving it for later (rank 55).
 - **Welcome cards (14, 15).** Factory's words talk about environments and cloud computers, which Daemon doesn't have. Keeping them verbatim would describe things that don't exist, so these need a wording call before they're built.
-- **`shared-context` skill.** The uncommitted tree deletes `droid/builtin-skills/shared-context/SKILL.md` and its registration. The shared folder (1) would need it back, or a replacement.
+- **`shared-context` skill.** `5c1e8ed4` dropped it, because there's no Context API here. The shared folder (1) brings it back.
+- **Where the local Context API runs (1).** Factory serves it from its hosted backend only, so serving it locally is a deviation either way. The choice:
+  - in Droid, as new files in `droid/packages/`, reusing the protocol's zod schemas. That's one implementation with no copied schemas, at the cost of a new module in Droid.
+  - in Daemon, in Rust. That leaves `droid/` untouched but copies the schemas.
+- **A live walk of Factory's app.** It would show the screens this list could only infer. It needs Factory's app running with `--remote-debugging-port` (its fuses rule out `--inspect`), and possibly a Factory sign-in, which airgap avoids.

@@ -1757,6 +1757,16 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
   reauthBannerShownTui: z.boolean().optional(),
   worktreeDirectory: z.string().optional(),
   worktreeAutoDeleteLimit: z.number().int().min(1).optional(),
+  /**
+   * Daemon, airgapped: the Workstream Defaults budget, here because the
+   * backend's mission defaults can't be reached (`mission-v2/compaction.ts`).
+   */
+  orchestratorCompactionTokenLimit: z
+    .number()
+    .int()
+    .positive()
+    .max(2_000_000)
+    .optional(),
   windowZoomLevel: z.number().finite().optional(),
   remoteAccessEnabled: z.boolean().optional(),
   automationQuitWarningDismissed: z.boolean().optional(),

@@ -8,7 +8,6 @@ import {
 } from '@factory/runtime/feature-flags';
 
 import { getAttributedClientType } from '@/api/config';
-import { isAirgapEnabled } from '@/environment';
 import { MissionV2EntryAvailability } from '@/services/mission/enums';
 
 /** Missions 2.0 entry points and surfaces in the TUI. */
@@ -21,18 +20,12 @@ export function isMissionsV2TuiFlagEnabled(): boolean {
  * alike: `missions_v2`, or `missions_v2_tui` for a session attributed to the
  * CLI. The backend admits Missions requests by the same rule, keyed on the
  * `X-Factory-Client` this process sends.
- *
- * Daemon: under airgap no backend admits anything, and the flag layer pins
- * `missions_v2_tui` on (`AIRGAP_PINNED_FLAGS`) for local workstreams; it
- * covers a desktop client's sessions too, so a desktop app driving this
- * daemon gets the same local workstreams the TUI does. Shared context stays
- * on `missions_v2` alone ({@link isMissionsV2SharedContextEnabled}).
  */
 export function isMissionsV2FlagEnabled(): boolean {
   return (
     getFlag(FactoryFeatureFlags.MissionsV2) ||
     (isMissionsV2TuiFlagEnabled() &&
-      (isAirgapEnabled() || getAttributedClientType() === ClientType.CLI))
+      getAttributedClientType() === ClientType.CLI)
   );
 }
 

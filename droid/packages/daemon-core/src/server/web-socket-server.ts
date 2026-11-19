@@ -31,6 +31,10 @@ import { ChannelServerTransport } from './channel-server-transport';
 import { WebSocketType } from './enums';
 import { UnauthedDaemonConnection } from './unauthed-daemon-connection';
 import { UnauthedWebSocketConnection } from './unauthed-web-socket-connection';
+import {
+  advertiseLocalContextApi,
+  answerLocalContextRequest,
+} from '../context-store/serve';
 import { ServerChannel } from '../transport-protocol/ServerChannel';
 import { debugLog } from '../utils/debug-log';
 import { MonotonicClock } from '../utils/monotonic-clock';
@@ -318,6 +322,16 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
         return new Response('factory-daemon ok', { status: 200 });
       }
 
+      // Shared folders: airgapped, this daemon is the Context API.
+      if (this.config.runtimeAuthConfig?.airgapEnabled) {
+        const answer = answerLocalContextRequest(req, url);
+        if (answer) {
+          return answer.then(
+            (response) => response ?? new Response('Not found', { status: 404 })
+          );
+        }
+      }
+
       // Port proxy: forward requests to localhost:<port> on the daemon machine
       if (url.pathname.startsWith('/port-proxy/')) {
         const match = url.pathname.match(/^\/port-proxy\/(\d+)(\/.*)?$/);
@@ -535,6 +549,9 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
       if (lastError) throw lastError;
 
       const boundPort = this.getPort();
+      if (this.config.runtimeAuthConfig?.airgapEnabled && boundPort) {
+        advertiseLocalContextApi(host, boundPort);
+      }
       logInfo('[Daemon] factoryd listening', {
         host,
         port: boundPort,

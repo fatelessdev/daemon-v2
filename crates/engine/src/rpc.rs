@@ -339,6 +339,21 @@ struct MissionCommandParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AwaitBackgroundParams {
+    chat_id: String,
+    task_ids: Vec<String>,
+    #[serde(default)]
+    waiting: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopWaitingParams {
+    chat_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RunProjectActionParams {
     space_id: String,
     chat_id: String,
@@ -833,6 +848,14 @@ enum MutateParams {
         chat_id: String,
         #[serde(default)]
         at: Option<i64>,
+    },
+    /// The person puts a chat to sleep until `until` (epoch ms), or wakes it
+    /// (`until` absent). Synced; its host wakes it early when it asks.
+    #[serde(rename_all = "camelCase")]
+    SetChatSleep {
+        chat_id: String,
+        #[serde(default)]
+        until: Option<i64>,
     },
 }
 
@@ -1656,6 +1679,77 @@ impl EngineRpc {
 
     /// Forward a device-addressed call over the target device's relay. On transport
     /// failure the cached link is invalidated so the next call re-dials.
+    /// Another device's `UpdateStatus`, followed through its restarts: whoever
+    /// asked is there to see how an update ends, and updating is what takes that
+    /// device away for a moment. A device that can't be reached when first asked
+    /// says so; after that this keeps trying until the subscriber goes. Asking again
+    /// when nothing has come for a while covers a device that died without a word,
+    /// which leaves the old subscription quiet rather than ended. A device answers
+    /// a new subscription with its current report, so only a change is passed on.
+    async fn follow_update_status(
+        &self,
+        target: String,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+        const ASK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+        let first = match self.forward(&target, methods::UPDATE_STATUS, params.clone()).await? {
+            RpcReply::Stream(stream) => stream,
+            value @ RpcReply::Value(_) => return Ok(value),
+        };
+        let rpc = self.clone();
+        let followed = (Some(first), None::<serde_json::Value>);
+        let stream = futures::stream::unfold(followed, move |(mut current, mut last)| {
+            let (rpc, target, params) = (rpc.clone(), target.clone(), params.clone());
+            async move {
+                loop {
+                    if let Some(stream) = current.as_mut() {
+                        match tokio::time::timeout(ASK_AGAIN, stream.next()).await {
+                            Ok(Some(item)) => {
+                                if last.as_ref() == Some(&item) {
+                                    continue;
+                                }
+                                last = Some(item.clone());
+                                return Some((item, (current, last)));
+                            }
+                            Ok(None) => {
+                                current = None;
+                                tokio::time::sleep(RETRY).await;
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(RETRY).await;
+                    }
+                    if let Ok(RpcReply::Stream(stream)) =
+                        rpc.forward(&target, methods::UPDATE_STATUS, params.clone()).await
+                    {
+                        current = Some(stream);
+                    }
+                }
+            }
+        });
+        Ok(RpcReply::Stream(stream.boxed()))
+    }
+
+    /// `ApplyUpdate` for another device. Not reaching it means the update never
+    /// started, and that's worth saying plainly.
+    async fn forward_apply_update(
+        &self,
+        target: &str,
+        params: serde_json::Value,
+    ) -> Result<RpcReply, RpcError> {
+        if let Some(links) = &self.links
+            && let Err(err) = links.client(target).await
+        {
+            tracing::info!(%target, error = %err, "update asked of a device that can't be reached");
+            return Err(RpcError::Failed(
+                "That device can't be reached right now, so the update didn't start.".into(),
+            ));
+        }
+        self.forward(target, methods::APPLY_UPDATE, params).await
+    }
+
     async fn forward(
         &self,
         target: &str,
@@ -1717,6 +1811,14 @@ impl EngineRpc {
                     links.invalidate(target);
                 }
                 Err(err)
+            }
+            Err(_) if method == methods::APPLY_HARNESS_UPDATE => {
+                // Still going there (an update waits for that device's chats
+                // to finish before it starts): the link is fine, and the
+                // update's row follows how it ends.
+                Err(RpcError::Failed(
+                    "The update is still running on that device. Its row shows how it ends.".into(),
+                ))
             }
             Err(_) => {
                 // No reply inside the deadline. The link may be a zombie — the
@@ -2054,6 +2156,13 @@ impl EngineRpc {
                 } else {
                     Vec::new()
                 };
+                // Droid's daemon has no session delete, so a deleted Droid
+                // chat's session is archived there (forced, as the chat is
+                // gone whatever it was doing), and Droid's lists — the
+                // Workstreams section among them — drop it. Read before the
+                // chat goes (deviation 111).
+                let change = ChatChange::Archived { archived: true, force: true };
+                crate::droid_sync::follow(&self.workspace, &chat_id, change);
                 self.voice.retire_chat(&chat_id);
                 self.workspace.delete_chat(&chat_id).map_err(failed)?;
                 self.doc_host.purge_chat(&chat_id);
@@ -2074,6 +2183,19 @@ impl EngineRpc {
                 .rename_device(&device_id, &name)
                 .map_err(failed)
                 .map(drop),
+            MutateParams::SetChatSleep { chat_id, until } => {
+                let until = match until {
+                    Some(ms) => Some(
+                        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                            .ok_or_else(|| RpcError::BadParams("until is no time".into()))?,
+                    ),
+                    None => None,
+                };
+                self.workspace
+                    .set_chat_sleep(&chat_id, until)
+                    .map_err(failed)
+                    .map(drop)
+            }
             MutateParams::MarkChatSeen { chat_id, at } => {
                 let at = at
                     .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
@@ -2228,9 +2350,9 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         // A full fleet of enabled providers is checked two at a time; each
         // provider may need both a CLI probe and a network request.
         methods::CHECK_HARNESS_UPDATES => Duration::from_secs(4 * 60),
-        // Leave headroom beyond the provider's 15-minute mutation timeout for
-        // queueing, verification, and the relayed response itself.
-        methods::APPLY_HARNESS_UPDATE => Duration::from_secs(20 * 60),
+        // The updater's own limit, plus headroom for queueing behind another
+        // update, verification, and the relayed response itself.
+        methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
         methods::CREATE_WORKTREE => Duration::from_secs(120),
         // Allow the adapter discovery budget plus relay and shutdown overhead.
         methods::LIST_MODELS | methods::LIST_COMMANDS => Duration::from_secs(100),
@@ -2292,6 +2414,13 @@ fn forwardable(method: &str) -> bool {
             | methods::SEARCH_DROID_SESSIONS
             | methods::DROID_SESSION_CWD
             | methods::BIND_DROID_SESSION
+            | methods::LAUNCH_DROID_WORKSTREAM
+            | methods::CHECK_DROID_FOLDER
+            | methods::DROID_DAEMON_CALL
+            | methods::LIST_SHARED_FILES
+            | methods::READ_SHARED_FILE
+            | methods::FIND_SHARED_FILE
+            | methods::ADD_SHARED_FILE
             | methods::LIST_SKILLS
             | methods::LIST_COMMANDS
             | methods::QUEUE_COMMAND
@@ -2355,6 +2484,7 @@ fn forwardable(method: &str) -> bool {
             // A Droid mission runs in the chat host's runtime.
             | methods::MISSION_COMMAND
             | methods::RESUME_MISSION
+            | methods::STOP_WAITING
             // Checkout diffs are produced on the device holding the checkout.
             | methods::WATCH_CHECKOUT_DIFFS
             | methods::WATCH_WORKSPACE_GIT_STATUS
@@ -2857,6 +2987,12 @@ impl RpcService for EngineRpc {
             ) {
                 return self.remote_terminal(&target, method, params).await;
             }
+            if method == methods::UPDATE_STATUS {
+                return self.follow_update_status(target, params).await;
+            }
+            if method == methods::APPLY_UPDATE {
+                return self.forward_apply_update(&target, params).await;
+            }
             return self.forward(&target, method, params).await;
         }
         if matches!(
@@ -3296,6 +3432,13 @@ impl RpcService for EngineRpc {
                         crate::droid_child::seed(config, &state.settings);
                     }
                 }
+                // Daemon: the read above can take seconds, and a second open
+                // of the same session (a double click, another window) may
+                // have made its chat meanwhile. One session, one chat.
+                let chats = self.workspace.read_chats().map_err(failed)?;
+                if let Some(existing) = crate::droid_child::existing(&chats, &parent.id, &p.session_id) {
+                    return RpcReply::value(existing);
+                }
                 let cwd = p
                     .cwd
                     .filter(|cwd| !cwd.is_empty())
@@ -3401,6 +3544,8 @@ impl RpcService for EngineRpc {
                     .ok()
                     .flatten()
                     .filter(crate::droid_transcript::is_droid_chat);
+                let was_droid = droid.is_some();
+                let bare_session = p.chat_id.starts_with(crate::droid_transcript::SESSION_PREFIX);
                 let session = p.chat_id.strip_prefix(crate::droid_transcript::SESSION_PREFIX);
                 let stream = if let Some(session) = session {
                     // A bare Droid session (a subagent's, a workstream agent's).
@@ -3416,13 +3561,35 @@ impl RpcService for EngineRpc {
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                     crate::droid_transcript::watch(&chat, &handle, self.workspace.clone(), self.uploads.clone())
                 } else if opening_tail {
-                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id).await?
+                    opening_doc_messages_stream(self.doc_host.clone(), p.chat_id.clone()).await?
                 } else {
                     let handle = self
                         .doc_host
                         .open(&p.chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                     doc_messages_stream(handle.watch_messages(), handle.doc_arc())
+                };
+                // A chat's own transcript follows it to another provider
+                // (a new chat is a Droid chat only once its first message is
+                // dispatched).
+                let stream = if bare_session {
+                    stream
+                } else {
+                    let (doc_host, workspace, uploads) = (self.doc_host.clone(), self.workspace.clone(), self.uploads.clone());
+                    crate::droid_transcript::following_provider(
+                        p.chat_id.clone(),
+                        was_droid,
+                        stream,
+                        &self.workspace,
+                        move |chat| {
+                            let handle = doc_host.open(&chat.id).ok()?;
+                            Some(if crate::droid_transcript::is_droid_chat(chat) {
+                                crate::droid_transcript::watch(chat, &handle, workspace.clone(), uploads.clone())
+                            } else {
+                                doc_messages_stream(handle.watch_messages(), handle.doc_arc())
+                            })
+                        },
+                    )
                 };
                 Ok(RpcReply::Stream(
                     stream
@@ -3608,6 +3775,9 @@ impl RpcService for EngineRpc {
             methods::DROID_DEFAULTS => RpcReply::value(&crate::droid_session::defaults(None).await?),
             methods::SEARCH_DROID_SESSIONS => RpcReply::value(&crate::droid_session::search(params).await?),
             methods::DROID_SESSION_CWD => RpcReply::value(&crate::droid_session::cwd(params).await?),
+            methods::OPENCODE_GO_USAGE => RpcReply::value(&crate::opencode_go::usage(self.repos.data_dir()).await?),
+            methods::SET_OPENCODE_GO_KEY => RpcReply::value(&crate::opencode_go::set_key(self.repos.data_dir(), params)?),
+            methods::LIST_PROVIDER_MODELS => RpcReply::value(&crate::opencode_go::list_models(params).await?),
             methods::DROID_FOLDER_TRUST => {
                 #[derive(Deserialize)]
                 struct Params {
@@ -3634,6 +3804,13 @@ impl RpcService for EngineRpc {
                     .set_chat_harness_session(&p.chat_id, &p.session_id, &p.cwd, Some(HarnessId::Droid));
                 RpcReply::value(&serde_json::json!({}))
             }
+            methods::LAUNCH_DROID_WORKSTREAM => RpcReply::value(&crate::droid_session::launch_workstream(params).await?),
+            methods::CHECK_DROID_FOLDER => RpcReply::value(&crate::droid_session::check_folder(params).await?),
+            methods::DROID_DAEMON_CALL => RpcReply::value(&crate::droid_session::daemon_call(params).await?),
+            methods::LIST_SHARED_FILES => RpcReply::value(&crate::droid_session::list_shared_files(params).await?),
+            methods::READ_SHARED_FILE => RpcReply::value(&crate::droid_session::read_shared_file(params).await?),
+            methods::FIND_SHARED_FILE => RpcReply::value(&crate::droid_session::find_shared_file(params).await?),
+            methods::ADD_SHARED_FILE => RpcReply::value(&crate::droid_session::add_shared_file(params).await?),
             methods::UPDATE_DROID_DEFAULTS => {
                 let patch = params.get("patch").cloned().unwrap_or_default();
                 RpcReply::value(&crate::droid_session::defaults(Some(patch)).await?)
@@ -3751,6 +3928,35 @@ impl RpcService for EngineRpc {
                 let p: MissionCommandParams = parse_params(params)?;
                 let sent = self.sessions.send_mission_command(&p.chat_id, p.command);
                 RpcReply::value(&serde_json::json!({ "sent": sent }))
+            }
+            methods::AWAIT_BACKGROUND => {
+                let p: AwaitBackgroundParams = parse_params(params)?;
+                if p.task_ids.is_empty() || p.task_ids.len() > 20 {
+                    return Err(RpcError::BadParams("name 1 to 20 task ids".into()));
+                }
+                match self
+                    .sessions
+                    .await_background(&p.chat_id, &p.task_ids, p.waiting.unwrap_or(true))
+                {
+                    Ok(outcome) => RpcReply::value(&serde_json::json!({
+                        "matched": outcome.matched,
+                        "unmatched": outcome.unmatched,
+                    })),
+                    Err(crate::sessions::AwaitRefused::NoRun) => Err(RpcError::Failed(
+                        "This chat has no running agent here".into(),
+                    )),
+                    Err(crate::sessions::AwaitRefused::NoWake) => Err(RpcError::Failed(
+                        "This agent's runtime doesn't wake it when background work ends, so it \
+                         can't wait on it after its turn. Wait for the work inside your turn \
+                         (poll or read its output) before you finish."
+                            .into(),
+                    )),
+                }
+            }
+            methods::STOP_WAITING => {
+                let p: StopWaitingParams = parse_params(params)?;
+                let stopped = self.sessions.stop_waiting(&p.chat_id);
+                RpcReply::value(&serde_json::json!({ "stopped": stopped }))
             }
             methods::READ_BACKGROUND_TASK_OUTPUT => {
                 let p: BackgroundTaskParams = parse_params(params)?;
@@ -3977,12 +4183,16 @@ impl RpcService for EngineRpc {
             }
             methods::UPDATE_STATUS => Ok(RpcReply::Stream(watch_stream(self.updater()?.watch()))),
             methods::APPLY_UPDATE => {
-                let version = self
+                let applied = self
                     .updater()?
                     .apply()
                     .await
                     .map_err(|e| RpcError::Failed(format!("{e:#}")))?;
-                RpcReply::value(&serde_json::json!({ "ok": true, "version": version }))
+                RpcReply::value(&serde_json::json!({
+                    "ok": true,
+                    "version": applied.version,
+                    "updateId": applied.update_id,
+                }))
             }
             methods::WATCH_HARNESS_UPDATES => {
                 let coordinator = self.harness_updates()?;
@@ -4105,11 +4315,31 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
             methods::WATCH_CHECKOUT_DIFFS => {
-                Ok(RpcReply::Stream(watch_stream(self.diff_sync.watch_diffs())))
+                // A chat seen from another device: its transcript stream runs on
+                // the viewer's engine, so naming it here is what keeps its
+                // checkout scanned on this host.
+                let interest = params
+                    .get("chatId")
+                    .and_then(|chat_id| chat_id.as_str())
+                    .map(|chat_id| self.diff_sync.retain_chat(chat_id));
+                Ok(RpcReply::Stream(
+                    watch_stream(self.diff_sync.watch_diffs())
+                        .map(move |frame| {
+                            let _held = &interest;
+                            frame
+                        })
+                        .boxed(),
+                ))
             }
             methods::WATCH_WORKSPACE_GIT_STATUS => {
                 let request: zeron_proto::WatchWorkspaceFilesRequest = parse_params(params)?;
                 let workspace = self.workspace_files.resolve_target(&request.target).await?;
+                // A file browser can outlive its chat's transcript stream, or
+                // have none (a project's).
+                let interest = match request.target.chat_id.as_deref() {
+                    Some(chat_id) => vec![self.diff_sync.retain_chat(chat_id)],
+                    None => self.diff_sync.retain_checkout(&workspace.root),
+                };
                 let rx = self.diff_sync.watch_git_statuses();
                 // Only this authorized checkout crosses the connection. None means
                 // unavailable, including plain folders and initial/restarting engines.
@@ -4138,7 +4368,14 @@ impl RpcService for EngineRpc {
                         }
                     },
                 );
-                Ok(RpcReply::Stream(stream.boxed()))
+                Ok(RpcReply::Stream(
+                    stream
+                        .map(move |frame| {
+                            let _held = &interest;
+                            frame
+                        })
+                        .boxed(),
+                ))
             }
             methods::WATCH_CHECKOUT_CHANGE_REQUEST => {
                 let p: CheckoutChangeRequestParams = parse_params(params)?;
@@ -6214,9 +6451,10 @@ mod tests {
             forward_deadline(methods::CLONE_REPO),
             Duration::from_secs(15 * 60)
         );
-        assert_eq!(
-            forward_deadline(methods::APPLY_HARNESS_UPDATE),
-            Duration::from_secs(20 * 60)
+        // Never shorter than the updater it waits on.
+        assert!(
+            forward_deadline(methods::APPLY_HARNESS_UPDATE)
+                > crate::harness_updates::UPDATE_TIMEOUT
         );
         assert_eq!(
             forward_deadline(methods::CHECK_HARNESS_UPDATES),

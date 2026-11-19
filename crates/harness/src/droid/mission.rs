@@ -145,6 +145,8 @@ impl Mission {
             "mission_worker_completed" => {
                 let worker = string(n, "workerSessionId").to_owned();
                 self.workers.remove(&worker);
+                // A finished worker names no further step.
+                self.recent.remove(&worker);
                 let exit_code = n["exitCode"].as_i64().unwrap_or_default();
                 vec![
                     update(MissionUpdate::WorkerCompleted {

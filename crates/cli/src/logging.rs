@@ -43,8 +43,11 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
     // journald on every snapshot export — enough to fill a disk on a
     // long-running headless host. Quiet them by default (RUST_LOG still
     // overrides the whole filter).
+    // Daemon: the file watcher logs an info line for every batch of events,
+    // changes or none (three lines in four of a day's engine log, up to 500 a
+    // minute), which buries the warnings the log is read for.
     let default_filter = if long_running {
-        "info,loro_internal=warn,loro=warn"
+        "info,loro_internal=warn,loro=warn,fff_search::watch=warn"
     } else {
         "warn"
     };

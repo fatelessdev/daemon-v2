@@ -19,6 +19,17 @@ impl Shell {
         }
     }
 
+    /// Open in Automations: the Automations page on one automation. A page
+    /// not made yet opens it on its first render.
+    pub(super) fn open_automation(&mut self, device: String, id: String, cx: &mut Context<Self>) {
+        self.open_automations(cx);
+        match &self.automations_page {
+            Some((page, _)) => page.update(cx, |page, cx| page.open_automation(device, id, cx)),
+            None => self.automations_open = Some((device, id)),
+        }
+        cx.notify();
+    }
+
     /// Show the page without recording a navigation.
     pub(super) fn enter_automations_route(&mut self, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Automations) {
@@ -74,8 +85,17 @@ impl Shell {
                         let _ = window;
                         this.focus_composer(cx);
                     }
+                    AutomationsPageEvent::OpenAutomation { device, id } => {
+                        this.open_automation(device.clone(), id.clone(), cx)
+                    }
+                    AutomationsPageEvent::Listener(_) => {}
                 });
             self.automations_page = Some((page, subscription));
+        }
+        if let Some((device, id)) = self.automations_open.take()
+            && let Some((page, _)) = &self.automations_page
+        {
+            page.update(cx, |page, cx| page.open_automation(device, id, cx));
         }
         let page = self
             .automations_page
@@ -108,6 +128,17 @@ impl Shell {
         {
             sessions.insert(lead);
         }
+        let badges = self.workstream_listeners(cx).badges;
+        let pane = self.ensure_workstream_automations(cx);
+        pane.update(cx, |pane, cx| {
+            pane.set_sessions(sessions, cx);
+            pane.set_listeners(badges, cx);
+        });
+        Some(pane.into_any_element())
+    }
+
+    /// The workstream Automations tab's pane, made on first need.
+    pub(super) fn ensure_workstream_automations(&mut self, cx: &mut Context<Self>) -> Entity<AutomationsPane> {
         if self.workstream_automations.is_none() {
             let pane = cx.new(|cx| AutomationsPane::new(self.state.clone(), cx));
             let subscription = cx.subscribe(&pane, |this, _, event, cx| match event {
@@ -122,12 +153,15 @@ impl Shell {
                     cx,
                 ),
                 AutomationsPageEvent::NewChatWithDraft(_) => {}
+                AutomationsPageEvent::OpenAutomation { device, id } => {
+                    this.open_automation(device.clone(), id.clone(), cx)
+                }
+                AutomationsPageEvent::Listener(action) => this.listener_action(action, cx),
             });
-            self.workstream_automations = Some((pane, subscription));
+            self.workstream_automations = Some((pane.clone(), subscription));
+            return pane;
         }
-        let (pane, _) = self.workstream_automations.as_ref()?;
-        let pane = pane.clone();
-        pane.update(cx, |pane, cx| pane.set_sessions(sessions, cx));
-        Some(pane.into_any_element())
+        let (pane, _) = self.workstream_automations.as_ref().expect("made above");
+        pane.clone()
     }
 }

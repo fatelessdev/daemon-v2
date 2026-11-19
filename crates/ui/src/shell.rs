@@ -84,6 +84,8 @@ mod harness_updates;
 mod automations_page;
 mod workstreams_section;
 mod new_workstream;
+mod workstream_branch;
+mod workstream_symbol;
 mod droid_stop;
 mod mission_header;
 mod mission_v2_view;
@@ -91,6 +93,9 @@ mod harness_refocus;
 mod composer_banners;
 mod droid_loops;
 mod workstream_banners;
+mod workstream_listeners;
+mod spec_review;
+mod workstream_progress;
 mod workstream_settings;
 mod workstream_prs;
 mod droid_search;
@@ -688,11 +693,18 @@ pub enum SettingsSection {
     Archived,
     /// Harness mode: Droid's session defaults (`harness::defaults_page`).
     Droid,
+    /// Harness mode: the budget of workstream orchestrators
+    /// (`harness::workstream_defaults_page`).
+    WorkstreamDefaults,
+    /// Harness mode: Droid's worktrees (`harness::worktrees_page`).
+    Worktrees,
+    /// Harness mode: Droid's custom models (`harness::custom_models_page`).
+    CustomModels,
 }
 
 impl SettingsSection {
     /// Sections shown in Settings. `Agents` is a legacy Accounts route alias.
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 16] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -706,6 +718,9 @@ impl SettingsSection {
         SettingsSection::Appshots,
         SettingsSection::Archived,
         SettingsSection::Droid,
+        SettingsSection::WorkstreamDefaults,
+        SettingsSection::Worktrees,
+        SettingsSection::CustomModels,
     ];
 
     /// The former Accounts page is folded into Providers. Keep its route alias
@@ -730,7 +745,8 @@ impl SettingsSection {
 
     /// [`Self::shown_in_nav`] in a mode: Droid's page is harness mode's alone.
     fn shown_in_mode(self, cloud_offered: bool, harness: bool) -> bool {
-        self.shown_in_nav(cloud_offered) && (self != Self::Droid || harness)
+        self.shown_in_nav(cloud_offered)
+            && (!matches!(self, Self::Droid | Self::WorkstreamDefaults | Self::Worktrees | Self::CustomModels) || harness)
     }
 
     /// Pages about the signed-in account (they open General when signed out).
@@ -767,6 +783,9 @@ impl SettingsSection {
             SettingsSection::Appshots => "appshots",
             SettingsSection::Archived => "archived",
             SettingsSection::Droid => "droid",
+            SettingsSection::WorkstreamDefaults => "workstream-defaults",
+            SettingsSection::Worktrees => "worktrees",
+            SettingsSection::CustomModels => "custom-models",
         }
     }
 
@@ -787,6 +806,9 @@ impl SettingsSection {
             "appshots" => SettingsSection::Appshots,
             "archived" => SettingsSection::Archived,
             "droid" => SettingsSection::Droid,
+            "workstream-defaults" => SettingsSection::WorkstreamDefaults,
+            "worktrees" => SettingsSection::Worktrees,
+            "custom-models" => SettingsSection::CustomModels,
             _ => return None,
         })
     }
@@ -815,6 +837,9 @@ impl SettingsSection {
             SettingsSection::Appshots => "Appshots",
             SettingsSection::Archived => "Archived sessions",
             SettingsSection::Droid => "Droid",
+            SettingsSection::WorkstreamDefaults => "Workstream Defaults",
+            SettingsSection::Worktrees => "Worktrees",
+            SettingsSection::CustomModels => "Custom Models",
         }
     }
 
@@ -835,6 +860,9 @@ impl SettingsSection {
             SettingsSection::Appshots => icons::MONITOR,
             SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
             SettingsSection::Droid => icons::DROID_MARK,
+            SettingsSection::WorkstreamDefaults => icons::SYMBOL_LAYERS,
+            SettingsSection::Worktrees => icons::WORKTREE,
+            SettingsSection::CustomModels => icons::BOT,
         }
     }
 }
@@ -2303,6 +2331,9 @@ pub struct Shell {
         Entity<crate::automations::AutomationsPage>,
         gpui::Subscription,
     )>,
+    /// An automation to open once the Automations page is made (Open in
+    /// Automations from a workstream before the page's first visit).
+    automations_open: Option<(String, String)>,
     /// Droid's Mission Control per mission chat, shown as the chat's Mission
     /// tab in the right pane (`RightSurface::Harness(HarnessTab::Mission)`).
     mission_tabs: std::collections::HashMap<
@@ -2315,17 +2346,24 @@ pub struct Shell {
     >,
     /// The open Missions 2.0 lead's roster and picked agent (`mission_v2_view`).
     mission_v2: Option<mission_v2_view::MissionV2View>,
+    spec_reviews: spec_review::SpecReviews,
     droid_session: Option<droid_session::DroidSessionWatch>,
     /// The sidebar's Workstreams section (`workstreams_section`).
     workstreams_section: Option<workstreams_section::WorkstreamsSection>,
     /// The New Workstream form, while open (`new_workstream`).
     new_workstream: Option<new_workstream::NewWorkstreamForm>,
+    /// The symbol grid, open over a workstream's row.
+    workstream_symbol_menu: Option<workstream_symbol::SymbolMenu>,
     /// Escape's "Stop agent?" for a Droid chat, while it asks (`droid_stop`).
     droid_stop_confirm: Option<droid_stop::StopConfirm>,
     /// The parent's subagents while one of them is on show
     /// (`droid_subagents`).
     droid_subagent_host: Option<droid_subagents::SubagentHost>,
     droid_defaults_page: Option<Entity<crate::harness::defaults_page::DroidDefaultsPage>>,
+    workstream_defaults_page: Option<Entity<crate::harness::workstream_defaults_page::WorkstreamDefaultsPage>>,
+    worktrees_page: Option<Entity<crate::harness::worktrees_page::WorktreesPage>>,
+    _worktrees_page_events: Option<Subscription>,
+    custom_models_page: Option<Entity<crate::harness::custom_models_page::CustomModelsPage>>,
     /// The feature whose page the conversation column shows (chat, feature).
     mission_feature: Option<(String, String)>,
     /// Mission chats whose Mission tab was put on show on their first open.
@@ -2954,8 +2992,13 @@ impl Shell {
             pull_requests_page: None,
             mission_tabs: std::collections::HashMap::new(),
             mission_v2: None,
+            spec_reviews: Default::default(),
             droid_session: None,
             droid_defaults_page: None,
+            workstream_defaults_page: None,
+            worktrees_page: None,
+            _worktrees_page_events: None,
+            custom_models_page: None,
             droid_subagent_host: None,
             mission_feature: None,
             missions_opened: std::collections::HashSet::new(),
@@ -2968,9 +3011,11 @@ impl Shell {
             mission_nav_targets: Vec::new(),
             missions_page: None,
             automations_page: None,
+            automations_open: None,
             workstream_automations: None,
             workstreams_section: None,
             new_workstream: None,
+            workstream_symbol_menu: None,
             droid_stop_confirm: None,
             mission_onboarding: None,
             _mission_requests: None,
@@ -4782,6 +4827,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match event {
+            TranscriptEvent::OpenSpecReview { plan, title } => {
+                self.open_spec_card(plan.clone(), title.clone(), cx);
+            }
             TranscriptEvent::OpenSubagent {
                 chat_id,
                 doc_id,
@@ -5948,6 +5996,14 @@ impl Shell {
         self.command_palette = None;
         // Recreate per visit: the page's ListHarnesses load re-probes which
         // CLIs are installed, so installing one shows up on the next open.
+        // Worktrees come and go between visits (`hpn` reads them on mount).
+        if section == SettingsSection::Worktrees {
+            self.worktrees_page = None;
+        }
+        // Custom models change from the CLI too (`ZFo` reads them on mount).
+        if section == SettingsSection::CustomModels {
+            self.custom_models_page = None;
+        }
         if section == SettingsSection::Harnesses {
             self.harnesses_page = None;
         }
@@ -6449,6 +6505,47 @@ impl Shell {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }
+            }
+            SettingsSection::WorkstreamDefaults => {
+                let state = self.state.clone();
+                self.workstream_defaults_page
+                    .get_or_insert_with(|| {
+                        cx.new(|cx| crate::harness::workstream_defaults_page::WorkstreamDefaultsPage::new(state, cx))
+                    })
+                    .clone()
+                    .into_any_element()
+            }
+            SettingsSection::Worktrees => {
+                if self.worktrees_page.is_none() {
+                    let state = self.state.clone();
+                    let preferred = self.settings.space_filter.clone().or_else(|| {
+                        self.state.read(cx).selected_chat_row().and_then(|c| c.space_id.clone())
+                    });
+                    let page = cx.new(|cx| crate::harness::worktrees_page::WorktreesPage::new(state, preferred, cx));
+                    self._worktrees_page_events = Some(cx.subscribe(&page, |this: &mut Shell, _, event, cx| {
+                        use crate::harness::worktrees_page::WorktreesPageEvent as Event;
+                        match event {
+                            Event::OpenChat(chat) => this.open_chat(chat.clone(), cx),
+                            Event::ArchiveChats(chats) => {
+                                for chat in chats {
+                                    this.set_chat_archived(chat.clone(), true, cx);
+                                }
+                            }
+                        }
+                    }));
+                    self.worktrees_page = Some(page);
+                }
+                match &self.worktrees_page {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::CustomModels => {
+                let state = self.state.clone();
+                self.custom_models_page
+                    .get_or_insert_with(|| cx.new(|cx| crate::harness::custom_models_page::CustomModelsPage::new(state, cx)))
+                    .clone()
+                    .into_any_element()
             }
             SettingsSection::Archived => {
                 if self.archived_page.is_none() {
@@ -9211,6 +9308,12 @@ impl Shell {
                 .child(icon)
                 .into_any_element()
         });
+        // A workstream's lead wears its symbol there instead.
+        let project_icon = search_query
+            .is_none()
+            .then(|| self.workstream_row_symbol(&id, cx))
+            .flatten()
+            .or(project_icon);
         let content_id = id.clone();
         // Send-truth overrides: a send unadopted past the grace window is
         // FAILED (explicit, with the transcript's retry affordance); a send
@@ -9237,7 +9340,9 @@ impl Shell {
             Some("Queued")
         } else {
             match status {
-                zeron_proto::ChatIndicator::Working => Some("Working"),
+                zeron_proto::ChatIndicator::Working | zeron_proto::ChatIndicator::Waiting => {
+                    Some("Working")
+                }
                 zeron_proto::ChatIndicator::AwaitingInput => Some("Input"),
                 zeron_proto::ChatIndicator::Errored => Some("Failed"),
                 zeron_proto::ChatIndicator::Completed => Some("Done"),
@@ -11577,7 +11682,8 @@ impl Shell {
         let interrupting = selected_chat
             .as_deref()
             .is_some_and(|chat_id| composer.read(cx).is_interrupting(chat_id));
-        let escape_stops_active_agent = self.settings.escape_stops_active_agent;
+        let escape_stops_active_agent =
+            self.settings.escape_stops_active_agent && !self.spec_question_waiting(cx);
 
         match resolve_shell_escape(
             &event.keystroke.key,
@@ -12499,6 +12605,7 @@ impl Shell {
             .children(self.droid_rewind_overlay(window.viewport_size(), cx))
             .children(self.droid_create_skill_overlay(window.viewport_size(), cx))
             .children(self.new_workstream_overlay(window.viewport_size(), cx))
+            .children(self.workstream_symbol_overlay(cx))
             .children(self.droid_stop_overlay(window.viewport_size(), cx))
             .into_any_element()
     }
@@ -13242,9 +13349,12 @@ impl Shell {
                             .and_then(|orchestrator| self.mission_tabs.get(&orchestrator))
                             .map(|(mission, _, _)| mission.clone().into_any_element()),
                         HarnessTab::Agents => self.render_workstream_roster(cx),
+                        HarnessTab::Files => self.render_workstream_files(cx),
                         HarnessTab::Prs => self.render_workstream_prs_tab(cx),
                         HarnessTab::Subagents => self.render_droid_subagents(cx),
                         HarnessTab::Automations => self.render_workstream_automations(cx),
+                        HarnessTab::Progress => self.render_workstream_progress(cx),
+                        HarnessTab::Plan => self.render_spec_review(cx),
                     };
                     shown.unwrap_or_else(|| self.render_surface_picker(cx))
                 }
@@ -13349,6 +13459,7 @@ impl Shell {
     /// (icon + label). The old two-card grid clipped in narrow panes and
     /// wasted short ones.
     fn render_surface_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::harness::tabs::LauncherRow;
         let theme = Theme::of(cx).clone();
         let text = theme.text;
         let muted = theme.text_muted;
@@ -13358,11 +13469,15 @@ impl Shell {
             .harness_launcher_tabs(cx)
             .into_iter()
             .partition(|tab| *tab == crate::harness::tabs::HarnessTab::Automations);
-        let row = |id: &'static str, icon_path: &'static str, title: &'static str| {
+        // Harness mode: each row's line beneath, as Factory's launcher has.
+        let describe = self.launcher_describer(cx);
+        let row = |id: &'static str, icon_path: &'static str, title: &'static str, launcher: LauncherRow| {
+            let description = describe(launcher);
             div()
                 .id(id)
                 .w_full()
-                .h(px(44.0))
+                .min_h(px(44.0))
+                .when(description.is_some(), |el| el.py(px(8.0)))
                 .px(px(14.0))
                 .rounded(px(10.0))
                 .border_1()
@@ -13377,10 +13492,24 @@ impl Shell {
                 .child(icon(icon_path).size(px(15.0)).flex_none().text_color(muted))
                 .child(
                     div()
-                        .text_size(crate::typography::ui_rems(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(text)
-                        .child(SharedString::from(title)),
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(crate::typography::ui_rems(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(text)
+                                .child(SharedString::from(title)),
+                        )
+                        .when_some(description, |el, line| {
+                            el.child(
+                                div()
+                                    .text_size(crate::typography::ui_rems(11.5))
+                                    .text_color(muted)
+                                    .child(SharedString::from(line)),
+                            )
+                        }),
                 )
         };
         div()
@@ -13398,16 +13527,16 @@ impl Shell {
                     .flex_col()
                     .gap(px(8.0))
                     .children(leading_tabs.into_iter().map(|tab| {
-                        row(tab.id(), tab.icon(), tab.label())
+                        row(tab.id(), tab.icon(), tab.label(), LauncherRow::Harness(tab))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
                     }))
                     .child(
-                        row("surface-card-browser", icons::GLOBE, "Browser").on_click(cx.listener(
+                        row("surface-card-browser", icons::GLOBE, "Browser", LauncherRow::Browser).on_click(cx.listener(
                             |this, _, window, cx| this.add_browser_surface(None, window, cx),
                         )),
                     )
                     .child(
-                        row("surface-card-terminal", icons::TERMINAL, "Terminal").on_click(
+                        row("surface-card-terminal", icons::TERMINAL, "Terminal", LauncherRow::Terminal).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.add_terminal_surface(cx);
                             }),
@@ -13416,13 +13545,13 @@ impl Shell {
                     // Git surfaces only where there IS git — the pane itself
                     // no longer gates on it (terminals work anywhere).
                     .when(self.space_git_detected(cx), |el| {
-                        el.child(row("surface-card-diffs", icons::LIST, "Diffs").on_click(
+                        el.child(row("surface-card-diffs", icons::LIST, "Diffs", LauncherRow::Diffs).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.add_diff_surface(window, cx);
                             }),
                         ))
                         .child(
-                            row("surface-card-history", icons::GIT_BRANCH, "History").on_click(
+                            row("surface-card-history", icons::GIT_BRANCH, "History", LauncherRow::History).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.add_history_surface(window, cx);
                                 }),
@@ -13430,7 +13559,7 @@ impl Shell {
                         )
                     })
                     .children(trailing_tabs.into_iter().map(|tab| {
-                        row(tab.id(), tab.icon(), tab.label())
+                        row(tab.id(), tab.icon(), tab.label(), LauncherRow::Harness(tab))
                             .on_click(cx.listener(move |this, _, window, cx| this.open_harness_tab(tab, window, cx)))
                     })),
             )
@@ -13876,8 +14005,10 @@ impl Shell {
                 leading_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
             let trailing_rows: Vec<_> =
                 trailing_tabs.into_iter().map(|tab| self.harness_plus_row(tab, &theme, cx)).collect();
+            let describe = self.launcher_describer(cx);
+            let plus_label = |title: &'static str, row| harness_tab_launcher::launcher_label(title, describe(row), &theme);
             let menu = popover::popover_card(&theme)
-                .w(px(168.0))
+                .w(px(if self.state.read(cx).mode.is_harness() { 240.0 } else { 168.0 }))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_right_plus(cx)))
                 .child(
                     div()
@@ -13897,7 +14028,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Files")),
+                                .child(plus_label("Files", crate::harness::tabs::LauncherRow::Files)),
                         )
                         .child(
                             popover::menu_row(&theme, false, "right-plus-browser")
@@ -13911,7 +14042,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Browser")),
+                                .child(plus_label("Browser", crate::harness::tabs::LauncherRow::Browser)),
                         )
                         .child(
                             popover::menu_row(&theme, false, "right-plus-terminal")
@@ -13925,7 +14056,7 @@ impl Shell {
                                         .size(px(13.0))
                                         .text_color(theme.text_muted),
                                 )
-                                .child(SharedString::from("Terminal")),
+                                .child(plus_label("Terminal", crate::harness::tabs::LauncherRow::Terminal)),
                         )
                         .when(self.space_git_detected(cx), |menu| {
                             menu.child(
@@ -13940,7 +14071,7 @@ impl Shell {
                                             .size(px(13.0))
                                             .text_color(theme.text_muted),
                                     )
-                                    .child(SharedString::from("Diffs")),
+                                    .child(plus_label("Diffs", crate::harness::tabs::LauncherRow::Diffs)),
                             )
                             .child(
                                 popover::menu_row(&theme, false, "right-plus-history")
@@ -15524,6 +15655,7 @@ mod tests {
             room_gen: None,
             parent_chat_id: None,
             child_kind: None,
+            sleep: None,
         }
     }
 
@@ -15846,6 +15978,7 @@ mod tests {
             terminal_activity: None,
             running_subagents: 0,
             background_tasks: Vec::new(),
+            waiting: None,
         }
     }
 
@@ -18665,6 +18798,7 @@ mod exit_regressions {
                         space_id: Some("other".into()),
                         last_seen_at: None,
                         room_gen: None,
+                        sleep: None,
                     }]);
                     state.select_space(Some("mine".into()), cx);
                 });

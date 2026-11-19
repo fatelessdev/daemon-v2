@@ -55,14 +55,27 @@ impl Normalizer {
         let kind = if thinking { Kind::Thinking } else { Kind::Text };
         let block = notification["blockIndex"].as_u64().unwrap_or(0);
         let entry = self.emitted.entry((message.into(), kind)).or_default();
-        let mut text = entry.text.clone();
+        // Only the new text is touched: a long reply is thousands of deltas,
+        // and copying all of it for each made the work grow with its square.
+        let mut suffix = String::with_capacity(delta.len() + 2);
         // Blocks of one message are paragraphs, as the whole message joins them.
-        if entry.last_block.is_some_and(|last| last != block) && !text.is_empty() {
-            text.push_str("\n\n");
+        if entry.last_block.is_some_and(|last| last != block) && !entry.text.is_empty() {
+            suffix.push_str("\n\n");
         }
         entry.last_block = Some(block);
-        text.push_str(delta);
-        self.text(message, kind, &text)
+        suffix.push_str(delta);
+        entry.text.push_str(&suffix);
+        vec![
+            AgentEvent::AssistantMessageStreaming {
+                assistant_message_id: message.into(),
+                reasoning: thinking,
+            },
+            if thinking {
+                AgentEvent::ReasoningDelta { text: suffix }
+            } else {
+                AgentEvent::TextDelta { text: suffix }
+            },
+        ]
     }
 
     /// A `create_message`: an assistant message, whole.

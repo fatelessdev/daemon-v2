@@ -24,8 +24,13 @@ use zeron_proto::{Chat, HarnessId};
 
 use crate::doc_host::{ChatDocHandle, TranscriptSnapshot};
 
-/// How often a streaming transcript goes out: the doc's own commit rhythm.
-const FRAME_EVERY: Duration = Duration::from_millis(100);
+/// How often a streaming transcript goes out. Factory's store tells its
+/// transcript of streamed text once per animation frame, with no reveal-rate
+/// limiter (`SessionStore.notifyStreamingChange`,
+/// `STREAMING_NOTIFY_FALLBACK_MS = 16`). Each frame here joins the whole
+/// transcript again, so it goes every other frame (deviation 112); the doc's
+/// own 100 ms rhythm read as text arriving in lumps.
+const FRAME_EVERY: Duration = Duration::from_millis(33);
 /// How often to look again for a session that isn't there or isn't loaded.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
@@ -83,13 +88,22 @@ impl Item {
 
 /// The chat's transcript: the session's messages, and what its doc adds. With
 /// no session read yet, the doc alone.
+#[cfg(test)]
 pub(crate) fn join(view: Option<&ThreadView>, doc: &[SessionMessageEntry], device: &str) -> Vec<SessionMessageEntry> {
-    let Some(view) = view.filter(|view| view.loaded) else {
+    join_view(view.cloned(), doc, device)
+}
+
+/// [`join`] of a view that's the caller's to use up: every frame joins the
+/// whole conversation, so it isn't copied a second time on the way.
+pub(crate) fn join_view(view: Option<ThreadView>, doc: &[SessionMessageEntry], device: &str) -> Vec<SessionMessageEntry> {
+    let Some(mut view) = view.filter(|view| view.loaded) else {
         return doc.to_vec();
     };
+    let view = &mut view;
     // The person's messages show as Droid stored them, as the app draws them
     // from the session (a command picked as a chip reads as its `/name`).
-    let mut pieces = view.pieces.clone();
+    let mut pieces = std::mem::take(&mut view.pieces);
+    let view = &*view;
     for piece in &mut pieces {
         for part in &mut piece.parts {
             take_chip(part, doc);
@@ -291,8 +305,17 @@ fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionM
                     }
                     None => {
                         open = Some((piece.updated_at, stopped));
+                        // A turn that opens on a tool call is first a
+                        // stand-in named for the call, then the saved reply
+                        // under its own id. The entry keeps one name through
+                        // that, or every row of the turn is drawn again when
+                        // the reply is saved (its card would arrive twice).
+                        let id = match piece.parts.first() {
+                            Some(MessagePart::Tool { id: call, .. }) => zeron_harness::droid::thread::stand_in_id(call),
+                            _ => piece.id,
+                        };
                         entries.push(SessionMessageEntry {
-                            id: piece.id,
+                            id,
                             role: MessageRole::Assistant,
                             parts: piece.parts,
                             created_at: piece.created_at,
@@ -353,6 +376,12 @@ struct Watch {
     uploads: crate::uploads::Uploads,
     /// Each image's file once kept, by its part's id (`None`: refused).
     images: std::collections::HashMap<String, Option<String>>,
+    /// How long the last frame took to put together.
+    cost: Duration,
+    /// The workspace's chats, for a chat's watch: the chat's row is where
+    /// its session appears (its first run's), so the reply starts showing as
+    /// the session does, not at the next look.
+    chats: Option<tokio_watch::Receiver<Vec<Chat>>>,
 }
 
 impl Watch {
@@ -362,7 +391,8 @@ impl Watch {
             Source::Chat { chat_id, workspace, .. } => workspace.chat(chat_id).ok().flatten().as_ref().and_then(session_of),
             Source::Session(id) => Some(id.clone()),
         };
-        if self.session.as_ref().map(|(id, _)| id) == wanted.as_ref() && !self.unread {
+        let following = self.session.as_ref().map(|(id, watch)| (id.as_str(), watch.closed()));
+        if !watch_again(following, wanted.as_deref(), self.unread) {
             return;
         }
         self.unread = false;
@@ -388,7 +418,7 @@ impl Watch {
             Source::Chat { snapshots, .. } => snapshots.borrow().entries.clone(),
             Source::Session(_) => Default::default(),
         };
-        let mut entries = join(view.as_ref(), &doc, &self.device);
+        let mut entries = join_view(view, &doc, &self.device);
         // A mission worker's chat: its assignment is its orchestrator's.
         if let Source::Chat { chat_id, workspace, .. } = &self.source
             && let Some(chat) = workspace.chat(chat_id).ok().flatten()
@@ -464,6 +494,7 @@ impl Watch {
     async fn next_frame(&mut self) -> Option<serde_json::Value> {
         loop {
             self.follow_session().await;
+            let began = std::time::Instant::now();
             let entries = self.entries();
             let usage = match &self.source {
                 Source::Chat { doc, .. } => doc.context_usage(),
@@ -475,6 +506,7 @@ impl Watch {
             };
             let first = self.previous.is_none();
             self.previous = Some(entries);
+            self.cost = began.elapsed();
             if first || !frame.is_empty_delta() || usage != self.usage {
                 self.usage = usage;
                 return serde_json::to_value(TranscriptUpdate {
@@ -493,6 +525,8 @@ impl Watch {
     async fn wait(&mut self) -> Option<()> {
         let poll = self.session.is_none() || self.unread;
         let revisions = self.session.as_mut().map(|(_, watch)| &mut watch.revisions);
+        let chats = self.chats.as_mut().filter(|_| poll);
+        let mut chats_ended = false;
         let snapshots = match &mut self.source {
             Source::Chat { snapshots, .. } => Some(snapshots),
             Source::Session(_) => None,
@@ -511,10 +545,33 @@ impl Watch {
                     None => std::future::pending().await,
                 }
             } => {}
+            ended = async {
+                match chats {
+                    Some(chats) => chats.changed().await.is_err(),
+                    None => std::future::pending().await,
+                }
+            } => chats_ended = ended,
             _ = tokio::time::sleep(LOOK_AGAIN), if poll => {}
         }
-        tokio::time::sleep(FRAME_EVERY).await;
+        if chats_ended {
+            self.chats = None;
+        }
+        // A frame joins the whole transcript, so a very long chat's frames
+        // come as often as it can afford: at most a quarter of the time.
+        tokio::time::sleep(FRAME_EVERY.max(self.cost * 3)).await;
         Some(())
+    }
+}
+
+/// Whether the chat watches its session afresh: it moved to another session,
+/// the last try couldn't read it, or the watch it follows closed with its
+/// connection, so the chat follows the session on the next one
+/// (`DroidReconnect.tla`, `Rewatch`). `following` is the session watched now
+/// and whether its watch closed.
+fn watch_again(following: Option<(&str, bool)>, wanted: Option<&str>, unread: bool) -> bool {
+    match following {
+        Some((id, closed)) => Some(id) != wanted || unread || closed,
+        None => wanted.is_some() || unread,
     }
 }
 
@@ -547,7 +604,11 @@ pub(crate) fn watch(
         doc: handle.doc_arc(),
         snapshots: handle.watch_messages(),
     };
-    stream(source, chat.device_id.clone(), uploads)
+    let chats = match &source {
+        Source::Chat { workspace, .. } => Some(workspace.watch_chats()),
+        Source::Session(_) => None,
+    };
+    stream(source, chat.device_id.clone(), uploads, chats)
 }
 
 /// `WatchDocMessages` for a bare Droid session (`droid-session:{id}`): its
@@ -558,10 +619,74 @@ pub(crate) fn watch_session(
     device: String,
     uploads: crate::uploads::Uploads,
 ) -> BoxStream<'static, serde_json::Value> {
-    stream(Source::Session(session.to_owned()), device, uploads)
+    stream(Source::Session(session.to_owned()), device, uploads, None)
 }
 
-fn stream(source: Source, device: String, uploads: crate::uploads::Uploads) -> BoxStream<'static, serde_json::Value> {
+/// A chat's transcript across a change of provider. Which transcript a chat
+/// has (its doc, or its session on Droid's daemon) is chosen when the watch
+/// opens, and a chat can become a Droid chat after that: a new chat's row is
+/// stamped with its provider only as its first message is dispatched, and a
+/// chat may switch provider between turns. A watch left on the doc showed
+/// the person's message and never the reply, until the chat was opened
+/// again. `first` is the stream picked for the chat as it was (`droid`);
+/// `pick` gives the stream for the chat as it is now, whose first frame is a
+/// reset.
+pub(crate) fn following_provider(
+    chat_id: String,
+    droid: bool,
+    first: BoxStream<'static, serde_json::Value>,
+    workspace: &crate::workspace_host::WorkspaceHost,
+    pick: impl Fn(&Chat) -> Option<BoxStream<'static, serde_json::Value>> + Send + 'static,
+) -> BoxStream<'static, serde_json::Value> {
+    use futures::StreamExt as _;
+    struct Following<P> {
+        chat_id: String,
+        droid: bool,
+        stream: BoxStream<'static, serde_json::Value>,
+        chats: tokio_watch::Receiver<Vec<Chat>>,
+        /// The workspace's watch ended: the stream it has plays out.
+        settled: bool,
+        /// The chat may have changed since the stream was picked.
+        look: bool,
+        pick: P,
+    }
+    let following = Following { chat_id, droid, stream: first, chats: workspace.watch_chats(), settled: false, look: true, pick };
+    futures::stream::unfold(following, |mut f| async move {
+        loop {
+            if std::mem::take(&mut f.look) {
+                let chat = f.chats.borrow_and_update().iter().find(|chat| chat.id == f.chat_id).cloned();
+                if let Some(chat) = chat
+                    && provider_changed(f.droid, &chat)
+                    && let Some(next) = (f.pick)(&chat)
+                {
+                    f.droid = !f.droid;
+                    f.stream = next;
+                }
+            }
+            tokio::select! {
+                frame = f.stream.next() => return frame.map(|frame| (frame, f)),
+                changed = f.chats.changed(), if !f.settled => match changed {
+                    Ok(()) => f.look = true,
+                    Err(_) => f.settled = true,
+                },
+            }
+        }
+    })
+    .boxed()
+}
+
+/// Whether a watch picked for a chat that was (or wasn't) a Droid chat now
+/// shows the wrong transcript.
+fn provider_changed(droid: bool, chat: &Chat) -> bool {
+    is_droid_chat(chat) != droid
+}
+
+fn stream(
+    source: Source,
+    device: String,
+    uploads: crate::uploads::Uploads,
+    chats: Option<tokio_watch::Receiver<Vec<Chat>>>,
+) -> BoxStream<'static, serde_json::Value> {
     let watch = Watch {
         source,
         device,
@@ -571,6 +696,8 @@ fn stream(source: Source, device: String, uploads: crate::uploads::Uploads) -> B
         unread: false,
         uploads,
         images: Default::default(),
+        cost: Duration::ZERO,
+        chats,
     };
     futures::stream::unfold(watch, |mut watch| async move {
         if watch.previous.is_some() {
@@ -590,6 +717,15 @@ mod tests {
 
     fn text(id: &str, body: &str) -> MessagePart {
         MessagePart::Text { id: id.into(), text: body.into() }
+    }
+
+    #[test]
+    fn a_chat_watches_its_session_again_once_the_watch_closes() {
+        assert!(!watch_again(Some(("s", false)), Some("s"), false), "a live watch is kept");
+        assert!(watch_again(Some(("s", true)), Some("s"), false), "a closed watch is watched again");
+        assert!(watch_again(Some(("s", false)), Some("t"), false), "a chat that moved follows its new session");
+        assert!(watch_again(None, None, true), "an unread session is looked for again");
+        assert!(!watch_again(None, None, false));
     }
 
     fn piece(id: &str, user: bool, at: i64, parts: Vec<MessagePart>) -> Piece {
@@ -662,6 +798,29 @@ mod tests {
         assert_eq!(joined[1].role, MessageRole::Assistant);
         assert_eq!(joined[1].status, Some(MessageStatus::Complete));
         assert_eq!(joined[1].duration_ms, Some(1), "from its first message to its last");
+    }
+
+    #[test]
+    fn a_turn_opening_on_a_tool_call_keeps_its_name_when_the_reply_is_saved() {
+        let call = |id: &str| {
+            let mut parts = Vec::new();
+            let event = zeron_proto::AgentEvent::ToolCall {
+                id: id.into(),
+                call: zeron_proto::ToolCall::ReadFile { path: "a.rs".into() },
+            };
+            zeron_doc::fold_event_into_parts(&mut parts, &event);
+            parts.remove(0)
+        };
+        let streamed = view(vec![
+            piece("u1", true, 1, vec![text("t", "hi")]),
+            piece("pending-assistant-c1", false, 2, vec![call("c1")]),
+        ]);
+        let saved = view(vec![
+            piece("u1", true, 1, vec![text("t", "hi")]),
+            piece("a1", false, 2, vec![call("c1")]),
+        ]);
+        let name = |view: &ThreadView| join(Some(view), &[], "d")[1].id.clone();
+        assert_eq!(name(&streamed), name(&saved));
     }
 
     #[test]

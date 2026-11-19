@@ -424,6 +424,11 @@ impl HarnessRegistry {
         self.gate(id).write_owned().await
     }
 
+    /// The exclusive lease, if nothing is using this CLI right now.
+    pub fn try_update_lease(&self, id: HarnessId) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.gate(id).try_write_owned().ok()
+    }
+
     /// Mark an accepted update before queueing its writer. Existing persistent
     /// runtimes use this signal to retire at their next turn boundary instead
     /// of parking indefinitely while the writer waits.
@@ -811,11 +816,6 @@ fn full_registry() -> HarnessRegistry {
     // Warm the login-shell PATH snapshot in the background so the first
     // claude/codex resolve doesn't pay the shell-startup latency inline.
     zeron_harness::shell_env::prewarm();
-    // Droid's local model proxy starts with Zeron, so its models are up
-    // before the first chat.
-    if !cfg!(test) {
-        zeron_harness::droid::prewarm_model_proxy();
-    }
     let registry = HarnessRegistry::new();
     registry.register(Arc::new(MockHarness {
         script: vec![

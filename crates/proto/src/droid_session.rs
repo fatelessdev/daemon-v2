@@ -422,6 +422,9 @@ pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DroidSessionAction {
+    /// The new session a spec's approval made for this client to start, once
+    /// (`spec_handoff_session_created`). Answers `SpecHandoff` or null.
+    TakeSpecHandoff,
     /// `/cwd`: move the session to another folder
     /// (`change_working_directory`), and its chat with it. Answers
     /// `{resolvedPath}`. Sent with the chat's id (`chatId`).
@@ -440,6 +443,10 @@ pub enum DroidSessionAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_reasoning: Option<String>,
     },
+    /// A workstream's symbol, on its lead's tag (`changeSymbol`, the desktop
+    /// app's R:1060715).
+    #[serde(rename_all = "camelCase")]
+    SetWorkstreamSymbol { symbol: String },
     /// End a background process (`kill_background_process`).
     #[serde(rename_all = "camelCase")]
     KillBackgroundProcess { process_id: String },

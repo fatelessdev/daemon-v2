@@ -7,9 +7,8 @@
 //! The mission rows are Factory's Mission Defaults (`missionDefaultsSettings`,
 //! R:833146-833155).
 //!
-//! Factory's Workstream Defaults (remote delegation, environments, machines,
-//! the orchestrator compaction budget) live on Factory's backend, which an
-//! airgapped Droid has none of; they're not here (ranking: Tier XL).
+//! Factory's Workstream Defaults are their own page
+//! (`workstream_defaults_page`).
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
@@ -18,6 +17,7 @@ use serde_json::{Value, json};
 use zeron_proto::droid_session::Autonomy;
 use zeron_rpc::methods;
 
+use super::subagent_defaults::{self as subagents, Tier};
 use crate::{popover::Loadable, settings::widgets, state::AppState, theme::Theme};
 
 /// The selects on the page, one state each.
@@ -34,12 +34,17 @@ struct Selects {
     worker_reasoning: widgets::SelectState,
     validator: widgets::SelectState,
     validator_reasoning: widgets::SelectState,
+    subagent_autonomy: widgets::SelectState,
+    subagent_model: widgets::SelectState,
+    subagent_reasoning: widgets::SelectState,
 }
 
 pub struct DroidDefaultsPage {
     state: Entity<AppState>,
     defaults: Loadable<Value>,
     selects: Selects,
+    /// The Subagent Task Models tab on show (Factory's `q1` defaults to light).
+    tier: Tier,
     scroll: widgets::PageScroll,
     error: Option<String>,
     task: Option<Task<()>>,
@@ -51,6 +56,7 @@ pub(super) struct ModelRow {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) efforts: Vec<String>,
+    pub(super) default_effort: Option<String>,
 }
 
 impl DroidDefaultsPage {
@@ -59,6 +65,7 @@ impl DroidDefaultsPage {
             state,
             defaults: Loadable::Idle,
             selects: Selects::default(),
+            tier: Tier::default(),
             scroll: widgets::PageScroll::default(),
             error: None,
             task: None,
@@ -156,6 +163,7 @@ pub(super) fn models(defaults: &Value) -> Vec<ModelRow> {
                 id: id.to_owned(),
                 name: name.to_owned(),
                 efforts,
+                default_effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
             })
         })
         .collect()
@@ -189,6 +197,15 @@ pub(super) fn level_name(level: Autonomy) -> &'static str {
         Autonomy::Low => "Low",
         Autonomy::Medium => "Medium",
         Autonomy::High => "High",
+    }
+}
+
+/// The autonomy levels the defaults allow (`availableAutonomyLevels`), all
+/// four when Droid names none.
+fn allowed_levels(defaults: &Value) -> Vec<Autonomy> {
+    match defaults["availableAutonomyLevels"].as_array() {
+        Some(levels) => levels.iter().filter_map(|l| l.as_str().and_then(Autonomy::from_wire)).collect(),
+        None => Autonomy::ALL.to_vec(),
     }
 }
 
@@ -403,6 +420,11 @@ impl DroidDefaultsPage {
             .child(widgets::section(theme, "General", general))
             .child(widgets::section(theme, "Spec Mode", div().child(widgets::page_subtitle(theme, "Defaults used when planning sessions in spec mode.")).child(spec)))
             .child(widgets::section(theme, "Compaction", compaction))
+            .child(widgets::section(
+                theme,
+                subagents::TITLE,
+                div().child(widgets::page_subtitle(theme, subagents::DESCRIPTION)).child(self.subagents(defaults, &models, theme, cx)),
+            ))
             .child(widgets::section(theme, "Missions", missions))
             .into_any_element()
     }
@@ -443,11 +465,128 @@ impl DroidDefaultsPage {
             .into_any_element()
     }
 
-    fn autonomy_select(&self, theme: &Theme, defaults: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let allowed: Vec<Autonomy> = match defaults["availableAutonomyLevels"].as_array() {
-            Some(levels) => levels.iter().filter_map(|l| l.as_str().and_then(Autonomy::from_wire)).collect(),
-            None => Autonomy::ALL.to_vec(),
+    /// Subagent Task Models (`Fzu`'s last section): the subagent autonomy
+    /// level, then the tier tabs with the chosen tier's model and reasoning.
+    fn subagents(&mut self, defaults: &Value, models: &[ModelRow], theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        // Autonomy: Inherit first, then the allowed levels (`N`).
+        let levels: Vec<&'static str> = allowed_levels(defaults).into_iter().map(Autonomy::wire).collect();
+        let (values, selected) = subagents::autonomy_choice(&levels, defaults["subagentAutonomyLevel"].as_str());
+        let options = values.iter().map(|value| match Autonomy::from_wire(value) {
+            Some(level) => widgets::SelectOption::new(level_name(level)).detail(autonomy_description(level)),
+            None => widgets::SelectOption::new(subagents::INHERIT),
+        });
+        let reach: Reach = |p| &mut p.selects.subagent_autonomy;
+        let autonomy = widgets::select("droid-subagent-autonomy", subagents::AUTONOMY_LABEL, theme, reach)
+            .options(options, selected)
+            .width(240.0)
+            .menu_width(320.0)
+            .on_select(move |page: &mut Self, ix, _, cx| {
+                if let Some(value) = values.get(ix) {
+                    page.save(json!({ "subagentAutonomyLevel": value }), cx);
+                }
+            })
+            .render(&self.selects.subagent_autonomy, cx)
+            .into_any_element();
+
+        // The tier tabs (`q1` over `dfe`), as the custom model dialog's mode
+        // toggle draws a tab row.
+        let current_tier = self.tier;
+        let tabs = div().flex().flex_row().gap(px(4.0)).children(Tier::ALL.into_iter().map(|tier| {
+            let selected = tier == current_tier;
+            let key = format!("droid-subagent-tier-{}", tier.wire());
+            widgets::section_tab(theme, selected, if selected { 1.0 } else { 0.0 }, SharedString::from(key.clone()), key)
+                .child(SharedString::from(tier.tab()))
+                .when(!selected, |el| {
+                    el.on_click(cx.listener(move |page, _, _, cx| {
+                        widgets::close_select(page, |p: &mut Self| &mut p.selects.subagent_model, cx);
+                        widgets::close_select(page, |p: &mut Self| &mut p.selects.subagent_reasoning, cx);
+                        page.tier = tier;
+                        cx.notify();
+                    }))
+                })
+        }));
+
+        // The tier's model (`Ozu`): Inherit, then the models, keeping a stored
+        // model the list no longer has (`Sx`).
+        let tier = current_tier;
+        let stored = tier.stored_model(defaults).map(str::to_owned);
+        let mut ids: Vec<Option<String>> = vec![None];
+        let mut model_options = vec![widgets::SelectOption::new(subagents::INHERIT)];
+        for model in models {
+            model_options.push(widgets::SelectOption::new(model.name.clone()));
+            ids.push(Some(model.id.clone()));
+        }
+        if let Some(id) = stored.as_deref().filter(|id| !models.iter().any(|m| m.id == *id)) {
+            model_options.push(widgets::SelectOption::new(id.to_owned()));
+            ids.push(Some(id.to_owned()));
+        }
+        let selected = ids.iter().position(|m| *m == stored).unwrap_or(0);
+        let reach: Reach = |p| &mut p.selects.subagent_model;
+        let model = widgets::select(
+            SharedString::from(format!("droid-subagent-model-{}", tier.wire())),
+            tier.model_label(),
+            theme,
+            reach,
+        )
+        .options(model_options, selected)
+        .width(240.0)
+        .on_select(move |page: &mut Self, ix, _, cx| {
+            if let Some(id) = ids.get(ix) {
+                page.save(tier.model_patch(id.as_deref()), cx);
+            }
+        })
+        .render(&self.selects.subagent_model, cx)
+        .into_any_element();
+
+        // Its reasoning: disabled at the tier's inherited level until the
+        // tier names a model of its own (`L = s || u || m`).
+        let reasoning = match stored.as_deref() {
+            None => widgets::select_trigger(theme, SharedString::from(format!("droid-subagent-reasoning-{}", tier.wire())), false)
+                .w(px(180.0))
+                .opacity(0.5)
+                .cursor_default()
+                .aria_label(SharedString::from(format!("{} reasoning level", tier.model_label())))
+                .child(widgets::select_value(tier.inherited_reasoning()))
+                .child(widgets::select_chevron(theme, false))
+                .into_any_element(),
+            Some(id) => {
+                let row = models.iter().find(|m| m.id == id);
+                let efforts = row.map(|m| m.efforts.clone()).unwrap_or_default();
+                let current = tier.reasoning(defaults, row.and_then(|m| m.default_effort.as_deref())).to_owned();
+                let mut values: Vec<String> = efforts.clone();
+                if !values.contains(&current) {
+                    values.insert(0, current.clone());
+                }
+                let selected = values.iter().position(|e| *e == current).unwrap_or(0);
+                let reach: Reach = |p| &mut p.selects.subagent_reasoning;
+                widgets::select(
+                    SharedString::from(format!("droid-subagent-reasoning-{}", tier.wire())),
+                    format!("{} reasoning level", tier.model_label()),
+                    theme,
+                    reach,
+                )
+                .options(values.iter().map(|e| widgets::SelectOption::new(effort_label(e))), selected)
+                .width(180.0)
+                .on_select(move |page: &mut Self, ix, _, cx| {
+                    if let Some(effort) = values.get(ix) {
+                        page.save(tier.reasoning_patch(effort), cx);
+                    }
+                })
+                .render(&self.selects.subagent_reasoning, cx)
+                .into_any_element()
+            }
         };
+
+        widgets::section_card(theme)
+            .child(Self::row(theme, true, subagents::AUTONOMY_LABEL, None, autonomy))
+            .child(widgets::card_row(theme, false).child(tabs))
+            .child(Self::row(theme, false, "Model", None, model))
+            .child(Self::row(theme, false, "Reasoning level", None, reasoning))
+            .into_any_element()
+    }
+
+    fn autonomy_select(&self, theme: &Theme, defaults: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let allowed = allowed_levels(defaults);
         let current = defaults["autonomyLevel"].as_str().and_then(Autonomy::from_wire);
         let options = allowed.iter().map(|level| {
             widgets::SelectOption::new(level_name(*level)).detail(autonomy_description(*level))
