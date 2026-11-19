@@ -6,7 +6,7 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The brief: fix
 |---|---|---|
 | A "Interrupted" on a waiting agent | **Fixed**, red then green | `9a67d6ed` |
 | B agent fold inside Zeron's work group | **Not a bug** (Zeron's compact mode, a setting) | none |
-| C Mission details tab not reopened after a relaunch | **Not found**; a trace added for the next check | `964d0bec` (trace) |
+| C Mission details tab not reopened after a relaunch | **Fixed**, red then green (session 42, after R40); the trace removed | `2e454282` |
 | D no mission header right after acceptance | **Unconfirmed** | none |
 
 ## A: a waiting agent's chat read "Interrupted". FIXED `9a67d6ed`
@@ -28,7 +28,16 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The brief: fix
 - Shot 16 shows the fold reading right inside: "Started 1 agent / New agent Asker". The test data folder has compact mode on from earlier runs. With it off, `blocks_of` draws the fold as its own row (B17d, `chat::tests::a_leads_agent_tools_fold_as_factorys_runs`).
 - Unchanged. For the next check: either turn compact mode off first, or expect the fold inside "Worked for".
 
-## C: Mission details tab not reopened after a relaunch. NOT FOUND (a trace added)
+## C: Mission details tab not reopened after a relaunch. FIXED `2e454282`
+
+### The cause and the fix (session 42, after R40)
+
+- **The drop was in the opener, before the host.** `mission_tab.luau`'s opener set `opened = true`, then deferred the open with `ui.after(0)` inside its `ui.effect`. zgx gives a timer made in a running effect to that effect and drops it before the effect runs again (zgx `crates/zgx/src/reactive.rs` `Runtime::own`: "dropped before that effect runs again"; `crates/zgx-script/src/node.rs` `ui.after`: timers "live as long as what made them"). At launch the mission's frames come in a burst, so the effect ran again (and returned early, `opened` set) before the next frame: the timer was dropped and the tab never asked for. Hence R40: the log line once at launch, no tab, a closed panel. Right after approval the next frame came later, so the timer fired.
+- **The fix:** the open is marked inside the timer (`if opened then return end; opened = true; M.tab(...)`), so each run re-arms it until a frame passes. The host, `screens/plugins`' `run` and `screens/panel` were not the drop (the probes in the deleted `r39c-probe.patch` showed the panel keeps a tab asked early).
+- **Test:** `page_tests_b24`'s mission tab test now sets a ready frame and a moved frame before the next frame. Red on the old opener ("opened once: []", the log line printed), green on the fix.
+- **The same flaw elsewhere (not fixed, not reported as bugs yet):** a deferred open made inside an effect, its guard set before the timer fires: `plan_pane.luau` ~433-447 (`announced[x.request] = true`, then `ui.after(0, panel.open_tab …)`: a `reviews()` change in the same frame drops the Plan tab's open), `lead_cards.luau` ~104-108 (Q6's Agents tab auto-open: `seen` updated, then `ui.after(0, agents_tab)`), `files_link.luau` ~80-89 (`seen = link.n`, then the open). Same fix shape if one shows in an in-app check.
+
+### Before the fix (kept for the record)
 
 - **Not A's cause.** Shots 35-37 show the mission chat alone on its page, not in a split. The header (`hook:chat.transcript.head`) came back after the relaunch (36). The panel was closed after the relaunch (36), and opened by hand it showed its home (37), with no tab strip. So the Mission details tab was never added to the chat's panel state. (A tab added while the panel was closed would have shown when it opened.)
 - **Read, no gap found.**
@@ -64,6 +73,19 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The brief: fix
   - The fastest proof is a page test in `src/plugins/` with the real Droid plugin and the real host (`page_tests_b24`'s `page_in`), asking the opener before `screens/panel` has been required.
 - **The log line** (`964d0bec`) stays until C is fixed. Zeron's own openers don't log, so remove it with the fix.
 
+## R40 item 2: the lead's attention card didn't draw. NOT FOUND (diagnosed from code and evidence only)
+
+- **What R40 saw** (`checks.md` lines 37-47, shot 15): after WS_SPAWN_ASKER, Droid had Asker in `waiting_for_tool_confirmation`, and the lead's sidebar row had the question mark. `#droid-lead-cards` was there (660x6, empty) for over 2 minutes: so `lead_cards.luau`'s node was placed at `chat.composer.head`, but both `card()` and `line()` were nil. Both read `droid.roster(workstream_of(teams, lead))` (`agents_tab.luau` ~105): the plugin had no ready roster for the shown chat's workstream.
+- **Ruled out:**
+  - `9a67d6ed` (R39 A, the only plugin-place change between R39 and R40): it adds hooks to a split's panes only; the lead wasn't in a split.
+  - `964d0bec`: a print.
+  - The card's own code: unchanged since R35/R39 drew it (`git log` on `lead_cards.luau/.rs`, `roster*.rs`, `agents_tab.luau`, `droid.luau`).
+  - C's flaw: the card is a `ui.show` on `card()`, not a deferred open.
+- **Candidates, not confirmed:**
+  1. **Bug E in the same frames.** The "duplicate virtual list child key" banner was up from shot 12 on, before item 2 (15). R39 drew the card without it. Fixed since in `bdae131a`.
+  2. **The chat shown isn't the one the lead's row is matched to.** `droid.rs` `workstreams()` (~897) maps a lead's Droid session to the *first* chat holding it (`chats.iter().find`). The rig's "Release train" was seeded many times, and the inspector opened the lead through ⌘K. If two chats hold one Droid session, `workstream_of` gives nil for the other, and so do the card and the line, while the sidebar's mark (from the session's status) still shows.
+- **Next check (R41):** spawn Asker from the lead opened through its Workstreams row. If the card is still missing, read `plugin.droid.droid`'s `workstreams` (the row's `chat`) against the shown chat's id.
+
 ## D: no mission header right after acceptance. UNCONFIRMED
 
 - Seen once (shot 35, taken right after the inspector's click). Its `find` searched for "awaiting approval", "Resuming" and "Pause". The header in the AWAITING INPUT state contains none of those words, so only the picture counts.
@@ -74,4 +96,5 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The brief: fix
 ## Builds and runs
 
 - Wide run `plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette`: 408 passed, 2 failed (the two known).
+- After C's fix (`2e454282`): the same wide run, 408 passed, 2 failed (the two known: `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`). Both binaries rebuilt (no non-test Rust changed: each build was already current).
 - Rebuilt for the next in-app check: `apps/zgx` `cargo build --locked --bin zeron-zgx`, and the root `cargo build --locked -p zeron --bin zeron-engine` (no engine source changed).
