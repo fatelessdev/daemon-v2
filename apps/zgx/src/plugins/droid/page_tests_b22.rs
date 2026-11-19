@@ -229,7 +229,7 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "session": "c-new" })), "{:?}", told.borrow());
 
     // The launch, as the proxy keeps it.
-    launches.begin("c-new", Form { title: "Port billing".into(), symbol: Some("flag".into()), path: "C:/work/billing".into(), space: Some("sp1".into()) });
+    launches.begin("c-new", Form { title: "Port billing".into(), symbol: Some("flag".into()), path: "C:/work/billing".into(), space: Some("sp1".into()), choice: Default::default(), listing: Default::default() });
     launches.step("c-new", Step::Start);
     publish(&mut app, &launches);
     let tree = app.tree();

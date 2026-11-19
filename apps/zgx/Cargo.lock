@@ -7604,6 +7604,7 @@ dependencies = [
  "tokio",
  "ttf-parser",
  "tungstenite",
+ "unicode-normalization",
  "ureq 2.12.1",
  "url",
  "usvg",

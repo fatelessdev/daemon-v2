@@ -74,6 +74,9 @@ ureq = { version = "2", features = ["json"] }
 # A custom model's base URL checked as Droid's editor checks it
 # (src/plugins/droid/custom_model_form.rs; already in the lock, through ureq).
 url = "2"
+# `unicode-normalization`: NFKD for a Droid worktree's slug, as Factory's
+# `QVi` folds "Café" to "cafe" (B27a; the user: "Add the crate").
+unicode-normalization = "0.1"
 # A template's preview, taken from the window (src/plugins/live.rs): the
 # version zgx's own snapshots are written with.
 png = "0.18"

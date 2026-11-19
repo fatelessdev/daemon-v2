@@ -19,6 +19,9 @@ impl Bridge {
                 crate::sessions::with_spaces(|spaces| nw::folders(spaces, chats, here.unwrap_or_default(), chat.as_deref()))
             })),
             Op::Check { path } => Ok(nw::checked(call(nw::CHECK_DROID_FOLDER, json!({ "path": path })).await)),
+            Op::BranchRule { path, title, query, mode, choice, listing } => {
+                Ok(choice.rule(&listing, &path, &title, &query, mode))
+            }
             Op::Start(form) => {
                 let here = crate::sessions::with_chats(|here, _| here.unwrap_or_default().to_string());
                 let chat = crate::sessions::new_id();

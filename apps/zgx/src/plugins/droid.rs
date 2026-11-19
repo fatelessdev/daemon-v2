@@ -76,6 +76,7 @@ use serde_json::{Value as Json, json};
 use super::github::Retry;
 
 mod automations;
+mod branch_choice;
 mod automations_bridge;
 mod bridge;
 mod context_breakdown;

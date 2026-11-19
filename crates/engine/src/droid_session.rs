@@ -224,13 +224,14 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
     struct Worktree {
         #[serde(default)]
         base_branch: Option<String>,
+        #[serde(default)]
+        base_branch_from_origin: bool,
         prompt_slug: String,
         #[serde(default)]
         branch_mode: Option<String>,
         #[serde(default)]
         new_branch: Option<String>,
-        #[serde(default)]
-        lifecycle: Option<String>,
+        lifecycle: String,
         #[serde(default)]
         setup_profile_id: Option<String>,
         #[serde(default)]
@@ -248,6 +249,8 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         worktree: Option<Worktree>,
         #[serde(default)]
         symbol: Option<String>,
+        #[serde(default)]
+        pull_from_origin: bool,
     }
     let p: Params = zeron_rpc::parse_params(params)?;
     let launch = zeron_harness::droid::WorkstreamLaunch {
@@ -256,6 +259,7 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         config: p.config,
         worktree: p.worktree.map(|w| zeron_harness::droid::WorktreeLaunch {
             base_branch: w.base_branch.filter(|b| !b.is_empty()),
+            base_branch_from_origin: w.base_branch_from_origin,
             prompt_slug: w.prompt_slug,
             branch_mode: w.branch_mode,
             new_branch: w.new_branch.filter(|b| !b.is_empty()),
@@ -265,6 +269,7 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
             initial_prompt: w.initial_prompt.filter(|p| !p.trim().is_empty()),
         }),
         symbol: p.symbol,
+        pull_from_origin: p.pull_from_origin,
     };
     let lead = zeron_harness::droid::launch_workstream(&launch)
         .await

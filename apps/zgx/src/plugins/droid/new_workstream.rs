@@ -17,8 +17,10 @@
 //!
 //! The user's calls (5.26 section 7, 2026-11-18): the folders are this
 //! device's projects (Q2), the lead's folder is trusted silently (Q3, in the
-//! engine), no branch field yet (Q4), the lead starts on Droid's default
-//! model (Q9).
+//! engine), the lead starts on Droid's default model (Q9). The branch
+//! field's rules are branch_choice.rs (5.30, B27a): Start carries the
+//! dialog's choice and the folder's branches, and the launch gets Factory's
+//! worktree fields from them.
 
 use std::collections::BTreeMap;
 
@@ -26,12 +28,13 @@ use serde_json::{Value as Json, json};
 use zeron_proto::{AccessMode, ChatConfig, HarnessId, SandboxLevel};
 
 use super::automations::{BIND_DROID_SESSION, MUTATE};
+use super::branch_choice::{BranchMode, Choice, Listing};
 
 pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
 pub const DROID_DEFAULTS: &str = "DroidDefaults";
 pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
 
-pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_start", "ws_discard"];
+pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branch_rule", "ws_start", "ws_discard"];
 
 /// Factory's name limit (`zui`, R:1056556).
 pub const NAME_MAX: usize = 120;
@@ -48,11 +51,15 @@ pub struct Form {
     pub path: String,
     /// The project it is in, when it is one of this device's.
     pub space: Option<String>,
+    /// The branch field's choice (`choice`), and the folder's branches it
+    /// was made on (`branches`, `list_git_branches`' answer).
+    pub choice: Choice,
+    pub listing: Listing,
 }
 
 impl Form {
     pub fn json(&self) -> Json {
-        json!({ "title": self.title, "symbol": self.symbol, "path": self.path, "space": self.space })
+        json!({ "title": self.title, "symbol": self.symbol, "path": self.path, "space": self.space, "choice": self.choice.json() })
     }
 }
 
@@ -61,6 +68,8 @@ pub enum Op {
     /// This device's projects, and the one to start from (the open chat's).
     Folders { chat: Option<String> },
     Check { path: String },
+    /// The branch field's words, list and guard (`ws_branch_rule`).
+    BranchRule { path: String, title: String, query: String, mode: Option<BranchMode>, choice: Choice, listing: Listing },
     Start(Form),
     Discard { chat: String },
 }
@@ -70,6 +79,14 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
     Some(match op {
         "ws_folders" => Ok(Op::Folders { chat: field("chat") }),
         "ws_check_folder" => field("path").map(|path| Op::Check { path }).ok_or_else(|| "Which folder?".to_string()),
+        "ws_branch_rule" => Ok(Op::BranchRule {
+            path: field("path").unwrap_or_default(),
+            title: asked["title"].as_str().unwrap_or_default().to_string(),
+            query: asked["query"].as_str().unwrap_or_default().to_string(),
+            mode: asked["mode"].as_str().and_then(BranchMode::from_wire),
+            choice: Choice::from_json(&asked["choice"]),
+            listing: Listing::from_json(&asked["branches"]),
+        }),
         "ws_start" => {
             let title = field("title").unwrap_or_default();
             // (`rt` R:1057350: a trimmed name of 1 to 120.)
@@ -77,7 +94,14 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
                 return Some(Err("Name the workstream (120 characters at most)".into()));
             }
             match field("path") {
-                Some(path) => Ok(Op::Start(Form { title, symbol: field("symbol"), path, space: field("space") })),
+                Some(path) => Ok(Op::Start(Form {
+                    title,
+                    symbol: field("symbol"),
+                    path,
+                    space: field("space"),
+                    choice: Choice::from_json(&asked["choice"]),
+                    listing: Listing::from_json(&asked["branches"]),
+                })),
                 None => Err("Choose a working directory".into()),
             }
         }
@@ -149,9 +173,17 @@ pub fn chat_calls(chat: &str, form: &Form, here: &str) -> Vec<(&'static str, Jso
     vec![(MUTATE, create), (MUTATE, json!({ "op": "renameChat", "chatId": chat, "title": form.title }))]
 }
 
-/// The launch's call (`uKd`'s `initialize_session`, through the engine).
+/// The launch's call (`uKd`'s `initialize_session`, through the engine):
+/// with a worktree, `KOo`'s fields and `Vef`'s `pullFromOrigin`.
 pub fn launch_params(form: &Form) -> Json {
-    json!({ "cwd": form.path, "title": form.title, "config": lead_config(), "symbol": form.symbol })
+    let mut params = json!({ "cwd": form.path, "title": form.title, "config": lead_config(), "symbol": form.symbol });
+    if let Some(worktree) = form.choice.launch_fields(&form.listing, &form.title) {
+        params["worktree"] = worktree;
+        if form.choice.pull_from_origin() {
+            params["pullFromOrigin"] = json!(true);
+        }
+    }
+    params
 }
 
 /// The engine calls after the lead started (`lead`, the launch's answer):
