@@ -73,9 +73,9 @@ return function(zeron: any, droid: any)
 	-- Factory's Pause glyph (Zeron's set has none): two bars.
 	local function pause_glyph(): Node
 		local function bar(): Node
-			return ui.div { w = 3, h = 10, rounded = 1, bg = "$text.secondary" }
+			return ui.div { w = 3, h = 10, rounded = "$radius.sm", bg = "$text.secondary" }
 		end
-		return ui.row { gap = 3, items = "center", bar(), bar() }
+		return ui.row { gap = "$space.1", items = "center", bar(), bar() }
 	end
 
 	-- What a row shows, as one string: the list is drawn again as it moves.
@@ -131,13 +131,13 @@ return function(zeron: any, droid: any)
 			ui.column {
 				grow = 1,
 				min_w = 0,
-				gap = 2,
+				gap = "$space.1",
 				Text { tostring(r.title or ""), style = "body", truncate = true, tooltip = tostring(r.prompt or "") },
 				Text { M.status(r), style = "caption", tone = TONE[r.text_tone] or "tertiary", truncate = true },
 			},
 			ui.row {
 				shrink = 0,
-				gap = 2,
+				gap = "$space.1",
 				toggle,
 				IconButton {
 					id = `droid-loop-stop-{r.id}`,

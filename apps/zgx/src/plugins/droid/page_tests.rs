@@ -650,6 +650,9 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     let window: Told = Told::default();
     let heard = window.clone();
     let (mut app, told) = page_in("droid_status_line_fixture.luau", move |host| {
+        // (The app's lint, as its entry turns it on: the status line and the
+        // loops pill keep to the theme's tokens, R42.)
+        host.design_lint(zgx_script::DesignLint::Warn);
         for name in ["droid_watch_session", "droid_turn_word"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
@@ -790,6 +793,8 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     assert!(app.wait_until(|_| toasts(&told).contains(&"Failed to update loop: Cron not found".to_string())), "{:?}", told.borrow());
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+    let lint: Vec<String> = app.host.warnings().into_iter().filter(|w| w.contains("design lint")).collect();
+    assert!(lint.is_empty(), "{lint:#?}");
 }
 
 /// A Ledger workstream's Migration tab (ledger_pane.luau) in its lead's
