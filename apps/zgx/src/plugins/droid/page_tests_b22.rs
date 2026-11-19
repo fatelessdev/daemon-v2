@@ -1,5 +1,6 @@
-//! Daemon: New Workstream and its launch (B22a, B22b; findings 5.26) on the
-//! Workstreams page beside a lead's chat (ui/droid_new_workstream_fixture.
+//! Daemon: New Workstream and its launch (B22a, B22b; findings 5.26), asked
+//! as the sidebar's Workstreams "+" asks (B28b), mounted by the title bar's
+//! actions beside a lead's chat (ui/droid_new_workstream_fixture.
 //! luau): the plugin's asks answered as the proxy's ops would be, the
 //! launches published as the proxy publishes them.
 
@@ -364,7 +365,9 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     app.click("role:button \"Discard\"");
     assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "the dialog again: {}", app.tree());
     assert_eq!(asked(&told, "ws_discard"), vec![json!({ "op": "ws_discard", "chat": "c-new" })]);
-    assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "plugin": "droid", "page": "workstreams" })));
+    // (Its chat gone, the window goes home, as Factory's to its sessions list:
+    // the Workstreams page is retired, B28b.)
+    assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!("home")), "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.tree().contains("\"Port billing\"")), "filled in again: {}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
@@ -374,7 +377,7 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
 /// `project_editor.luau`), Factory's options in it: the symbol button and
 /// the name's box on one line at a control's height; it starts only when
 /// asked (Start, or Enter: leaving the name changed is a commit too,
-/// node.rs, and must not start it); a page built again doesn't reopen it;
+/// node.rs, and must not start it); the title bar built again doesn't reopen it;
 /// the name stops at 120 as Droid counts it (UTF-16, new_workstream.rs).
 #[test]
 fn new_workstream_lines_up_as_zerons_dialogs_and_starts_only_when_asked() {
@@ -401,7 +404,8 @@ fn new_workstream_lines_up_as_zerons_dialogs_and_starts_only_when_asked() {
     app.click("role:button \"Cancel\"");
     assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "closed: {}", app.tree());
 
-    // The page built again (left, then opened): the dialog stays closed.
+    // The title bar built again (another route, then back): the dialog
+    // stays closed.
     app.host.set_state("droid_new_workstream_fixture.page", Value::from("0")).unwrap();
     app.frames(5);
     app.host.set_state("droid_new_workstream_fixture.page", Value::from("1")).unwrap();
@@ -902,6 +906,47 @@ fn archiving_a_worktrees_last_chat_asks_to_delete_it_first() {
     assert_eq!(heard(&told, "mutate"), vec![json!({ "op": "setChatArchived", "chatId": "c-plain", "archived": true })]);
     app.frames(10);
     assert!(!app.shown("role:dialog \"Delete worktree\""), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// The sidebar's Workstreams section (B28b, hook W1; findings 5.32 B;
+/// Factory's `ksn` R:503820, `missionV2Sessions` R:1058135-1058146, `sGe`
+/// R:200016): with the Droid plugin on and the list known, Zeron's sidebar
+/// draws "Workstreams" after Pinned with each lead's chat in it, not under
+/// its project, its symbol in its agent's place and its team's state in its
+/// corner; the section's "+" opens New Workstream.
+#[test]
+fn a_workstreams_lead_is_listed_in_its_section_and_its_plus_opens_new_workstream() {
+    let told = Told::default();
+    let mut app = page_in("droid_workstreams_section_fixture.luau", told.clone());
+    app.host.shared("plugins", Value::Nil).set(json_value(&json!({ "state": "ready", "list": [{ "id": "droid", "status": "on" }] })));
+    let chat = |id: &str, title: &str| json!({ "id": id, "title": title, "project": "p1", "device": "d1", "updated": 1, "created": 1 });
+    app.host.shared("sessions", Value::Nil).set(json_value(&json!({
+        "state": "ready", "here": "d1", "devices": [{ "id": "d1", "name": "Laptop", "here": true, "online": true }],
+        "projects": [{ "id": "p1", "name": "Shop", "device": "d1", "path": "C:/work/shop" }],
+        "archived": [], "places": { "pinned": [], "sections": [] }, "places_ready": true,
+        "chats": [chat("c-lead", "Port billing"), chat("c-plain", "Fix the login")],
+    })));
+    app.frames(10);
+    assert!(told.borrow().iter().any(|(k, v)| k == "droid_watch" && v == &json!(true)), "the section keeps the workstreams: {:?}", told.borrow());
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&json!({ "workstreams": [
+        { "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 1, "team": "working", "symbol": "bug", "sessions": ["lead", "a1"], "ledger": false },
+    ] })));
+    assert!(app.wait_until(|a| a.tree().contains("\"Workstreams\"")), "{}", app.tree());
+    app.frames(10);
+    let tree = app.tree();
+    let at = |text: &str| tree.find(&format!("\"{text}\"")).unwrap_or_else(|| panic!("{text}: {tree}"));
+    assert!(at("Workstreams") < at("Port billing") && at("Port billing") < at("Shop") && at("Shop") < at("Fix the login"), "{tree}");
+    assert!(tree.rfind("\"Port billing\"").unwrap() < at("Shop"), "the lead is not under its project: {tree}");
+    assert!(app.find(".session-symbol").is_some(), "the symbol in its agent's place: {tree}");
+    // (Its own state idle, its agent at work: `sGe` gives the row its team's.)
+    assert!(tree[at("Port billing")..at("Shop")].contains("\"Working\""), "its team at work, its corner says so: {tree}");
+
+    app.hover("\"Workstreams\"");
+    assert!(app.wait_until(|a| a.find("role:button \"New Workstream\"").is_some()), "{}", app.tree());
+    app.click("role:button \"New Workstream\"");
+    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "{}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

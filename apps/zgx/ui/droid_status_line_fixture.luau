@@ -6,6 +6,9 @@
 -- (src/plugins/droid/page_tests.rs). The host plays the proxy's
 -- `plugin.droid.droid` and the window's `chat.turn_word`.
 --
+-- Each chat also has the composer's head hook (`chat.composer.head`), where
+-- the plugin's loops pill sits (loops.luau).
+--
 -- chat-c is one Droid works in with no run on this device (a workstream's
 -- agent, R35): its engine session isn't running, and its reply began a
 -- minute ago, past the turn rule's grace.
@@ -59,6 +62,9 @@ local function chat(id: string, running: boolean?, ago: number?): Node
 						end,
 					},
 				},
+				-- (And the place a plugin draws over the message box, as
+				-- screens/chat/composer.luau:1746 has it: the loops pill.)
+				ui.div { hook = "chat.composer.head", w_full = true },
 			}
 		end, { w_full = true, h_full = true }),
 	}

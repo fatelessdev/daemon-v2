@@ -50,6 +50,10 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // worktree's last live session: `{ n, chat }`
     // (ui/screens/shell/droid_archive).
     ("chat.droid_archive", None),
+    // Daemon (hook W1, B28b): the sidebar's Workstreams section's "+" (and
+    // its empty state's New Workstream) asking the Droid plugin for its
+    // dialog: `{ n }` (ui/screens/shell/droid_workstreams).
+    ("sidebar.droid_new_workstream", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
@@ -87,6 +91,10 @@ pub const SHARED_WRITE: &[(&str, &str)] = &[
     // Daemon: the words a person's message shows as (ds/transcript: Droid's
     // `/readiness-report`), "ui.add"'s.
     ("chat.prompt_lines", UI_ADD),
+    // Daemon (hook W1, B28b): the sidebar's Workstreams section as the Droid
+    // plugin fills it (`{ title, add, empty, rows = { { chat, symbol?, team } } }`,
+    // ui/screens/shell/droid_workstreams), the "droid" permission's.
+    ("sidebar.droid_workstreams", SELECTION),
 ];
 
 /// The selectors a "ui.change" plugin names to be allowed the sidebar's
@@ -94,7 +102,7 @@ pub const SHARED_WRITE: &[(&str, &str)] = &[
 const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
 
 /// Daemon (H3): the capability lending the selection, the "droid"
-/// permission's.
+/// permission's (and, W1, the sidebar's Workstreams section to fill).
 pub const SELECTION: &str = "daemon.selection";
 
 /// The app's actions plugins may call, by the capability each needs.

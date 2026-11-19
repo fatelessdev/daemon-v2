@@ -7,11 +7,12 @@
 //! agents), kept live by the working states Droid's daemon broadcasts to
 //! every connection (`WatchDroidWorkingStates`), and listed as the GPUI
 //! sidebar's Workstreams section lists them (crates/ui/src/harness/
-//! workstreams.rs `rows`, `corner`, `name`; its reading loop in
+//! workstreams.rs `rows`, `name`; its reading loop in
 //! crates/ui/src/shell/workstreams_section.rs). The window holds one watch,
 //! whichever plugins want it (bridge.rs), and writes each plugin's
 //! `plugin.<id>.droid`: `{ workstreams = [{ id, chat?, title?, agents,
-//! state, sessions }] }`, most recently active first.
+//! team, symbol?, sessions }] }`, most recently active first (the sidebar's
+//! Workstreams section, plugins-builtin/droid/workstreams_section.luau).
 //!
 //! And the device's automations (automations.rs): the list, read every
 //! `REFRESH` while a page shows it, as the window comes to the front and after
@@ -97,6 +98,7 @@ mod ledger;
 mod listener_flow;
 mod listeners;
 mod listeners_bridge;
+mod loops;
 mod new_chat;
 mod new_workstream;
 mod new_workstream_bridge;
@@ -885,8 +887,9 @@ const MAX_LIVE: usize = 1000;
 /// whose Droid session hasn't started (or isn't listed), by its chat; all
 /// most recently active first. Each row: its lead's session (`id`, the
 /// chat's when it has none yet), its chat, its name (`name`; none: the page
-/// says it's untitled), its agents not archived, its corner (`state`), and
-/// every session of its team, the lead's first (`sessions`).
+/// says it's untitled), its agents not archived, what its team is doing
+/// (`team`, the sidebar's roll-up), its symbol (`symbol`, the listing's),
+/// and every session of its team, the lead's first (`sessions`).
 pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &HashMap<String, &'static str>) -> Json {
     let mut rows: Vec<(Option<i64>, Option<&str>, Json)> = Vec::new();
     for w in listing.as_array().into_iter().flatten() {
@@ -908,7 +911,8 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "chat": chat.map(|c| c.id.as_str()),
             "title": name(chat.and_then(|c| c.title.as_deref()), w["title"].as_str()),
             "agents": agents.len(),
-            "state": corner(&agents, live),
+            "team": team(&agents, live),
+            "symbol": w["symbol"].as_str(),
             "sessions": sessions,
             // (On the Ledger: its Migration tab is offered, `mi`, R:906816.)
             "ledger": w["ledger"].as_bool() == Some(true),
@@ -924,7 +928,8 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "chat": c.id,
             "title": name(c.title.as_deref(), None),
             "agents": 0,
-            "state": "idle",
+            "team": "idle",
+            "symbol": null,
             "sessions": c.session.as_slice(),
             "ledger": false,
         });
@@ -961,20 +966,19 @@ fn name(chat: Option<&str>, listing: Option<&str>) -> Option<String> {
     chat.or(listing).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// What a row's corner says its team most needs, as the section's `corner`
-/// (the roster's order, `rLo`), over its agents not archived: a question
-/// waiting on you, else an approval (a permission request, or waiting on
-/// you), else an agent at work, else nothing. The lead's own state is not
-/// looked at. Each agent's status is its live one when heard, else its
-/// transcript's (`MissionV2AgentStatus`, snake_case on the wire).
-fn corner(agents: &[&Json], live: &HashMap<String, &'static str>) -> &'static str {
-    let status = agent_status;
-    let count = |a: &Json, k: &str| a[k].as_u64().unwrap_or(0);
-    if agents.iter().any(|a| count(a, "pendingQuestions") > 0) {
-        "question"
-    } else if agents.iter().any(|a| count(a, "pendingPermissions") > 0 || status(a, live) == "waiting_on_you") {
-        "approval"
-    } else if agents.iter().any(|a| status(a, live) == "working") {
+/// What a lead's team is doing, for the lead's row in the sidebar's
+/// Workstreams section: its agents' part of the desktop app's roll-up, which
+/// gives a lead's row its team's state (`sGe` R:200016-200023, applied to
+/// each lead in `utf` R:1058137-1058144, worded by `Vwt` R:1057957). Over
+/// its agents not archived: one waiting on you (`WaitingForToolConfirmation`)
+/// wins ("waiting"), else one at work ("working"), else "idle". The lead's
+/// own state is the sidebar's to weigh (ui/screens/shell/droid_workstreams).
+/// Each agent's status is its live one when heard, else its transcript's
+/// (`MissionV2AgentStatus`, snake_case on the wire).
+fn team(agents: &[&Json], live: &HashMap<String, &'static str>) -> &'static str {
+    if agents.iter().any(|a| agent_status(a, live) == "waiting_on_you") {
+        "waiting"
+    } else if agents.iter().any(|a| agent_status(a, live) == "working") {
         "working"
     } else {
         "idle"
@@ -1077,7 +1081,7 @@ mod tests {
         let rows = rows(&listing(), &none);
         assert_eq!(ids(&rows), ["lead-b", "lead-a"], "most recently active first; lead-c archived in Droid");
         // An archived agent isn't counted, and its question doesn't count.
-        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "state": "working", "sessions": ["lead-a", "a1", "a2", "a3"], "ledger": false }));
+        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "team": "working", "symbol": null, "sessions": ["lead-a", "a1", "a2", "a3"], "ledger": false }));
         // A blank title is no name: the page says it's untitled.
         assert_eq!(rows[0]["title"], Json::Null);
         // Its chat archived here: gone too. Matched by session on this device only.
@@ -1112,33 +1116,34 @@ mod tests {
         ]);
         let rows = rows(&listing(), &chats);
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
-        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "state": "idle", "sessions": [], "ledger": false }));
+        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false }));
         assert_eq!(rows[2]["chat"], "c-a");
         // Nothing listed (the read failed): the chats alone.
         // (c-a by its session, which it has.)
         assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a"]);
     }
 
+    /// A lead's row gives its team's state as Factory's `sGe` rolls it up
+    /// (findings 5.32 B.4): an agent waiting on you wins over one at work,
+    /// whatever the order; archived agents don't count; a live status wins
+    /// over the transcript's; the lead's own state is left to the sidebar.
     #[test]
-    fn the_corner_follows_the_rosters_order_over_agents_alone() {
-        let state = |agents: Json, live: &[(&str, &'static str)]| {
-            let listing = json!([{ "sessionId": "l", "agents": agents }]);
+    fn a_leads_team_waits_over_working_over_idle() {
+        let team = |agents: Json, live: &[(&str, &'static str)]| {
+            let listing = json!([{ "sessionId": "l", "symbol": "bug", "agents": agents }]);
             let live = live.iter().map(|(s, v)| (s.to_string(), *v)).collect();
-            workstreams(&listing, &[], None, &live)[0]["state"].clone()
+            let row = workstreams(&listing, &[], None, &live)[0].clone();
+            assert_eq!(row["symbol"], "bug", "the listing's symbol");
+            row["team"].clone()
         };
-        let a = |id: &str, status: &str, questions: u32, permissions: u32| {
-            json!({ "sessionId": id, "status": status, "pendingQuestions": questions, "pendingPermissions": permissions })
-        };
-        assert_eq!(state(json!([a("x", "working", 0, 0), a("y", "waiting_on_you", 1, 0)]), &[]), "question");
-        assert_eq!(state(json!([a("x", "working", 0, 0), a("y", "idle", 0, 1)]), &[]), "approval");
-        assert_eq!(state(json!([a("x", "working", 0, 0), a("y", "waiting_on_you", 0, 0)]), &[]), "approval");
-        assert_eq!(state(json!([a("x", "idle", 0, 0), a("y", "working", 0, 0)]), &[]), "working");
-        assert_eq!(state(json!([a("x", "idle", 0, 0), a("y", "archived", 1, 1)]), &[]), "idle");
-        // A live status wins over the transcript's.
-        assert_eq!(state(json!([a("x", "working", 0, 0)]), &[("x", "idle")]), "idle");
-        assert_eq!(state(json!([a("x", "idle", 0, 0)]), &[("x", "waiting_on_you")]), "approval");
-        // The lead's own state is not looked at.
-        assert_eq!(state(json!([a("x", "idle", 0, 0)]), &[("l", "working")]), "idle");
+        let a = |id: &str, status: &str| json!({ "sessionId": id, "status": status });
+        assert_eq!(team(json!([a("x", "working"), a("y", "waiting_on_you")]), &[]), "waiting");
+        assert_eq!(team(json!([a("y", "waiting_on_you"), a("x", "working")]), &[]), "waiting");
+        assert_eq!(team(json!([a("x", "idle"), a("y", "working")]), &[]), "working");
+        assert_eq!(team(json!([a("x", "idle"), a("y", "archived")]), &[]), "idle");
+        assert_eq!(team(json!([a("x", "working")]), &[("x", "idle")]), "idle");
+        assert_eq!(team(json!([a("x", "idle")]), &[("x", "waiting_on_you")]), "waiting");
+        assert_eq!(team(json!([a("x", "idle")]), &[("l", "working")]), "idle");
     }
 
     /// A read of `listing` (none: it failed) that lands at once.
@@ -1248,7 +1253,7 @@ mod tests {
         list(&mut proxy, Some(listing()));
         let said = |session: &str, state: &str| json!({ "sessionId": session, "state": state, "changedAtMs": 1 });
         assert_eq!(proxy.heard(&said("b1", "thinking")), Heard::Moved);
-        assert_eq!(proxy.published()["workstreams"][0]["state"], "working");
+        assert_eq!(proxy.published()["workstreams"][0]["team"], "working");
         // Another working state is still working.
         assert_eq!(proxy.heard(&said("b1", "executing_tool")), Heard::Same);
         assert_eq!(proxy.heard(&said("lead-b", "idle")), Heard::Moved);
@@ -1257,7 +1262,7 @@ mod tests {
         assert_eq!(proxy.heard(&json!({ "nonsense": true })), Heard::Same);
         // The stream ended: back to what the transcripts say.
         assert!(proxy.stale());
-        assert_eq!(proxy.published()["workstreams"][0]["state"], "idle");
+        assert_eq!(proxy.published()["workstreams"][0]["team"], "idle");
         assert!(!proxy.stale(), "nothing left to drop");
     }
 
@@ -1385,7 +1390,7 @@ mod tests {
         for n in 0..MAX_LIVE + 5 {
             proxy.heard(&said(&format!("chat-{n}"), "idle"));
         }
-        assert_eq!(proxy.published()["workstreams"][1]["state"], "idle", "a2's live status kept");
+        assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
     }
 }

@@ -1,6 +1,5 @@
 {
   "page": {
-    "workstreams": "Workstreams",
     "automations": "Automations",
     "missions": "Mission Control"
   },
@@ -11,15 +10,10 @@
     "waiting": "Waiting for your input..."
   },
   "workstreams": {
+    "title": "Workstreams",
     "empty": "No workstreams yet",
-    "agents": "{n, plural, one {# agent} other {# agents}}",
     "untitled": "New session",
-    "resume_failed": "Couldn't resume the mission: {err}",
-    "state": {
-      "question": "Has a question",
-      "approval": "Waiting for approval",
-      "working": "Working"
-    }
+    "resume_failed": "Couldn't resume the mission: {err}"
   },
   "automations": {
     "title": "Automations",
@@ -475,6 +469,24 @@
       "add_tip": "Leave a comment on the selected text",
       "you": "You"
     }
+  },
+  "loops": {
+    "resume": "Resume loop",
+    "pause": "Pause loop",
+    "stop": "Stop loop",
+    "scheduled": "Scheduled loops",
+    "status": {
+      "running_now": "{cadence} · running now",
+      "paused": "{cadence} · paused",
+      "error": "{cadence} · error",
+      "error_with_message": "{cadence} · error: {error}",
+      "next_run": "{cadence} · next {next}"
+    },
+    "with_fires": "{description} · ran {n}×",
+    "running": "{n, plural, one {# loop · running} other {# loops · running}}",
+    "label": "Scheduled loops: {label}",
+    "could_not_refresh": "Couldn’t refresh",
+    "update_failed": "Failed to update loop"
   },
   "session_commands": {
     "compressed": "{n, plural, =0 {Nothing to compress yet} one {Compressed # message into a summary} other {Compressed # messages into a summary}}",

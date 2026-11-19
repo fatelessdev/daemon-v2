@@ -34,6 +34,8 @@ local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
 -- Daemon (hook A1, B27f): a Droid chat's archive, guarded by the plugin.
 local droid_archive = require("@app/screens/shell/droid_archive")
+-- Daemon (hook W1, B28b): the Droid plugin's Workstreams section.
+local droid_workstreams = require("@app/screens/shell/droid_workstreams")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -530,6 +532,8 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 		local group = (c.project and by[c.project]) or loose
 		-- (Waiting on you beats working: an approval, then a question.)
 		local status = ASKED[asked[c.id] or ""] or c.status
+		-- (Daemon, W1: a workstream lead's row, its team's state.)
+		status = droid_workstreams.status(c.id, status) :: any
 		-- (The Activity view's: woken from sleep and not looked at since, the
 		-- alarm, unless it's asking for you or under way. Which shelf it's
 		-- on, and its place; asleep, its corner says when it wakes. Off, none
@@ -552,6 +556,8 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 			rank = rank,
 			created = c.created,
 			agent = c.agent :: any,
+			-- (Daemon, W1: a workstream lead's symbol.)
+			symbol = droid_workstreams.symbol(c.id) :: any,
 			device = names[c.device] or locale.s("shell.sidebar.unknown_device"),
 			branch = c.branch,
 			-- (Its side chats working count as its subagents do, as its
@@ -1606,6 +1612,11 @@ M.Sidebar = ui.component(function(props: Props): Node
 		sort = shared.sort :: any,
 		details = shared.details,
 		places = shared.places :: any,
+		-- (Daemon, hook W1: the Workstreams section, after Pinned.)
+		made = droid_workstreams.sections :: any,
+		on_made = function(_id: string)
+			droid_workstreams.new_workstream()
+		end,
 		width = shared.width,
 		default_width = fit.SIDEBAR_DEFAULT,
 		shown = if props.island then nil else view.sidebar_shown,

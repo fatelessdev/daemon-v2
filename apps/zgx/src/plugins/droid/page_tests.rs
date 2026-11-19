@@ -1,5 +1,5 @@
-//! The Droid plugin's Workstreams page (plugins-builtin/droid), headless, in
-//! its page's place (ui/droid_workstreams_fixture.luau), as GitHub's board is
+//! The Droid plugin's pages and pieces (plugins-builtin/droid), headless, in
+//! their fixtures' places (ui/droid_*_fixture.luau), as GitHub's board is
 //! tested (examples_tests.rs `board`): the host's `plugin.droid.droid` played
 //! here, what the plugin tells the host heard.
 
@@ -11,10 +11,6 @@ use zgx_script::{ScriptHost, Value, testing::TestApp};
 use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
-
-fn page() -> (TestApp, Told) {
-    page_in("droid_workstreams_fixture.luau", |_| {})
-}
 
 /// The plugin in a page's place (`fixture`), `more` adding the host's
 /// functions a page asks of it.
@@ -137,94 +133,6 @@ return ui.column {
     assert!(tree.contains("\"failed: offline\"") && !tree.contains("Nightly"), "{tree}");
     assert_eq!(app.error(), None);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_page_lists_each_workstream_as_the_proxy_shapes_it() {
-    let (mut app, told) = page();
-    assert_eq!(app.error(), None);
-    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
-    let tree = app.tree();
-    assert!(!tree.contains("\"placeholder\""), "the plugin fills its page: {tree}");
-    // Listed in the sidebar under its title, and the workstreams wanted.
-    assert!(said(&told, "add_page").iter().any(|v| v.contains("\"Workstreams\"")), "{:?}", told.borrow());
-    assert_eq!(said(&told, "droid_watch"), vec!["true".to_string()]);
-    // Not heard yet: no rows, no empty state.
-    assert!(!tree.contains("No workstreams yet"), "{tree}");
-    publish(&app, json!({ "workstreams": [] }));
-    assert!(app.tree().contains("\"No workstreams yet\""), "{}", app.tree());
-    publish(
-        &app,
-        json!({ "workstreams": [
-            { "id": "lead-a", "chat": "c-a", "title": "Ship the parser", "agents": 2, "state": "working" },
-            { "id": "lead-b", "title": "Docs", "agents": 1, "state": "idle" },
-            { "id": "lead-q", "title": "Billing", "agents": 3, "state": "question" },
-            { "id": "lead-p", "title": "Search", "agents": 1, "state": "approval" },
-            { "id": "c-new", "chat": "c-new", "agents": 0, "state": "idle" },
-        ] }),
-    );
-    let tree = app.tree();
-    for text in [
-        "Ship the parser",
-        "2 agents · Working",
-        "Docs",
-        "1 agent",
-        "3 agents · Has a question",
-        "1 agent · Waiting for approval",
-        "New session",
-        "0 agents",
-    ] {
-        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
-    }
-    assert!(!tree.contains("No workstreams yet"), "{tree}");
-    // A workstream that starts working changes its row, no reload.
-    publish(&app, json!({ "workstreams": [{ "id": "lead-b", "title": "Docs", "agents": 1, "state": "working" }] }));
-    let tree = app.tree();
-    assert!(tree.contains("\"1 agent · Working\"") && !tree.contains("Ship the parser"), "{tree}");
-    assert_eq!(app.error(), None);
-}
-
-/// A Workstreams row is a button: pressed, it asks the proxy
-/// (`workstream_open`, the row's id alone) and opens the chat it answers
-/// with; a failure is said in the GPUI app's words.
-#[test]
-fn pressing_a_workstream_row_opens_the_chat_the_proxy_answers_with() {
-    let window: Told = Told::default();
-    let heard = window.clone();
-    let (mut app, told) = page_in("droid_workstreams_fixture.luau", move |host| {
-        let (open, asked) = (heard.clone(), heard.clone());
-        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
-        host.async_action("plugin.droid.droid_call", move |v: Value| {
-            let v = value_json(&v);
-            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
-            let answer = match v["id"].as_str() {
-                Some("lead-a") => Ok(json!({ "chat": "c-a" })),
-                _ => Err("offline".to_string()),
-            };
-            async move { answer.map(|a| json_value(&a)) }
-        });
-    });
-    publish(
-        &app,
-        json!({ "workstreams": [
-            { "id": "lead-a", "title": "Ship the parser", "agents": 2, "state": "working" },
-            { "id": "lead-b", "title": "Docs", "agents": 1, "state": "idle" },
-        ] }),
-    );
-    app.click("role:button \"Ship the parser\"");
-    app.frames(10);
-    assert_eq!(app.error(), None);
-    let asked: Vec<serde_json::Value> = said(&window, "droid_call").iter().map(|v| serde_json::from_str(v).unwrap()).collect();
-    assert_eq!(asked, vec![json!({ "op": "workstream_open", "id": "lead-a" })], "the id alone: the proxy decides");
-    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
-    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-a" })]);
-    // A failure: said, nothing opened.
-    app.click("role:button \"Docs\"");
-    app.frames(10);
-    assert_eq!(parsed(&told, "toast"), vec![json!("Couldn't resume the mission: offline")]);
-    assert_eq!(said(&window, "zeron.open").len(), 1);
-    assert_eq!(app.error(), None);
-    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
 
 /// The Automations page (`plugins-builtin/droid/auto_page.luau`) in its
@@ -746,6 +654,15 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
+        // (B28a: a loop's action asked; a Stop refused, as Droid's daemon
+        // refuses a cron it no longer has.)
+        let asks = heard.clone();
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            let asked = value_json(&asked);
+            asks.borrow_mut().push(("droid_call".into(), asked.to_string()));
+            let answer = if asked["action"]["kind"] == "stopLoop" { Err("Cron not found".to_string()) } else { Ok(json!(null)) };
+            async move { answer.map(|v| json_value(&v)) }
+        });
     });
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
@@ -816,7 +733,63 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     let tree = app.tree();
     assert!(tree.contains("\"chat-c: working\""), "{tree}");
     assert!(!tree.contains("Interrupted"), "{tree}");
+
+    // B28a, the loops pill over the message box (loops.luau): the proxy's
+    // watch heard a session with two loops (one paused, one that has run
+    // three times), published as session_watch.rs does it; Factory's pill
+    // (`Kyl`, its label `Pyl`), its list (`qyl`, `Vyl`), and a row's Pause
+    // asked of the session and holding the row busy until answered
+    // (`pendingLoopIds`, loops.rs `busy_of`); a refused Stop is Factory's
+    // toast.
+    use zeron_proto::droid_session::{DroidSessionState, SessionLoop};
+    let mut sessions: super::session_watch::Sessions<(), ()> = Default::default();
+    let chats = json!([{ "id": "chat-a", "config": { "harness": zeron_proto::DROID_SLUG }, "harnessSessionId": "s-a" }]);
+    let ticket = sessions.show("droid", "chat-a", true, None, &chats).tries[0].ticket;
+    let mut state = DroidSessionState::new("s-a");
+    state.loops = vec![
+        SessionLoop { id: "cron-b".into(), status: "paused".into(), expression: "0 */2 * * *".into(), prompt: "tidy the branch".into(), fire_count: 3, ..Default::default() },
+        SessionLoop { id: "cron-a".into(), status: "active".into(), expression: "*/5 * * * *".into(), prompt: "check the build\nthen report".into(), ..Default::default() },
+    ];
+    assert!(sessions.heard("chat-a", ticket, &serde_json::to_value(&state).unwrap()));
+    assert!(app.find("droid-loops").is_none(), "no pill before the session has a loop: {}", app.tree());
+    publish(&app, json!({ "sessions": sessions.published() }));
+    let label = "Scheduled loops: 2 loops active \u{b7} every 5m";
+    assert!(app.wait_until(|a| a.find(&format!("role:button \"{label}\"")).is_some()), "{}", app.tree());
+    assert!(app.tree().contains("\"2 loops active \u{b7} every 5m\""), "{}", app.tree());
+    app.click(&format!("role:button \"{label}\""));
+    assert!(app.wait_until(|a| a.find("droid-loops-list").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"SCHEDULED LOOPS\"") && tree.contains("\"2\""), "{tree}");
+    assert!(tree.contains("\"check the build\"") && tree.contains("\"every 5m\""), "live first, its prompt's first line: {tree}");
+    assert!(tree.contains("\"every 2h \u{b7} paused \u{b7} ran 3\u{d7}\""), "{tree}");
+    assert!(tree.find("check the build") < tree.find("tidy the branch"), "{tree}");
+    assert!(app.find("droid-loop-resume-cron-b").is_some() && app.find("droid-loop-pause-cron-b").is_none(), "{tree}");
+
+    app.click("droid-loop-pause-cron-a");
+    let asked = |window: &Told| -> Vec<serde_json::Value> { said(window, "droid_call").iter().map(|c| serde_json::from_str(c).unwrap()).collect() };
+    assert!(app.wait_until(|_| asked(&window).len() == 1), "{:?}", window.borrow());
+    let pause = asked(&window)[0].clone();
+    assert_eq!((&pause["op"], &pause["chat"], &pause["action"]), (&json!("session_act"), &json!("chat-a"), &json!({ "kind": "pauseLoop", "cronId": "cron-a" })));
+    assert!(matches!(super::call(&pause, |p| p == "droid"), Ok(super::Asked::SessionOp(_))), "a session action a plugin may ask");
+    // (The bridge holds it busy while it's on its way, as automations_bridge.rs does.)
+    let (chat, cron) = super::loops::busy_of(&pause).expect("a loop's action");
+    assert!(sessions.loop_busy(&chat, &cron, true));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    let line = |app: &mut TestApp, id: &str| app.tree().lines().find(|l| l.contains(&format!("#{id}"))).unwrap_or_default().to_string();
+    assert!(app.wait_until(|a| line(a, "droid-loop-pause-cron-a").contains("disabled")), "{}", app.tree());
+    assert!(line(&mut app, "droid-loop-stop-cron-a").contains("disabled") && !line(&mut app, "droid-loop-stop-cron-b").contains("disabled"), "{}", app.tree());
+    assert!(sessions.loop_busy(&chat, &cron, false));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    assert!(app.wait_until(|a| !line(a, "droid-loop-pause-cron-a").contains("disabled")), "{}", app.tree());
+
+    // Stop, with no confirmation; refused: Factory's toast and the reason.
+    app.click("droid-loop-stop-cron-b");
+    assert!(app.wait_until(|_| asked(&window).len() == 2), "{:?}", window.borrow());
+    assert_eq!(asked(&window)[1]["action"], json!({ "kind": "stopLoop", "cronId": "cron-b" }));
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+    assert!(app.wait_until(|_| toasts(&told).contains(&"Failed to update loop: Cron not found".to_string())), "{:?}", told.borrow());
     assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
 
 /// A Ledger workstream's Migration tab (ledger_pane.luau) in its lead's

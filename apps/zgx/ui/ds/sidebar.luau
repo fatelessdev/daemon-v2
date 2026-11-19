@@ -75,6 +75,9 @@ export type Session = {
 	-- 3h, 1d, 2w), or text as it should read.
 	time: (number | string)?,
 	agent: Mark.Name?,
+	-- Daemon (hook W1): a glyph in its agent's place (a workstream lead's
+	-- symbol, Factory's `missionSymbol`).
+	symbol: Icon.Name?,
 	-- Regular's second line: where it runs and on what.
 	device: string?,
 	branch: string?,
@@ -145,6 +148,13 @@ export type Section = { id: string, name: string, sessions: { string } }
 -- Where sessions are put by hand, in order: pinned, and each section. A
 -- session is in one place at most; put in one, it leaves its group.
 export type Places = { pinned: { string }, sections: { Section } }
+-- Daemon (hook W1, B28b): a section the app makes (the Droid plugin's
+-- Workstreams), drawn after Pinned with a section's title, its count and
+-- its fold: its sessions by id in its order (each leaves its group, Pinned
+-- and your sections: a session is in one place), and its "+" under the
+-- pointer (`add`, its words; `on_made` says it was pressed), which with
+-- none is a row of its own. It isn't renamed, deleted or dropped into.
+export type Made = { id: string, title: string, sessions: { string }, add: string? }
 -- What may change: a list as it is, or read through a state or a function.
 export type Live<T> = T | State<T> | () -> T
 export type Props = {
@@ -161,6 +171,10 @@ export type Props = {
 	-- Where sessions are put by hand (dragged, or a section made): pinned,
 	-- and custom sections. By default, `pinned`'s and none.
 	places: State<Places>?,
+	-- Daemon (hook W1): the app's own sections, after Pinned, and one's
+	-- "+" pressed (its id).
+	made: Live<{ Made }>?,
+	on_made: ((id: string) -> ())?,
 	-- This device's name: first among the devices, a laptop (the rest are
 	-- remote).
 	here: Live<string?>?,
@@ -597,7 +611,22 @@ return ui.component(function(props: Props): Node
 	end
 	local pinned_ids = index:peek().pinned_ids
 local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids, sections = {} } :: Places)
+	-- Daemon (hook W1): the app's own sections, and which of them holds
+	-- each session it holds.
+	local function made_now(): { Made }
+		return follow(props.made, {} :: { Made })
+	end
+	local function made_in(): { [string]: string }
+		local at: { [string]: string } = {}
+		for _, m in made_now() do
+			for _, id in m.sessions do
+				at[id] = m.id
+			end
+		end
+		return at
+	end
 	-- Where each session is put by hand: "pinned", or its section's id.
+	-- (One the app's own section holds is there, wherever else it was put.)
 	local function placed_in(p: Places): { [string]: string }
 		local at: { [string]: string } = {}
 		for _, id in p.pinned do
@@ -608,11 +637,18 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				at[id] = sec.id
 			end
 		end
+		for id, m in made_in() do
+			at[id] = m
+		end
 		return at
 	end
 	-- Puts a session in `list` ("pinned", a section's id; nil, back in its
 	-- group) at `index` (among the rest there), out of wherever it was.
 	local function place(id: string, list: string?, index: number?)
+		-- (Daemon, W1: one the app's own section holds stays there.)
+		if made_in()[id] then
+			return
+		end
 		local p = places:peek()
 		local function without(ids: { string }): { string }
 			local out: { string } = {}
@@ -1077,7 +1113,23 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	-- (`cur`: its row's own `now_of`, where the row has one: one computed a
 	-- row, not one for each of its parts, each woken by any session's change.)
 	local function agent(s: Session, strong: () -> boolean, cur: (() -> Session)?): Node
-		return SessionRow.mark(cur or now_of(s), strong)
+		local now = cur or now_of(s)
+		-- (Daemon, W1: a workstream lead's symbol in its agent's place, as
+		-- dim as a mark.)
+		return ui.presence(function(): string
+			return now().symbol or ""
+		end, function(symbol: string): Node
+			if symbol == "" then
+				return SessionRow.mark(now, strong)
+			end
+			return ui.div {
+				class = "session-symbol",
+				opacity = function(): number
+					return if strong() then 0.9 else 0.5
+				end,
+				Icon { name = symbol :: any, size = 14 },
+			}
+		end)
 	end
 	-- A session's slot: its agent; collapsed, its state (if it has one, its
 	-- corner unseen).
@@ -1618,13 +1670,18 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	-- A section's title (wide).
 	-- `open`: the section folds (a click on its title; folded, how many it
 	-- holds at its end). Its title brightens under the pointer, no caret.
-	local function section(title: Message, open: State<boolean>?, count: (() -> number)?): Node
+	-- (Daemon, W1: `trail`, shown under the pointer, `hovered`, in its
+	-- count's place: the app's own section's "+".)
+	local function section(title: Message, open: State<boolean>?, count: (() -> number)?, trail: Node?, hovered: State<boolean>?): Node
 		local foldable = open ~= nil
 		-- Collapsed, no title: a little space between its group and the last.
 		return ui.div(folds({
 			class = "section-header",
 			w_full = true,
 			relative = true,
+			on_hover = if hovered then function(inside: boolean)
+				(hovered :: State<boolean>):set(inside)
+			end else nil,
 			-- (The shared section title, ds/session_row: on the sidebar's own
 			-- inset, fading with its rail.)
 			SessionRow.Section {
@@ -1633,6 +1690,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					return (open :: State<boolean>):get()
 				end else nil,
 				count = count,
+				trail = trail,
+				trail_shown = if hovered then function(): boolean
+					return (hovered :: State<boolean>):get()
+				end else nil,
 				on_toggle = if foldable
 					then function()
 						(open :: State<boolean>):set(not (open :: State<boolean>):peek())
@@ -2550,6 +2611,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		trunk: (() -> number)?,
 		g: Group?,
 		sec: Section?,
+		-- (Daemon, W1: the app's own section, its title's and empty row's.)
+		made: Made?,
 		n: number?,
 		title: string?,
 		text: string?,
@@ -2749,7 +2812,17 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 
 		-- Pinned: while it has any, or while a session is dragged (to be
 		-- pinned there).
-		local pins = sessions_of(p.pinned)
+		-- (Daemon, W1: those of the app's own sections are there.)
+		local function there(list: { Session }, at: string): { Session }
+			local out: { Session } = {}
+			for _, s in list do
+				if placed[s.id] == at then
+					table.insert(out, s)
+				end
+			end
+			return out
+		end
+		local pins = there(sessions_of(p.pinned), "pinned")
 		-- (A place there for the drag alone opens with its zone.)
 		local function zoned(chain: { Fold }, for_drag: boolean): { Fold }
 			if for_drag and drag_zone then
@@ -2843,10 +2916,30 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end
 			return finish()
 		end
-		-- Your sections.
 		local narrow = props.narrowed ~= nil and props.narrowed()
+		-- Daemon (hook W1): the app's own sections, after Pinned (Factory's
+		-- order: Pinned, Workstreams, the rest, `ksn` R:503820). Nothing is
+		-- dropped into one: a drop over it goes back to its group.
+		for _, m in made_now() do
+			local own = there(sessions_of(m.sessions), m.id)
+			if narrow and #own == 0 then
+				continue
+			end
+			local f = section_fold(m.id)
+			add({ kind = "made", key = `made:{m.id}`, place = "regular", chain = {}, made = m, n = #own, base = title_h })
+			sessions_rows(m.id, own, "none", { f }, "regular", nil, folding({}, f))
+			if f.present then
+				if #own == 0 and m.add ~= nil then
+					add({ kind = "made_empty", key = `made_empty:{m.id}`, place = "regular", chain = { f }, made = m, base = function(): number
+						return SLOT + gap_after
+					end })
+				end
+				room({ f }, "regular", `made:{m.id}`)
+			end
+		end
+		-- Your sections.
 		for _, sec in p.sections do
-			local own = sessions_of(sec.sessions)
+			local own = there(sessions_of(sec.sessions), sec.id)
 			-- (Narrowed to none of its sessions: no place for it, but while a
 			-- session is dragged, which may go there.)
 			if narrow and #own == 0 and d == nil then
@@ -3433,6 +3526,65 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			ui.show(function(): boolean
 				return (hovered:get() or menu_open:get()) and not editing()
 			end, menu),
+		}
+	end
+
+	-- Daemon (hook W1): the app's own section's title, as Pinned's (a
+	-- click folds it; folded, how many it holds); under the pointer, its
+	-- "+". No menu: it isn't renamed, deleted or dragged.
+	-- (`now`: the section as it stands, and how many it holds.)
+	local function made_title(id: string, now: () -> (Made, number)): Node
+		local hovered = ui.use_state(false)
+		local open: State<boolean> = {
+			get = function(_): boolean
+				return not folded:get()[id]
+			end,
+			peek = function(_): boolean
+				return not folded:peek()[id]
+			end,
+			set = function(_, on: boolean)
+				fold_set(section_fold(id), on)
+			end,
+		} :: any
+		local add = (now()).add
+		local plus = if add ~= nil
+			then IconButton {
+				id = `made-add-{id}`,
+				icon = "plus",
+				label = add,
+				tooltip = add,
+				size = "sm",
+				tone = "quiet",
+				on_click = function()
+					if props.on_made then
+						props.on_made(id)
+					end
+				end,
+			}
+			else nil
+		return section(function(): string
+			return (now()).title
+		end :: any, open, function(): number
+			local _, n = now()
+			return n
+		end, plus, hovered)
+	end
+	-- Daemon (hook W1): the app's own section with none: a row doing what
+	-- its "+" does, in its words (Factory's empty Workstreams, R:637342).
+	local function made_empty(now: () -> Made): Node
+		local function says(): string
+			return now().add or ""
+		end
+		return row {
+			class = "made-empty",
+			name = says,
+			lead = Icon { name = "plus", size = 14 },
+			words = line(label(says)),
+			on_click = function()
+				if props.on_made then
+					props.on_made(now().id)
+				end
+			end,
 		}
 	end
 
@@ -4053,6 +4205,15 @@ fn layer(input:LayerInput)->vec4<f32> {
 					local cur = now()
 					return cur.sec :: Section, cur.n or 0
 				end)
+			elseif it.kind == "made" then
+				node = made_title((it.made :: Made).id, function(): (Made, number)
+					local cur = now()
+					return cur.made :: Made, cur.n or 0
+				end)
+			elseif it.kind == "made_empty" then
+				node = made_empty(function(): Made
+					return now().made :: Made
+				end)
 			elseif it.kind == "group" then
 				-- (An inner group's header hangs off its outer group's trunk.)
 				node = group_head(it.g :: Group, function(): Group
@@ -4425,12 +4586,31 @@ fn layer(input:LayerInput)->vec4<f32> {
 			local held = ui.computed(function(): { Held }
 				local p = places:get()
 				local out: { Held } = {}
-				if #p.pinned > 0 then
-					table.insert(out, { key = "pinned", name = "Pinned", sessions = sessions_of(p.pinned) })
+				-- (Daemon, W1: each where it's placed, the app's own sections
+				-- after Pinned.)
+				local placed = placed_in(p)
+				local function there(ids: { string }, at: string): { Session }
+					local kept: { Session } = {}
+					for _, s in sessions_of(ids) do
+						if placed[s.id] == at then
+							table.insert(kept, s)
+						end
+					end
+					return kept
+				end
+				local pins = there(p.pinned, "pinned")
+				if #pins > 0 then
+					table.insert(out, { key = "pinned", name = "Pinned", sessions = pins })
 				end
 				local narrow = props.narrowed ~= nil and props.narrowed()
+				for _, m in made_now() do
+					local own = there(m.sessions, m.id)
+					if #own > 0 then
+						table.insert(out, { key = `made:{m.id}`, name = m.title, sessions = own })
+					end
+				end
 				for _, sec in p.sections do
-					local own = sessions_of(sec.sessions)
+					local own = there(sec.sessions, sec.id)
 					if narrow and #own == 0 then
 						continue
 					end
@@ -4488,7 +4668,8 @@ fn layer(input:LayerInput)->vec4<f32> {
 						ui.div { h = RAIL_GROUP - im.gap * 2, shrink = 0 },
 					}
 				end
-				local section_id = string.match(key, "^section:(.*)$")
+				-- (A section of yours, or the app's own: Daemon, W1.)
+				local section_id = string.match(key, "^section:(.*)$") or string.match(key, "^made:(.*)$")
 				if section_id then
 					local function name(): string
 						local h = now(key)
