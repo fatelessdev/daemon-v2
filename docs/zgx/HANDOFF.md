@@ -60,13 +60,13 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 > - These notes are CRLF: edit by normalising to LF and writing back CRLF; stage with `git -c core.autocrlf=false add`.
 > - **Budget seen in session 43** (Pro, one 5-hour window): two Opus builders in parallel ~50%; a follow-up to a builder that holds the context ~10-12%; a Haiku in-app check ~5%.
 
-## Session 41 (2026-11-19; Opus planning session) — read this first
+## Session 41 (2026-11-19; Opus planning session) (history)
 
 - The user: "Do 1 2 3 4" (B27's notes, the rebuild, the round's in-app check, R35's fixes), "in parallel ... only two subagents at once"; then install the Droid fix, put the testing policy on `daemon/droid`, delete the empty Design-canvas artifact (not on this account: the link answers "not found" here; it's on another of the user's accounts), consolidate every branch and worktree into one "without losing any other extra work", one backlog for the side threads, delete old evidence and `%TEMP%\x`, and do the never-ticked research rows next.
 - Parallel lanes that worked: the R35 builder in a short-lived worktree while the Haiku check ran on the main one (two agents at once, the user's cap). The builder took about 18 minutes; R38 about 45.
 - R38's checker slip: a Cancel click made a stray "New session" workstream in the test data (`%USERPROFILE%\.daemon-zgx-test`); harmless.
 
-## Session 40 (2026-11-19; Opus planning session, one 5-hour window) — read this first
+## Session 40 (2026-11-19; Opus planning session, one 5-hour window) (history)
 
 - The user: "read the handoff and get started and complete the work", then "build B27f ... stop at 95%". One Opus 5.5 builder (resumed twice: once after a network error, once for B27f) built B27b's finish through B27f: about 85% of the window for all five steps (B27e alone ~16%). The planning session reviewed the engine and harness diffs and hook A1, and carried the Droid fix to `daemon/droid` in its own checkout (cheap: ~3%).
 - The user asked whether B27c-f could run in parallel. Answer: two lanes (c, and d→e→f, each needing the one before), the second in its own worktree with a cold build; overtaken when the one builder finished. Next time a round has independent lanes, offer it at the start.
@@ -134,14 +134,14 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
   - Merge `briefs/b24-keep.md` into `reference/`. It was last refreshed at B24d; refresh it after B24f.
   - 7 `split_tests` fail on HEAD from before B24 (`inset_split_trees`).
 
-## Session 34 (2026-11-18; Opus) — read this first
+## Session 34 (2026-11-18; Opus) (history)
 
 - **After R34 (later in session 34):** the user disliked both new screens ("i wanted the options and features in zeron's form factor") and the bugs each change left. The same question went to Gemini 4 Carbon, Hydrogen and Argon (through agy) and an Opus 5.5 subagent, each isolated; an Opus 5.5 judge at high (Fable 5.2 failed on credits) checked them blind: `briefs/screens-rebuild-verdict.md`. The user: "yes fix all the bugs". Work in progress: `briefs/B23-screens-rebuild.md`. The root cause of the left-behind bugs: the fixtures didn't copy their hosts (the composer's dock and box were inverted, Settings had no centring shell), and `shown()` checks only opacity; B23's tests use `bounds()` and fixtures copied from `ui/screens`.
 - **The user:** have Haiku read session 33's last messages, then read this file and carry on. Session 33 had hit its limit before writing the handoff; session 34 wrote it (`66648781` on the notes branch), then fixed R33's bugs (a), (b), (d) on zgx (`49defac1`, `b118d0ed`). Bug (c) is left for R34 (see "Do next" 0).
 - **Tests run:** `page_tests_b22` (its fixture now lays the transcript out as the chat page does: red on the old placement, green on the hook), `page_tests_b17b` (the B17f test asserts the tab's automations watch: red, then green), the new property test `workstream_settings::tests::a_fields_value_is_among_its_choices` (red, then green); zgx `plugins:: chat:: i18n template` 545 passed. Nothing seen in the app yet.
 - **Learned:** a plugin node placed `before`/`after` an element lands as its sibling (zgx `lower.rs` `hooked_children`); inside a boxed `ui.presence` (a one-cell grid) siblings stack, and the later one takes the clicks. The SDK wraps every placed node in a `ui.div` (`zeron.luau` `Guard`), so a plugin can't give that sibling `z`.
 
-## Session 33 (2026-11-18; Opus) — read this first
+## Session 33 (2026-11-18; Opus) (history)
 
 - **The user asked for** B17f, the workstream basics, the small in-app items and R26's low-priority notes (not the lint banner); then "continue with B22d", "dont worry about the usage limit ... just continue", "Yes, run it" (R33) and "write the handoff". The session hit the 5-hour limit before writing it; session 34 wrote it from the transcript.
 - **B17f** `ffc83527`: the roster's automation mark opens Factory's hover card (`o1o`); row 170.
@@ -150,7 +150,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 - **Traced, not bugs:** the "Agent 681df045" listener name (Factory's `Tcu` fallback; the seed now gives it a turn), the palette's placeholder, a /handoff chat's title, the context breakdown's missing Skills tab (`status-log.md`).
 - **R33** (Haiku): PASS 1, 2b, 3b, 3c, 4, 5, 5c, 7, 7a, 7c; FAIL 3a and 6; 2a/2c/2d pass only after the Automations page was visited; BLOCKED 5a, 5b, 7b. The bugs are "Do next" step 0.
 
-## Session 32 (2026-11-17 to 18; Opus) — read this first
+## Session 32 (2026-11-17 to 18; Opus) (history)
 
 - **The user: "read the handoff and continue the work ... until 5h usage hit 90%, then write the handoff"**, then B16c to B16e, an in-app check, diagnosing its bugs, and a re-check. Built by the session itself; only the in-app checks ran on Haiku subagents.
 - **B17b committed** `f1e1ec3c`: the Agents tab (`plugins-builtin/droid/agents_tab.luau`), the SDK wrapper (`droid.roster`, `droid.roster_open`), the home row (letter G, first of Droid's rows), the waiting badge on the tab's chip, the flow's Agents click with the listener filter (row 126's held part closed for Agents). A hook in Zeron's `ui/screens/panel/init.luau`: the chip provides `plugin_tab`, its end slot has `class = "panel-tab-end"` (v2 guard re-blessed). Rows 169 (tab, letter, badge), 170 (Zeron's row; the automation mark's tooltip-and-click in place of Factory's hover card), 171 (a typed letter only focuses the composer). Test: `page_tests_b17b` (real proxy); `page_tests.rs`'s flow test changed on purpose (Agents now clicks). zgx `plugins::droid i18n_tests plugins::grants` 202 passed. Notes: `reference/zgx-droid-roster.md`, "B17b, the Agents tab".
@@ -171,7 +171,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 - **R32** (`briefs/R32-in-app-check.md`): the `e3d2f232` fix holds in the app (opened from the row at 0, 1 and 3 s, and from the tree). B16b's and B17b's calls asked and answered (`decisions.md`; rows 167 to 171 updated in `f34a4f84`). The user saw Factory's automation hover card beside Daemon's tooltip and chose Factory's: B17f.
 - **Dropped:** a headless B21 card test (`page_tests_b19d`) written while diagnosing; it never caught a real bug. The engine loop `r30_the_proposal_reads_accepted_when_its_card_first_asks` stays in the git-ignored `.claude/skills/verify-droid-harness/wider/r26_engine.rs`.
 
-## Session 31 (2026-11-17; Opus) — read this first
+## Session 31 (2026-11-17; Opus) (history)
 
 - **The user: "read the handoff and finish the work"** (session 30's two stopped builders, B16b and B17a, uncommitted in the zgx worktree). Done by this session itself, no subagents.
 - **B17a committed** `6b3cf909` after its green run (zgx `plugins::droid i18n_tests` 189 passed, the one failure B16b's; engine 17; `zeron-ui` checks). Its keep-file is now `reference/zgx-droid-roster.md`. Left: the `droid.roster(workstream)` SDK wrapper, B17b's first step.
