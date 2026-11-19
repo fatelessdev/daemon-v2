@@ -22,7 +22,12 @@
   - The pages have not been driven in the app.
   - The chip ring through hook A1 has no test of its own.
   - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
-- **Next:** B26h ("Set defaults for {mode} Mode" on hook M1, row 75 rewritten per Q5/Q6), then B26i (cache-hit row on hook K1, its row per Q9). Script mode's row (Q11) is still owed.
+- **B26h not started** (session 38, plan at 84% when asked). Nothing is uncommitted. It looked larger than the room left before 95%: B26g alone took about 11% of the plan. What was read toward it:
+  - Placement. A plugin can't be called from the composer, so the gear (hook M1) asks through a window shared value the composer writes, as `chat.droid_link` / `chat.mode_asked` do. The plugin's dialog is placed where the Droid plugin already places nodes, as `files_link.luau` `M.follow` watches `chat.droid_link` from `hook:chat.transcript`.
+  - Open question: `hook:chat.composer.modes` (screens/chat/chat_modes.luau, HM1) is described as a new chat's access panel. If it isn't drawn in an existing chat, the dialog needs `hook:chat.transcript` for an open chat and something else for a new one.
+  - The mode. `chat_modes.provide` gives `mode_options` (Mission is `missionMode = "on"`), `mode_model`, `mode_harness` and `mode_new_chat`, but not the composer's `plan` (Spec). Hook M1 would add `mode_plan`, or pass the mode with the gear's ask.
+  - Q6. For a new chat, `chat.mode_asked` carries only `{option, value, model?}`, not effort, autonomy or the spec model. For an open chat it's the proxy's `MUTATE setChatConfig`. Both need settling before building.
+- **Next:** B26h as above, then B26i (cache-hit row on hook K1, its row per Q9). Rows still owed: row 75 rewritten (Q5/Q6), cache-hit row (Q9), Script mode (Q11).
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 
