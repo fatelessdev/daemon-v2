@@ -59,6 +59,7 @@ Rules for this file (the user, 2026-11-10):
 - [follow-ups-to-the-builder](#follow-ups-to-the-builder): Send fixes and missing tests for a step back to the agent that built it (it holds the context), not to a fresh agent
 - [one-branch](#one-branch): Since 2026-11-19 everything lives on `daemon/droid` in the main checkout; worktrees only while two builders run, merged back and removed
 - [one-subagent-when-low](#one-subagent-when-low): Once more than half the 5-hour window is used, run one subagent at a time, not two
+- [small-tasks-in-main-session](#small-tasks-in-main-session): Small to medium tasks the planning session already has context for are done in the main session, not a subagent
 
 ## pwsh7-audit-gate
 
@@ -726,3 +727,12 @@ On 2026-11-18 (session 36), the user was annoyed at being asked where Create-wit
 
 **Why:** two subagents at once burn the remaining window twice as fast, and a subagent dies with the window (session 42 started two at 75% used).
 **How to apply:** check `mcp__ccd_session_mgmt__get_usage` before starting a subagent. Above 50% used, queue the second piece behind the first instead of running both. Related: [[stop-at-95-percent]], [[follow-ups-to-the-builder]].
+
+## small-tasks-in-main-session
+
+*feedback*
+
+2026-11-19 (session 42), the user: for small, low or low-to-medium tasks, and bugs whose context the main session already holds, do the work in the main session. Open a subagent only when the task is big, or when the main session lacks the context for that part of the code, so a fresh agent re-reading it costs nothing extra.
+
+**Why:** a subagent starts cold and reads every file again, spending the 5-hour window on work the main session has already done.
+**How to apply:** before delegating, ask: is it big, and does the main session lack this context? If neither, do it here. This supersedes the older rule in `docs/zgx/HANDOFF.md` that the planning session never writes code beyond a three-line fix. Big builds, research and the Haiku in-app checks still go to subagents. Related: [[one-subagent-when-low]], [[follow-ups-to-the-builder]].
