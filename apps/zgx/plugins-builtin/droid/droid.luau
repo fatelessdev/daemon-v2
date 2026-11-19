@@ -10,11 +10,12 @@
 --                         its working states; the app reads them again every
 --                         30 seconds and as the window comes to the front)
 --                         and returns a function reading them: `{ { id,
---                         chat?, title?, agents, state, sessions, ledger }
---                         }` (`ledger`: on the Ledger, its Migration tab
---                         offered), most
---                         recently active first (`state` "question" |
---                         "approval" | "working" | "idle"; no `title`:
+--                         chat?, title?, agents, team, symbol?, sessions,
+--                         ledger } }` (`ledger`: on the Ledger, its
+--                         Migration tab offered), most
+--                         recently active first (`team` "waiting" |
+--                         "working" | "idle", its agents' part of Factory's
+--                         `sGe`; `symbol` Factory's name; no `title`:
 --                         untitled; `sessions` the lead's and every agent's
 --                         Droid session, the lead's first: what its
 --                         Automations tab filters by), or nil until first read

@@ -1,6 +1,5 @@
 {
   "page": {
-    "workstreams": "Workstreams",
     "automations": "Automations",
     "missions": "Mission Control"
   },
@@ -11,15 +10,10 @@
     "waiting": "Waiting for your input..."
   },
   "workstreams": {
+    "title": "Workstreams",
     "empty": "No workstreams yet",
-    "agents": "{n, plural, one {# agent} other {# agents}}",
     "untitled": "New session",
-    "resume_failed": "Couldn't resume the mission: {err}",
-    "state": {
-      "question": "Has a question",
-      "approval": "Waiting for approval",
-      "working": "Working"
-    }
+    "resume_failed": "Couldn't resume the mission: {err}"
   },
   "automations": {
     "title": "Automations",

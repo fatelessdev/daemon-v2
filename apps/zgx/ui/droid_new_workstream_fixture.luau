@@ -1,6 +1,8 @@
 -- Daemon's Droid plugin's New Workstream (plugins-builtin/droid/
--- new_workstream.luau): the Workstreams page in its page's place, beside a
--- lead's chat as the chat page has it (`hook:chat.transcript`, the session
+-- new_workstream.luau): the title bar's actions, where the plugin mounts it
+-- (workstreams_section.luau), with a button asking for it as the sidebar's
+-- Workstreams "+" does (screens/shell/droid_workstreams), beside a lead's
+-- chat as the chat page has it (`hook:chat.transcript`, the session
 -- provided) over Zeron's message box with Daemon's hold (hook C1,
 -- screens/chat/droid_words): for the plugin's tests
 -- (src/plugins/droid/page_tests_b22.rs). The host plays the proxy's
@@ -9,11 +11,12 @@
 local ds = require("@ds")
 ds.setup()
 local droid_words = require("@app/screens/chat/droid_words")
+local droid_workstreams = require("@app/screens/shell/droid_workstreams")
 
 local CHAT = "c-new"
 local draft = ui.state("fixture.draft", "")
--- `.page`, "0" while the window shows another page: the Workstreams page
--- taken down, as the page area drops a page that's left; "1" builds it again.
+-- `.page`, "0" while the window shows another route: the title bar's
+-- actions taken down, as a route's change drops them; "1" builds them again.
 local page_shown = ui.state("droid_new_workstream_fixture.page", "1")
 
 return ui.row {
@@ -25,15 +28,15 @@ return ui.row {
 	ui.column {
 		w = 500,
 		h_full = true,
-		provide = { page = { id = "workstreams", title = "Workstreams" } },
+		ds.Button { "New Workstream", id = "droid-new-workstream-open", on_click = droid_workstreams.new_workstream },
 		ui.presence(function(): string
 			return page_shown:get()
 		end, function(key: string): Node
 			if key == "0" then
 				return ui.div {}
 			end
-			return ui.column { id = "slot", class = "plugin-page plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } }
-		end, { w_full = true, h_full = true }),
+			return ui.row { id = "titlebar-actions", items = "center" }
+		end, { w_full = true }),
 	},
 	ui.column {
 		grow = 1,

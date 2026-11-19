@@ -1,18 +1,13 @@
 --!strict
--- Droid in Daemon: a page of the plugin's own in the sidebar ("pages.add"),
--- Workstreams, listing this device's workstreams (a lead session and the
--- agents it spawned, GLOSSARY.md) as the GPUI sidebar's section lists them,
--- each row the lead's name, how many agents it has and what its team most
--- needs (a question, an approval, an agent at work); pressed, it opens the
--- lead's chat. The rows come shaped
--- and ordered from the app's proxy (droid.luau, apps/zgx/src/plugins/
--- droid.rs): the plugin draws them and decides nothing.
+-- Droid in Daemon. This device's workstreams (a lead session and the agents
+-- it spawned, GLOSSARY.md) are the sidebar's Workstreams section, after
+-- Pinned (workstreams_section.luau, hook W1, B28b): each lead's chat there,
+-- not under its project, with its symbol and its team's state, and the
+-- section's "+" opening New Workstream (new_workstream.luau). The rows come
+-- shaped and ordered from the app's proxy (droid.luau, apps/zgx/src/
+-- plugins/droid.rs).
 --
--- Plain design-system rows for now (`@ds`, as lent to plugins): the page's
--- real design waits on its mockups.
---
--- Automations (auto_page.luau): a second page of its own, under
--- Workstreams in the sidebar, as Workstreams is (deviation 116); and a
+-- Automations (auto_page.luau): a page of its own in the sidebar; and a
 -- workstream's Automations tab in its lead's chat panel ("panel.tabs"),
 -- opened from the panel's empty page (its letter, A) while the chat is a
 -- lead's.
@@ -47,20 +42,16 @@
 
 local zeron = require("./zeron")("droid")
 local droid = require("./droid")("droid")
-local ListRow = require("@ds/list_row").ListRow
-local Text = require("@ds/text")
-local EmptyState = require("@ds/empty_state")
 local PanelHome = require("@ds/panel_home")
-
-type Row = { id: string, chat: string?, title: string?, agents: number, state: string }
 
 local automations = require("./auto_page")(zeron, droid)
 local parts = automations.parts
 local ledger = require("./ledger_pane")(zeron, droid, parts)
--- New Workstream, opened from this page's head and its empty state for now
--- (5.26 Q10), and the launch in the lead's chat (new_workstream.luau).
+-- New Workstream, opened from the sidebar's Workstreams section (its "+"
+-- and its empty state), and the launch in the lead's chat
+-- (new_workstream.luau); the section's rows (workstreams_section.luau).
 local new_workstream = require("./new_workstream")(zeron, droid, parts)
-local Button = require("@ds/button")
+require("./workstreams_section")(zeron, droid, new_workstream)
 -- Session Defaults, in Settings under "Daemon" first, as Factory's nav has
 -- it (session_defaults.luau; B26b).
 require("./session_defaults")(zeron, droid, parts)
@@ -99,104 +90,6 @@ require("./loops")(zeron, droid)
 -- Droid's sessions found by what they say, in the command palette
 -- (session_search.luau; B15c).
 require("./session_search")(zeron, droid)
-
--- A row pressed opens its lead's chat, as the GPUI section's row does
--- (crates/ui/src/shell/workstreams_section.rs `render_workstream_row`): the
--- proxy answers with the chat that holds it, else a new one resumed on the
--- lead (shell.rs `resume_mission`), and says why when it can't
--- ("Couldn't resume the mission: …", the GPUI app's words).
-local function open(id: string)
-	droid.workstream.open(id):after(parts.open_chat, function(err: any)
-		parts.fail(zeron.s("workstreams.resume_failed", { err = parts.reason(err) }))
-	end)
-end
-
-local function row(w: Row): Node
-	local title = w.title or zeron.s("workstreams.untitled")
-	local said = zeron.s("workstreams.agents", { n = w.agents })
-	if w.state ~= "idle" then
-		said = `{said} · {zeron.s(`workstreams.state.{w.state}`)}`
-	end
-	return ListRow {
-		class = "droid-workstream-row",
-		label = title,
-		on_click = function()
-			open(w.id)
-		end,
-		ui.column {
-			w_full = true,
-			px = "$space.3",
-			py = "$space.2",
-			gap = "$space.1",
-			Text { title, style = "body", truncate = true, min_w = 0 },
-			Text { said, style = "caption", tone = "tertiary", truncate = true, min_w = 0 },
-		},
-	}
-end
-
-zeron.page {
-	id = "workstreams",
-	title = zeron.t("page.workstreams"),
-	build = function(): Node
-		local rows = droid.workstreams()
-		return ui.column {
-			id = "droid-workstreams",
-			w_full = true,
-			h_full = true,
-			p = "$space.6",
-			gap = "$space.4",
-			ui.row {
-				w_full = true,
-				items = "center",
-				justify = "between",
-				Text { zeron.t("page.workstreams"), style = "title", heading = 1 },
-				Button {
-					id = "droid-new-workstream-open",
-					size = "sm",
-					on_click = function()
-						new_workstream.open(nil)
-					end,
-					zeron.t("new_workstream.title"),
-				},
-			},
-			new_workstream.Dialog(),
-			-- (Drawn again as a row moves: its words are the key.)
-			ui.presence(function(): string
-				local now = rows()
-				if now == nil then
-					return "unheard"
-				end
-				local key = {}
-				for _, w in now :: { Row } do
-					table.insert(key, `{w.id}|{w.title or ""}|{w.agents}|{w.state}`)
-				end
-				return table.concat(key, "\n")
-			end, function(key: string): Node
-				local now = rows()
-				if now == nil then
-					return ui.column {}
-				end
-				if #now == 0 then
-					return EmptyState {
-						icon = "list",
-						title = zeron.t("workstreams.empty"),
-						action = {
-							label = zeron.t("new_workstream.title"),
-							on_click = function()
-								new_workstream.open(nil)
-							end,
-						},
-					}
-				end
-				local list: { Node } = {}
-				for _, w in now :: { Row } do
-					table.insert(list, row(w))
-				end
-				return ui.column { w_full = true, table.unpack(list) }
-			end, { w_full = true }),
-		}
-	end,
-}
 
 -- The Missions page, "Mission Control" (missions_page.luau, B24b): Droid
 -- 1.0's missions, beside Workstreams (5.27 Q12), with Factory's name and

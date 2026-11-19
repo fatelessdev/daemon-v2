@@ -23,6 +23,7 @@
 --   local nw = require("./new_workstream")(zeron, droid, parts)
 --   nw.Dialog()      the dialog, mounted where it opens from
 --   nw.open(prefill) opened (prefill: { title, symbol, path, space }?)
+--   nw.glyph(symbol) a Factory symbol's glyph
 
 local Dialog = require("@ds/dialog").Dialog
 local TextField = require("@ds/text_field")
@@ -177,6 +178,8 @@ return function(zeron, droid, parts)
 		opened:set(opened:peek() + 1)
 	end
 
+	-- A Factory symbol's glyph (Flag's for one not known): also the
+	-- sidebar row's (workstreams_section.luau).
 	local function glyph(value: string): string
 		for _, s in SYMBOLS do
 			if s[1] == value then
@@ -185,6 +188,7 @@ return function(zeron, droid, parts)
 		end
 		return "flag"
 	end
+	M.glyph = glyph
 
 	local Form = ui.component(function(props: { fill: any, open: State<boolean> }): Node
 		local fill = props.fill or {}
@@ -514,7 +518,8 @@ return function(zeron, droid, parts)
 		}
 	end)
 
-	-- Mounted where it opens from (the Workstreams page). Each open makes a
+	-- Mounted by the title bar's actions (workstreams_section.luau), which
+	-- every route builds, so it opens over any page. Each open makes a
 	-- fresh form (Factory keys the dialog by its prefill); closing leaves it
 	-- in place so the dialog's own leave plays (ds/dialog.luau). An open is
 	-- acted on once, wherever the page is: built again later (left, then
@@ -579,7 +584,9 @@ return function(zeron, droid, parts)
 							label = zeron.t("launch.discard"),
 							on_click = function()
 								droid.new_workstream.discard(chat):after(function(fill: any)
-									zeron.open({ plugin = "droid", page = "workstreams" })
+									-- (Its chat gone: the window goes home, as
+									-- Factory's goes to its sessions list.)
+									zeron.open("home")
 									M.open(fill)
 								end, parts.fail)
 							end,

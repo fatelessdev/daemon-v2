@@ -1,18 +1,12 @@
 {
   "page": {
-    "workstreams": "工作流",
     "automations": "自动化"
   },
   "workstreams": {
+    "title": "工作流",
     "empty": "还没有工作流",
-    "agents": "{n, plural, other {# 个智能体}}",
     "untitled": "新会话",
-    "resume_failed": "无法恢复任务：{err}",
-    "state": {
-      "question": "有问题待答",
-      "approval": "等待批准",
-      "working": "工作中"
-    }
+    "resume_failed": "无法恢复任务：{err}"
   },
   "automations": {
     "clear": "清除筛选",

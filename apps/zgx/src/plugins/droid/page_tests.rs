@@ -1,5 +1,5 @@
-//! The Droid plugin's Workstreams page (plugins-builtin/droid), headless, in
-//! its page's place (ui/droid_workstreams_fixture.luau), as GitHub's board is
+//! The Droid plugin's pages and pieces (plugins-builtin/droid), headless, in
+//! their fixtures' places (ui/droid_*_fixture.luau), as GitHub's board is
 //! tested (examples_tests.rs `board`): the host's `plugin.droid.droid` played
 //! here, what the plugin tells the host heard.
 
@@ -11,10 +11,6 @@ use zgx_script::{ScriptHost, Value, testing::TestApp};
 use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
-
-fn page() -> (TestApp, Told) {
-    page_in("droid_workstreams_fixture.luau", |_| {})
-}
 
 /// The plugin in a page's place (`fixture`), `more` adding the host's
 /// functions a page asks of it.
@@ -137,94 +133,6 @@ return ui.column {
     assert!(tree.contains("\"failed: offline\"") && !tree.contains("Nightly"), "{tree}");
     assert_eq!(app.error(), None);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_page_lists_each_workstream_as_the_proxy_shapes_it() {
-    let (mut app, told) = page();
-    assert_eq!(app.error(), None);
-    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
-    let tree = app.tree();
-    assert!(!tree.contains("\"placeholder\""), "the plugin fills its page: {tree}");
-    // Listed in the sidebar under its title, and the workstreams wanted.
-    assert!(said(&told, "add_page").iter().any(|v| v.contains("\"Workstreams\"")), "{:?}", told.borrow());
-    assert_eq!(said(&told, "droid_watch"), vec!["true".to_string()]);
-    // Not heard yet: no rows, no empty state.
-    assert!(!tree.contains("No workstreams yet"), "{tree}");
-    publish(&app, json!({ "workstreams": [] }));
-    assert!(app.tree().contains("\"No workstreams yet\""), "{}", app.tree());
-    publish(
-        &app,
-        json!({ "workstreams": [
-            { "id": "lead-a", "chat": "c-a", "title": "Ship the parser", "agents": 2, "state": "working" },
-            { "id": "lead-b", "title": "Docs", "agents": 1, "state": "idle" },
-            { "id": "lead-q", "title": "Billing", "agents": 3, "state": "question" },
-            { "id": "lead-p", "title": "Search", "agents": 1, "state": "approval" },
-            { "id": "c-new", "chat": "c-new", "agents": 0, "state": "idle" },
-        ] }),
-    );
-    let tree = app.tree();
-    for text in [
-        "Ship the parser",
-        "2 agents · Working",
-        "Docs",
-        "1 agent",
-        "3 agents · Has a question",
-        "1 agent · Waiting for approval",
-        "New session",
-        "0 agents",
-    ] {
-        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
-    }
-    assert!(!tree.contains("No workstreams yet"), "{tree}");
-    // A workstream that starts working changes its row, no reload.
-    publish(&app, json!({ "workstreams": [{ "id": "lead-b", "title": "Docs", "agents": 1, "state": "working" }] }));
-    let tree = app.tree();
-    assert!(tree.contains("\"1 agent · Working\"") && !tree.contains("Ship the parser"), "{tree}");
-    assert_eq!(app.error(), None);
-}
-
-/// A Workstreams row is a button: pressed, it asks the proxy
-/// (`workstream_open`, the row's id alone) and opens the chat it answers
-/// with; a failure is said in the GPUI app's words.
-#[test]
-fn pressing_a_workstream_row_opens_the_chat_the_proxy_answers_with() {
-    let window: Told = Told::default();
-    let heard = window.clone();
-    let (mut app, told) = page_in("droid_workstreams_fixture.luau", move |host| {
-        let (open, asked) = (heard.clone(), heard.clone());
-        host.action("zeron.open", move |v: Value| open.borrow_mut().push(("zeron.open".into(), v.to_json())));
-        host.async_action("plugin.droid.droid_call", move |v: Value| {
-            let v = value_json(&v);
-            asked.borrow_mut().push(("droid_call".into(), v.to_string()));
-            let answer = match v["id"].as_str() {
-                Some("lead-a") => Ok(json!({ "chat": "c-a" })),
-                _ => Err("offline".to_string()),
-            };
-            async move { answer.map(|a| json_value(&a)) }
-        });
-    });
-    publish(
-        &app,
-        json!({ "workstreams": [
-            { "id": "lead-a", "title": "Ship the parser", "agents": 2, "state": "working" },
-            { "id": "lead-b", "title": "Docs", "agents": 1, "state": "idle" },
-        ] }),
-    );
-    app.click("role:button \"Ship the parser\"");
-    app.frames(10);
-    assert_eq!(app.error(), None);
-    let asked: Vec<serde_json::Value> = said(&window, "droid_call").iter().map(|v| serde_json::from_str(v).unwrap()).collect();
-    assert_eq!(asked, vec![json!({ "op": "workstream_open", "id": "lead-a" })], "the id alone: the proxy decides");
-    let parsed = |told: &Told, name: &str| -> Vec<serde_json::Value> { said(told, name).iter().map(|v| serde_json::from_str(v).unwrap()).collect() };
-    assert_eq!(parsed(&window, "zeron.open"), vec![json!({ "session": "c-a" })]);
-    // A failure: said, nothing opened.
-    app.click("role:button \"Docs\"");
-    app.frames(10);
-    assert_eq!(parsed(&told, "toast"), vec![json!("Couldn't resume the mission: offline")]);
-    assert_eq!(said(&window, "zeron.open").len(), 1);
-    assert_eq!(app.error(), None);
-    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
 
 /// The Automations page (`plugins-builtin/droid/auto_page.luau`) in its
