@@ -2379,29 +2379,26 @@ impl View {
             }
             subagents = seen.0;
             let open = &*open;
-            // The newest prompt, while its reply hasn't begun: sending,
-            // then working, as the shipping app's working trailer says
-            // (transcript.rs `sending_bridge`): sending while the send is
-            // newer than the session's turn, working once the turn starts.
+            // The newest prompt, while its reply hasn't begun (`prompt_line`).
             if let Some(last) = open.entries.last()
                 && last["role"].as_str() == Some("user")
                 && let Some(Value::Map(_)) = list.last()
             {
                 let sent = last["createdAt"].as_f64().unwrap_or(0.) / 1000.;
                 let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
-                let turn = seconds(&session["startedAt"]).map(|t| t as f64);
-                let running = chats.running(&open.id);
-                let fresh = now_seconds() as f64 - sent < SEND_GRACE_SECONDS;
                 // Still on its way as the engine says (a Cloud machine coming
                 // up for it can take longer than the grace).
                 let awaited = open.waiting.iter().any(|w| {
                     w["messageId"].as_str().is_some_and(|m| Some(m) == last["id"].as_str()) && w["failure"].is_null()
                 });
-                let waiting = match turn {
-                    Some(turn) if running && turn + 1. >= sent => Some(("working", turn)),
-                    _ if running || fresh || awaited => Some(("sending", sent)),
-                    _ => None,
-                };
+                let waiting = prompt_line(PromptTurn {
+                    sent,
+                    turn: seconds(&session["startedAt"]).map(|t| t as f64),
+                    finished: seconds(&session["lastTurnOutcome"]["finishedAt"]).map(|t| t as f64),
+                    running: chats.running(&open.id),
+                    awaited,
+                    now: now_seconds() as f64,
+                });
                 if let Some((waiting, since)) = waiting
                     && let Some(shown) = list.pop()
                 {
@@ -6006,6 +6003,41 @@ fn todos(open: &Open) -> Value {
 /// the shipping app's grace before it calls a send undelivered.
 const SEND_GRACE_SECONDS: f64 = 60.;
 
+/// What the newest prompt's line is judged from (Unix seconds): when it was
+/// sent, when the session's turn started and when its last turn finished
+/// (the engine's session row: `startedAt`, `lastTurnOutcome.finishedAt`),
+/// whether a turn runs, whether the engine still has the send on its way,
+/// and now.
+#[derive(Debug, Clone, Copy)]
+struct PromptTurn {
+    sent: f64,
+    turn: Option<f64>,
+    finished: Option<f64>,
+    running: bool,
+    awaited: bool,
+    now: f64,
+}
+
+/// The newest prompt's line while its reply hasn't begun, with since when:
+/// sending, then working, as the shipping app's working trailer says
+/// (transcript.rs `sending_bridge`): sending while the send is newer than
+/// the session's turn, working once the turn starts. A turn that finished at
+/// or after the send answered it, and ends the bridge as a turn newer than
+/// the send ends `sending_bridge`'s (the engine forgets a parked run's
+/// `startedAt`, so its finish says it): a typed `/handoff` or `/compress`
+/// leaves no reply to stand newest, and its prompt read "Sending…" again
+/// for the rest of the grace, with nothing to judge it again after (R35).
+fn prompt_line(p: PromptTurn) -> Option<(&'static str, f64)> {
+    let fresh = p.now - p.sent < SEND_GRACE_SECONDS;
+    let answered = p.finished.is_some_and(|f| f + 1. >= p.sent);
+    match p.turn {
+        Some(turn) if p.running && turn + 1. >= p.sent => Some(("working", turn)),
+        _ if !p.running && answered && !p.awaited => None,
+        _ if p.running || fresh || p.awaited => Some(("sending", p.sent)),
+        _ => None,
+    }
+}
+
 /// A record with more fields (or some replaced).
 fn with_fields<const N: usize>(record: Value, extra: [(&str, Value); N]) -> Value {
     let Value::Map(fields) = &record else { return record };
@@ -6370,6 +6402,35 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
+    proptest! {
+        /// R35 (b): a turn that finished at or after the send answered it, as
+        /// `sending_bridge` ends the bridge once a turn outdates the send. For
+        /// any times, a session not running, its last turn finished at or
+        /// after the send, and nothing still on its way, never reads
+        /// "sending" (a typed `/handoff` writes no reply, and its prompt
+        /// stayed "Sending…").
+        #[test]
+        fn a_prompt_a_finished_turn_answered_is_never_sending(
+            sent in 1.0e9f64..2.0e9,
+            after in 0.0f64..600.,
+            turn in prop::option::of(0.0f64..2.1e9),
+            since in 0.0f64..600.,
+        ) {
+            // (The row's stamps are whole seconds: `seconds` drops the rest.)
+            let line = super::prompt_line(super::PromptTurn {
+                sent,
+                turn,
+                finished: Some((sent + after).floor()),
+                running: false,
+                awaited: false,
+                now: sent + after + since,
+            });
+            prop_assert_ne!(line.map(|(l, _)| l), Some("sending"));
+        }
+    }
+
     /// A message's time reads as the shipping app's, on every platform: the
     /// formatting, and a real local time from `stamp` (Windows included,
     /// where it once was always missing and hid the message's hover strip).
