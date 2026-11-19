@@ -31,6 +31,13 @@ Map for B27b-f. Factory lines: R = `references/re/factory-re/extracted/pretty/re
 - In a worktree the list is selection-only: a pick sets `base` (+`baseFromOrigin` if from the origin list), Create sets `newBranch`.
 - Not yet decoded: whether "Create branch" resets the mode (`qOo`, the branch selection hook), the paging in `rLi`'s list (`Ibr`).
 
+## B27b (WIP `d2012f93`)
+
+- `plugins-builtin/droid/branch_field.luau`: the field; state per dialog, rules asked of `ws_branch_rule` on every change (a sequence number drops stale answers); `props.out` holds `{ choice, branches }` for Start. Remembered: `zeron.store` "worktree.default", "worktree.lifecycle", "worktree.profiles" (repo root to id, "none" for without).
+- `plugins-builtin/droid/menu_row.luau`: label, muted value, chevron; a `Dropdown { submenu }` beside it.
+- `qOo` (R:849230): picking a base replaces the selection (new branch and mode cleared); naming a new branch keeps the base and resets the mode to Copy; the folder changed clears it.
+- Page tests: ds Dropdown items are `role:option` named with their letter tile and description ("P Persistent Multi-session…"); select with `~"Persistent"`. `QVi` pads "Ship tags" to `ship-tags-task` (pads from the word count, not from the start).
+
 ## Known test state
 
 - `cargo test -p zeron-harness --lib workstream_launch`: 6 of 9 fail on HEAD before B27a too: the tests' mock daemon doesn't answer `daemon.check_folder_trust` (the launch's `trust()` call). Not fixed.
