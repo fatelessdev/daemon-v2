@@ -1,7 +1,7 @@
 ---
 title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
 kind: builder's notes (not a finding)
-checked: 0802055b
+checked: ab8d5d9c
 sources:
   - crates/harness/src/droid/catalog.rs
   - crates/harness/src/droid/mod.rs
@@ -42,7 +42,7 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 
 - `plugins-builtin/droid/defaults_page.luau` is the frame of every page over Droid's defaults: `require("./defaults_page")(zeron, droid, parts) { id, title, failed, key?, build = function(kit) return function(state) return { sections } end end }`. `kit` has `row(key)`, `save(key, value, back, done?)`, `shown`, `empty`, `locked_words`, `SelectRow { key, label?, description? }`, `SwitchRow { key, label, description }`, `SELECT_W`. A row's label defaults to `sd.<key>`; dotted keys need an explicit label.
 - All three pages read one `sd_get` answer: `session_defaults.rs` `page()` builds every row (Missions' by `missionOrchestratorModel` / `missionModelSettings.<field>`, the budget by `orchestratorCompactionTokenLimit`). A new saveable key goes into `ROWS`; a numeric one into `patch_for`'s number arm.
-- Droid fills `missionSettings` with its own models (`resolveMissionModelSettings`, `droid/packages/daemon-core/src/utils/settings.ts:524`); whether one was saved is `management.mission.<field>.source` (null = nobody).
+- Droid fills `missionSettings` with its own models (`resolveMissionModelSettings`, `droid/packages/daemon-core/src/utils/settings.ts:524`); whether one was saved is `management.mission.<field>.source`: a real Droid answers `"builtin"` for a field nobody saved (its BuiltIn level, `defaultSettings()`), never null.
 - The page fixture `ui/droid_session_defaults_fixture.luau` draws all three pages, one under the other; a test that opens a lower page's Select resizes the scene tall first, and picks an option inside the menu's visible part (a long menu scrolls).
 
 ## Custom Models (B26e)
@@ -65,23 +65,36 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - `@ds/progress` `ProgressBar` wants `value` as a state or a function, never a bare number (that is a runtime error at progress.luau:41).
 - Zeron's chip ring ink (`context_usage.usage_ink`): warning from 0.8, danger from 0.95.
 
-## Set defaults for {mode} Mode (B26h, WIP `e9a2a3fe`)
+## Set defaults for {mode} Mode (B26h, `abb11b40`)
 
 - **Hook M1:**
   - `ds/dropdown.luau` `search_trail = function(close) -> Node?` sits at the search field's end, and `close` shuts the panel.
   - `ds/model_picker.luau` `defaults = function(harness) -> (() -> ())?` draws the gear `#model-picker-defaults` for the tab shown (`viewed()`).
   - `ds/composer.luau` passes `defaults` through; `screens/chat/composer.luau` sets `defaults = ChatModes.defaults(session_id, plan, options)`.
 - **The ask:** `chat.mode_defaults_asked = {seq, session, mode}`, written by `chat_modes.luau` `M.defaults` for `acp.daemon-droid` only. `mode` is "spec" while Plan is on, "mission" while `missionMode == "on"`, else "normal". Plugins may read it (grants.rs `SHARED_READ`).
-- **The wider `chat.mode_asked`:** `chat_modes.follow(options, plan, model, new_chat, effort)` also applies `a.effort`, so a new chat takes Confirm's model and reasoning.
+- **The wider `chat.mode_asked`:** `chat_modes.follow(options, plan, model, new_chat, effort, access)` also applies `a.effort`, `a.access` and `a.options` (key to value, `""` clears), so a new chat takes Confirm's model, reasoning, autonomy level and spec options.
 - **The proxy:**
-  - `src/plugins/droid/mode_defaults.rs` has `Mode` (rows as GPUI's `harness/mode_defaults.rs`) and `Panel {open, pick, view, changes, applied}`, built on `session_defaults::page` with the draft written where Droid reports it (`missionModelSettings.*` goes to `missionSettings.*`; a drafted validator is marked `source: "user"`).
+  - `src/plugins/droid/mode_defaults.rs` has `Mode` (rows as GPUI's `harness/mode_defaults.rs`) and `Panel {open, pick, view, changes, applied}`, built on `session_defaults::page` with the draft written where Droid reports it (`missionModelSettings.*` goes to `missionSettings.*`).
   - `mode_defaults_bridge.rs` keeps one `Panel` in a static `Mutex`.
-  - Confirm sends one `UpdateDroidDefaults` per changed row, then an open Droid chat's model and reasoning through `Mutate setChatConfig`. It answers `{done, apply = {model, effort}}` for a new chat.
-- **The plugin:** `plugins-builtin/droid/mode_defaults.luau` is placed at `hook:chat.composer.head`. It opens on an ask whose `session` matches its own, draws a `@ds/dialog` with a `@ds/select` per row (`#droid-md-<key>`), and writes `chat.mode_asked` for a new chat after Confirm. Words: `md.confirm` "Confirm", `md.cancel` "Back" (Factory's `HMu`).
+  - Confirm sends one `UpdateDroidDefaults` per changed row, then applies each changed row as Factory's `onApplyCurrentValue` (R:833290-833810; `mode_defaults.rs` `applies`): an open Droid chat's config through `Mutate setChatConfig` (`onto_config`: model and reasoning, the level as `modelOptions.droidAutonomy` with its nearest access mode, spec rows as the `droidSpecModel` / `droidSpecReasoning` options); a new chat gets `{done, apply}` (`for_new_chat`: `{model, effort, access, options}`).
+- **The plugin:** `plugins-builtin/droid/mode_defaults.luau` is placed at `hook:chat.composer.head`. It opens on an ask whose `session` matches its own, draws a `@ds/dialog` with a `@ds/select` per row (`#droid-md-<key>`), and writes `chat.mode_asked` for a new chat after Confirm. Words: `mode_defaults.confirm` "Confirm", `mode_defaults.cancel` "Back" (Factory's `HMu`); `md` is Mission Defaults' strings, keep them apart. The dialog's `confirm.busy` must be a function, not a state.
 - **zgx `TestApp::find`** returns an `Option`: use `is_some` / `is_none`.
+- **Page-test traps:** Zeron's model picker opens folded (only the chosen model's row); a click on that row (`role:option "<chosen>"`) opens it out, and only then do the search row and the gear show. A `@ds/select`'s items are `role:menuitem` under the row's id (`#droid-md-<key> >> role:menuitem "<x>"`); `role:option` also matches the picker's own rows. A closed `@ds/dialog` stays in the tree, hidden: check `shown(...)`, not `find`. A dialog that just appeared needs about 10 frames before a Select in it opens on click.
+
+## The validator fallback in Droid (`ab8d5d9c`, row 199)
+
+- `DEFAULT_GENERAL_SETTINGS.missionModelSettings` (`droid/packages/common/src/settings/constants.ts`) names no validator; `SettingsService.getMissionValidationWorkerModel` falls back to `getMissionOrchestratorModel()` (unsaved, or saved but not found); daemon-core's `resolveMissionModelSettings(configured, orchestratorModel)` the same. zgx's `session_defaults.rs` `missions()` shows Droid's answer as it is.
+- Test `droid/src/services/missionValidatorModel.test.ts` (`bun test`, fast-check). Droid's reconstructed sources import each other in a cycle through `@factory/daemon-core/legacy-model-upgrades`: `mock.module` it, then import the modules dynamically. Run `bun install --frozen-lockfile --prefer-offline` in `droid/` first (node_modules is ignored). `tsc` reports about 8,900 errors across the reconstructed tree; judge only the lines touched.
+- Not changed: the worker's built-in default (Opus 5.5) has the same problem for a user with only their own keys.
+
+## The cache-hit row (B26i, hook K1)
+
+- `apps/zgx/src/cache_row.rs` `row(contextUsage) -> {session, last?}`, each `{rate?, cached, uncached, written, output}` (`rate` a rounded whole percent, missing before anything was sent); `chat.rs` keeps it as `context_usage.2` and hands it out as `context_cache`; `screens/chat/composer.luau` puts it in the usage as `cache`; `ds/context_usage.luau` `cache_lines(u)` words it (keys `ds.composer.context.cache*`) and the `Card` draws `#composer-context-cache` (`-hits`, `-last`, `-detail`).
+- zgx shows one tooltip at a time and the ring's card is one, so GPUI's row tooltip is drawn in the card instead.
+- Page-test pattern for the card: `ui/composer_place_fixture.luau` with `test_place_card = true` (drawn in place) and `test_place_usage` set from Rust (`crate::plugins::json_value`). The Luau tests (`ui/tests/*.test.luau`) need the zgx CLI, which this machine lacks.
 
 ## Testing on a real Droid
 
 - Journey `default-model` (`journeys/default-model.ts`) starts a rig Droid, rewrites its settings (two custom models, `sessionDefaultSettings.model`), restarts it, then copies `wider/b26_engine.rs` into `crates/engine/tests/` and runs `cargo test -p zeron-engine --test b26_engine -- --ignored` with `VERIFY_DAEMON_PORT`, `FACTORY_HOME_OVERRIDE`, `DROID_EXECUTABLE`; removes the file after. Run from PowerShell with vcvars64 loaded. The engine test pattern (an `EngineCore::assemble` with a `DroidHarness`, `rpc_service().handle`) is `wider/r26_engine.rs`'s.
-- The rig's Droid (`droid/dist/droid.exe` of the main checkout, 2026-11-11) refuses every `daemon.update_session_defaults` with "Session defaults could not be saved…" within 100 ms; no log line reaches the rig's `daemon.log` or `.factory`. Cause not found (`SettingsManager.updateLevelSettings`, `packages/runtime/settings/src/SettingsManager.ts:1110`, is where it would throw). Until found, a defaults save can't be checked E2E on a rig.
+- Run the journeys with `DROID_EXECUTABLE=C:\Users\dashi\Documents\daemon-v2\droid\dist\droid.exe` (the main checkout's build, which lacks `ab8d5d9c`). The rig's old refusal of every defaults save was its `lib.ts` writing `trustedFolders` as a list (fixed in session 39).
 - Scratch `b26-run.ps1` (vcvars + `$env:B26_CMD`, no `param()`) and `b26_edit.py` (CRLF-safe exact replacements) lived in the builder's scratchpad; recreate if needed.

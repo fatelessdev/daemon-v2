@@ -18,14 +18,15 @@
   - Row 109 rewritten (the always-on poll is my choice).
   - Tests: property test `the_go_allowance_is_the_account_of_the_go_models_alone`, red with a looser endpoint rule. The Custom Models page test is extended to the meters after a Go save, red with the section undrawn.
 - **Not checked E2E or in the app:**
-  - The rig's save refusal is solved (session 39, the planning session: `lib.ts` wrote `trustedFolders` as a list). The save journeys can run; none was rerun for B26b-g yet.
+  - The save journeys can run (the rig's old refusal was its `lib.ts`); none was rerun for B26b-g.
   - The pages have not been driven in the app.
   - The chip ring through hook A1 has no test of its own.
   - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
 - **B26h done**, `abb11b40` (the WIP squashed): the gear on Droid's tab of the model picker (hook M1), the plugin's dialog, Confirm saving each changed row and applying it to the chat as Factory's `onApplyCurrentValue` (model, reasoning, autonomy, spec model and reasoning, orchestrator model). The WIP's failing test was the test's fault: zgx's picker opens folded and its search row (and the gear) shows only once opened out. Rows 75 (rewritten), 139 (extended). Tests: page test `set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat` and property `a_picked_models_reasoning_is_one_it_supports`, both red then green.
 - **Validator fallback made real in Droid**, `ab8d5d9c` (row 199 rewritten): Droid's built-in defaults no longer name GPT_6_1_SOL as the validator; unsaved, `SettingsService.getMissionValidationWorkerModel` runs the orchestrator's model and daemon-core's `resolveMissionModelSettings` reports it; zgx's display-only fallback is gone. A real Droid answers `management.*.source` "builtin" (not null) for the built-in level, so that fallback never fired anyway. Test: `droid/src/services/missionValidatorModel.test.ts` (fast-check), red then green. The installed `~/bin/droid.exe` lacks it until merged into `daemon/droid` and installed.
-- **Now: B26i** (the cache-hit row, hook K1).
-- **Next:** B26i (cache-hit row on hook K1, its row per Q9), then the Script mode row (Q11).
+- **B26i done**, `3dcd7f0b`: the cache-hit row at the end of the context ring's hover card (hook K1: `chat.rs` `context_cache` from the new `cache_row.rs`, `screens/chat/composer.luau`, `ds/context_usage.luau` `cache_lines` and the Card), in GPUI's words in English and zh-Hans; GPUI's tooltip breakdown is drawn in the card, since zgx shows one tooltip at a time and the card is one. Row 203. Tests: property `the_cache_row_carries_the_rounded_hit_rate` (red with the rate floored) and page test `the_context_card_says_how_well_the_cache_held` (red without K1's card), then green. The hand-over from `chat.rs` to `composer.luau` has no test; not seen in the app.
+- **Script mode row done**, `30ee9d9e`: row 204 (Q11).
+- **B26 is built.** Left: the save journeys were not rerun for B26b-i (B26h and B26i have no journey; the validator fallback needs a `droid.exe` built from `ab8d5d9c`, and the rig's is the main checkout's); nothing driven in the app; nothing merged into `daemon/droid` or pushed.
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 
