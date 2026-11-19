@@ -381,6 +381,10 @@ return function(zeron: any, droid: any)
 						return
 					end
 					opened = true
+					-- (Said on stderr, so an in-app check can tell an opener
+					-- that never fired from a tab lost on its way: R38/R39's
+					-- bug 3.)
+					print(`droid: mission: opening Mission details of {orchestrator} from {chat}`)
 					ui.after(0, function()
 						M.tab(panel, orchestrator)
 					end)
