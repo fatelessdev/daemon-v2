@@ -63,7 +63,6 @@ import {
   isDroidCoreModel,
   isRouterModel,
   MISSION_ORCHESTRATOR_MODEL,
-  MISSION_VALIDATION_WORKER_MODEL,
   resolveDefaultCoreModel,
 } from '@factory/utils/llm';
 import {
@@ -521,14 +520,23 @@ function getAvailableOutputStyles(
   });
 }
 
-function resolveMissionModelSettings(
-  configuredSettings: MissionModelSettings | undefined
+/**
+ * Daemon (factory-deviations row 199, the user's Q4 and session 39):
+ * `orchestratorModel` is the mission orchestrator's model as the runner takes
+ * it (saved, else the session's), which an unsaved worker and validator run
+ * (SettingsService.getMissionWorkerModel / getMissionValidationWorkerModel),
+ * not Factory's built-in CLAUDE_OPUS_5_5 / MISSION_VALIDATION_WORKER_MODEL.
+ */
+export function resolveMissionModelSettings(
+  configuredSettings: MissionModelSettings | undefined,
+  orchestratorModel: string | undefined
 ): Required<MissionModelSettings> {
   const defaults = DEFAULT_GENERAL_SETTINGS.missionModelSettings;
   return {
     workerModel:
       configuredSettings?.workerModel ??
       defaults?.workerModel ??
+      orchestratorModel ??
       MISSION_ORCHESTRATOR_MODEL,
     workerReasoningEffort:
       configuredSettings?.workerReasoningEffort ??
@@ -537,7 +545,8 @@ function resolveMissionModelSettings(
     validationWorkerModel:
       configuredSettings?.validationWorkerModel ??
       defaults?.validationWorkerModel ??
-      MISSION_VALIDATION_WORKER_MODEL,
+      orchestratorModel ??
+      MISSION_ORCHESTRATOR_MODEL,
     validationWorkerReasoningEffort:
       configuredSettings?.validationWorkerReasoningEffort ??
       defaults?.validationWorkerReasoningEffort ??
@@ -792,7 +801,8 @@ export async function getDefaultSettings(
       missionOrchestratorReasoningEffort:
         settings.general?.missionOrchestratorReasoningEffort,
       missionSettings: resolveMissionModelSettings(
-        settings.general?.missionModelSettings
+        settings.general?.missionModelSettings,
+        settings.general?.missionOrchestratorModel ?? modelId
       ),
       ...droidCoreModels,
       subagentModelSettings: settings.general?.subagentModelSettings,
