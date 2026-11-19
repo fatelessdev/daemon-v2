@@ -525,7 +525,16 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 			group.unused = true
 		end
 	end
+	-- (Daemon, R40 bug E: each chat once, its first entry. The host lists a
+	-- chat an engine's whole frame names twice on two rows (src/sessions.rs),
+	-- and the sidebar's list keys a row by its chat alone: a key met twice
+	-- fails the list.)
+	local drawn: { [string]: boolean } = {}
 	for _, c in now.chats do
+		if drawn[c.id] then
+			continue
+		end
+		drawn[c.id] = true
 		if just and not (just_group and c.project and by[c.project] == just_group) then
 			continue
 		end

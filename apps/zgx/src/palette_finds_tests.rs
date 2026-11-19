@@ -64,13 +64,15 @@ fn a_plugins_finds_show_as_sessions_with_their_snippets_and_open_through_it() {
     assert_eq!(opened.borrow()[0], json!({ "plugin": "droid", "row": "s-1" }));
 }
 
-/// R38 bug 6: the palette fed one row twice does not fail ("duplicate
-/// virtual list child key"). A chat just restored from Archived, still in
-/// the archived listing as the host next publishes it, matches a search
-/// twice (`session:<chat>`); a plugin that finds one session twice gives
-/// `find:<plugin>:<row>` twice. Each is listed once.
+/// R38 bug 6 and R40 bug E: a chat or a find given twice is drawn once,
+/// and no list fails with "duplicate virtual list child key". The host
+/// lists a chat an engine's whole frame names twice on two rows, and a chat
+/// just restored from Archived can still be in the archived listing: the
+/// sidebar keys a row by its chat (`s:<chat>`), the palette by its id
+/// (`session:<chat>`). A plugin that finds one session twice gives
+/// `find:<plugin>:<row>` twice.
 #[test]
-fn the_palette_lists_a_row_given_twice_once() {
+fn a_chat_or_a_find_given_twice_is_drawn_once() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
     let mut app = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, path.clone());
@@ -84,13 +86,21 @@ fn the_palette_lists_a_row_given_twice_once() {
     app.ui.scene.borrow_mut().resize(1240., 820.);
     app.frames(30);
     assert_eq!(app.error(), None, "the shell failed");
-    // "Fix the build" (a1) in the chats and, still, in the archived listing.
+    // "Fix the build" (a1) in the chats twice, as the host lists a chat an
+    // engine's whole frame names twice (src/sessions.rs
+    // `a_chat_named_twice_shows_each_entry_where_it_would`), and, still, in
+    // the archived listing. The sidebar draws it once (R40 bug E).
+    let drawn = |app: &mut TestApp| app.tree().matches("\"Fix the build\"").count();
+    let before = drawn(&mut app);
     let sessions = app.host.shared("sessions", Value::Nil);
     let mut now = value_json(&sessions.signal().with_untracked(Value::clone));
     let a1 = now["chats"].as_array().unwrap().iter().find(|c| c["id"] == "a1").cloned().expect("a1 listed");
+    now["chats"].as_array_mut().unwrap().push(a1.clone());
     now["archived"].as_array_mut().unwrap().push(a1);
     sessions.set(json_value(&now));
     app.frames(5);
+    assert_eq!(app.error(), None, "the sidebar failed");
+    assert_eq!(drawn(&mut app), before, "{}", app.tree());
 
     assert!(app.host.run_command("shell.palette"));
     assert!(app.wait_until(|app| app.find(FIELD).is_some()), "the palette never opened");
