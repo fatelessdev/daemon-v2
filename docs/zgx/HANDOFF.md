@@ -6,18 +6,19 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-19, end of session 42: B28 merged; R39/R40's bugs fixed headless (A `9a67d6ed`, E `bdae131a`, C `2e454282`, the timer flaw `d33cc56f` + `6ee5988a`).**
+> **State as of 2026-11-19, session 43: R41's findings fixed headless (`briefs/R41-fixes.md`); R42, their in-app recheck, is running or done (`briefs/R42-in-app-check.md`, read its Result).**
 >
-> **R41 ran at the end of session 42** (`briefs/R41-in-app-check.md`, Result checked against shots 10 and 23). PASS: no duplicate-key banner (E), the Plan tab opens by itself, the palette after a restore (bug 6), Approve Mission and its tab. **Nothing it found is fixed yet (the user's word).**
+> - **Fixed in session 43** (two Opus builders, reviewed; wide run 409 passed, the 2 known failures):
+>   - R41 A: the seeded lead was a rig gap, not an app bug (the section lists only leads a chat holds; the user kept that, **deviation 218**). The rig prints `find` words; `wider/b5_wake_lead.ts` fixed; the loops proof is named and findable. `84336e84` the lead cards' lint; `0ec3bff2` the Agents-tab burst test (the files link can't be tested: no input tells the versions apart).
+>   - R41 B (merged `37cc069b`): `d498ed9f` the mission watch's ask survived no burst (C: no header, no tab after a relaunch); `04f8cd8a` a new chat never starts in Mission (Factory `czd`); the header's AWAITING INPUT after Approve is Factory's too (Droid sends no state on accept). `26417de4` a reopened mission chat reads Droid's mission (`load_session`, the user's "Match Factory on reopen").
+>   - Notes: B28's keep-file merged (`reference/zgx-droid-workstreams.md`, loops in `zgx-droid-session-watch.md`); R41's keep-files merged (`c6d629a2`). B27's was already merged in session 41.
+>   - Left to Zeron (`decisions.md`, session 43): the palette keeping its query, the lint at `updates.luau:861`.
+> - **The user's decision (session 43): retire GPUI with upstream.** Upstream deleted `crates/ui` (`fee8cfa1`); the merge takes that, so Daemon's frozen GPUI harness mode goes too (git history keeps it). No more GPUI Daemon installs until zgx is packaged.
 >
-> **Next: fix what R41 found, in this order** (details and repros in its Result):
-> 1. A seeded lead never shows in the Workstreams section (blocked R41 item 2: the attention card and A's waiting words).
-> 2. C still fails, and worse: after a relaunch the accepted mission's chat has no Mission details tab **and no header**.
-> 3. Smaller: the mission header stays "AWAITING INPUT" after Approve; a new chat starts with Mission on; the palette keeps its last query; two design-lint lines (`updates.luau:861`, `lead_cards.luau:129`); the rig's `b5_wake_lead.ts` import path.
->
-> Then rerun R41's items 2 and 5 (reload and loops pill). Then:
-> - add tests for the Agents-tab and files-link timer fixes;
-> - housekeeping: merge `briefs/b27-keep.md` and `briefs/B28-handoff.md` into `reference/`, then the upstream Zeron merge.
+> **Next:**
+> 1. Read R42's Result; check its key shots; fix what it found.
+> 2. **The upstream Zeron merge** (168 commits, `upstream/main` `c5f65ea0`). Dry run (`git merge-tree`): 15 content conflicts (Cargo.lock; zgx `chat.rs`, `main.rs`, `plugins/preview.rs`; ds `activity`, `composer` (4), `transcript`; screens/chat `composer` (2), `lane_tab`, `session`; `templates/zeron-v2/.base.json`; engine `sessions.rs` (2), `titles.rs`; harness `lib.rs`; rpc `lib.rs`), 35 modify/delete in `crates/ui` (take the deletion), 125 "file location" (Daemon files added under `crates/ui`, which git wants to move to `assets/` or `crates/mobile/`: drop them all; zgx uses none of Daemon's `crates/ui` icons). Only `apps/zeron` links `zeron-ui`. Same change: rewrite AGENTS.md's "Native, not a wrapper" GPUI paragraph (load the `writing-for-agents` skill first), memories `install-new-builds` and any naming `crates/ui/src/harness` as the reference. Check upstream for overlaps with Daemon's pieces (AGENTS.md "Overlaps"): idle agents stopped after 30 s/2 min (Droid leads and agents?), the new Auto access mode vs Daemon's autonomy chip, the background band for commands left running vs B9, plugins loaded with the window at a relaunch.
+> 3. Then the never-ticked items left in "Do next" and the backlogs.
 >
 > **Earlier in session 42:**
 >
