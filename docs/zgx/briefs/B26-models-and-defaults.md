@@ -18,30 +18,13 @@
   - Row 109 rewritten (the always-on poll is my choice).
   - Tests: property test `the_go_allowance_is_the_account_of_the_go_models_alone`, red with a looser endpoint rule. The Custom Models page test is extended to the meters after a Go save, red with the section undrawn.
 - **Not checked E2E or in the app:**
-  - Every save journey is skipped: the rig's Droid refuses every `daemon.update_session_defaults` (see the keep-file).
+  - The rig's save refusal is solved (session 39, the planning session: `lib.ts` wrote `trustedFolders` as a list). The save journeys can run; none was rerun for B26b-g yet.
   - The pages have not been driven in the app.
   - The chip ring through hook A1 has no test of its own.
   - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
-- **B26h stopped, not green**, on the user's word. Its work is in WIP commit `e9a2a3fe` on the zgx branch ("WIP B26h (not green): ..."). Both checkouts are clean.
-  - **Built:**
-    - Hook M1: `ui/ds/dropdown.luau` `search_trail(close)`; `ui/ds/model_picker.luau` `defaults(harness)` and the gear `#model-picker-defaults` ("Set defaults" / "Set model defaults"); `ui/ds/composer.luau` forwards `defaults`; `ui/screens/chat/composer.luau` fills it.
-    - `ui/screens/chat/chat_modes.luau`: `M.defaults(session, plan, options)` writes `chat.mode_defaults_asked {seq, session, mode}`, and `follow(..., effort)` lets a new chat take the reasoning too (Q6).
-    - `grants.rs` lets plugins read the ask.
-    - Proxy `mode_defaults.rs` and `mode_defaults_bridge.rs`.
-    - The plugin's `mode_defaults.luau`.
-    - Fixture `ui/droid_mode_defaults_fixture.luau`.
-    - Tests: property test `a_picked_models_reasoning_is_one_it_supports` passes but has never been run red; page test `set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat` in `page_tests_b22.rs` fails.
-  - **The failing test:** it fails at line 469 in its first run (now the `md_open` wait just before that line). The gear is found and clicked and the picker closes, but the plugin never asks `md_open`.
-  - **Best guess at the cause:** the plugin's effect in `mode_defaults.luau` never matches the ask. Either it can't see `chat.mode_defaults_asked` written by the fixture's script in the test host, or its `chat()` (from the `session` context, a computed) isn't "c-open".
-    - First try: print `asked:get()` and `chat()` from inside the effect.
-    - Then check whether `files_link.luau`'s `chat.droid_link` read works the same way in a page test.
-  - **Left:**
-    - the page test green, and both tests red then green;
-    - lint (the scratch module, see "How to lint");
-    - row 75 rewritten per Q5/Q6. Spec's model and autonomy are not applied to the chat because a zgx chat's config has no field for them; this needs a row;
-    - the template composer `ui/templates/zeron-v2/screens/chat/composer.luau` (it has `chat.composer.head` but no ChatModes), and whether to hook it;
-    - the final B26h commit (squash the WIP), then these notes.
-- **Next:** finish B26h as above, then B26i (cache-hit row on hook K1, its row per Q9). Rows still owed: row 75 (Q5/Q6), cache-hit row (Q9), Script mode (Q11).
+- **B26h done**, `abb11b40` (the WIP squashed): the gear on Droid's tab of the model picker (hook M1), the plugin's dialog, Confirm saving each changed row and applying it to the chat as Factory's `onApplyCurrentValue` (model, reasoning, autonomy, spec model and reasoning, orchestrator model). The WIP's failing test was the test's fault: zgx's picker opens folded and its search row (and the gear) shows only once opened out. Rows 75 (rewritten), 139 (extended). Tests: page test `set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat` and property `a_picked_models_reasoning_is_one_it_supports`, both red then green.
+- **Now: step 2, the validator's fallback in Droid (row 199)**, then B26i if the window allows.
+- **Next:** B26i (cache-hit row on hook K1, its row per Q9), then the Script mode row (Q11).
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 
