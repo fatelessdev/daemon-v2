@@ -1276,10 +1276,21 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 				min_h = 0,
 				relative = true,
 				ui.column {
+					-- Daemon (R39 A): a split's pane is its chat's page (in a
+					-- split the chat page isn't made: screens/shell/page), so
+					-- it carries the page's places for plugins too
+					-- (screens/chat/session's `chat.transcript` and
+					-- `chat.transcript.head`, the session provided above):
+					-- what a plugin keeps beside a chat (Droid's turn word,
+					-- its typed commands, its mission header) stays with the
+					-- chat as it joins a split. A panel's side chat isn't a
+					-- page: none there.
+					hook = if split then "chat.transcript" else nil,
 					w_full = true,
 					h_full = true,
 					min_h = 0,
 					pb = Dock.page_pad(),
+					ui.div { hook = if split then "chat.transcript.head" else nil, w_full = true },
 					ui.column { w_full = true, grow = 1, min_h = 0, relative = true, transcript, if split then nil else find.Bar() },
 				},
 				-- (A split's pane, focused: the window's composer stands over

@@ -54,16 +54,45 @@ fn run(app: &mut TestApp, command: &str) {
     app.frames(30);
 }
 
+/// A plugin placing a node at each of the chat page's places, saying the
+/// session it is given there.
+const PLACES: &str = r#"
+for _, at in { "transcript", "transcript.head" } do
+    local Said = ui.component(function(): Node
+        local s: any = ui.use_context("session", nil)
+        if type(s) ~= "string" and s ~= nil then
+            s = s:get()
+        end
+        return ui.text { id = `placed-{at}-{s or "none"}`, `placed {s or "none"}` }
+    end)
+    ui.contribute { target = `hook:chat.{at}`, after = Said {} }
+end
+"#;
+
 #[test]
 fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
     let storage = std::env::temp_dir().join(format!("zgx-agent-split-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&storage);
     std::fs::create_dir_all(&storage).unwrap();
     let fixture = ui().join("shell_fixture.luau");
-    let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, fixture).storage(storage));
+    // A plugin's nodes beside each chat's transcript and over it, placed as
+    // the Droid plugin places its status line and its mission header
+    // (`zeron.place { at = "hook:chat.transcript" }`), each saying the
+    // session its place provides.
+    let places = crate::menu_bar_tests::plugin(&crate::menu_bar_tests::scratch("agent-split-places"), "places", PLACES);
+    let mut app = TestApp::new(move |runtime| {
+        let host = ScriptHost::new(runtime, fixture).storage(storage);
+        host.set_plugins(vec![places.clone()]);
+        host
+    });
     app.ui.scene.borrow_mut().resize(1400., 860.);
     app.frames(30);
     run(&mut app, "droid_agents");
+    let placed = |app: &mut TestApp| -> Vec<String> {
+        let mut ids: Vec<String> = full_tree(app).split_whitespace().filter_map(|w| w.strip_prefix("#placed-")).map(str::to_owned).collect();
+        ids.sort();
+        ids
+    };
     app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
     app.frames(20);
     // The lead's panel holds a file.
@@ -73,6 +102,11 @@ fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
     // A click: the agent beside the lead, focused, the lead's panel with it.
     run(&mut app, "open_agent_g1");
     assert_eq!(panes(&mut app), ["a3", "g1"]);
+    // R39 A: in a split the chat page isn't made; each pane is its chat's
+    // page and keeps those nodes, each with its own chat, once. (Without
+    // them the Droid status line never says an agent's Droid waits, and
+    // its turn read "Interrupted".)
+    assert_eq!(placed(&mut app), ["transcript-a3", "transcript-g1", "transcript.head-a3", "transcript.head-g1"], "{}", app.tree());
     assert_eq!(route(&app).as_deref(), Some("g1"));
     assert!(app.find("#panel-strip >> role:tab \"file1.rs\"").is_some(), "the agent's pane shows a panel of its own:\n{}", app.tree());
     // H3: the panel on show, as plugins read it (`zeron.panel_shown()`):
