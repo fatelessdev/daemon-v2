@@ -28,7 +28,10 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 > - **R40 ran (session 42; `briefs/R40-in-app-check.md`, Result checked against shots 12, 15, 45).**
 >   - **Pass:** the loops pill, the worktree lead and its archive guard, the picker gear, the cache row, Approve Mission, and the header after approval and after a relaunch. B and D are not bugs.
 >   - **E FIXED `bdae131a`** (session 42; the shell sidebar listed one chat twice when the host's frame named it twice; red/green; wide run 408, 2 known). Reviewed.
->   - **C narrowed, not fixed** (`38d546fd`, `briefs/R39-fixes-handoff.md` C, probe tests `briefs/r39c-probe.patch`): the panel keeps a tab asked for early; suspect the host's silent `pcall` at launch, the panel key moving once sessions load, or a later reset.
+>   - **C FIXED `2e454282`** (session 42, reviewed). `mission_tab.luau` set its `opened` guard before its `ui.after(0)` timer fired. zgx drops a timer made in an effect when the effect runs again, so at launch the mission's burst of frames dropped it. Now the guard is set inside the timer. Red/green in `page_tests_b24`; wide run 408, 2 known.
+>     - **Same flaw, not fixed:** `plan_pane.luau` ~433-447, `lead_cards.luau` ~104-108, `files_link.luau` ~80-89. A small fix each; do it next.
+>     - **Attention card (R40 item 2):** no cause found (`R39-fixes-handoff.md`). Suspect `droid.rs` `workstreams()` (~897) matching a lead's session to the first chat that holds it. R41 opens the lead from its Workstreams row.
+>   - (Older:) C narrowed, not fixed (`38d546fd`, `briefs/R39-fixes-handoff.md` C, probe tests `briefs/r39c-probe.patch`): the panel keeps a tab asked for early; suspect the host's silent `pcall` at launch, the panel key moving once sessions load, or a later reset.
 >   - **Next, after C:** the attention card that didn't draw in R40 item 2 (not E's cause, per its builder), then a short recheck: the crash gone (open a Droid session from the palette's find), A's waiting words, bug 6's restore, C after a relaunch, the loops pill after a relaunch.
 >   - **Was next (kept for history):**
 >     - (E) the duplicate-key crash, back after `453c16ad`: two pinned "Spec desk" chats, then the palette;
