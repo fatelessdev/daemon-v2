@@ -36,5 +36,5 @@ When done, commit on `r41b` and report; the planning session merges it into `dae
 
 ## Status
 
-- A: not started.
-- B: not started.
+- A: done (session 43). Item 1: not the app (the listing refreshes; Droid lists and finds the seeded lead); the section draws only leads a chat holds (B28b) and the seed makes none: rig fixed, palette word printed; open question on Factory listing unheld leads in the report. Item 2: rig fixed (git-ignored). Item 3 `84336e84`, item 4 `0ec3bff2` (files link untestable, see commit), keep-file `d8e8ebb9` (`briefs/r41a-keep.md`). Wide run 408 passed, 2 known.
+- B: **done** on r41b (`d498ed9f`, `04f8cd8a`, keep-file `dc8317c6` `briefs/R41b-keep.md`); wide run 409 passed, 2 known failures. 1 FIXED `d498ed9f`: `droid.luau` `per_team` armed its tell with `ui.after(0)` inside the caller's effect and marked the ask first, so a burst of publishes dropped it for good and `droid_watch_mission` was never sent (C's class); red/green in page_tests_b24's header test. The same helper backs the roster's watch (`droid.roster(workstream_of(...))`), so A's attention card may share it. **Part A: `droid.luau` `per_team` changed in r41b; please leave it.** 2 not a bug: Factory's live header also reads AWAITING INPUT after Approve (store state null until `mission_state_changed`, `j0d` R:712990; Droid sends none at acceptance). 3 FIXED `04f8cd8a`: the new-chat page recalled `missionMode`; Factory never recalls Mission (`czd` R:846018); red/green. Not checked in the app.
