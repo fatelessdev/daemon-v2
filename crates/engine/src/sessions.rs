@@ -708,6 +708,52 @@ impl SessionsEngine {
         }
     }
 
+    /// Daemon: a Droid mission chat shown (`WatchMission`): its mission as
+    /// Droid's daemon has it now, read as the desktop app reads a session
+    /// it shows (`load_session`, whose mission replaces the store's:
+    /// `setTitle`, `setState`, `setFeatures`, `setProgressLog`, the workers,
+    /// R:103381-103393). A chat reopened after a relaunch then reads
+    /// Droid's state (an accepted mission's "planning", from its
+    /// `state.json`), not the one the chat last saved. Only a Droid chat on
+    /// this device with a session; no mission, or no daemon, leaves the doc
+    /// as it is.
+    pub async fn reload_droid_mission(&self, chat_id: &str) {
+        let Some(workspace) = self.inner.workspace() else {
+            return;
+        };
+        let Ok(Some(chat)) = workspace.chat(chat_id) else {
+            return;
+        };
+        let droid = chat.config.as_ref().is_some_and(|c| c.harness == HarnessId::Droid);
+        let Some(session) = chat.harness_session_id.filter(|_| droid && chat.device_id == workspace.device_id()) else {
+            return;
+        };
+        if let Some(loaded) = zeron_harness::droid::mission_snapshot(&session).await {
+            self.fold_loaded_mission(chat_id, loaded);
+        }
+    }
+
+    /// `loaded` (a `load_session`'s mission) folded into chat `chat_id`'s
+    /// doc as Droid's store folds a load (`MissionUpdate::Snapshot`, which
+    /// keeps Zeron's own maps); written only when it changes something.
+    pub fn fold_loaded_mission(&self, chat_id: &str, loaded: zeron_proto::mission::MissionSnapshot) {
+        let Some(host) = self.inner.doc_host() else {
+            return;
+        };
+        let Ok(handle) = host.open(chat_id) else {
+            return;
+        };
+        let saved = handle.doc().mission();
+        let mut next = saved.clone().unwrap_or_default();
+        next.apply(zeron_proto::mission::MissionUpdate::Snapshot { snapshot: Box::new(loaded) });
+        if saved.as_ref() == Some(&next) {
+            return;
+        }
+        if let Err(err) = handle.writer().write_mission(&next) {
+            tracing::warn!(%chat_id, error = %err, "mission reload write failed");
+        }
+    }
+
     /// The tail of one background process's output; `None` when no live
     /// runtime lists it.
     pub async fn background_task_output(
@@ -7387,6 +7433,35 @@ mod tests {
         );
         feed.send(done(DoneStatus::Completed)).unwrap();
         core.sessions.shutdown().await;
+    }
+
+    /// A mission chat reopened (after a relaunch): Droid's mission as a
+    /// `load_session` reads it replaces what the chat saved, as the desktop
+    /// app's load replaces its store (R:103381-103393), so the header reads
+    /// Droid's state ("planning" for an accepted mission, not the saved
+    /// "awaiting input"); Zeron's own fields stay.
+    #[tokio::test]
+    async fn a_reopened_mission_chat_reads_droids_mission() {
+        use super::*;
+        use zeron_proto::mission::{MissionModelSettings, MissionSnapshot, MissionState, ProgressLogEntry};
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+        let chat = "chat-reopened";
+        let accepted = vec![ProgressLogEntry::MissionAccepted { timestamp: "2026-11-19T16:14:38Z".into(), title: "Lighthouse rollout".into() }];
+        let saved = MissionSnapshot {
+            state: MissionState::AwaitingInput,
+            title: Some("Lighthouse rollout".into()),
+            progress_log: accepted.clone(),
+            mission_settings: Some(MissionModelSettings { worker_model: Some("scripted".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        core.doc_host.open(chat).unwrap().writer().write_mission(&saved).unwrap();
+        let droid = MissionSnapshot { state: MissionState::Planning, title: Some("Lighthouse rollout".into()), progress_log: accepted, ..Default::default() };
+        core.sessions.fold_loaded_mission(chat, droid);
+        let now = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(now.state, MissionState::Planning, "Droid's state, not the saved one");
+        assert_eq!(now.title.as_deref(), Some("Lighthouse rollout"));
+        assert_eq!(now.mission_settings, saved.mission_settings, "Zeron's own fields kept");
     }
 
     /// A Droid mission: its updates fold into the chat doc's mission (never

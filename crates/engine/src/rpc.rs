@@ -3909,6 +3909,11 @@ impl RpcService for EngineRpc {
                 if roster {
                     return Ok(RpcReply::Stream(crate::droid_roster::stream(handle.watch_messages(), handle.doc_arc())));
                 }
+                // Daemon: the mission as Droid has it now, as the desktop
+                // app loads a session it shows (R:103381-103393); the stream
+                // sends it as it lands.
+                let (sessions, chat_id) = (self.sessions.clone(), p.chat_id.clone());
+                tokio::spawn(async move { sessions.reload_droid_mission(&chat_id).await });
                 Ok(RpcReply::Stream(mission_stream(
                     handle.watch_messages(),
                     handle.doc_arc(),
