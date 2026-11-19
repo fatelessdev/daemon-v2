@@ -20,6 +20,7 @@ use super::worktree_rules::{self as rules, Profile};
 
 pub const OPS: &[&str] = &[
     "wt_settings", "wt_limit", "wt_profiles", "wt_profile_rule", "wt_profile_save", "wt_profile_delete", "wt_profile_copy", "wt_managed", "wt_inspect", "wt_delete",
+    "wt_archive_check",
 ];
 /// Zeron's worktree folder (Settings › General › Git).
 pub const ZERON_WORKTREES: &str = "GetWorktreeSettings";
@@ -80,6 +81,9 @@ pub enum Op {
     Inspect { path: String },
     /// The delete dialog's Confirm (`ve`).
     Cleanup { path: String, local: bool, remote: bool, force: bool },
+    /// A Droid chat archived (hook A1, B27f): held for the delete dialog,
+    /// or archived.
+    ArchiveCheck { chat: String },
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
@@ -97,6 +101,7 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
         "wt_profile_copy" => Ok(Op::Copy(Draft::from_json(asked))),
         "wt_managed" => Ok(Op::Managed),
         "wt_inspect" => path().map(|path| Op::Inspect { path }),
+        "wt_archive_check" => asked["chat"].as_str().filter(|c| !c.is_empty()).map(|chat| Op::ArchiveCheck { chat: chat.to_string() }).ok_or_else(|| "Which chat?".to_string()),
         "wt_delete" => path().map(|path| Op::Cleanup { path, local: asked["local"] == true, remote: asked["remote"] == true, force: asked["force"] == true }),
         _ => return None,
     })
@@ -164,4 +169,14 @@ pub fn after_cleanup(result: &Json, chats: &Json) -> (Json, Vec<Json>) {
         .map(|chat| json!({ "op": "setChatArchived", "chatId": chat, "archived": true, "force": true }))
         .collect();
     (json!({ "toast": rules::cleanup_toast(result), "removed": result["worktreeRemoved"] == true }), archive)
+}
+
+/// The archive guard's answer (B27f): `{ held }` with the worktree the
+/// delete dialog asks about, or `{ archived }` with the `Mutate` that
+/// archives the chat as Zeron's own archive does (sessions.rs).
+pub fn archive_answer(held: Option<Json>, chat: &str) -> (Json, Option<Json>) {
+    match held {
+        Some(worktree) => (json!({ "held": worktree }), None),
+        None => (json!({ "archived": true }), Some(json!({ "op": "setChatArchived", "chatId": chat, "archived": true }))),
+    }
 }

@@ -812,6 +812,10 @@ return function(id: string): any
 		cleanup = function(path: string, delete_local: boolean, delete_remote: boolean, force: boolean): any
 			return ask("wt_delete", { path = path, ["local"] = delete_local, remote = delete_remote, force = force })
 		end,
+		-- A Droid chat's archive, guarded (B27f): `{ held }` or `{ archived }`.
+		archive_check = function(chat: string): any
+			return ask("wt_archive_check", { chat = chat })
+		end,
 	}
 	-- Daemon: Settings › Custom Models (custom_models.rs): Droid's custom
 	-- models as rows; one removed by its index and model, as the list

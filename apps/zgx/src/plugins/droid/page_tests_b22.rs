@@ -230,6 +230,18 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                             }
                             Ok(answer)
                         }
+                        // The archive guard (B27f): the fix chat's session
+                        // is its worktree's only one; the notes chat's
+                        // folder is no managed worktree.
+                        Wt::ArchiveCheck { chat } => {
+                            let session = if chat == "c-fix" { "s-fix" } else { "s-plain" };
+                            let list = json!({ "worktrees": [{ "path": "C:/wt/shop-fix", "repoRoot": "C:/work/shop", "lifecycle": "ephemeral", "branch": "fix-login", "sessions": [{ "sessionId": "s-fix", "title": "Fix login" }] }] });
+                            let (answer, archive) = wt::archive_answer(super::worktree_rules::archive_guard(&list, session), &chat);
+                            if let Some(params) = archive {
+                                heard.borrow_mut().push(("mutate".into(), params));
+                            }
+                            Ok(answer)
+                        }
                     }
                 }
                 // Set defaults (B26h): the proxy's own panel over Droid's
@@ -851,6 +863,45 @@ fn managed_worktrees_delete_a_dirty_one_and_archive_its_chat() {
     assert_eq!(heard(&told, "mutate"), vec![json!({ "op": "setChatArchived", "chatId": "c-fix", "archived": true, "force": true })]);
     assert!(app.wait_until(|_| heard(&told, "toast").iter().any(|t| t.to_string().contains("Worktree deleted with warnings: Branch fix-login was not deleted."))), "{:?}", told.borrow());
     assert!(app.wait_until(|a| !a.tree().contains("Ephemeral · 1") && a.tree().contains("Persistent · 1")), "listed again: {}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// The archive guard (B27f, hook A1; Factory's `Lft`, `ZLo`, `TOo`, 5.30
+/// Q10): archiving the last chat of a managed worktree through Zeron's
+/// archive opens "Delete worktree" with "Archiving this session will
+/// delete its worktree." and Cancel leaves it unarchived; a chat in a plain
+/// folder is archived at once, with no dialog.
+#[test]
+fn archiving_a_worktrees_last_chat_asks_to_delete_it_first() {
+    let told = Told::default();
+    let mut app = page_in("droid_archive_fixture.luau", told.clone());
+    app.host.shared("plugins", Value::Nil).set(json_value(&json!({ "state": "ready", "list": [{ "id": "droid", "status": "on" }] })));
+    let chat = |id: &str, title: &str, session: &str, cwd: &str| {
+        json!({ "id": id, "title": title, "device": "d1", "harness": "acp.daemon-droid", "harness_session": session, "cwd": cwd, "updated": 1, "created": 1 })
+    };
+    app.host.shared("sessions", Value::Nil).set(json_value(&json!({
+        "state": "ready", "devices": [], "projects": [], "archived": [], "places": { "pinned": [], "sections": [] }, "places_ready": true,
+        "chats": [chat("c-fix", "Fix login", "s-fix", "C:/wt/shop-fix"), chat("c-plain", "Notes", "s-plain", "C:/work/notes")],
+    })));
+    app.frames(10);
+    let heard = |told: &Told, key: &str| -> Vec<Json> { told.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect() };
+
+    app.click("#archive-fix");
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Delete worktree\"")), "{}", app.tree());
+    app.frames(15);
+    assert!(app.tree().contains("Archiving this session will delete its worktree."), "{}", app.tree());
+    assert_eq!(asked(&told, "wt_archive_check"), vec![json!({ "op": "wt_archive_check", "chat": "c-fix" })]);
+    app.click("role:dialog \"Delete worktree\" >> role:button \"Cancel\"");
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"Delete worktree\"")), "{}", app.tree());
+    app.frames(10);
+    assert!(heard(&told, "mutate").is_empty() && heard(&told, "cleanup").is_empty(), "Cancel archives nothing: {:?}", told.borrow());
+
+    app.click("#archive-plain");
+    assert!(app.wait_until(|_| !heard(&told, "mutate").is_empty()), "{:?}", told.borrow());
+    assert_eq!(heard(&told, "mutate"), vec![json!({ "op": "setChatArchived", "chatId": "c-plain", "archived": true })]);
+    app.frames(10);
+    assert!(!app.shown("role:dialog \"Delete worktree\""), "{}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

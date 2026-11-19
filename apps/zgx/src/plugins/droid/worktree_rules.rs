@@ -247,3 +247,15 @@ pub fn archived_chats(result: &Json, chats: &Json) -> Vec<String> {
         .filter_map(|c| c["id"].as_str().map(str::to_string))
         .collect()
 }
+
+/// The archive guard (B27f; 5.30 Q10, Factory's `ZLo` R:874361 and `TOo`
+/// R:845237): archiving a chat whose session is the last live, non-worker
+/// session of a Droid-managed worktree deletes that worktree instead, so
+/// the delete dialog is asked first. Droid's list already leaves out
+/// archived and worker sessions (`list_managed_worktrees`). The worktree
+/// `{ path, branch, sessions }` when held, else none.
+pub fn archive_guard(list: &Json, session: &str) -> Option<Json> {
+    let w = list["worktrees"].as_array()?.iter().find(|w| w["sessions"].as_array().is_some_and(|s| s.iter().any(|s| s["sessionId"].as_str() == Some(session))))?;
+    let others = w["sessions"].as_array()?.iter().filter(|s| s["sessionId"].as_str() != Some(session)).count();
+    (others == 0).then(|| json!({ "path": w["path"], "branch": w["branch"], "sessions": 1 }))
+}

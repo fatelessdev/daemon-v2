@@ -32,6 +32,8 @@ local control = require("@ds/control")
 local locale = require("@ds/locale")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
+-- Daemon (hook A1, B27f): a Droid chat's archive, guarded by the plugin.
+local droid_archive = require("@app/screens/shell/droid_archive")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -1040,6 +1042,11 @@ fit.sidebar_width(function(): number
 end)
 
 function M.archive(id: string)
+	-- Daemon (hook A1, B27f): a Droid chat goes to the Droid plugin's
+	-- archive guard (screens/shell/droid_archive).
+	if droid_archive.claim(id) then
+		return
+	end
 	if route.current:peek().session == id then
 		route.new_chat()
 	end

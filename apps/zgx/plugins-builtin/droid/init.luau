@@ -72,6 +72,9 @@ require("./workstream_defaults")(zeron, droid, parts)
 require("./custom_models")(zeron, droid, parts)
 -- Then Worktrees (worktrees_page.luau; B27d).
 require("./worktrees_page")(zeron, droid, parts)
+-- And the archive guard, with the worktree delete dialog over every page
+-- (archive_guard.luau; B27f, hook A1).
+require("./archive_guard")(zeron, droid, parts)
 -- The model picker's "Set defaults for {mode} Mode", asked by its gear on
 -- the Droid tab (mode_defaults.luau; B26h, hook M1).
 require("./mode_defaults")(zeron, droid, parts)

@@ -18,7 +18,8 @@
 -- `akc`'s rule says why, the why on a line under the fields (row 213).
 -- "Managed worktrees" (`sWu` R:1035677, B27e): Droid's worktrees per
 -- repository, Ephemeral then Persistent, each with Delete, which opens the
--- delete dialog (worktree_delete.luau).
+-- delete dialog (worktree_delete.luau, mounted window-wide by
+-- archive_guard.luau).
 
 local SettingsUI = require("@ds/settings")
 local Button = require("@ds/button")
@@ -593,7 +594,6 @@ return function(zeron, droid, parts)
 						managed_body,
 					},
 				}),
-				Delete.Dialog(),
 				Dialog {
 					open = edit_open,
 					size = "lg",

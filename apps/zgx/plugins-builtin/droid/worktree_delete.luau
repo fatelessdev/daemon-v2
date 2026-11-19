@@ -12,7 +12,8 @@
 -- once and sends `cleanup_worktree`, forced once inspected (`ve`); the path
 -- is "Deleting…" until Droid answers, then Factory's toast (`ee`, I:3593),
 -- and Daemon's chats for the sessions Droid archived are archived
--- (worktrees.rs `after_cleanup`). One dialog for the window: `open` asks.
+-- (worktrees.rs `after_cleanup`). One dialog for the window, mounted by
+-- archive_guard.luau: `open` asks.
 
 local Dialog = require("@ds/dialog").Dialog
 local Checkbox = require("@ds/checkbox")

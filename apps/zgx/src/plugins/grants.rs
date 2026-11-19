@@ -45,6 +45,11 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // plugin for "Set defaults for {mode} Mode": `{ seq, session, mode }`
     // (ui/screens/chat/chat_modes).
     ("chat.mode_defaults_asked", None),
+    // Daemon (hook A1, B27f): a Droid chat's archive handed to the Droid
+    // plugin, which asks the delete dialog first when it is its managed
+    // worktree's last live session: `{ n, chat }`
+    // (ui/screens/shell/droid_archive).
+    ("chat.droid_archive", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),

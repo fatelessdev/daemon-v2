@@ -64,6 +64,19 @@ impl Bridge {
                 }
                 Ok(answer)
             }
+            Op::ArchiveCheck { chat } => {
+                // (`TOo`: a failed lookup counts as no worktree.)
+                let session = crate::sessions::with_chats(|_, chats| super::new_chat::source_of(chats, &chat).and_then(|c| c["harnessSessionId"].as_str().map(str::to_string)));
+                let held = match session {
+                    Some(session) => daemon(wt::LIST_MANAGED, json!({})).await.ok().and_then(|list| rules::archive_guard(&list, &session)),
+                    None => None,
+                };
+                let (answer, archive) = wt::archive_answer(held, &chat);
+                if let Some(params) = archive {
+                    call(super::automations::MUTATE, params).await?;
+                }
+                Ok(answer)
+            }
         }
     }
 }
