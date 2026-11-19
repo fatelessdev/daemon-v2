@@ -172,7 +172,9 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-19, end of session 37: no builder runs.** The B26 builder did B26g (`0802055b`) and stopped B26h mid-test at the user's word (WIP `e9a2a3fe`); both checkouts clean. Its handoff: `briefs/B26-models-and-defaults.md` "Where it stands" and `briefs/b26-keep.md`. R37c's leftover processes were stopped by the planning session. The B24 builder stopped at 80% of the 5-hour limit after committing B24a to B24d. Its handoff is `briefs/B24-missions.md` "Where it stands" (next: B24e; nothing uncommitted). Its keep-file `briefs/b24-keep.md` is not yet merged into `reference/`.
+**As of 2026-11-19, session 39 (planning session, fresh 5-hour window): the B26 builder runs** (a fresh Opus 5.5 at high, background). Its order: (1) finish B26h from WIP `e9a2a3fe` and squash it; (2) make row 199's validator fallback real in Droid; (3) B26i and the Q11 Script mode row if under 65% of the window. It rewrites the B26 brief's "Where it stands" as it goes and stops at 85%.
+
+**Row 199, checked by the planning session (session 39):** with no validator model saved, Droid's `SettingsService.getMissionValidationWorkerModel` asks for `MISSION_VALIDATION_WORKER_MODEL` (GPT_6_1_SOL); airgap blocks every built-in (`isModelAllowedInDeployment`, `packages/utils/src/models/policy/utils.ts:385`), so `coerceModelToOrgPolicy` runs `getFirstAllowedModel()` (org default, built-in default, CLI_MODELS, then the first custom model). So Droid runs neither Factory's model nor the orchestrator's, while the row shows the orchestrator's. The builder's step (2) makes Q4 real in Droid (validator unset = the orchestrator's model) and in daemon-core's `resolveMissionModelSettings`. The user's installed Droid gets it only when merged and installed.
 
 ## How the user wants the work done
 
