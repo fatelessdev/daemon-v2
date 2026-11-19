@@ -257,11 +257,23 @@ pub fn launch_params(form: &Form) -> Json {
 
 /// The engine calls after the lead started (`lead`, the launch's answer):
 /// the chat bound to its session at its folder, and its autonomy taken
-/// (`gko`: Droid's default), as the GPUI dialog's Start did.
+/// (`gko`: Droid's default), as the GPUI dialog's Start did. A lead that
+/// works in a new worktree (Factory's `F = b?.worktree === !0 ?
+/// N.worktree?.path`, R:861381) takes its chat there first, folder and
+/// branch label, as Zeron repoints a chat at its fresh worktree
+/// (crates/engine doc_host.rs): a run resumes a session only at its own
+/// folder, so a chat left at the repository started a second session there.
 pub fn started_calls(chat: &str, form: &Form, lead: &Json) -> Vec<(&'static str, Json)> {
     let session = lead["sessionId"].as_str().unwrap_or_default();
     let cwd = lead["cwd"].as_str().unwrap_or(&form.path);
-    let mut calls = vec![(BIND_DROID_SESSION, json!({ "chatId": chat, "sessionId": session, "cwd": cwd }))];
+    let mut calls = Vec::new();
+    if cwd != form.path {
+        calls.push((MUTATE, json!({ "op": "setChatCwd", "chatId": chat, "cwd": cwd })));
+    }
+    if let Some(branch) = lead["branch"].as_str().filter(|b| !b.is_empty()) {
+        calls.push((MUTATE, json!({ "op": "setChatBranch", "chatId": chat, "branch": branch })));
+    }
+    calls.push((BIND_DROID_SESSION, json!({ "chatId": chat, "sessionId": session, "cwd": cwd })));
     if let Some(level) = lead["autonomyLevel"].as_str().and_then(zeron_proto::droid_session::Autonomy::from_wire) {
         let mut config = lead_config();
         config.model_options.insert(zeron_proto::droid_session::AUTONOMY_OPTION.into(), json!(level.wire()));
@@ -321,5 +333,45 @@ impl Launches {
             out.insert(chat.clone(), json!({ "step": step, "failed": l.failed }));
         }
         Json::Object(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lead's chat runs where its session works: an engine run resumes a
+    /// session only at its own folder (crates/engine sessions.rs
+    /// `resume_for`), so a chat left at the repository while its lead works
+    /// in a new worktree started a second session there on its first
+    /// message, and the archive guard never knew it (R38 bug 1). Whatever
+    /// the launch answers, the chat's folder at the bind is the session's,
+    /// and its branch label the worktree's when one was cut.
+    #[test]
+    fn a_launched_leads_chat_runs_where_its_session_works() {
+        let form = Form { title: "Kestrel".into(), symbol: None, path: "C:/work".into(), space: None, choice: Default::default(), listing: Default::default() };
+        for lead in [
+            json!({ "sessionId": "s-1", "cwd": "C:/wt/d6/work", "branch": "droid/kestrel-task", "autonomyLevel": "medium" }),
+            json!({ "sessionId": "s-2", "cwd": "C:/work", "branch": null }),
+            json!({ "sessionId": "s-3" }),
+        ] {
+            let (mut cwd, mut branch) = (None::<Json>, None::<Json>);
+            let mut bound = None::<Json>;
+            for (method, params) in chat_calls("c-1", &form, "here").into_iter().chain(started_calls("c-1", &form, &lead)) {
+                match (method, params["op"].as_str()) {
+                    (MUTATE, Some("createChat")) => cwd = Some(params["cwd"].clone()),
+                    (MUTATE, Some("setChatCwd")) => cwd = Some(params["cwd"].clone()),
+                    (MUTATE, Some("setChatBranch")) => branch = Some(params["branch"].clone()),
+                    (BIND_DROID_SESSION, _) => {
+                        assert_eq!(Some(&params["cwd"]), cwd.as_ref(), "bound where the chat runs: {lead}");
+                        bound = Some(params["cwd"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            let works = lead["cwd"].as_str().unwrap_or("C:/work");
+            assert_eq!(bound, Some(json!(works)), "{lead}");
+            assert_eq!(branch, lead["branch"].as_str().map(|b| json!(b)), "{lead}");
+        }
     }
 }
