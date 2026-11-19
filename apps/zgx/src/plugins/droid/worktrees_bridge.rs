@@ -1,11 +1,13 @@
 //! Daemon: the window's side of Settings › Daemon › Worktrees (worktrees.rs):
 //! Zeron's worktree folder read from the engine, Droid's defaults and setup
 //! profiles through `DroidDefaults`, `UpdateDroidDefaults` and
-//! `DroidDaemonCall`, as Factory's page calls Droid's daemon.
+//! `DroidDaemonCall`, as Factory's page calls Droid's daemon; a deleted
+//! worktree's archived sessions' chats archived with `Mutate`.
 
 use serde_json::{Value as Json, json};
 
 use super::super::{Bridge, call};
+use super::worktree_rules as rules;
 use super::worktrees::{self as wt, Op};
 
 async fn daemon(method: &str, params: Json) -> Result<Json, String> {
@@ -47,6 +49,21 @@ impl Bridge {
                 profiles(&path).await
             }
             Op::Copy(draft) => Ok(json!({ "text": wt::copy_text(&draft) })),
+            Op::Managed => {
+                let list = daemon(wt::LIST_MANAGED, json!({})).await?;
+                Ok(crate::sessions::with_chats(|_, chats| rules::managed_repos(&list, chats)))
+            }
+            Op::Inspect { path } => Ok(rules::inspection(&daemon(wt::INSPECT, json!({ "worktreePath": path })).await?)),
+            Op::Cleanup { path, local, remote, force } => {
+                let result = daemon(wt::CLEANUP, rules::cleanup_params(&path, local, remote, force)).await?;
+                let (answer, archive) = crate::sessions::with_chats(|_, chats| wt::after_cleanup(&result, chats));
+                for params in archive {
+                    if let Err(error) = call(super::automations::MUTATE, params.clone()).await {
+                        eprintln!("zeron-zgx: droid: a deleted worktree's chat stayed unarchived ({}): {error}", params["chatId"]);
+                    }
+                }
+                Ok(answer)
+            }
         }
     }
 }

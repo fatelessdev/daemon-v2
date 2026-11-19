@@ -9,13 +9,18 @@
 //! `worktreeDirectory` in step, droid_session.rs `follow_worktree_folder`),
 //! and the ephemeral limit is saved as Droid's `worktreeAutoDeleteLimit`.
 //! "Setup profiles": a project's profiles, Local and Shared, saved,
-//! deleted and copied as Factory's page does.
+//! deleted and copied as Factory's page does. "Managed worktrees" (B27e):
+//! Droid's worktrees by repository, and the delete dialog's inspection and
+//! cleanup (worktree_delete.luau), which archives Daemon's chats for the
+//! sessions Droid archived.
 
 use serde_json::{Value as Json, json};
 
 use super::worktree_rules::{self as rules, Profile};
 
-pub const OPS: &[&str] = &["wt_settings", "wt_limit", "wt_profiles", "wt_profile_rule", "wt_profile_save", "wt_profile_delete", "wt_profile_copy"];
+pub const OPS: &[&str] = &[
+    "wt_settings", "wt_limit", "wt_profiles", "wt_profile_rule", "wt_profile_save", "wt_profile_delete", "wt_profile_copy", "wt_managed", "wt_inspect", "wt_delete",
+];
 /// Zeron's worktree folder (Settings › General › Git).
 pub const ZERON_WORKTREES: &str = "GetWorktreeSettings";
 pub const DROID_DEFAULTS: &str = "DroidDefaults";
@@ -23,6 +28,9 @@ pub const UPDATE_DROID_DEFAULTS: &str = "UpdateDroidDefaults";
 pub const LIST_PROFILES: &str = "daemon.list_worktree_setup_profiles";
 pub const SAVE_PROFILE: &str = "daemon.save_worktree_setup_profile";
 pub const DELETE_PROFILE: &str = "daemon.delete_worktree_setup_profile";
+pub const LIST_MANAGED: &str = super::new_workstream::LIST_MANAGED_WORKTREES;
+pub const INSPECT: &str = "daemon.inspect_worktree_deletion";
+pub const CLEANUP: &str = "daemon.cleanup_worktree";
 
 /// A profile as the editor holds it.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -66,6 +74,12 @@ pub enum Op {
     Save { path: String, draft: Draft },
     Delete { path: String, id: String },
     Copy(Draft),
+    /// "Managed worktrees" (B27e).
+    Managed,
+    /// What the delete dialog shows of a worktree.
+    Inspect { path: String },
+    /// The delete dialog's Confirm (`ve`).
+    Cleanup { path: String, local: bool, remote: bool, force: bool },
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
@@ -81,6 +95,9 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             _ => Err("Which profile?".into()),
         },
         "wt_profile_copy" => Ok(Op::Copy(Draft::from_json(asked))),
+        "wt_managed" => Ok(Op::Managed),
+        "wt_inspect" => path().map(|path| Op::Inspect { path }),
+        "wt_delete" => path().map(|path| Op::Cleanup { path, local: asked["local"] == true, remote: asked["remote"] == true, force: asked["force"] == true }),
         _ => return None,
     })
 }
@@ -136,4 +153,15 @@ pub fn copy_text(d: &Draft) -> String {
         cleanup_script: d.contents[2].clone(),
         shared: false,
     })
+}
+
+/// What a finished cleanup answers the dialog (`ee`: its toast, whether the
+/// worktree went) and the chats to archive with it (`H`: Daemon's chats
+/// for the sessions Droid archived), as `Mutate` calls.
+pub fn after_cleanup(result: &Json, chats: &Json) -> (Json, Vec<Json>) {
+    let archive = rules::archived_chats(result, chats)
+        .into_iter()
+        .map(|chat| json!({ "op": "setChatArchived", "chatId": chat, "archived": true, "force": true }))
+        .collect();
+    (json!({ "toast": rules::cleanup_toast(result), "removed": result["worktreeRemoved"] == true }), archive)
 }

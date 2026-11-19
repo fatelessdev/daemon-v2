@@ -16,6 +16,9 @@
 -- or View (`ie`); a failure said over them (`g`), as Factory says it. The
 -- editor is Zeron's dialog with `akc`'s fields; Save stays off while
 -- `akc`'s rule says why, the why on a line under the fields (row 213).
+-- "Managed worktrees" (`sWu` R:1035677, B27e): Droid's worktrees per
+-- repository, Ephemeral then Persistent, each with Delete, which opens the
+-- delete dialog (worktree_delete.luau).
 
 local SettingsUI = require("@ds/settings")
 local Button = require("@ds/button")
@@ -38,6 +41,7 @@ local BLOCKERS = { "persistent", "pinned_session", "active_session", "uncommitte
 local SHARED_DIR = ".factory/worktree-setups/"
 
 return function(zeron, droid, parts)
+	local Delete = require("./worktree_delete")(zeron, droid, parts)
 	local function centred(...: Node): Node
 		-- (On the page area's middle, as custom_models.luau `centred`.)
 		return ui.column {
@@ -381,6 +385,130 @@ return function(zeron, droid, parts)
 				return ui.column { w_full = true, gap = "$space.4", table.unpack(body) }
 			end, { w_full = true })
 
+			-- Managed worktrees (`sWu`; B27e): read again as each deletion ends.
+			local managed = ui.use_state(nil :: any)
+			local managed_error = ui.use_state(nil :: string?)
+			ui.effect(function()
+				Delete.done:get()
+				droid.worktrees.managed():after(function(answer: any)
+					managed_error:set(nil)
+					managed:set(answer)
+				end, function(err: any)
+					managed_error:set(parts.reason(err))
+				end)
+			end)
+			-- `aui`: the project (a persistent one's), the path, its sessions
+			-- (each opening Daemon's chat for it, row 92) or "No active
+			-- sessions", and Delete / "Deleting…".
+			local function worktree_row(w: any): Node
+				local held = Delete.deleting:peek()[w.path] == true
+				local sessions: { Node } = {}
+				for _, s in w.sessions :: { any } do
+					if type(s.chat) == "string" then
+						table.insert(sessions, ui.text {
+							s.title,
+							role = "link",
+							cursor = "pointer",
+							focusable = true,
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = "$text.secondary",
+							hover = { color = "$text.primary" },
+							on_click = function()
+								zeron.open({ session = s.chat })
+							end,
+						})
+					else
+						table.insert(sessions, ui.text { s.title, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
+					end
+				end
+				if #sessions == 0 then
+					table.insert(sessions, ui.text { zeron.t("wt.no_active_sessions"), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" })
+				end
+				return ui.row {
+					w_full = true,
+					px = SettingsUI.inset(),
+					py = "$space.3",
+					gap = "$space.4",
+					items = "start",
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						gap = "$space.2",
+						if type(w.project) == "string" then ui.text { w.project, text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
+						ui.text { w.path, text_size = "$font.size.sm", line_height = "$font.line.sm", wrap = true },
+						ui.column { gap = "$space.1", table.unpack(sessions) },
+					},
+					Button {
+						zeron.s(if held then "wt.deleting" else "wt.delete"),
+						tone = "danger",
+						size = "sm",
+						label = zeron.s("wt.delete_label", { name = w.path }),
+						disabled = held,
+						on_click = function()
+							Delete.open({ path = w.path, reason = "delete", sessions = #w.sessions, branch = w.branch })
+						end,
+					},
+				}
+			end
+			local function lifecycle(word: string, rows: { any }): Node?
+				if #rows == 0 then
+					return nil
+				end
+				local items: { Node } = {}
+				for _, w in rows do
+					table.insert(items, worktree_row(w))
+				end
+				return ui.column {
+					w_full = true,
+					gap = "$space.2",
+					ui.text { zeron.s(word, { total = #rows }), px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" },
+					SettingsUI.Group(items :: any),
+				}
+			end
+			local managed_body = ui.presence(function(): string
+				local key = { managed_error:get() or "" }
+				local deleting = Delete.deleting:get()
+				local now = managed:get()
+				if now == nil then
+					table.insert(key, "loading")
+				else
+					for _, r in now :: { any } do
+						for _, group in { r.ephemeral, r.persistent } :: { any } do
+							for _, w in group :: { any } do
+								local titles = {}
+								for _, s in w.sessions :: { any } do
+									table.insert(titles, `{s.title}\0{s.chat}`)
+								end
+								table.insert(key, `{r.root}\0{w.path}\0{deleting[w.path] == true}\0{table.concat(titles, "\0")}`)
+							end
+							table.insert(key, "|")
+						end
+					end
+				end
+				return table.concat(key, "\n")
+			end, function(): Node
+				local now = managed:peek()
+				if managed_error:peek() then
+					return Callout { tone = "danger", title = managed_error:peek() or zeron.s("wt.managed_failed") }
+				elseif now == nil then
+					return SettingsUI.Group { skeleton.Row { title = 140 }, skeleton.Row { title = 110 } }
+				elseif #now == 0 then
+					return ui.div { px = SettingsUI.inset(), note(zeron.t("wt.no_managed")) }
+				end
+				local repos: { Node } = {}
+				for _, r in now :: { any } do
+					table.insert(repos, ui.column {
+						w_full = true,
+						gap = "$space.3",
+						ui.text { r.root, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", weight = "$font.weight.medium" },
+						lifecycle("wt.ephemeral_count", r.ephemeral),
+						lifecycle("wt.persistent_count", r.persistent),
+					})
+				end
+				return ui.column { w_full = true, gap = "$space.5", table.unpack(repos) }
+			end, { w_full = true })
+
 			-- `akc`'s fields: the name, then the three, each with its line.
 			local function fields(read_only: boolean): { Node }
 				return {
@@ -459,7 +587,13 @@ return function(zeron, droid, parts)
 						},
 						profiles_body,
 					},
+					SettingsUI.Section {
+						title = zeron.t("wt.managed"),
+						description = zeron.t("wt.managed_description"),
+						managed_body,
+					},
 				}),
+				Delete.Dialog(),
 				Dialog {
 					open = edit_open,
 					size = "lg",

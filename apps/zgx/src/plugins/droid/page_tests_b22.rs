@@ -38,6 +38,11 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
         let editor: std::rc::Rc<std::cell::RefCell<Option<super::custom_model_editor::Editor>>> = Default::default();
         // "Set defaults for {mode} Mode", kept as the bridge keeps it.
         let panel: std::rc::Rc<std::cell::RefCell<Option<super::mode_defaults::Panel>>> = Default::default();
+        // Daemon's chats for the managed worktrees' sessions (B27e).
+        let worktree_chats = json!([
+            { "id": "c-fix", "harnessSessionId": "s-fix", "cwd": "C:/wt/shop-fix" },
+            { "id": "c-other", "harnessSessionId": "s-other", "cwd": "C:/wt/elsewhere" },
+        ]);
         // The shop's checkout, as its switches leave it (B27c).
         let checkout: Rc<RefCell<String>> = Rc::new(RefCell::new("main".into()));
         host.async_action("plugin.droid.droid_call", move |v: Value| {
@@ -202,6 +207,29 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         }
                         Wt::Delete { .. } => Ok(listed(&[])),
                         Wt::Copy(draft) => Ok(json!({ "text": wt::copy_text(&draft) })),
+                        // Managed worktrees (B27e): the shop's two, its
+                        // ephemeral one gone once cleaned up; its session
+                        // has a chat here, as has another worktree's.
+                        Wt::Managed => {
+                            let gone = heard.borrow().iter().any(|(k, _)| k == "cleanup");
+                            let mut worktrees = vec![json!({ "path": "C:/wt/shop-feature", "repoRoot": "C:/work/shop", "lifecycle": "persistent", "branch": "feature", "sessions": [] })];
+                            if !gone {
+                                worktrees.push(json!({ "path": "C:/wt/shop-fix", "repoRoot": "C:/work/shop", "lifecycle": "ephemeral", "branch": "fix-login", "sessions": [{ "sessionId": "s-fix", "title": "Fix login" }] }));
+                            }
+                            Ok(super::worktree_rules::managed_repos(&json!({ "worktrees": worktrees }), &worktree_chats))
+                        }
+                        Wt::Inspect { .. } => Ok(super::worktree_rules::inspection(&json!({
+                            "branch": "fix-login", "changedFiles": 3, "additions": 12, "deletions": 4, "untrackedFiles": 1, "pullRequest": { "state": "open" }, "hasRemoteBranch": true,
+                        }))),
+                        Wt::Cleanup { path, local, remote, force } => {
+                            heard.borrow_mut().push(("cleanup".into(), super::worktree_rules::cleanup_params(&path, local, remote, force)));
+                            let result = json!({ "worktreePath": path, "worktreeRemoved": true, "archivedSessionIds": ["s-fix"], "warnings": ["Branch fix-login was not deleted."] });
+                            let (answer, archive) = wt::after_cleanup(&result, &worktree_chats);
+                            for params in archive {
+                                heard.borrow_mut().push(("mutate".into(), params));
+                            }
+                            Ok(answer)
+                        }
                     }
                 }
                 // Set defaults (B26h): the proxy's own panel over Droid's
@@ -780,6 +808,49 @@ fn worktrees_saves_a_limit_droid_takes_and_a_profile_akc_allows() {
     let sent: Vec<Json> = told.borrow().iter().filter(|(k, _)| k == "wt_profile_saved").map(|(_, v)| v.clone()).collect();
     assert_eq!(sent, vec![json!({ "cwd": r"C:\work/billing", "name": "Docker", "cleanupScript": "docker compose down" })]);
     assert!(app.wait_until(|a| a.tree().contains("Docker")), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// Settings › Worktrees' "Managed worktrees" and the delete dialog (B27e;
+/// Factory's `sWu`, `okc`, `fef`): the shop's worktrees, Ephemeral then
+/// Persistent; Delete on a dirty one inspects it and shows what it holds,
+/// its branch and its open PR; with "Delete local branch" checked, Delete
+/// worktree sends `cleanup_worktree` forced and with the local branch,
+/// archives Daemon's chat for the session Droid archived, says Factory's
+/// "Worktree deleted with warnings: …" and lists the shop again.
+#[test]
+fn managed_worktrees_delete_a_dirty_one_and_archive_its_chat() {
+    let told = Told::default();
+    let mut app = page_in("droid_worktrees_fixture.luau", told.clone());
+    app.ui.scene.borrow_mut().resize(1300., 2400.);
+    assert!(app.wait_until(|a| a.tree().contains("C:/wt/shop-fix")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Managed worktrees", "C:/work/shop", "Ephemeral · 1", "Persistent · 1", "shop (shop-feature)", "Fix login", "No active sessions"] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.click("role:button \"Delete C:/wt/shop-fix\"");
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Delete worktree\"") && a.tree().contains("PR open")), "{}", app.tree());
+    // (Once it has arrived.)
+    app.frames(15);
+    let tree = app.tree();
+    for text in [
+        "Deleting this worktree will also archive 1 associated", "Warning: this worktree has", "+12", "uncommitted changes", "1 untracked file", "Path:",
+        "Branch:", "fix-login", "Delete local branch", "Delete origin branch",
+    ] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    assert!(!tree.contains("Deleting the origin branch closes"), "only once origin is checked: {tree}");
+    app.click("role:checkbox \"Delete local branch\"");
+    app.frames(5);
+    app.click("role:dialog \"Delete worktree\" >> role:button \"Delete worktree\"");
+    let heard = |told: &Told, key: &str| -> Vec<Json> { told.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect() };
+    assert!(app.wait_until(|_| !heard(&told, "cleanup").is_empty()), "{:?}", told.borrow());
+    assert_eq!(heard(&told, "cleanup"), vec![json!({ "worktreePath": "C:/wt/shop-fix", "deleteLocalBranch": true, "deleteRemoteBranch": false, "force": true })]);
+    assert!(asked(&told, "wt_inspect").len() == 1, "inspected first: {:?}", told.borrow());
+    assert_eq!(heard(&told, "mutate"), vec![json!({ "op": "setChatArchived", "chatId": "c-fix", "archived": true, "force": true })]);
+    assert!(app.wait_until(|_| heard(&told, "toast").iter().any(|t| t.to_string().contains("Worktree deleted with warnings: Branch fix-login was not deleted."))), "{:?}", told.borrow());
+    assert!(app.wait_until(|a| !a.tree().contains("Ephemeral · 1") && a.tree().contains("Persistent · 1")), "listed again: {}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

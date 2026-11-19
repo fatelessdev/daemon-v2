@@ -137,3 +137,113 @@ pub fn valid_limit(typed: &Json) -> Option<u64> {
 pub fn managed_setting(defaults: &Json, key: &str) -> bool {
     defaults["management"][key]["disabled"].as_bool().unwrap_or(false)
 }
+
+// Managed worktrees and their deletion (B27e): `sWu` R:1035677, the
+// delete dialog `okc` R:629830 and its caller `fef` R:1055089.
+
+fn base_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// `daemon.list_managed_worktrees` grouped as the page groups it: per
+/// repository root, sorted, its Ephemeral and its Persistent worktrees,
+/// each sorted by path (`tWu`, `eWu`, `Zqu`). A worktree's sessions keep
+/// Droid's order (newest first) and name the chat Daemon holds for each,
+/// if any (row 92); a persistent one carries `project`, the repository
+/// with the worktree's folder in brackets (`$ut`, R:1035440).
+pub fn managed_repos(list: &Json, chats: &Json) -> Json {
+    let chat_of = |session: &str| {
+        chats.as_array().into_iter().flatten().filter(|c| c["archived"] != true).find(|c| c["harnessSessionId"].as_str() == Some(session)).map(|c| c["id"].clone())
+    };
+    let mut repos: Vec<(String, Vec<Json>, Vec<Json>)> = Vec::new();
+    for w in list["worktrees"].as_array().into_iter().flatten() {
+        let (Some(path), Some(root)) = (w["path"].as_str(), w["repoRoot"].as_str()) else {
+            continue;
+        };
+        let ephemeral = w["lifecycle"].as_str() == Some("ephemeral");
+        let sessions: Vec<Json> = w["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let id = s["sessionId"].as_str()?;
+                Some(json!({ "id": id, "title": s["title"].as_str().unwrap_or(id), "chat": chat_of(id).unwrap_or(Json::Null) }))
+            })
+            .collect();
+        let row = json!({
+            "path": path,
+            "branch": w["branch"],
+            "sessions": sessions,
+            "project": if ephemeral { Json::Null } else { json!(format!("{} ({})", base_name(root), base_name(path))) },
+        });
+        let ix = match repos.iter().position(|r| r.0 == root) {
+            Some(ix) => ix,
+            None => {
+                repos.push((root.to_owned(), Vec::new(), Vec::new()));
+                repos.len() - 1
+            }
+        };
+        if ephemeral { repos[ix].1.push(row) } else { repos[ix].2.push(row) }
+    }
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    let by_path = |v: &mut Vec<Json>| v.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    json!(repos
+        .into_iter()
+        .map(|(root, mut ephemeral, mut persistent)| {
+            by_path(&mut ephemeral);
+            by_path(&mut persistent);
+            json!({ "root": root, "ephemeral": ephemeral, "persistent": persistent })
+        })
+        .collect::<Vec<_>>())
+}
+
+/// What the delete dialog shows of `daemon.inspect_worktree_deletion`'s
+/// answer, with `fef`'s fallbacks (`?? 0`, `hasRemoteBranch ?? true`,
+/// `remoteRefsStale ?? false`, R:1055290-1055330).
+pub fn inspection(answer: &Json) -> Json {
+    let count = |key: &str| answer[key].as_u64().unwrap_or(0);
+    json!({
+        "branch": answer["branch"],
+        "changedFiles": count("changedFiles"),
+        "additions": count("additions"),
+        "deletions": count("deletions"),
+        "untrackedFiles": count("untrackedFiles"),
+        "pullRequest": answer["pullRequest"]["state"],
+        "hasRemoteBranch": answer["hasRemoteBranch"].as_bool().unwrap_or(true),
+        "remoteRefsStale": answer["remoteRefsStale"].as_bool().unwrap_or(false),
+    })
+}
+
+/// What Confirm sends (`ve`, R:1055340): forced when the worktree was
+/// inspected.
+pub fn cleanup_params(path: &str, local: bool, remote: bool, inspected: bool) -> Json {
+    json!({ "worktreePath": path, "deleteLocalBranch": local, "deleteRemoteBranch": remote, "force": inspected })
+}
+
+/// The toast a finished cleanup leaves (`ee`, R:1055235; words I:3593):
+/// `warnings` (removed, with Droid's warnings), `kept` (uncommitted
+/// changes), `not_removed`, or none.
+pub fn cleanup_toast(result: &Json) -> Json {
+    if result["worktreeRemoved"].as_bool() == Some(true) {
+        let warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
+        if warnings.is_empty() { Json::Null } else { json!({ "key": "warnings", "warnings": warnings.join(" ") }) }
+    } else if result["preservedReason"].as_str() == Some("uncommitted_changes") {
+        json!({ "key": "kept" })
+    } else {
+        json!({ "key": "not_removed" })
+    }
+}
+
+/// Daemon's chats for the sessions a cleanup archived (`H`: Factory marks
+/// them archived; Daemon archives the chats bound to them), not archived yet.
+pub fn archived_chats(result: &Json, chats: &Json) -> Vec<String> {
+    let ids: Vec<&str> = result["archivedSessionIds"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
+    chats
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["archived"] != true)
+        .filter(|c| c["harnessSessionId"].as_str().is_some_and(|s| ids.contains(&s)))
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect()
+}

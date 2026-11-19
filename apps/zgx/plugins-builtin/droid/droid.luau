@@ -775,8 +775,9 @@ return function(id: string): any
 			return ask("md_close", {})
 		end,
 	}
-	-- Settings › Daemon › Worktrees (worktrees.rs; B27d): the folder and
-	-- the limit, a project's setup profiles, and the editor's rule.
+	-- Settings › Daemon › Worktrees (worktrees.rs; B27d, B27e): the folder
+	-- and the limit, a project's setup profiles, the editor's rule, Droid's
+	-- managed worktrees and a worktree's deletion.
 	M.worktrees = {
 		settings = function(): any
 			return ask("wt_settings", {})
@@ -800,6 +801,16 @@ return function(id: string): any
 		end,
 		copy = function(profile: { [string]: any }): any
 			return ask("wt_profile_copy", profile)
+		end,
+		-- Managed worktrees and their deletion (B27e).
+		managed = function(): any
+			return ask("wt_managed", {})
+		end,
+		inspect = function(path: string): any
+			return ask("wt_inspect", { path = path })
+		end,
+		cleanup = function(path: string, delete_local: boolean, delete_remote: boolean, force: boolean): any
+			return ask("wt_delete", { path = path, ["local"] = delete_local, remote = delete_remote, force = force })
 		end,
 	}
 	-- Daemon: Settings › Custom Models (custom_models.rs): Droid's custom
