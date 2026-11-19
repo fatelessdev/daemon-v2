@@ -1,6 +1,6 @@
 ---
-title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
-kind: builder's notes (not a finding)
+title: Droid's model catalog and defaults on zgx (B26)
+kind: builder's reference (from B26's keep-file)
 checked: ab8d5d9c
 sources:
   - crates/harness/src/droid/catalog.rs
@@ -17,7 +17,7 @@ sources:
   - apps/zgx/src/plugins/droid/page_tests_b22.rs
 ---
 
-Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planning session to merge into `reference/` (likely `zgx-droid-proxy.md`).
+Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Merged from B26's keep-file in session 39.
 
 ## The catalog path
 
