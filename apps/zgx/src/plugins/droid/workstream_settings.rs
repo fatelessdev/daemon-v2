@@ -250,6 +250,35 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// Every engine call the Droid plugin's proxy makes that names a harness
+    /// names one the engine knows (`HarnessId`'s wire names): the engine
+    /// refuses any other (BadParams). Workstream settings' model fields
+    /// showed "Choose…" greyed out because both of its `ListModels` asked
+    /// for `"droid"`, where Droid is `acp.daemon-droid` (R37c).
+    #[test]
+    fn every_harness_the_proxy_names_is_one_the_engine_knows() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins");
+        let (mut files, mut folders) = (vec![dir.join("droid.rs")], vec![dir.join("droid")]);
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() { folders.push(path) } else if path.extension().is_some_and(|e| e == "rs") { files.push(path) }
+            }
+        }
+        let named = regex::Regex::new(r#""harness"\s*:\s*"([^"]*)""#).unwrap();
+        let mut unknown = Vec::new();
+        for file in files.iter().filter(|f| !f.file_name().unwrap().to_string_lossy().contains("test")) {
+            let text = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+            // A file's own tests may carry any config they like.
+            let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            for name in named.captures_iter(code).map(|c| c[1].to_owned()) {
+                if serde_json::from_value::<zeron_proto::HarnessId>(json!(name)).is_err() {
+                    unknown.push(format!("{}: {name}", file.display()));
+                }
+            }
+        }
+        assert!(unknown.is_empty(), "harnesses the engine refuses: {unknown:?}");
+    }
+
     fn level() -> impl Strategy<Value = ReasoningLevel> {
         prop_oneof![Just(ReasoningLevel::Low), Just(ReasoningLevel::Medium), Just(ReasoningLevel::High), Just(ReasoningLevel::Max)]
     }

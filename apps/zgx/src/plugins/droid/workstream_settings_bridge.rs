@@ -18,7 +18,7 @@ impl Bridge {
         match op {
             Op::List => {
                 let leads = me.upgrade().ok_or("This plugin isn't on")?.droid.borrow().lead_chats();
-                let models: Vec<Model> = call(ws::LIST_MODELS, json!({ "harness": "droid" }))
+                let models: Vec<Model> = call(ws::LIST_MODELS, json!({ "harness": zeron_proto::HarnessId::Droid }))
                     .await
                     .ok()
                     .and_then(|list| serde_json::from_value(list).ok())
@@ -41,7 +41,7 @@ impl Bridge {
                     chats.as_array().and_then(|l| l.iter().find(|c| c["id"].as_str() == Some(&chat))).map(|c| c["config"].clone())
                 })
                 .ok_or(ws::MODEL_SAVE_FAILED)?;
-                let models: Vec<Model> = call(ws::LIST_MODELS, json!({ "harness": "droid" }))
+                let models: Vec<Model> = call(ws::LIST_MODELS, json!({ "harness": zeron_proto::HarnessId::Droid }))
                     .await
                     .ok()
                     .and_then(|list| serde_json::from_value(list).ok())
