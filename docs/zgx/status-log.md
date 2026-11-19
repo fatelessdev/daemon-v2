@@ -176,3 +176,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-18 session 37: B24 test gaps `bdcaf7ee`; B26a `b40a6c85` (rows 125, 195); B22d harness-id bug found (not fixed); R37 refused twice at launch (stale-by-time binaries), third try started on a confirmed-clean `b40a6c85`. 78% used; handoff written.
 - 2026-11-19 session 37 (second window): R37c read by the planning session (B24 screens pass; Workstream settings bug confirmed). B22d fix `46096c46`, B26b-f (`73d70392`, `2b117f92`, `a5eca5c5`, `84250116`, `a923a90d`), lint `fb0bec82`; rows 196-202; 237 passed. Validator row 199 flagged to check. Stopped at 71%.
 - 2026-11-19 session 37: B26g `0802055b` (Go allowance on the chip ring and Custom Models, row 109) at the user's word; 317 passed. Stopped at 82%.
+- 2026-11-19 session 37: B26h built but not green, stopped at the user's word; WIP `e9a2a3fe` on zgx, its handoff in the B26 brief (`17e91a1c`).
