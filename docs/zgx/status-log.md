@@ -178,3 +178,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-19 session 37: B26g `0802055b` (Go allowance on the chip ring and Custom Models, row 109) at the user's word; 317 passed. Stopped at 82%.
 - 2026-11-19 session 37: B26h built but not green, stopped at the user's word; WIP `e9a2a3fe` on zgx, its handoff in the B26 brief (`17e91a1c`).
 - 2026-11-19 session 39: row 199 checked (Droid runs `getFirstAllowedModel()` for an unsaved validator under airgap, not the orchestrator's); the B26 builder started on B26h, the validator fix, then B26i. 2% used.
+- 2026-11-19 session 39: the rig's save refusal solved (`lib.ts` wrote `trustedFolders` as a list, Droid wants a record); `session-defaults` passes with real saves, the other 15 journeys pass.
