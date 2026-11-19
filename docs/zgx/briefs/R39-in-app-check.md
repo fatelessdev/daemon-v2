@@ -93,3 +93,22 @@ As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screens
 **Bugs for the fixer:** (A) a waiting agent's chat reads "Interrupted" (R35a's fix doesn't hold live); (B) B17d's agent fold hides inside Zeron's folded work group; (C) the Mission details tab doesn't reopen after a relaunch (R38's bug 3 again, now with an accepted mission); (D) maybe: no mission header until a reload.
 
 **Rig fixes before the next check:** `front.ps1` must park the cursor away from the screen's edges (the user's taskbar auto-hides; that alone explains R38's bug 2 and R39's 6a-c); serve.ts's `MAKE_LOOPS` needs Droid to offer the Loop tool to the scripted model; New Workstream needs the seed's folder `W` as a project. Stderr: `droid-mark.svg` os error 3 in `.loaded` after the relaunch; layout warnings `ds/sidebar.luau:4300` (overflow 27.3, x12).
+
+## Rig changes for R40 (stopped mid-way at 90% of the window, session 42; continue from here)
+
+Files are under `.claude/skills/verify-droid-harness/` (git-ignored). Nothing there is proven yet.
+
+- **Why `MAKE_LOOPS` made no loop.** Loop is a deferred tool: `droid/packages/droid-core/src/tools/definitions/cli/loopCli.ts` has `deferred: true`. Droid leaves it out of the request's `tools` and lists it only in the turn's "Deferred tools" reminder, until the model loads it with `ToolSearch` (`select:Loop`). See `src/services/llmStreamingClient.ts` `prepareDeferredToolsForTurn` and `src/services/deferredTools/`. Droid's `/loop` loads it with `enableAndLoadLoopToolForSession` (`src/commands/loop.ts:185`). It is not a flag, setting, mode or autonomy gate.
+- **`wider/serve.ts` (edited, not run).** On `MAKE_LOOPS` with Loop missing, the brain calls `ToolSearch {query:"select:Loop"}`, then calls Loop twice on the next request (keyed on its own last ToolSearch call). If Loop is already in `tools`, it calls Loop at once. Still to do: add `MAKE_LOOPS` to its header comment. Loop's creates fire once at once unless `runImmediately:false`, so two extra turns follow.
+- **`wider/r26_droid.ts` (edited, not run).** New command `bun r26_droid.ts <port> loops <work>`: it opens an ordinary chat, sends `MAKE_LOOPS`, polls `daemon.list_crons {sessionId}` for 60 s, then prints `loops <session> <n>` and one JSON line per cron. Check the answer's shape first (it assumes `.crons`; `handleListCrons`, `droid-request-handler.ts:12537`).
+- **The headless proof (not done).** Start `DROID_EXECUTABLE=C:\Users\dashi\Documents\daemon-v2\droid\dist\droid.exe bun .claude/skills/verify-droid-harness/wider/serve.ts` in the background, run `r26_droid.ts <P> loops <W>`, expect `loops <id> 2`, keep the output in serve's evidence folder, then stop serve. That `droid.exe` is the build the in-app check uses.
+- **`zgx/front.ps1` (planned, not written):**
+  - Replace its `param()` with `$args` parsing (`<pid> [-NoPark]`).
+  - Park the cursor whenever it is over the window or near a screen edge. First choice is the widest free strip beside the window, at least 64 px inside the work area and the monitor's edges.
+  - When the window fills the work area (the user's 1920x1080 with an auto-hide taskbar), park it over the title bar instead: visible top plus about 21 logical px, DPI-scaled, at the window's centre. Zeron's tabs show no tooltip there (`session_tabs.luau:512`).
+  - A still cursor doesn't move zgx's pointer back: the vendored winit drops a repeated WM_MOUSEMOVE (`event_loop.rs:1952`).
+  - Keep the work-area fitting.
+  - `shot.ps1` and `shot-screen.ps1` never move the cursor, but convert their `param()` blocks to `$args` too.
+  - Update the README rows.
+- **The seed folder as a project (not started).** Read `wider/r26_seed.ts` and what feeds New Workstream's folder list (`plugins-builtin/droid/new_workstream.luau`). Make the seed register the fresh `W`, or else write the checker's steps.
+- **Then R40:** rerun R39's BLOCKED items (2 loops, 5 worktree lead, 5c palette, 6a-c) and its FAILs once `R39-fixes-handoff.md`'s bugs are fixed.
