@@ -28,4 +28,26 @@ As R26's End. Evidence goes in `.claude/skills/verify-droid-harness/evidence/<UT
 
 ## Result
 
-(not run yet)
+2026-11-19, Haiku 5.5 at high. Evidence `.claude/skills/verify-droid-harness/evidence/20261119T174137Z-r43-in-app/` (`checks.md`, shots 00-13, `zgx-stderr.log`, `launch.txt`, `check-after-launch.txt`, `check-final.txt`). 37643 kept by 26896 (`-Check` PASS after the launch and at the end). Teardown: zgx 20636, its engine 17932, serve.ts 23216 with its Droid daemon 15680 and the daemon's children; nothing of mine left. Nothing fixed (no code edited). The test data gained a branch `feature/kestrel` in W (it was missing) and project W.
+
+| Item | Result | Proof |
+|---|---|---|
+| Start: compact mode off | PASS | Settings › General, "Compact mode" unchecked (01); loops proof `loops 20da2de1… 2`, find "Loops proof mwnu7zux" (loops-proof.txt); `front.ps1`: "cursor parked 960,26" (front-1.txt) |
+| Start: project W | PASS | Settings › Projects › Add project, FATELESS, `C:/Users/dashi/AppData/Local/Temp/verify-droid-acSvJ6/work` (02); New Workstream's working-directory list has "work C:\…\verify-droid-acSvJ6\work" (03) |
+| 1 lead's row in Workstreams | PASS | "Bench lead" in the Workstreams section, made through New Workstream (folder `work`, title `Bench lead`); opened from that row (05) |
+| 1 attention card | PASS, name differs | over the composer: "Agent 7a506129 · Has 1 question for you · View Agent" (06). The brief expected "Asker". The Agents tab opened by itself, "Waiting on you" (06) |
+| 1 A, waiting words | PASS | Asker's turn foot "Waiting for your input..." when View Agent was pressed and again 30 s later (07, and the tree); not "Interrupted" |
+| 1 answer "Red" | PASS | "DONE 1. [question] Which colour? [answer] Red"; Asker Idle; the lead's question mark gone (08) |
+| 2 New Mission, then New chat | PASS | New Mission reads "Low Autonomy Mission" (09); sidebar New chat reads "Low Autonomy" (10) |
+| 2 New Mission, then Ctrl+N | PASS | New Mission reads "Low Autonomy Mission" (12); Ctrl+N reads "Low Autonomy" (13) |
+| 3 stderr (design lint) | PASS | `zgx-stderr.log`: design lint only at `screens\shell\updates.luau:861`, `ds\command_palette.luau:1940` and `:1956`; none from the droid plugin, no `loops.luau` line |
+
+**For the next session (not fixed):**
+- **The card names the agent by its id.** The card and the Agents list say "Agent 7a506129"; the fold says "Starting up Asker" and "New agent Asker". Check Factory's card title (where the desktop app takes the name from) before changing it. Shots 06, 07.
+- **The brief's item 1 has no "first message" field.** New Workstream has one name field (placeholder "What should this workstream accomplish?", 0/120). I set the title `Bench lead` there and sent `WS_SPAWN_ASKER` from the lead's composer after Start. Say which the brief means.
+- **"No worktree" was not a choice I could make.** New Workstream shows only Working directory and Branch (the branch defaulted to `main`); the Branch picker's options were not opened. R39's worktree item (base, Persistent) can't be run from this dialog as written. Check where the worktree choice lives.
+- **Stderr:** R41's four `loops.luau` design lint lines are gone. The shell's remain (`updates.luau:861`, `command_palette.luau:1940`, `:1956`), plus `ds\sidebar.luau:2333` (a duration) and `screens\shell\droid_archive.luau:54` (`lint[update-copy]`, not design lint, not the droid plugin).
+- **R42's Mission-chip FAIL is fixed for New chat** (item 2 above). Not checked: after a relaunch (this check did not relaunch).
+- **Rig:** a `&` after a `;` in bash put the 2-minute `-Check` in the foreground and the tool moved it to the background; run `-Check` as its own command, output to a file. Git Bash's `taskkill /PID` fails (path conversion): use `//PID … //T //F`. Inspector targets need the role: `role:button "Name"`, since `button "Name"` matches nothing. `shot-screen.ps1` warns "covered at (0,1078)-(1920,1138) by explorer" on every capture though no chip was covered (the window ends at 1080): check whether that warning is a false positive.
+
+**Planning session (session 43), shots 06 and 13 checked:** the card, the Agents tab by itself, the Workstreams row and the plain chip after Ctrl+N are as reported. "Agent 7a506129" is the roster's fallback name for a spawned session with no title yet, which session 33 traced to Factory's own fallback (`Tcu`, `missionV2Agents.fallbackAgentName`; `droid.rs` `agent_name`); whether Factory's card later takes the spawn's "Asker" is unchecked: read Factory's card name source before changing anything. The brief's "first message" was wrong (New Workstream has one field); later briefs send the spawn from the lead's composer.
