@@ -4,61 +4,46 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 ## Handoff prompt (paste this, or just point a new session at this file)
 
-> You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
+> You are continuing Daemon's move to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-19, end of session 43: R41's and R42's findings are all fixed, and R43 passed them in the app. The one big step left of the user's five is the upstream Zeron merge, with GPUI retired (the user's choice). Start it in a fresh 5-hour window.**
+> **State as of 2026-11-20, session 44: the upstream Zeron merge is done (`0ffdd38d`, 169 commits to `e393c4a8`), GPUI retired. Its in-app check R44 (`briefs/R44-in-app-check.md`) is next, then R43's small leftovers.**
 >
 > **Next, in this order:**
 >
-> 1. **The upstream Zeron merge** (168 commits, `upstream/main` at `c5f65ea0`; fetch again first). It is on `daemon/droid` in the main checkout, one branch (memory `one-branch`).
->    - **GPUI goes (the user, session 43, `decisions.md`).** Upstream's `fee8cfa1` "Retire the GPUI desktop app" deletes `crates/ui` (about 267,000 lines), drops GPUI from the workspace and Cargo.lock, moves `assets/` to the root and makes `apps/zeron`'s `zeron` the command line plus engine. Take all of it. Daemon's frozen GPUI harness mode (`crates/ui/src/harness/`) goes with it; git history keeps it as the behaviour reference.
->    - **Dry run** (`git merge-tree --write-tree --name-only HEAD upstream/main`):
->      - 15 content conflicts: `Cargo.lock`; zgx `src/chat.rs`, `src/main.rs`, `src/plugins/preview.rs`; `ui/ds/activity.luau` (2 hunks), `ui/ds/composer.luau` (4), `ui/ds/transcript.luau`; `ui/screens/chat/composer.luau` (2), `lane_tab.luau`, `session.luau`; `ui/templates/zeron-v2/.base.json`; `crates/engine/src/sessions.rs` (2), `titles.rs`; `crates/harness/src/lib.rs`; `crates/rpc/src/lib.rs`.
->      - 35 modify/delete in `crates/ui`: take the deletion.
->      - 125 "file location": files Daemon added under `crates/ui` that git wants to move to `assets/` or `crates/mobile/`. Drop them all. zgx uses none of Daemon's `crates/ui` icons (`droid-mark.svg`, `symbol-*.svg`, `users-group.svg` are GPUI-only), and only `apps/zeron` links `zeron-ui`.
->      - Merging only up to `fee8cfa1^` (149 commits) has just the 14 code conflicts; the retirement adds the rest.
->    - **In the same change:**
->      - Rewrite AGENTS.md's "Native, not a wrapper" paragraph that freezes the GPUI harness mode (load the `writing-for-agents` skill first).
->      - Update MEMORY.md's `install-new-builds`: there is no GPUI Daemon build to install any more; the installed `%LOCALAPPDATA%\Programs\Daemon\zeron.exe` stays until zgx is packaged as Daemon. Also update any entry or note that names `crates/ui/src/harness` as the reference (`grep -rn "crates/ui"` in `MEMORY.md`, `AGENTS.md`, `docs/`, `references/`).
->      - Retire the GPUI-only rig and skill parts (check `.claude/skills/verify-droid-harness` and `scripts/` for anything that builds or drives the GPUI app).
->    - **Overlaps to judge (AGENTS.md "Overlaps: best of both")**, each against Daemon's piece and Factory's behaviour:
->      - idle agents stopped (`c987be09` two minutes, `7c6f3e6b` 30 s for a chat open nowhere, `dd48d036`): do they stop a Droid lead's or agent's run, or Droid's daemon sessions behind a workstream?
->      - the new Auto access mode (`4b983c6c`, `31ac609b`, `2026004c`, `e934f876`) against Daemon's autonomy chip (`apps/zgx/src/droid_autonomy.rs`, B3);
->      - commands an agent leaves running, in the chat's background band (`c8ea12ce`), against B9's background tasks;
->      - warm starts (`4941b7b9`, `7661575d`, `db0fe4a3`): does Droid's harness start early, and should it?
->      - plugins loaded with the window at a relaunch (`6a4f0aa7`): recheck the Mission details opener and the timer fixes after the merge;
->      - Zeron's palette keeping its query and its lint lines (`updates.luau:861`, `command_palette.luau:1940`, `:1956`): take upstream's if it changed them.
->    - **Then:** build both binaries; the wide run (409 passed before the merge, 2 known failures); the Droid journeys (`bun .claude/skills/verify-droid-harness/drive.ts`); and a short Haiku in-app check (R44) of the main Droid paths: a New Workstream lead with its card, a mission after a relaunch, the loops pill, Mission Control.
+> 1. **R44, the in-app check after the merge** (Haiku 5.5 at high, `briefs/R44-in-app-check.md`): a lead and its card, the autonomy chip (no Auto row on Droid), a mission after a relaunch, the review card in both layouts, the loops pill, Mission Control, stderr. Check its key shots; fix what fails.
 > 2. **Small leftovers** (R43's Result):
 >    - The attention card and the Agents list name a fresh agent "Agent <id>" (Factory's fallback; does Factory's card take the spawn's title later? Read its card name source first).
 >    - Mission on a new-chat page, then a plugin page, then New chat keeps Mission (`e95ffc0e`'s note).
->    - The Mission chip after a relaunch, not rechecked.
 >    - `wider/zgx-workstreams.ts` still checks the retired Workstreams page.
 >    - The test data holds 20-odd "Release train" chats from old runs.
+>    - The journeys' shared-folder check runs `droid space write` with the `droid` on PATH (`C:\Users\dashi\bin\droid`), which has no `space`: 2 checks fail. Point the rig's sessions at the built Droid.
 > 3. Then "Do next" below: the never-ticked items, the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
 >
-> **Done in session 43** (Opus 5.5 builders, every diff reviewed; wide run 409 passed, the 2 known failures; R42 and R43 in the app):
+> **Done in session 44 (the merge, `0ffdd38d`):**
 >
-> - **R41 A:** the "missing" seeded lead was a rig gap, not an app bug. The Workstreams section lists only leads a chat in Daemon holds; the user kept that ("Keep only held leads", **deviation 218**). `84336e84` the lead cards' design lint (page tests now fail on any lint); `0ec3bff2` the Agents tab's burst test. The files link's timer fix can't be tested: no input tells the two versions apart.
-> - **R41 B** (merge `37cc069b`):
->   - `d498ed9f` C: `droid.luau` `per_team` marked its watch ask done before its timer fired; a burst of publishes at a relaunch dropped the timer, so no header and no Mission details tab.
->   - `04f8cd8a` and `e95ffc0e`: a new chat never starts in Mission (Factory `czd`), neither from the saved picks nor from New chat or Ctrl+N on a Mission new-chat page (hook `route.new_again`).
->   - `26417de4`: a reopened mission chat reads Droid's mission through `load_session` (the user's "Match Factory on reopen"); an accepted mission reads PLANNING.
->   - The header's AWAITING INPUT straight after Approve is Factory's too: Droid sends no state on accept.
-> - `8aaad7a1` the loops pill's design lint.
-> - Left to Zeron (`decisions.md`, session 43): the palette keeping its query, the lint at `updates.luau:861`.
-> - Notes: B28's and R41's keep-files merged into `reference/` (`zgx-droid-workstreams.md` new; loops in `zgx-droid-session-watch.md`; missions; plugin-UI patterns). B27's was merged in session 41.
-> - In-app: R42 (`20261119T171853Z-r42-in-app`) and R43 (`20261119T174137Z-r43-in-app`), both checked by the planning session against their key shots.
+> - Upstream fetched again (one new commit, `e393c4a8`, adds a 16th conflict in `ds/dropdown.luau`). `crates/ui` gone whole: its 35 modify/delete taken as deletions, Daemon's 125 relocated additions dropped.
+> - Conflicts kept both sides (the commit message lists each). The overlaps, judged:
+>   - upstream's Auto reviewer and Daemon's Droid card both put `review` on a tool row: Daemon's is now `droid_review`;
+>   - `AccessMode::Auto`: Droid never lists it; carried over it maps to Medium; the access chip lists Droid's levels on a Droid chat, Zeron's modes (with Auto where offered) elsewhere; the send button's hold (hook C1) and Auto-unavailable both use upstream's overlay tooltip;
+>   - idle stop and warm starts are per-driver opt-ins Droid doesn't take: a Droid run keeps its 30-minute window and starts nothing early (warming Droid would be new behaviour, not built);
+>   - the background band lists Zeron's `run_command` commands beside Droid's own (B9).
+> - AGENTS.md's GPUI paragraph rewritten (GPUI code read with `git show b81032c7:crates/ui/...`); `briefs/README.md` "Every brief" rule 4 says the same; MEMORY.md `install-new-builds` on hold until zgx is packaged; the skill's GPUI-only `features/app-drive.md` deleted and its pointers moved to `zgx-app.md`. `scripts/package-daemon-windows.ps1` still packs the GPUI `zeron.exe`: rewrite it when zgx is packaged (its Droid and keys parts carry over).
+> - Tests: zgx wide run 427 passed, the 2 known failures; engine droid/titles 56; proto droid 6; harness droid 141 passed, the 6 known `workstream_launch`; journeys 160 passed, 2 failed (the rig's `droid space`, above).
 >
 > **Repository and rig right now:**
 >
-> - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, clean, nothing pushed (about 1,600 commits ahead of origin). No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
-> - Both binaries are current for HEAD (engine rebuilt after `26417de4`; zgx touched after test-only changes).
-> - Port 37643 is the user's own Droid (pid 26896); never touch it. Nothing of session 43 is running.
-> - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. The wide run: `cargo test --locked --bin zeron-zgx plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
-> - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R43-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe. R42's and R43's rig notes: send the launch's output to a file (it holds stdout); after a relaunch the last chat comes back active; Escape twice closes the palette; a session opened from the palette's "In Sessions" row is a plain chat, never a lead, so make leads through New Workstream (add the seed's folder `W` as a project first, R39's "Rig changes for R40" step 3) and send `WS_SPAWN_ASKER` from the lead's composer.
+> - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, nothing pushed. No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
+> - Both binaries are rebuilt after the merge's last edit.
+> - Port 37643 is the user's own Droid (pid 26896); never touch it.
+> - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. Give each background build its own log file: two runs writing one log hide each other's results. The wide run: `cargo test --locked --bin zeron-zgx -- plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette zeron_v2 droid_autonomy` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
+> - Upstream builds a reply's compact layout only while compact shows (`COMPACT_SHOWN`); a test of it builds through `crate::chat::built_compact`.
+> - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R44-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe.
 > - These notes are CRLF: edit by normalising to LF and writing back CRLF; stage with `git -c core.autocrlf=false add`.
-> - **Budget seen in session 43** (Pro, one 5-hour window): two Opus builders in parallel ~50%; a follow-up to a builder that holds the context ~10-12%; a Haiku in-app check ~5%.
+> - **Budget seen in session 44** (Pro, one 5-hour window): the merge itself, done in the main session, about 20%.
+
+## Session 43 (2026-11-19; Opus planning session) (history)
+
+- R41's and R42's findings fixed, R43 passed them in the app; the user chose to retire GPUI with the upstream merge. Details in git history (`756e28ae`'s HANDOFF) and `status-log.md`.
 
 ## Session 41 (2026-11-19; Opus planning session) (history)
 
@@ -205,7 +190,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-19, end of session 43: no builder runs.** The R41 builders' keep-files are merged into `reference/`; nothing is uncommitted.
+**As of 2026-11-20, session 44: no builder runs.** The merge was done in the main session; nothing is uncommitted.
 
 ## How the user wants the work done
 
@@ -276,7 +261,7 @@ The testing policy is on `daemon/droid` (AGENTS.md "Testing rules"; proptest and
 | `briefs/B16-shared-folder.md` | B16 the Shared files tab, parts a to e (a built, `56356959`); its "Status" | The planning session |
 | `briefs/B17-roster.md` | B17 the roster (the Agents tab, agents as child chats), parts a to d | The planning session |
 | `briefs/B18-r26-fixes.md` | B18, R26's fixes, parts a to e, all built | The planning session |
-| `briefs/R26-in-app-check.md` to `briefs/R32-in-app-check.md` | The Haiku in-app checks: R26's Rules, Paths, Start, End and items (every later one builds on them; R28 adds the capture helpers), and each one's checked Result. R32 is the newest and the shortest template | The planning session |
+| `briefs/R26-in-app-check.md` to `briefs/R44-in-app-check.md` | The Haiku in-app checks: R26's Rules, Paths, Start, End and items (every later one builds on them; R28 adds the capture helpers), and each one's checked Result. R32 is the newest and the shortest template | The planning session |
 | `briefs/B15-session-actions.md` | B15 session actions in three parts (a: proxy actions and commands, context dialog; b: rewind; c: copy as Markdown, search, folder trust); its "Status" holds the running builder's handoff | The planning session |
 | `briefs/B14-spec-review.md` | B14 spec review in three parts (a: rules, proxy, question, card; b: the Plan tab; c: comments), with the user's session 22 answers | The planning session |
 | `briefs/B13-engine-accepts-only-its-daemon.md` | B13 (the user's yes, session 17): after its first check the engine still checks that 37643's daemon is the one it spawned, and closes a stray | The planning session |
