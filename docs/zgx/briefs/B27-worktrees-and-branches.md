@@ -1,4 +1,10 @@
-# B27: Worktrees and branches on zgx (session 35, not started)
+# B27: Worktrees and branches on zgx (session 35; B27a done session 39)
+
+## Where it stands (session 39, 2026-11-19)
+
+- **B27a done:** `437990ce` on `claude/zgx-upstream-merge-349f10`. `branch_choice.rs` (Factory's base, launch fields, guard, notes, slug with NFKD), op `ws_branch_rule`, Start/Discard carry the choice, engine + harness `baseBranchFromOrigin`/`pullFromOrigin`, the harness's ephemeral default gone, engine exe rebuilt. Its proptest was red on GPUI's rules, then green; zgx Droid set 241 passed. Row 103 updated (still open until B27c); factory-map row added. Map for the next builder: `briefs/b27-keep.md`.
+- **Not started:** B27b-f (the stop was the 5-hour budget, 73% after B27a). B27b starts from the keep-file: the plugin's field and panel call `ws_branch_rule` and pass `choice` + `branches` to `ws_start`; `ws_branches` (list_git_branches + list_worktree_setup_profiles) is B27b's to add.
+- **Known:** 6 of the harness's 9 `workstream_launch` tests fail on HEAD too (their mock daemon doesn't answer `daemon.check_folder_trust`); not fixed.
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs/README.md`, "Every brief". The user's go-ahead: "Okay i like them build them all" (2026-11-18).
 
