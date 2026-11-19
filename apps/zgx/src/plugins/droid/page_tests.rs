@@ -1222,7 +1222,15 @@ fn the_plan_tab_shows_a_review_and_answers_it_as_factorys_panel_does() {
     app.host.set_state("droid_plan_fixture.mode", Value::from("transcript")).unwrap();
     app.frames(5);
     let fresh = |request: &str| json!({ "reviews": { "c-new": { "kind": "spec", "plan": "x", "title": "Fresh", "request": request, "tool": "t-9", "levels": [], "handoff": false } } });
-    publish(&app, fresh("r9"));
+    // (R40 C's class: the request, then the reviews moving again before the
+    // next frame: still opened. A deferred open made in the opener's effect
+    // went with that effect's next run.)
+    let mut moved = fresh("r9");
+    moved["reviews"]["c-new"]["plan"] = json!("x, edited");
+    let droid = app.host.shared("plugin.droid.droid", Value::Nil);
+    droid.set(json_value(&fresh("r9")));
+    droid.set(json_value(&moved));
+    app.frames(5);
     assert!(app.wait_until(|_| !said(&told, "open_tab").is_empty()), "{:?}", told.borrow());
     assert_eq!(
         parsed(&told, "open_tab"),

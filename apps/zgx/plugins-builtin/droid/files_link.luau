@@ -82,9 +82,15 @@ return function(zeron: any, droid: any)
 					if type(link) ~= "table" or link.n == seen or link.at ~= chat then
 						return
 					end
-					seen = link.n
+					-- (Marked as it opens, once the frame is done: a timer
+					-- made here goes with this effect's next run; R40 C,
+					-- 2e454282.)
 					local open = M.opener(panel, link.lead)
 					ui.after(0, function()
+						if link.n == seen then
+							return
+						end
+						seen = link.n
 						open.path(link.workstream, link.path)
 					end)
 				end)

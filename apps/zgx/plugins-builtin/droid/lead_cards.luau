@@ -104,8 +104,21 @@ return function(zeron: any, droid: any, Agents: any)
 				-- (The first look only takes the baseline, spawns too.)
 				local first = not seen.baseline
 				seen.active, seen.spawned, seen.baseline = active, spawned, true
-				if fresh and not first and not seen.suppressed then
-					ui.after(0, agents_tab)
+				if fresh and not first then
+					seen.pending = true
+				end
+				-- (Opened once the frame is done, and marked then: a timer
+				-- made here goes with this effect's next run, which no
+				-- longer sees the activation as fresh, so it stays pending
+				-- until one opens it; R40 C, 2e454282.)
+				if seen.pending and not seen.suppressed then
+					ui.after(0, function()
+						if not seen.pending or seen.suppressed then
+							return
+						end
+						seen.pending = false
+						agents_tab()
+					end)
 				end
 			end)
 			return ui.column {

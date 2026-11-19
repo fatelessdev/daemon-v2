@@ -435,8 +435,15 @@ return function(zeron: any, droid: any)
 					if not x or type(x.request) ~= "string" or announced[x.request] then
 						return
 					end
-					announced[x.request] = true
+					-- (Marked as it opens, once the frame is done: a timer
+					-- made here goes with this effect's next run, so each
+					-- run asks again until one opens it; R40 C, 2e454282.)
+					local request = x.request
 					ui.after(0, function()
+						if announced[request] then
+							return
+						end
+						announced[request] = true
 						panel.open_tab {
 							kind = M.KIND,
 							title = zeron.s("plan.tab"),
