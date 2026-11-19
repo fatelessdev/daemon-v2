@@ -15,7 +15,9 @@ use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 /// The reply drawn, laid out compact or not (Settings' compact transcript).
 fn transcript_of(entry: &serde_json::Value, compact: bool) -> TestApp {
-    let shown = crate::chat::message(entry, None).expect("a reply shows");
+    // (Compact: built as the host builds it while that setting shows.)
+    let build = || crate::chat::message(entry, None).expect("a reply shows");
+    let shown = if compact { crate::chat::built_compact(build) } else { build() };
     let path = crate::ui_dir().join("review_fold_fixture.luau");
     let mut app = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, path);
@@ -70,7 +72,7 @@ fn a_waiting_reviews_call_is_the_replys_tail_not_its_groups() {
     assert!(matches!(group.field("live"), Some(Value::Bool(false))), "the group before a waiting card is not live");
     let card = &shown.field("blocks").unwrap().list()[1];
     let row = &card.field("tools").unwrap().list()[0];
-    assert!(row.field("review").is_some(), "the card's row carries its review");
+    assert!(row.field("droid_review").is_some(), "the card's row carries its review");
 
     // Another tool by an unknown name still groups.
     let other = json!({ "id": "a2", "role": "assistant", "status": "complete", "createdAt": 0, "parts": [

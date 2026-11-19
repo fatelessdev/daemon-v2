@@ -429,6 +429,9 @@ impl Autonomy {
             .unwrap_or(match access {
                 crate::AccessMode::Supervised => Autonomy::Off,
                 crate::AccessMode::AutoAcceptEdits => Autonomy::Low,
+                // (Zeron's Auto, never listed by Droid: carried over from
+                // another agent's chat, the nearest of Droid's levels.)
+                crate::AccessMode::Auto => Autonomy::Medium,
                 crate::AccessMode::FullAccess => Autonomy::High,
             })
     }

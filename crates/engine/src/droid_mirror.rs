@@ -583,6 +583,7 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
                 exit_code: old_exit_code,
                 output_truncated: old_truncated,
                 output_lines: old_output_lines,
+                review: old_review,
                 ..
             },
             MessagePart::Tool {
@@ -603,6 +604,7 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
                 exit_code,
                 output_truncated,
                 output_lines,
+                review,
             },
         ) => MessagePart::Tool {
             id,
@@ -622,6 +624,7 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
             exit_code: exit_code.or(*old_exit_code),
             output_truncated: output_truncated || *old_truncated,
             output_lines: output_lines.or(*old_output_lines),
+            review: review.or_else(|| old_review.clone()),
         },
         (
             MessagePart::Input { answers: old_answers, .. },
@@ -1460,6 +1463,7 @@ mod tests {
             exit_code: None,
             output_truncated: false,
             output_lines: None,
+            review: None,
         }
     }
 

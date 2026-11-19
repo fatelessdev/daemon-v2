@@ -111,6 +111,7 @@ mod tests {
                 exit_code: None,
                 output_truncated: false,
                 output_lines: None,
+                review: None,
             }],
             created_at: 7,
             device_id: "d".into(),

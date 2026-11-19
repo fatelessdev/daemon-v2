@@ -1,6 +1,6 @@
 --!strict
 -- Daemon: a Droid spec's or mission proposal's call in a reply, as the
--- Factory desktop app draws it (5.23 §4 C1). The row's `review` (apps/zgx/
+-- Factory desktop app draws it (5.23 §4 C1). The row's `droid_review` (apps/zgx/
 -- src/droid_spec.rs `row`) says how it stands; the chat page's handlers
 -- (`On`, screens/chat/review_open) say whether its review waits now and
 -- open it in the Plan tab.
@@ -145,7 +145,7 @@ end
 local function spec_card(now: () -> any, on: On): Node
 	local id = now().id
 	local function review(): Review
-		return now().review
+		return now().droid_review
 	end
 	local input = asked(id, review, on)
 	local function state(): string
@@ -262,7 +262,7 @@ end
 local function mission_row(now: () -> any, on: On): Node
 	local id = now().id
 	local function review(): Review
-		return now().review
+		return now().droid_review
 	end
 	local input = asked(id, review, on)
 	local function state(): string
@@ -342,7 +342,7 @@ end
 
 -- (A component: it keeps what its answered call asked.)
 M.Card = ui.component(function(props: { tool: () -> any, on: On }): Node
-	if props.tool().review.kind == "mission" then
+	if props.tool().droid_review.kind == "mission" then
 		return mission_row(props.tool, props.on)
 	end
 	return spec_card(props.tool, props.on)

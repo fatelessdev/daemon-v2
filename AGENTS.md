@@ -30,16 +30,16 @@ Every place Daemon differs from Factory gets a row in `references/factory-deviat
 
 ## Native, not a wrapper
 
-Daemon is moving from GPUI to zgx, Zeron's Luau interface (`apps/zgx`). On zgx, Droid is an ordinary harness in Zeron's own window and its features are added there as Daemon plugins and small hooks; there is no separate mode (`docs/adr/0005-droid-lives-in-zerons-zgx-interface.md`, which supersedes ADR 0003). Read `docs/zgx/HANDOFF.md` before any interface work: it holds the plan, the findings and where each piece goes. The goal is still 1:1 parity in behaviour: whatever Factory's app can do, Daemon can do.
+Daemon's interface is zgx, Zeron's Luau interface (`apps/zgx`). On zgx, Droid is an ordinary harness in Zeron's own window and its features are added there as Daemon plugins and small hooks; there is no separate mode (`docs/adr/0005-droid-lives-in-zerons-zgx-interface.md`, which supersedes ADR 0003). Read `docs/zgx/HANDOFF.md` before any interface work: it holds the plan, the findings and where each piece goes. The goal is still 1:1 parity in behaviour: whatever Factory's app can do, Daemon can do.
 
-The GPUI harness mode (`crates/ui/src/harness/` and its hooks) is frozen: keep it compiling as the behaviour reference, add nothing to it, fix only a bug the user reports. The rules below that speak of "harness mode" apply to Droid's features wherever they are drawn.
+Zeron retired its GPUI app (upstream `fee8cfa1`), and Daemon's GPUI harness mode went with it. Git history keeps it as the behaviour reference for what Daemon had already built: read it with `git show b81032c7:crates/ui/src/harness/<file>` (the last commit before the retirement merge). The rules below that speak of "harness mode" apply to Droid's features on zgx.
 
 Layout: where Zeron v3 already does what Factory's app does, use Zeron's. Where it doesn't, build the feature from Zeron's primitives, show the user a mockup, and let them decide. Never cut, shrink or bend a feature to make it fit.
 
 Workstreams, missions, Software Factory and automations must feel like first-class parts of Daemon, the way Codex or Claude Code feel in their own apps, not like a pretty shell around Droid's daemon with features missing.
 
 - Where a piece goes on zgx: something added beside Zeron's interface (a page, a panel tab, a sidebar section, a card, a banner) is a Daemon built-in plugin. Something that changes how one of Zeron's own pieces behaves or draws is a small hook in Zeron's file, filled from a plugin; a template file (Daemon's own copy of a whole Zeron file) only when most of the file would differ. A plugin and a template are different things: say which you mean.
-- Keep it modular, custom primitives included: deep modules with small interfaces, each in its own file under the harness-mode tree, reusable rather than one-off.
+- Keep it modular, custom primitives included: deep modules with small interfaces, each in its own file (a Daemon plugin's folder, or a Daemon module beside Zeron's), reusable rather than one-off.
 - No backward compatibility, migrations or fallbacks: Daemon has one user and no data worth keeping. Replace old code paths; don't keep them beside the new ones.
 
 - Daemon talks to Droid the way the Factory desktop app does: as a client of `droid daemon`, not through file reads or patches to Droid that work around the client surface.
@@ -51,7 +51,7 @@ Workstreams, missions, Software Factory and automations must feel like first-cla
 
 ## Overlaps: best of both
 
-The common case: to bring a Factory feature to life, Daemon built its own piece (a UI component, a primitive, a store, a driver path), and later upstream Zeron ships its own version of that same piece, in the GPUI app or in zgx, Zeron's next interface (`apps/zgx`). Harness mode being separate from Zeron mode changes nothing: it is built from Zeron's code and design language, so the rule holds there too. Check every upstream merge for this, and whenever you notice it, merge the two before keeping either:
+The common case: to bring a Factory feature to life, Daemon built its own piece (a UI component, a primitive, a store, a driver path), and later upstream Zeron ships its own version of that same piece, in zgx (`apps/zgx`), the engine or a shared crate. Check every upstream merge for this, and whenever you notice it, merge the two before keeping either:
 
 1. Read both side by side: behaviour, states, edge cases, wording, look, and code shape (which module is deeper, which edits less upstream code, which Zeron will keep improving).
 2. Think through what each does better and why, and what the Factory feature needs from the piece.

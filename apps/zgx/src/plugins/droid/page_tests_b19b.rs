@@ -257,7 +257,8 @@ fn stage_ops(n: usize) -> (usize, Vec<(String, String, usize)>) {
 fn path_of(d: &zgx::canvas::Draw) -> Option<&zgx::canvas::Path> {
     match d {
         zgx::canvas::Draw::Fill { path, .. } | zgx::canvas::Draw::Stroke { path, .. } | zgx::canvas::Draw::Clip { path, .. } => Some(path),
-        zgx::canvas::Draw::Restore => None,
+        zgx::canvas::Draw::Shadow { path, .. } => Some(path),
+        zgx::canvas::Draw::Restore | zgx::canvas::Draw::Image { .. } => None,
     }
 }
 

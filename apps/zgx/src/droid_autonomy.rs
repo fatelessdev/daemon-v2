@@ -27,6 +27,7 @@ fn chip_mode(mode: AccessMode) -> &'static str {
     match mode {
         AccessMode::Supervised => "supervised",
         AccessMode::AutoAcceptEdits => "edits",
+        AccessMode::Auto => "auto",
         AccessMode::FullAccess => "full",
     }
 }
@@ -46,6 +47,7 @@ fn mode_of_config(config: &Json) -> AccessMode {
     match config["access"].as_str() {
         Some("supervised") => AccessMode::Supervised,
         Some("auto-accept-edits") => AccessMode::AutoAcceptEdits,
+        Some("auto") => AccessMode::Auto,
         _ => AccessMode::FullAccess,
     }
 }
@@ -54,6 +56,7 @@ fn set_access(c: &mut Json, mode: AccessMode) {
     match mode {
         AccessMode::Supervised => c["access"] = json!("supervised"),
         AccessMode::AutoAcceptEdits => c["access"] = json!("auto-accept-edits"),
+        AccessMode::Auto => c["access"] = json!("auto"),
         AccessMode::FullAccess => {
             if let Some(map) = c.as_object_mut() {
                 map.remove("access");

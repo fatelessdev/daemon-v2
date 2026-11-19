@@ -22,7 +22,7 @@ Rules for this file (the user, 2026-11-10):
 - [no-rotator](#no-rotator): Never use the antigravity-rotator provider in pi; use antigravity/ directly
 - [droid-harness](#droid-harness): Factory Droid 1.0.0 rebuilt from recovered source lives in daemon-v2/droid on daemon/droid; branches, worktrees, parity check
 - [droid-missions-port](#droid-missions-port): User's decisions (2026-10-31) for bringing Droid missions + Mission Control into Daemon; what to mirror and where it deviates
-- [install-new-builds](#install-new-builds): Before each Daemon release build merge Zeron upstream; then replace the user's installed Daemon with it (no backup kept)
+- [install-new-builds](#install-new-builds): Before each Daemon release build merge Zeron upstream; then replace the user's installed Daemon with it (no backup kept); on hold until zgx is packaged as Daemon (GPUI retired 2026-11-20)
 - [cliproxy-quota](#cliproxy-quota): CLIProxyAPI was removed from this computer and from Daemon's code on 2026-11-06, at the user's request; older notes mentioning it are history
 - [droid-airgap-local-web](#droid-airgap-local-web): User's 2026-11-02 decisions for Droid's airgap leftovers, local FetchUrl/WebSearch (TinyFish), cache-% row, Droid titles
 - [cache-hit-forensics](#cache-hit-forensics): Where per-call cache numbers live for a Daemon/Droid session, and what the 2026-11-01 Gemini investigation found
@@ -287,6 +287,8 @@ State 2026-11-01: committed aaa65d7f (Droid exec additions) + 041e29a3 (Daemon: 
 ## install-new-builds
 
 *feedback*
+
+**On hold since 2026-11-20 (session 44):** the upstream merge retired Zeron's GPUI app, so there is no GPUI Daemon build to install any more. The installed `%LOCALAPPDATA%\Programs\Daemon\zeron.exe` (the last GPUI build) stays as it is until zgx is packaged as Daemon; then this entry applies to the zgx build. The steps below are for that day.
 
 Always install each new Daemon release build for the user (said 2026-11-01). Installed app: `%LOCALAPPDATA%\Programs\Daemon\zeron.exe` (Start menu "Daemon" points there).
 

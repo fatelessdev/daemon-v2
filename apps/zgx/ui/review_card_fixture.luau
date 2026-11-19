@@ -1,5 +1,5 @@
 -- A Droid review's card (ds/review_card) for an answered call, the chat
--- page's handlers played here: the row's `review` (`review_card.review`,
+-- page's handlers played here: the row's `droid_review` (`review_card.review`,
 -- apps/zgx/src/droid_spec.rs `row`) and what its host's run journal reads
 -- back (`review_card.input`, the proxy's `review_input`). A new card is
 -- mounted each time `review_card.n` moves.
@@ -25,7 +25,7 @@ return ui.column {
 		end
 		return ReviewCard.Card {
 			tool = function(): any
-				return { id = `t{at}`, review = now }
+				return { id = `t{at}`, droid_review = now }
 			end,
 			on = {
 				ask = function(): any

@@ -853,6 +853,7 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
         subagent_tail: None,
         exit_code: None,
         output_truncated: false,
+        review: None,
     }
 }
 
