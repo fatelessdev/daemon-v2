@@ -6,7 +6,16 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-19, session 42: B28 built and merged; R38's fixes settled. Next: the round's in-app check.**
+> **State as of 2026-11-19, end of session 42: B28 merged; R39/R40's bugs fixed headless (A `9a67d6ed`, E `bdae131a`, C `2e454282`, the timer flaw `d33cc56f` + `6ee5988a`).**
+>
+> **Next: run `briefs/R41-in-app-check.md`** (a Haiku check). Its first try was blocked because the auto-mode permission check refused to launch `wider/serve.ts`; get the user's OK for that launch first.
+>
+> Then:
+> - fix what R41 finds;
+> - add tests for the Agents-tab and files-link timer fixes;
+> - housekeeping: merge `briefs/b27-keep.md` and `briefs/B28-handoff.md` into `reference/`, then the upstream Zeron merge.
+>
+> **Earlier in session 42:**
 >
 > - **Done in session 42** (two Opus builders in parallel, both reviewed):
 >   - **B28 merged** into `daemon/droid` (`f4432f7a`): `bc374114` the loops pill (B28a), `e2c791d9` the sidebar's Workstreams section after Pinned (B28b, hook W1 in `ui/ds/sidebar.luau`; the old Workstreams page retired; row 116 closed, row 217 added). The keep-file is `briefs/B28-handoff.md` (merge it into `reference/`). Its worktree and branch are removed.
