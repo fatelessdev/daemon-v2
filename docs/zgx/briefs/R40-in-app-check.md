@@ -36,4 +36,24 @@ As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screens
 
 ## Result
 
-(Filled in by the planning session after checking the evidence.)
+2026-11-19, Haiku 5.5 at high. Evidence `.claude/skills/verify-droid-harness/evidence/20261119T134846Z-r40-in-app/`. 37643 kept by 26896 (`-Check` PASS). The planning session checked shots 12, 15 and 45 itself.
+
+| Item | Result | Proof |
+|---|---|---|
+| 1 loops pill | PASS | the pill "2 loops active · next 7:32pm", the list "SCHEDULED LOOPS 2" with rows "every 5m · next 7:32pm · ran 1×" and "every 2h · paused · ran 1×", Pause/Resume/Stop (10-14). Open: the summary counts a paused loop as active; check Factory's `Pyl` |
+| 2 Asker, bug A | BLOCKED | no attention card over the lead's composer, so View Agent was never reached; the lead's sidebar row does show the question mark (15) |
+| 2a fold, compact off | PASS | "Started 1 agent · Starting up Asker" is its own row (15) |
+| 3 worktree lead, archive guard (R38 bug 1) | PASS | path line "FATELESS > work > droid/kestrel-worktree-task"; "Delete worktree" dialog; Cancel keeps it (23, 27, 28) |
+| 3 palette after restore (bug 6) | BLOCKED | no restore control was reachable under the error banner |
+| 4 picker gear, cache row, default model | PASS (6c weak: one model) | 33-39 |
+| 5 Approve Mission (R38 bug 2) | PASS | on screen and accepted (42, 43) |
+| 5a header 5 s after approval (D) | PASS | header and Mission details tab both shown (43): D was R39's early screenshot |
+| 6 header after relaunch | PASS | 44, 45 |
+| 6 Mission details tab after relaunch (C) | **FAIL** | the panel shows its home with "Mission details" as a choice, no tab (45); the opener's log line fired at launch ("opening Mission details of e692e389… from e692e389…"), so the request is lost between `open_tab` and the panel's state |
+| 6 Spec desk pill after relaunch | not seen | unclear which of the two "Spec desk" rows held the loop |
+
+**Bugs:**
+- **(E) "Something went wrong: duplicate virtual list child key" is back.** It appears as a banner over the title bar from the first palette use onwards (shot 12). The test data has two chats named "Spec desk" pinned. `453c16ad` dedupes only the palette's item pool, so another virtual list (the palette's sections, or the sidebar) still meets a key twice. It may also have stopped the lead's attention card from drawing (item 2).
+- **(C)** as above.
+- **Small:** the defaults dialog's button reads Back (check against Factory); the mission header reads "Mission" until the proposal is accepted.
+- **Stderr:** `ds/sidebar.luau:4300` overflow warnings; a dead chat's watch retrying "Session not found" for up to 300 s.

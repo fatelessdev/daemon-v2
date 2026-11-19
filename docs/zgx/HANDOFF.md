@@ -25,7 +25,13 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 >   Then rerun the BLOCKED items (2 loops, 5 worktree lead and palette, 6a-c).
 >
-> - **R39's fixes stopped mid-way on the user's word (session 42); continue from `briefs/R39-fixes-handoff.md`.**
+> - **R40 ran (session 42; `briefs/R40-in-app-check.md`, Result checked against shots 12, 15, 45).**
+>   - **Pass:** the loops pill, the worktree lead and its archive guard, the picker gear, the cache row, Approve Mission, and the header after approval and after a relaunch. B and D are not bugs.
+>   - **Next, diagnose and fix:**
+>     - (E) the duplicate-key crash, back after `453c16ad`: two pinned "Spec desk" chats, then the palette;
+>     - (C) the Mission details tab after a relaunch: the opener fires at launch, but the tab isn't added;
+>     - then recheck A (the attention card didn't draw, maybe E's crash) and bug 6's restore.
+> - Older, R39's fixes (done: A `9a67d6ed`; B not a bug; C log line `964d0bec`; D not reproduced): `briefs/R39-fixes-handoff.md`.
 >   - Bug A's cause is found. A chat opened beside its lead (a split) gets no `chat.transcript`/`chat.transcript.head` hooks: they live only on the chat page, not in `lane_tab.luau`. So every Droid plugin place is missing in a split: the status line (hence "Interrupted"), the mission header, the Plan opener.
 >   - Its fix is in `briefs/r39fix-wip.patch` (applies cleanly). It's untested: write the red test, then apply.
 >   - B, C and D are not started. C and D may share A's cause.
