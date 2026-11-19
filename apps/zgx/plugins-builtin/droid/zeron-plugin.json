@@ -1,0 +1,23 @@
+{
+  "id": "droid",
+  "name": "Droid",
+  "version": "1.0.0",
+  "description": "Your workstreams and automations in Droid: each lead, how many agents it has and what its team needs from you; each automation, its runs and its dashboard.",
+  "entry": "init.luau",
+  "permissions": [
+    "pages.add",
+    "sessions.read",
+    "droid",
+    "ui.add",
+    "panel.tabs",
+    "navigate",
+    "compose",
+    "messages.send",
+    "models.read",
+    "models.set",
+    "web",
+    "files",
+    "network",
+    "clipboard"
+  ]
+}

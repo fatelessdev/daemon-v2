@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cea27750c5974b5924decfcb9fe393454b2f754cecab0ee644e0e4c74e6f1ccf # shrinks to s = MissionSnapshot { state: Planning, updated_at: None, title: None, working_directory: None, features: [], progress_log: [WorkerStarted { timestamp: "2026-11-18T10:00:00Z", worker_session_id: "w1", spawn_id: "", feature_id: None, model_id: None, substituted_from_model_id: None }], worker_session_ids: [], worker_states: {}, token_usage_by_session_id: {}, worker_models: {}, mission_settings: None, worker_activity: {}, worker_step: {}, agent_attention: {}, agent_attention_summary: {}, agent_attention_since: {} }
+cc fa4b969463eecc2a15b35003534bf92105367699281cad96ee65d02b7b3a081f # shrinks to s = MissionSnapshot { state: Planning, updated_at: None, title: None, working_directory: None, features: [], progress_log: [], worker_session_ids: [], worker_states: {"root": WorkerStateInfo { started_at: "2026-11-18T10:01:00Z", completed_at: None, exit_code: None }}, token_usage_by_session_id: {}, worker_models: {}, mission_settings: None, worker_activity: {}, worker_step: {}, agent_attention: {}, agent_attention_summary: {}, agent_attention_since: {} }

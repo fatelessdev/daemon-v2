@@ -59,6 +59,37 @@ pub struct DroidSessionState {
     /// desktop app's Subagents panel lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
+    /// The last of Factory's app commands a run took in place of a message
+    /// (`/compress`, `/handoff`, `/create-skill`), while it runs and until
+    /// a window takes what it came to ([`DroidSessionAction::TakeAppCommand`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_command: Option<AppCommand>,
+}
+
+/// One of Factory's app commands a Droid run took (the desktop app runs them
+/// itself: `S3`, `ly`, `J1`, R:876173-876342), and what it came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppCommand {
+    /// Counts up per session, so a window takes each outcome once.
+    pub seq: u64,
+    /// `compress`, `handoff` or `create-skill`.
+    pub name: String,
+    /// Still on its way (Droid summarizing).
+    #[serde(default)]
+    pub running: bool,
+    /// The text after the command: `/create-skill`'s workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// What a compaction answered: how many messages it replaced, and the
+    /// handoff's new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_session: Option<String>,
+    /// Why it failed, as Droid said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A subagent a session started: its invocation summary
@@ -422,6 +453,18 @@ pub fn spec_model(options: &serde_json::Map<String, Value>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DroidSessionAction {
+    /// What app command `seq` came to, taken once ([`AppCommand`]; null
+    /// when it still runs, was taken, or a later one stands).
+    #[serde(rename_all = "camelCase")]
+    TakeAppCommand { seq: u64 },
+    /// `/create-skill`'s fork made ready as the desktop app readies it
+    /// (`HZd`, R:867461-867505, steps 3-5): loaded, put in Spec mode, its
+    /// skills listed. Answers the skills' files.
+    PrepareSkillCreation,
+    /// `/create-skill`'s ready fork sent `text` as the person's message
+    /// (`HZd` step 6, `add_user_message`). Answers `{}`.
+    #[serde(rename_all = "camelCase")]
+    StartSkillCreation { text: String },
     /// The new session a spec's approval made for this client to start, once
     /// (`spec_handoff_session_created`). Answers `SpecHandoff` or null.
     TakeSpecHandoff,
@@ -473,6 +516,9 @@ pub enum DroidSessionAction {
     StopLoop { cron_id: String },
     /// The messages the session can rewind to (`[RewindPoint]`).
     RewindPoints,
+    /// "Copy as Markdown": the session as the desktop app writes it
+    /// (`C0a`); answers `{markdown}`.
+    Markdown,
     /// Rewind to just before a message (`execute_rewind`); answers
     /// `{newSessionId}`.
     #[serde(rename_all = "camelCase")]
@@ -503,6 +549,13 @@ pub enum DroidSessionAction {
     /// `delete`).
     #[serde(rename_all = "camelCase")]
     RemoveQueued { request_id: String },
+    /// A file in the session's folder, its bytes in base64
+    /// (`get_workspace_file_content`, `encoding: "base64"`), as the desktop
+    /// app reads a picture a spec names (`IWd`, R:859185). Answers
+    /// `{content, mimeType?}`, or `{failed}` with what Droid said when it
+    /// answered with an error (a connection that failed is an error).
+    #[serde(rename_all = "camelCase")]
+    WorkspaceFile { file_path: String },
 }
 
 /// A message of the person's a session can rewind to.
@@ -548,7 +601,9 @@ impl RewindPoint {
 }
 
 /// One session Droid's search found (`daemon.search_sessions`), with the
-/// first snippet of its best hit.
+/// first snippet of its best hit; and, as the desktop app's search reads it
+/// (`Che` R:922707-922717), how many hits it has and every hit's snippets,
+/// as Droid wrote them (`<mark>` on the match).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchHit {
@@ -560,6 +615,12 @@ pub struct SessionSearchHit {
     pub updated_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// `hits.length`.
+    #[serde(default)]
+    pub hit_count: usize,
+    /// Every hit's snippets, in order (`hits.flatMap(h => h.snippets)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snippets: Vec<String>,
 }
 
 impl SessionSearchHit {
@@ -579,6 +640,14 @@ impl SessionSearchHit {
                         .and_then(|hits| hits.first())
                         .and_then(|hit| hit["snippets"].as_array()?.first()?.as_str())
                         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")),
+                    hit_count: session["hits"].as_array().map_or(0, Vec::len),
+                    snippets: session["hits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|hit| hit["snippets"].as_array().into_iter().flatten())
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect(),
                 })
             })
             .collect()
@@ -625,5 +694,26 @@ mod sender_tests {
         assert_eq!(DroidSender::from_chat_key(&lead.chat_key(), "orchestrator"), Some(lead));
         assert!(DroidSender::of(&serde_json::json!({"role": "user"})).is_none());
         assert!(DroidSender::from_chat_key("chat-1", "x").is_none());
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn a_hit_counts_its_hits_and_keeps_every_snippet_as_the_app_reads_them() {
+        let hits = SessionSearchHit::from_result(&serde_json::json!({"sessions": [
+            {"sessionId": "s-1", "title": " ", "updatedAt": 5.0, "hits": [
+                {"snippets": ["a <mark>cat</mark>", "two\n<mark>cats</mark>"]},
+                {"snippets": ["three"]},
+            ]},
+            {"sessionId": "s-2", "title": "Two"},
+        ]}));
+        assert_eq!(hits[0].title, None);
+        assert_eq!((hits[0].hit_count, hits[0].snippets.len()), (2, 3), "Che: hits.length, the snippets flattened");
+        assert_eq!(hits[0].snippets[1], "two\n<mark>cats</mark>", "as Droid wrote them");
+        assert_eq!(hits[0].snippet.as_deref(), Some("a <mark>cat</mark>"));
+        assert_eq!((hits[1].hit_count, hits[1].snippets.len()), (0, 0));
     }
 }

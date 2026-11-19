@@ -107,7 +107,7 @@ mod tests {
     fn the_child_drops_the_lead_and_orchestrator_mode() {
         let mut lead = chat("lead", None, None);
         let mut config: ChatConfig = serde_json::from_value(serde_json::json!({
-            "harness": "droid", "model": "m", "reasoning": null, "sandbox": "workspace-write",
+            "harness": zeron_proto::DROID_SLUG, "model": "m", "reasoning": null, "sandbox": "workspace-write",
             "modelOptions": {"missionMode": "v2", "autonomy": "high"}, "plan": true,
         }))
         .expect("config");
@@ -125,7 +125,7 @@ mod tests {
         let mut lead = chat("lead", None, None);
         lead.config = Some(
             serde_json::from_value(serde_json::json!({
-                "harness": "droid", "model": "lead-model", "reasoning": "high", "sandbox": "workspace-write",
+                "harness": zeron_proto::DROID_SLUG, "model": "lead-model", "reasoning": "high", "sandbox": "workspace-write",
                 "modelOptions": {"missionMode": "v2", "droidAutonomy": "high"},
             }))
             .expect("config"),

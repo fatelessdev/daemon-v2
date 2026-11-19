@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 /// `devin`, …) and safe as a directory name on every platform.
 pub const REGISTRY_SLUG_PREFIX: &str = "acp.";
 
+/// [`HarnessId::Droid`]'s wire slug. Registry-shaped on purpose: stock Zeron
+/// clients, built without Droid, refuse an unknown built-in slug but decode
+/// any `acp.*` one as a registry agent, so they can still hold, send with
+/// and switch to a Droid chat. `daemon-droid`, not the registry's own
+/// `factory-droid`, so a stock desktop never takes it for its generic ACP
+/// Droid. [`HarnessId::from_slug`] claims it before the registry branch.
+pub const DROID_SLUG: &str = "acp.daemon-droid";
+
 /// An agent added from the ACP registry, by its interned slug
 /// (`acp.<registry id>`). Interned so [`HarnessId`] stays `Copy` and its
 /// slug `&'static`: the set is bounded by what a device has ever added or
@@ -18,9 +26,11 @@ pub struct RegistryAgent(&'static str);
 impl RegistryAgent {
     /// The agent for a registry id (`gemini`), or `None` for one that isn't
     /// a registry id (the registry's ids are lowercase letters, digits, `-`,
-    /// `_` and `.`, at most 64 long).
+    /// `_` and `.`, at most 64 long). Droid's id ([`DROID_SLUG`]) is never
+    /// one: that slug is [`HarnessId::Droid`].
     pub fn new(registry_id: &str) -> Option<Self> {
-        let valid = !registry_id.is_empty()
+        let valid = DROID_SLUG.strip_prefix(REGISTRY_SLUG_PREFIX) != Some(registry_id)
+            && !registry_id.is_empty()
             && registry_id.len() <= 64
             && registry_id
                 .bytes()
@@ -128,7 +138,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "antigravity",
                     "muse",
                     "mock",
-                    "droid",
+                    DROID_SLUG,
                     "acp.<registry id>",
                 ],
             )
@@ -170,13 +180,17 @@ impl HarnessId {
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
             HarnessId::Mock => "mock",
-            HarnessId::Droid => "droid",
+            HarnessId::Droid => DROID_SLUG,
             HarnessId::Registry(agent) => agent.slug(),
         }
     }
 
     /// Inverse of [`Self::as_str`]; `None` for a slug this build does not know.
     pub fn from_slug(slug: &str) -> Option<HarnessId> {
+        // Droid's slug is registry-shaped: claim it before the registry does.
+        if slug == DROID_SLUG {
+            return Some(HarnessId::Droid);
+        }
         if let Some(agent) = RegistryAgent::from_slug(slug) {
             return Some(HarnessId::Registry(agent));
         }
@@ -215,6 +229,28 @@ mod registry_slug_tests {
             assert_eq!(HarnessId::from_slug(bad), None, "{bad}");
         }
         assert!(serde_json::from_value::<HarnessId>(serde_json::json!("nope")).is_err());
+    }
+
+    #[test]
+    fn droid_wears_a_registry_shaped_slug_but_stays_droid() {
+        assert_eq!(HarnessId::Droid.as_str(), "acp.daemon-droid");
+        assert_eq!(HarnessId::from_slug("acp.daemon-droid"), Some(HarnessId::Droid));
+        assert_eq!(HarnessId::Droid.registry(), None);
+        assert_eq!(serde_json::to_value(HarnessId::Droid).unwrap(), serde_json::json!("acp.daemon-droid"));
+        let back: HarnessId = serde_json::from_value(serde_json::json!("acp.daemon-droid")).unwrap();
+        assert_eq!(back, HarnessId::Droid);
+        // No registry agent can carry Droid's slug.
+        assert_eq!(RegistryAgent::new("daemon-droid"), None);
+        assert_eq!(RegistryAgent::from_slug("acp.daemon-droid"), None);
+        // The old slug is gone, with no fallback.
+        assert_eq!(HarnessId::from_slug("droid"), None);
+        assert!(serde_json::from_value::<HarnessId>(serde_json::json!("droid")).is_err());
+        // Real registry agents, the registry's own Factory Droid among them,
+        // stay registry agents.
+        for slug in ["acp.gemini", "acp.factory-droid"] {
+            let id = HarnessId::from_slug(slug).expect(slug);
+            assert_eq!(id.registry().map(RegistryAgent::slug), Some(slug));
+        }
     }
 }
 
@@ -511,10 +547,30 @@ pub struct Model {
     /// mirroring the Electron app's `ModelInfo.description`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Where the model is served from, for a harness that reaches models
+    /// through several providers (Pi signed in to both Codex and OpenCode
+    /// can list the same model twice). `None` for a harness with one source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ModelProvider>,
     #[serde(default)]
     pub reasoning_levels: Vec<ReasoningLevel>,
     #[serde(default)]
     pub options: Vec<ModelOption>,
+    /// The harness's own default: what a chat that names no model runs. A
+    /// catalog lists its rows best-first, so the default need not lead it;
+    /// clients pick the marked row and fall back to the first row when none
+    /// is marked (catalogs from older engines mark none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+}
+
+/// A model's provider: its stable id as the harness names it (`openai-codex`,
+/// `opencode`) and its name as people say it (`Codex`, `OpenCode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProvider {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -985,6 +1041,14 @@ pub struct SlashCommand {
     pub input_hint: Option<String>,
 }
 
+/// One image embedded in a tool result, held only until the engine stores
+/// a copy under the profile uploads directory. Never journaled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResultImage {
+    pub name: String,
+    pub data_base64: String,
+}
+
 /// A file modification carried inline on a tool result (ACP
 /// `ToolCallContent::Diff`). `old_text: None` means a new file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1110,6 +1174,13 @@ pub enum AgentEvent {
         /// Inline file diff for edit-shaped tools (ACP `Diff` content).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<ToolDiff>,
+        /// Uploads paths of images that were embedded in this result. The
+        /// engine fills this before journaling; adapters leave it empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preview_paths: Vec<String>,
+        /// In-memory image bytes for the engine to store. Never serialized.
+        #[serde(skip)]
+        image_payloads: Vec<ToolResultImage>,
         /// A command's exit status, when the harness reported one (Claude
         /// Code's Bash, Codex's command execution). Absent for other tools,
         /// a command still running in the background, or one that never ran.
@@ -1155,8 +1226,9 @@ pub enum AgentEvent {
         output_tokens: u64,
     },
     /// The agent advertised (or changed) its slash-command set — ACP
-    /// `available_commands_update`. The engine caches the latest list per
-    /// harness for the composer's `/` popup; never persisted to docs.
+    /// `available_commands_update`. Never persisted to docs, and no engine
+    /// code keeps it: the `/` popup asks `ListCommands` (Daemon: the Droid
+    /// driver keeps its runs' last list per session for that).
     #[serde(rename_all = "camelCase")]
     AvailableCommands {
         commands: Vec<SlashCommand>,

@@ -4,6 +4,7 @@
 //! with the chat. Only the chat's host can reach the daemon that holds it.
 use zeron_harness::droid::ChatChange;
 use zeron_proto::HarnessId;
+use zeron_proto::droid_session::{AUTONOMY_OPTION, Autonomy};
 
 use crate::workspace_host::WorkspaceHost;
 
@@ -44,6 +45,35 @@ pub(crate) fn session_model(workspace: &WorkspaceHost, chat_id: &str, model: &st
     config.model = Some(model.to_owned());
     if let Err(error) = workspace.set_chat_config(chat_id, &config) {
         tracing::warn!(%chat_id, %error, "chat did not take its Droid session's model");
+    }
+}
+
+/// The chat follows the mode and autonomy level its Droid session moved to,
+/// as the desktop app's composer shows the session's own
+/// (`settings_updated` → `applyInteractionSettings`, R:100820-100830): an
+/// approved spec takes the chat out of plan mode at the level picked. Only
+/// what the session reported moves; the level is kept as a child chat's is
+/// ([`crate::droid_child::seed`]).
+pub(crate) fn session_mode(workspace: &WorkspaceHost, chat_id: &str, plan: Option<bool>, autonomy: Option<&str>) {
+    let Ok(Some(chat)) = workspace.chat(chat_id) else {
+        return;
+    };
+    let Some(mut config) = chat.config.filter(|c| c.harness == HarnessId::Droid) else {
+        return;
+    };
+    let before = config.clone();
+    if let Some(plan) = plan {
+        config.plan = plan;
+    }
+    if let Some(level) = autonomy.and_then(Autonomy::from_wire) {
+        config.model_options.insert(AUTONOMY_OPTION.to_owned(), serde_json::json!(level.wire()));
+        config.access = level.access();
+    }
+    if config == before {
+        return;
+    }
+    if let Err(error) = workspace.set_chat_config(chat_id, &config) {
+        tracing::warn!(%chat_id, %error, "chat did not take its Droid session's mode");
     }
 }
 

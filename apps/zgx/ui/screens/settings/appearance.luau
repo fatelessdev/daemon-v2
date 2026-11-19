@@ -8,6 +8,7 @@ local ds = require("@ds")
 local material = require("@ds/material")
 local math_ = require("@ds/math")
 local appearance = require("@app/screens/shell/appearance")
+local chat_wallpaper = require("@app/screens/shell/chat_wallpaper")
 local search = require("@app/screens/settings/search")
 local prefs = require("@app/screens/settings/prefs")
 local host = require("@app/screens/settings/host")
@@ -42,6 +43,8 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "wallpaper", title = ui.t("settings.appearance.wallpaper.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.wallpaper.terms") },
 	{ key = "wallpaper_image", title = ui.t("settings.appearance.wallpaper.image.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.wallpaper.image.terms") },
 	{ key = "effect", title = ui.t("settings.appearance.effect.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.effect.terms") },
+	-- (Daemon: screens/shell/chat_wallpaper.)
+	{ key = "wallpaper_in_chats", title = ui.t("settings.appearance.wallpaper_in_chats.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.wallpaper_in_chats.terms") },
 })
 
 local function row(key: string, props: any): Node
@@ -368,6 +371,12 @@ function M.view(): Node
 					description = ui.t("settings.appearance.glass.description"),
 					control = ds.Switch { value = material.frosted, label = ui.t("settings.appearance.glass.label") },
 				}),
+				-- The accent in more places (ds.look `accented`).
+				row("accented", {
+					label = ui.t("settings.appearance.accented.label"),
+					description = ui.t("settings.appearance.accented.description"),
+					control = ds.Switch { value = ds.look.accented, label = ui.t("settings.appearance.accented.label") },
+				}),
 			},
 		},
 		-- Every move the app makes asks ds/motion: on, they land at once.
@@ -624,6 +633,15 @@ function M.view(): Node
 								return ui.t(`settings.appearance.effect.{appearance.effect:get()}.description`):get()
 							end,
 							control = wallpaper.EffectSelect(appearance.effect),
+						})),
+						-- Daemon: the wallpaper behind open chats too
+						-- (screens/shell/chat_wallpaper), while there is one.
+						later(function(): boolean
+							return appearance.showing:get() ~= "none"
+						end, row("wallpaper_in_chats", {
+							label = ui.t("settings.appearance.wallpaper_in_chats.label"),
+							description = ui.t("settings.appearance.wallpaper_in_chats.description"),
+							control = ds.Switch { value = chat_wallpaper.on, label = ui.t("settings.appearance.wallpaper_in_chats.label") },
 						})),
 					},
 				},

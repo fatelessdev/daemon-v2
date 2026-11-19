@@ -34,11 +34,30 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     ("zeron.locale", None),
     // The session page's session, as an id (what a record is found by).
     ("zeron.page_session", None),
+    // Daemon (H3, findings 5.22): the panel on show, `{ key, open, tab }`
+    // (ui/screens/panel/panel_shown): no more than the route says.
+    ("zeron.panel_shown", None),
+    // Daemon (B16e): a file link into a Droid workstream's shared folder,
+    // claimed by the chat (ui/screens/chat/droid_links), for the Droid
+    // plugin to open: `{ n, at, lead, workstream, path }`.
+    ("chat.droid_link", None),
+    // Daemon (hook M1, B26h): the model picker's gear asking the Droid
+    // plugin for "Set defaults for {mode} Mode": `{ seq, session, mode }`
+    // (ui/screens/chat/chat_modes).
+    ("chat.mode_defaults_asked", None),
+    // Daemon (hook A1, B27f): a Droid chat's archive handed to the Droid
+    // plugin, which asks the delete dialog first when it is its managed
+    // worktree's last live session: `{ n, chat }`
+    // (ui/screens/shell/droid_archive).
+    ("chat.droid_archive", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
     ("zeron.device", Some("zeron.devices")),
     ("zeron.devices", Some("zeron.devices")),
+    // The draft in the window's composer, for a plugin allowed "draft":
+    // `{ session, text, attachments = { { kind, name } } }`, never a path.
+    ("zeron.draft", Some("zeron.draft")),
     // Whether the window shows and is in front (the SDK's `zeron.window`):
     // work no one would see waits for it.
     ("zgx.window.shown", None),
@@ -60,16 +79,34 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
 /// each needs: the sidebar's filter (`{ statuses, by }`, the shell's), for
 /// a plugin allowed "ui.change" on the sidebar or its rows (it's one virtual
 /// list, so the shell filters its sessions by this instead).
-pub const SHARED_WRITE: &[(&str, &str)] = &[("sidebar.filter", "zeron.sidebar.filter")];
+pub const SHARED_WRITE: &[(&str, &str)] = &[
+    ("sidebar.filter", "zeron.sidebar.filter"),
+    // Daemon: a mode asked of a new chat (screens/chat/chat_modes: Droid's
+    // Mission, HM1), "compose"'s.
+    ("chat.mode_asked", "zeron.compose"),
+    // Daemon: the words a person's message shows as (ds/transcript: Droid's
+    // `/readiness-report`), "ui.add"'s.
+    ("chat.prompt_lines", UI_ADD),
+];
 
 /// The selectors a "ui.change" plugin names to be allowed the sidebar's
 /// filter.
 const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
 
+/// Daemon (H3): the capability lending the selection, the "droid"
+/// permission's.
+pub const SELECTION: &str = "daemon.selection";
+
 /// The app's actions plugins may call, by the capability each needs.
 pub const ACTIONS: &[(&str, &str)] = &[
     ("zeron.open", "zeron.navigate"),
     ("zeron.compose.insert", "zeron.compose"),
+    // Daemon (142): the composer given the keys (`Plu` R:900984-900987).
+    ("zeron.compose.focus", "zeron.compose"),
+    // Daemon (H3): the selection with its ends, and ending it
+    // (src/selection_ends.rs), for the Plan tab's comments.
+    ("daemon.selection", SELECTION),
+    ("clear_selection", SELECTION),
 ];
 
 /// Screens no plugin may replace, whatever it was allowed: allowing
@@ -77,9 +114,9 @@ pub const ACTIONS: &[(&str, &str)] = &[
 pub const NEVER_REPLACED: &[&str] = &["@app/screens/plugins", "@app/screens/shell/settings"];
 
 /// Each plugin's own actions (`plugin.<id>.<name>`).
-pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "github_call", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "menu_run", "compose_comment", "file", "block"];
+pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "close_tab", "add_page", "github_watch", "github_call", "droid_call", "droid_watch", "droid_watch_automations", "droid_watch_session", "droid_watch_listeners", "droid_watch_progress", "droid_watch_reviews", "droid_watch_files", "droid_watch_roster", "droid_watch_mission", "droid_watch_missions", "droid_turn_word", "droid_rule", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "agents", "menu_run", "compose_comment", "file", "block", "palette_source", "draft", "draft_of"];
 /// Each plugin's own shared state, to read (`plugin.<id>.<name>`).
-pub const OWN_SHARED: &[&str] = &["calls", "inbox", "records", "github", "store", "settings", "locales", "menu_items", "composed"];
+pub const OWN_SHARED: &[&str] = &["calls", "inbox", "records", "github", "droid", "store", "settings", "locales", "menu_items", "composed", "drafts"];
 
 /// The capability naming plugin `id`'s own calls and actions.
 pub fn own(id: &str) -> Capability {
@@ -236,6 +273,9 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
             // Zeron's GitHub, lent by proxy: the host checks it on each ask
             // (`github`), and no token reaches the plugin.
             "github" | "github.write" => {}
+            // Daemon's Droid, lent by proxy: the host checks it on each ask
+            // (plugins/droid.rs).
+            "droid" => out.push(named(SELECTION)),
             // Links go where Zeron opens links; the host checks each.
             "links.open" => {}
             // The programs its manifest names: the host checks each run
@@ -243,12 +283,18 @@ pub fn capabilities(id: &str, permissions: &[String], change: &[String], replace
             "commands" => {}
             // Banners go through Zeron's own, under its Settings.
             "notifications" => {}
+            // The agents' usage, accounts and models: the engine checks each
+            // ask against what this device allowed (`plugin.<id>.agents`).
+            "usage.read" | "accounts.read" | "accounts.switch" | "accounts.pin" | "models.read" | "models.set" | "messages.send" => {}
             // Its own tabs and pages: Zeron draws a placeholder of each,
             // which only this plugin may fill (replace).
             "panel.tabs" => out.push(Capability::OverrideElement(tab_selector(id))),
             "pages.add" => out.push(Capability::OverrideElement(page_selector(id))),
             "navigate" => out.push(named("zeron.navigate")),
             "compose" => out.push(named("zeron.compose")),
+            // Reading the composer's draft (`zeron.draft`); taking it and
+            // putting it back are its own action's, checked by the host.
+            "draft" => out.push(named("zeron.draft")),
             "devices" => out.push(named("zeron.devices")),
             "network" => out.push(Capability::Fetch),
             "clipboard" => out.push(Capability::Clipboard),
@@ -389,6 +435,15 @@ mod tests {
         assert!(!got.contains(&Capability::OverrideElement("@app/screens/chat".into())));
         assert!(!got.contains(&Capability::OverrideModule("#composer-toolbar".into())));
         assert!(!got.iter().any(|c| matches!(c, Capability::Override(_))));
+    }
+
+    /// "draft" reads the composer's draft; "compose" alone never does.
+    #[test]
+    fn only_draft_reads_the_draft() {
+        let draft = Capability::Named("zeron.draft".into());
+        assert_eq!(capabilities("stash", &s(&["draft"]), &[], &[]), vec![own("stash"), draft.clone()]);
+        assert!(!capabilities("x", &s(&["compose"]), &[], &[]).contains(&draft));
+        assert!(SHARED_READ.contains(&("zeron.draft", Some("zeron.draft"))));
     }
 
     #[test]

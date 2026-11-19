@@ -373,6 +373,13 @@ async fn serve(socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>
                         let _ = sink.send(Message::text(answer.to_string())).await;
                         continue;
                     }
+                    // Every folder trusted, as a trusted daemon answers.
+                    "daemon.check_folder_trust" => {
+                        let path = frame["params"]["path"].clone();
+                        let answer = response(&id, json!({"isTrusted": true, "trustRootPath": path, "promptRequired": false}));
+                        let _ = sink.send(Message::text(answer.to_string())).await;
+                        continue;
+                    }
                     "daemon.list_available_sessions" => {
                         let answer = response(&id, json!({"sessions": replayed_sessions(&replay.home)}));
                         let _ = sink.send(Message::text(answer.to_string())).await;

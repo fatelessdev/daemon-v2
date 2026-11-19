@@ -42,7 +42,7 @@ export type Draft = Transcript.Draft
 -- What the agent asks, waiting on an answer: an approval, or a question.
 export type Ask = {
 	request: string,
-	kind: "approval" | "question",
+	kind: "approval" | "question" | "review",
 	approval: any?,
 	question: any?,
 }
@@ -57,12 +57,20 @@ export type Session = {
 	-- Its folder on that device.
 	cwd: string?,
 	harness: string?,
+	-- The agent its config records (nil until that's known): whose `/` list
+	-- its composer reads when the catalog doesn't name its model.
+	agent: string?,
 	model: string?,
+	-- Its model's name: its catalog's, else its id (chat.rs `session_value`).
+	model_label: string?,
 	effort: string?,
 	fast: boolean?,
 	-- The choices made of the model's options (option id to choice id).
 	options: { [string]: string }?,
 	access: string?,
+	-- Daemon: its agent's own access levels, `access` one of them (a Droid
+	-- chat's autonomy: screens/chat/access_levels); nil, Zeron's three.
+	access_levels: { ds.ComposerLevel }?,
 	plan: boolean?,
 	-- A turn is running.
 	running: boolean?,
@@ -133,6 +141,20 @@ function M.open(id: string?)
 	ui.invoke("chat.open", id)
 end
 
+-- A new chat on Cloud, opened before Cloud has made it (`req`: the send it
+-- will get, its `session` the id it's made with): known to the host as a chat
+-- on Cloud, its first message showing, sending. `created` once Cloud has made
+-- it (the host watches it then); `create_failed` if Cloud didn't.
+function M.creating(req: Request)
+	ui.invoke("chat.creating", req)
+end
+function M.created(id: string)
+	ui.invoke("chat.created", id)
+end
+function M.create_failed(id: string)
+	ui.invoke("chat.create_failed", id)
+end
+
 -- A message's id, made here so its prompt shows the moment it's sent
 -- (`T.send`) and stays the same row when the engine's copy arrives.
 function M.new_id(): string
@@ -169,6 +191,13 @@ end
 -- promise of its path, nil when the clipboard holds none.
 function M.paste_image(): any
 	return ui.call("chat.paste_image", nil)
+end
+
+-- A send in this device's outbox (still uploading, or stopped) taken out for
+-- good, with its prompt shown as on its way: a promise of whether it was
+-- still there. An engine from before it can refuses it "unsupported".
+function M.remove_held(id: string, item: string, message: string?): any
+	return ui.call("chat.remove_held", { id = id, item = item, message = message })
 end
 
 -- A prompt that wasn't delivered, sent again.
@@ -267,11 +296,14 @@ end
 -- chat shown's running turn, as Zeron's does (settings.rs
 -- `escape_stops_active_agent`). True if it did.
 -- The same for a chat beside the one shown (a side chat with the keyboard).
-function M.escape_chat(id: string, running: boolean): boolean
+-- Daemon: never a chat whose Droid review waits (`ask` a review), as
+-- Factory's `disableEscapeInterrupt` for a pending spec or proposal
+-- (R:880196), panel open or not.
+function M.escape_chat(id: string, running: boolean, ask: any?): boolean
 	if shared.let_go() then
 		return true
 	end
-	if not prefs.escape_stops:peek() or not running then
+	if not prefs.escape_stops:peek() or not running or (type(ask) == "table" and ask.kind == "review") then
 		return false
 	end
 	M.interrupt(id)
@@ -288,7 +320,7 @@ function M.escape(): boolean
 	end
 	local now = route.current:peek()
 	local s = M.session:peek()
-	if now.name ~= "session" or not s or s.id ~= now.session or not s.running then
+	if now.name ~= "session" or not s or s.id ~= now.session or not s.running or (s.ask and s.ask.kind == "review") then
 		return false
 	end
 	M.interrupt(s.id)

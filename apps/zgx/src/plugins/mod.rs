@@ -32,11 +32,15 @@ pub mod consent;
 pub mod elements;
 #[cfg(target_os = "macos")]
 pub mod file_events;
+#[cfg(windows)]
+#[path = "file_events_windows.rs"]
+pub mod file_events;
 pub mod grants;
 pub mod live;
 pub mod records;
 pub mod surfaces;
 pub mod github;
+pub mod droid;
 pub mod store;
 pub mod commands;
 pub mod db;
@@ -54,6 +58,7 @@ pub mod host_bar;
 pub mod locales;
 pub mod network;
 pub mod plugin_menus;
+pub mod palette_sources;
 
 use std::{
     cell::{Cell, RefCell},
@@ -74,7 +79,7 @@ use crate::engine::{
 };
 
 /// How often the templates folder is looked at for a change, where the
-/// kernel doesn't say (not macOS, or its watch couldn't be made). A look
+/// kernel doesn't say (not macOS or Windows, or its watch couldn't be made). A look
 /// that finds nothing changed is a stat of each file, off the UI thread,
 /// and composes nothing.
 const TEMPLATES_LOOK: Duration = Duration::from_secs(2);
@@ -196,17 +201,7 @@ type Store = (Shared, serde_json::Map<String, Json>);
 struct Gh {
     shared: Option<Shared>,
     prs: serde_json::Map<String, Json>,
-    watches: HashMap<String, PrWatch>,
-}
-
-/// A session's pull request watch: what it's of (`key`, `params`), the
-/// watch (none while it waits to start again, having ended), and how long
-/// it waits when it ends.
-struct PrWatch {
-    key: String,
-    params: Json,
-    watch: Option<Watch>,
-    retry: github::Retry,
+    watches: github::Watches<Watch>,
 }
 
 pub struct Bridge {
@@ -227,6 +222,9 @@ pub struct Bridge {
     /// The ids whose `plugin.<id>.*` are registered.
     exposed: RefCell<HashSet<String>>,
     calls: RefCell<HashMap<String, Calls>>,
+    /// Daemon: the plugins' searches in the command palette
+    /// (palette_sources.rs).
+    palette: palette_sources::PaletteSources,
     inbox: RefCell<HashMap<String, Inbox>>,
     item_menus: RefCell<BTreeMap<String, Vec<Value>>>,
     toasted: RefCell<HashMap<String, Instant>>,
@@ -280,6 +278,8 @@ pub struct Bridge {
     /// Each plugin's GitHub ("github", lent by proxy): what it hears of the
     /// sessions it shows, and the engine's watches of them (`github`).
     gh: RefCell<HashMap<String, Gh>>,
+    /// Each plugin's Droid ("droid", lent by proxy; droid.rs).
+    droid: RefCell<droid::Window>,
     /// Each plugin's storage (`zeron.store`): its `plugin.<id>.store` and
     /// what it holds, kept in `<data>/plugins/.storage/<id>.json`.
     stores: RefCell<HashMap<String, Store>>,
@@ -463,6 +463,88 @@ pub(crate) fn comment(asked: &Value, shown: &str) -> Option<Value> {
     Some(json_value(&out))
 }
 
+/// The longest key a plugin keeps a taken draft under.
+const DRAFT_KEY: usize = 64;
+
+/// A plugin's ask of the composer's draft (`zeron.take_draft`,
+/// `put_draft`, `swap_draft`, `drop_draft`), held to `{ op, key }`: `op`
+/// one of "take", "put", "swap" or "drop", `key` 1 to 64 characters with
+/// no control characters. Anything else is refused.
+pub(crate) fn draft_ask(asked: &Value) -> Option<Value> {
+    let op = asked.field("op").map(text)?;
+    let key = asked.field("key").map(text)?;
+    let valid_key = !key.is_empty() && key.chars().count() <= DRAFT_KEY && !key.chars().any(char::is_control);
+    if !matches!(op.as_str(), "take" | "put" | "swap" | "drop") || !valid_key {
+        return None;
+    }
+    Some(Value::record([("op", Value::from(op.as_str())), ("key", Value::from(key.as_str()))]))
+}
+
+/// What `zeron.compose` asks of the composer: its words alone (added to
+/// the draft shown, as ever), or with `{ text, replace, session }` (the
+/// draft's words replaced, or a chat named other than the one shown).
+pub(crate) fn compose(asked: &Value) -> Value {
+    let Some(words) = asked.field("text") else {
+        return Value::from(text(asked).as_str());
+    };
+    let words = match words {
+        Value::Str(_) | Value::Text(_) => words.clone(),
+        _ => Value::from(""),
+    };
+    let mut fields = vec![
+        ("text", words),
+        ("replace", Value::from(matches!(asked.field("replace"), Some(Value::Bool(true))))),
+    ];
+    if let Some(session) = asked.field("session").map(text).filter(|s| !s.is_empty()) {
+        fields.push(("session", Value::from(session.as_str())));
+    }
+    Value::record(fields)
+}
+
+/// The app's shared states a chat's draft lives in (screens/chat/shared),
+/// each read with the value the app starts it at: read before the app has
+/// made one, it's made as the app would.
+const DRAFT_HERE: &str = "chat.composer.here";
+const DRAFT_TEXT: &str = "chat.composer.text";
+const DRAFT_CARGO: &str = "chat.composer.cargo";
+const DRAFTS_KEPT: &str = "chat.composer.drafts";
+
+/// What a draft carries, as plugins are told it (as `zeron.draft()` says
+/// it, screens/plugins): each chip's kind and name, never a file's path.
+fn draft_attachments(cargo: &Value) -> Value {
+    let said = |item: &Value, field: &str, or: &str| match item.field(field) {
+        Some(v @ Value::Str(_)) => v.clone(),
+        _ => Value::from(or),
+    };
+    vlist(cargo.items().iter().map(|item| Value::record([("kind", said(item, "kind", "file")), ("name", said(item, "name", ""))])).collect())
+}
+
+/// Chat `session`'s draft, for `zeron.draft_of` ("draft"): out in the
+/// composer (`here` its chat, "" a new chat's; `shown` its words, `cargo`
+/// its chips) or kept for it (`kept`, by chat). Its words as typed, what it
+/// carries, and its chat (none for a new chat's). A chat with no draft has
+/// no words and carries nothing.
+pub(crate) fn draft_of(session: &str, here: &Value, shown: &Value, cargo: &Value, kept: &Value) -> Value {
+    let (words, carried) = if session == text(here) {
+        (shown.clone(), cargo.clone())
+    } else {
+        let d = kept.field(session);
+        (
+            d.and_then(|d| d.field("text")).cloned().unwrap_or_default(),
+            d.and_then(|d| d.field("cargo")).cloned().unwrap_or_default(),
+        )
+    };
+    let words = match words {
+        Value::Str(_) | Value::Text(_) => words,
+        _ => Value::from(""),
+    };
+    let mut fields = vec![("text", words), ("attachments", draft_attachments(&carried))];
+    if !session.is_empty() {
+        fields.push(("session", Value::from(session)));
+    }
+    Value::record(fields)
+}
+
 /// Plugins for the main window `cx` shows `host` in.
 pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     expose_surface(host);
@@ -485,6 +567,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         loaded: RefCell::default(),
         exposed: RefCell::default(),
         calls: RefCell::default(),
+        palette: Default::default(),
         inbox: RefCell::default(),
         item_menus: RefCell::default(),
         toasted: RefCell::default(),
@@ -510,6 +593,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         pages_shared: host.shared("plugins.pages", vlist(Vec::new())),
         view: RefCell::default(),
         gh: RefCell::default(),
+        droid: RefCell::default(),
         stores: RefCell::default(),
         settings: RefCell::new(settings::Book::new(settings::storage_dir())),
         settings_list: host.shared("plugins.settings", vlist(Vec::new())),
@@ -534,6 +618,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         if let Some(b) = weak.upgrade() {
             let (sources, list) = b.sources(true);
             b.publish_records(&sources, &list);
+            b.github_wake(&list);
         }
     });
     *bridge.records_effect.borrow_mut() = Some(effect);
@@ -555,17 +640,22 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     });
 
     // Your templates, looked at as they change: as the kernel says they
-    // did (macOS), so an idle window doesn't wake for them; elsewhere,
-    // looked at twice a second.
+    // did (macOS's FSEvents, Windows' directory change notifications), so
+    // an idle window doesn't wake for them; elsewhere, looked at every
+    // `TEMPLATES_LOOK`. (On Windows the timed look cost about 6% of a core
+    // at idle: each look's `publish_page` → `elements_report` walks, reads
+    // and scans every script on the UI thread.) Where Windows may not hear a
+    // change (a folder it can't read, a reader that stopped), it looks on the
+    // timer too until it can.
     let weak = Rc::downgrade(&bridge);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let events = file_events::FileEvents::new();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if let Some(events) = &events {
         *bridge.rewatch.borrow_mut() = Some(events.poke());
     }
     cx.tasks.spawn(async move {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(mut events) = events {
             loop {
                 {
@@ -576,7 +666,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     events.watch(files, dirs);
                     b.look();
                 }
-                if !events.changed().await {
+                #[cfg(windows)]
+                let more = events.changed_or_every(TEMPLATES_LOOK).await;
+                #[cfg(target_os = "macos")]
+                let more = events.changed().await;
+                if !more {
                     return;
                 }
             }
@@ -641,7 +735,7 @@ thread_local! {
 
 /// `work` on a thread of its own, its result once done (none if it panicked):
 /// a look's file work, which reads folders of a thousand files.
-async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tell, mut heard) = zgx::task::latest::<T>();
     std::thread::spawn(move || {
         tell.send(work());
@@ -1025,6 +1119,33 @@ pub fn use_zeron_template() {
     }
 }
 
+/// Who the sidebar says narrows it (`sidebar.filter_by`, the shell's
+/// notice): the name, as Settings → Plugins shows it, of the one plugin
+/// loading (`want`) that may set `sidebar.filter`; none (the shell's "A
+/// plugin") for none or several. Never the `by` a plugin writes in the
+/// filter, which could say it's Zeron or another plugin.
+fn filter_by(want: &[Plugin], items: &[Item]) -> Value {
+    let filter = Capability::Named("zeron.sidebar.filter".into());
+    let mut allowed = want.iter().filter(|p| p.grants.contains(&filter));
+    match (allowed.next(), allowed.next()) {
+        (Some(one), None) => items.iter().find(|i| i.id() == one.name).map_or(Value::Nil, |i| Value::from(i.name())),
+        _ => Value::Nil,
+    }
+}
+
+/// Plugin `id`'s state in the window's host gone: its `ui.state` and
+/// `ui.persist` values zgx holds, the writes it hasn't made yet (after which
+/// none brings the folder back), and its saved folder. (Removing the folder
+/// alone left zgx's values, so one put back this run had them again, and a
+/// write still waiting wrote the folder back.)
+pub(crate) fn forget_state(host: &ScriptHost, id: &str) {
+    host.forget_state(&format!("plugin:{id}"));
+    // (Where the host had no storage set, its folder as zgx names it.)
+    if let Some(dir) = zgx_script::app_data_dir(crate::APP_ID) {
+        let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("plugin%3A{id}")));
+    }
+}
+
 /// What a plugin needed, as a person would say it: "a session".
 /// What Settings → Plugins says of a plugin's node that couldn't show at
 /// `at`: what it needed that the place doesn't give, or its error.
@@ -1187,8 +1308,8 @@ impl Bridge {
         // reaches what's installed now.
         let gone = gone(&self.items.borrow(), &list);
         *self.items.borrow_mut() = list;
-        for (id, old) in gone {
-            self.forget(&id, &old);
+        for (id, old) in &gone {
+            self.forget(id, old);
         }
         self.state.set("ready");
         // `ZERON_ZGX_REVIEW=<id>` (development): that plugin's sheet at
@@ -1202,14 +1323,22 @@ impl Bridge {
             c.follow(self);
         }
         self.apply();
+        // One removed is unloaded now: what its VM held to the last (a
+        // `ui.persist` it set as it went) goes too.
+        for (id, _) in &gone {
+            if !self.loaded.borrow().iter().any(|p| &p.name == id) {
+                forget_state(&self.host, id);
+            }
+        }
     }
 
     /// Plugin `id` (as `old` was) is gone: what this side keeps of it goes
     /// too. Its calls and messages waiting, its records, its problems and
     /// failure, the sidebar's filter if it could set it, and its scripts'
-    /// saved state (`ui.persist`, `<app data>/script-state/plugin:<id>/`).
-    /// (What its VM holds in memory this run goes when zgx forgets a
-    /// script's state, asked of zgx; its storage is the engine's to remove.)
+    /// state (`ui.state`, `ui.persist`: what zgx holds of it this run, its
+    /// writes waiting, and `<app data>/script-state/plugin:<id>/`), before
+    /// the reload that unloads it or loads the one put back, so that one
+    /// starts from its `initial`s. (Its storage is the engine's to remove.)
     fn forget(&self, id: &str, old: &Item) {
         if let Some(calls) = self.calls.borrow_mut().get_mut(id) {
             calls.list.clear();
@@ -1240,9 +1369,7 @@ impl Bridge {
         if changed_sidebar {
             self.host.shared("sidebar.filter", Value::Nil).set(Value::Nil);
         }
-        if let Some(dir) = zgx_script::app_data_dir(crate::APP_ID) {
-            let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("plugin%3A{id}")));
-        }
+        forget_state(&self.host, id);
     }
 
     /// What zgx should load, from the list and your templates: set and
@@ -1268,6 +1395,7 @@ impl Bridge {
         }
         // Menus of plugins no longer loaded go with them.
         let loading: HashSet<String> = want.iter().map(|p| p.name.clone()).collect();
+        self.host.shared("sidebar.filter_by", Value::Nil).set(filter_by(&want, &items));
         let before = self.item_menus.borrow().len();
         self.item_menus.borrow_mut().retain(|id, _| loading.contains(id));
         if self.item_menus.borrow().len() != before {
@@ -1919,6 +2047,11 @@ impl Bridge {
             self.status_answer(plugin, id, &call, answer);
             return;
         }
+        // Daemon: its finds for the palette (palette_sources.rs).
+        if call.field("kind").map(text).as_deref() == Some("palette_search") {
+            self.palette_answered(plugin, &id, answer);
+            return;
+        }
         if call.field("kind").map(text).as_deref() != Some("tool") {
             return;
         }
@@ -2010,6 +2143,15 @@ impl Bridge {
                 }
             }
         });
+        // Daemon: a search offered to the palette (palette_sources.rs).
+        host.action(format!("plugin.{id}.palette_source"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on| {
+                if let Some(b) = me.upgrade() {
+                    b.palette_offer(&plugin, on.truthy());
+                }
+            }
+        });
         host.action(format!("plugin.{id}.ack"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |seq| {
@@ -2071,6 +2213,62 @@ impl Bridge {
                 }
             }
         });
+        // Its agents' usage, accounts and models (`zeron.usage`,
+        // `zeron.switch_account`, `zeron.set_model`, `zeron.on`, …): the
+        // engine checks what this device, or the device named, allowed it
+        // (plugins/agents there). A refusal fails the promise as "<reason>:
+        // <words>". A default for new chats the engine allowed is this
+        // window's to keep: the composer takes it (`plugins.new_chat_model`).
+        host.async_action(format!("plugin.{id}.agents"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                let (me, plugin) = (me.clone(), plugin.clone());
+                async move {
+                    let asked = value_json(&asked);
+                    let op = asked["op"].as_str().unwrap_or_default().to_owned();
+                    let mut params = json!({ "plugin": plugin, "op": op, "args": asked["args"] });
+                    let device = asked["device"].as_str().filter(|d| !d.is_empty()).map(str::to_owned);
+                    if let Some(device) = &device {
+                        params["device"] = json!(device);
+                    }
+                    if op == "listen" {
+                        // (An empty list may come as an empty table: none.)
+                        params["listeners"] = if asked["listeners"].is_array() { asked["listeners"].clone() } else { json!([]) };
+                    }
+                    let reply = call("PluginAgents", params).await.map_err(|e| {
+                        if e.contains("unknown method") {
+                            "old_engine: This device's Zeron is from before plugins could read usage".to_string()
+                        } else {
+                            e
+                        }
+                    })?;
+                    if reply["ok"].as_bool() != Some(true) {
+                        return Err(format!(
+                            "{}: {}",
+                            reply["reason"].as_str().unwrap_or("failed"),
+                            reply["message"].as_str().unwrap_or("Zeron didn't answer")
+                        ));
+                    }
+                    let value = &reply["value"];
+                    if op == "set_default_model"
+                        && device.is_none()
+                        && let (Some(b), Some(harness), Some(model)) =
+                            (me.upgrade(), value["provider"].as_str(), value["model"].as_str())
+                    {
+                        let at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as i64);
+                        b.host.shared("plugins.new_chat_model", Value::Nil).set(json_value(&json!({
+                            "model": format!("{harness}/{model}"),
+                            "effort": value["effort"],
+                            "seq": at,
+                            "by": plugin,
+                        })));
+                    }
+                    Ok(json_value(value))
+                }
+            }
+        });
         host.action(format!("plugin.{id}.menus"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |list| {
@@ -2112,7 +2310,14 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |message| {
                 if let Some(b) = me.upgrade() {
-                    b.toast(&plugin, &text(&message));
+                    // Daemon (hook T1): `{ text, action = { label, open } }`,
+                    // a toast whose button opens a place (the Droid plugin's
+                    // "Go there", findings 5.30 Q7).
+                    let asked = value_json(&message);
+                    match asked["action"]["open"].is_null() {
+                        true => b.toast(&plugin, &text(&message), None),
+                        false => b.toast(&plugin, asked["text"].as_str().unwrap_or_default(), Some(json_value(&asked["action"]))),
+                    }
                 }
             }
         });
@@ -2120,6 +2325,7 @@ impl Bridge {
             let shared = host.shared(&format!("plugin.{id}.github"), Value::record(Vec::<(&str, Value)>::new()));
             self.gh.borrow_mut().entry(id.to_string()).or_default().shared = Some(shared);
         }
+        self.droid_expose(id);
         {
             let held = store::load(id);
             let shared = host.shared(&format!("plugin.{id}.store"), json_value(&Json::Object(held.clone())));
@@ -2305,6 +2511,49 @@ impl Bridge {
                 }
             }
         });
+        // The composer's draft taken (its words, its chips, the passages
+        // quoted in it), put back or let go, under a key of the plugin's,
+        // for a plugin allowed "draft": screens/plugins keeps what's taken
+        // (the plugin never holds its files' paths) and tells it what it
+        // keeps as `plugin.<id>.drafts`.
+        host.action(format!("plugin.{id}.draft"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                if let Some(b) = me.upgrade()
+                    && b.item(&plugin).is_some_and(|i| i.may("draft"))
+                {
+                    match draft_ask(&asked) {
+                        Some(asked) => b.request("draft", &plugin, asked),
+                        None => eprintln!("zeron-zgx: plugin {plugin}: a draft ask that isn't take, put, swap or drop with a key, refused"),
+                    }
+                }
+            }
+        });
+        // Another chat's draft, as it is (`zeron.draft_of`, "draft"): read
+        // where the app keeps it, once, never followed.
+        host.async_action(format!("plugin.{id}.draft_of"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                let (me, plugin) = (me.clone(), plugin.clone());
+                async move {
+                    let b = me.upgrade().ok_or("This plugin isn't on")?;
+                    let item = b.item(&plugin).ok_or("This plugin isn't on")?;
+                    if !item.may("draft") {
+                        return Err("This plugin wasn't allowed to read what you type in the message box".to_string());
+                    }
+                    let session = text(&asked);
+                    if session.chars().count() > 200 {
+                        return Err("That isn't a chat".to_string());
+                    }
+                    let read = |name: &str, initial: Value| b.host.shared(name, initial).signal().with_untracked(Value::clone);
+                    let here = read(DRAFT_HERE, Value::from(""));
+                    let shown = read(DRAFT_TEXT, Value::from(""));
+                    let cargo = read(DRAFT_CARGO, vlist(Vec::new()));
+                    let kept = read(DRAFTS_KEPT, Value::record(Vec::<(&str, Value)>::new()));
+                    Ok(draft_of(&session, &here, &shown, &cargo, &kept))
+                }
+            }
+        });
         host.action(format!("plugin.{id}.open_url"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |url| {
@@ -2318,6 +2567,15 @@ impl Bridge {
             move |asked| {
                 if let Some(b) = me.upgrade() {
                     b.open_tab(&plugin, &value_json(&asked));
+                }
+            }
+        });
+        // Daemon: a plugin's own tab closed (H6).
+        host.action(format!("plugin.{id}.close_tab"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                if let Some(b) = me.upgrade() {
+                    b.close_tab(&plugin, &value_json(&asked));
                 }
             }
         });
@@ -2371,6 +2629,28 @@ impl Bridge {
         }
     }
 
+    /// Daemon: a tab of the plugin's own closed by its `data.key` ("panel.tabs"),
+    /// as the Factory desktop app's Plan tab goes after Close and a submit
+    /// (`Plu`, R:900958-900980): the app closes it (screens/plugins).
+    fn close_tab(&self, plugin: &str, asked: &Json) {
+        let Some(item) = self.item(plugin) else { return };
+        if !item.may("panel.tabs") {
+            eprintln!("zeron-zgx: plugin {plugin}: close_tab without \"panel.tabs\"");
+            return;
+        }
+        match surfaces::close_tab(asked) {
+            Ok(tab) if tab.get("page").is_some_and(|p| p["plugin"] != plugin) => {
+                eprintln!("zeron-zgx: plugin {plugin}: close_tab on another plugin's page");
+            }
+            Ok(mut tab) => {
+                tab["plugin"] = json!(plugin);
+                let name = item.name().to_string();
+                self.request("panel_tab_close", &name, json_value(&tab));
+            }
+            Err(why) => eprintln!("zeron-zgx: plugin {plugin}: {why}"),
+        }
+    }
+
     /// A plugin keeps a value (`zeron.store`): in its storage, at most
     /// `store::MAX_BYTES` in all; `null` lets it go.
     fn store_set(&self, plugin: &str, asked: &Json) {
@@ -2390,7 +2670,7 @@ impl Bridge {
             if let Err(why) = store::save(plugin, &next) {
                 drop(stores);
                 let name = self.item(plugin).map(|i| i.name().to_string()).unwrap_or_else(|| plugin.to_string());
-                self.toast(plugin, &format!("{name} couldn't keep that: {why}"));
+                self.toast(plugin, &format!("{name} couldn't keep that: {why}"), None);
                 return;
             }
             *held = next;
@@ -2482,7 +2762,10 @@ impl Bridge {
                 let mut all = b.gh.borrow_mut();
                 let Some(gh) = all.get_mut(&plugin) else { return };
                 let keep: HashSet<&str> = wanted.iter().map(|(id, _)| id.as_str()).collect();
-                gh.watches.retain(|id, _| keep.contains(id.as_str()));
+                for (session, key, params) in gh.watches.want(&wanted, Instant::now(), MAX_KEPT_PRS) {
+                    let watch = Self::pr_watch(&b, &rpc, &plugin, &session, &key, &params);
+                    gh.watches.started(&session, &key, watch);
+                }
                 // What each session's pull request was last heard as stays
                 // while its row is away (Settings, another page): back, its
                 // badge is there at once, and the new watch brings it up to
@@ -2494,16 +2777,7 @@ impl Bridge {
                 // (Published only as what's kept changed: rows coming into
                 // view as a list scrolls ask this often, and each publish
                 // runs every reader of it.)
-                let trimmed = gh.prs.len() != kept;
-                for (id, params) in &wanted {
-                    let key = github::watch_key(params);
-                    if gh.watches.get(id).is_some_and(|w| w.key == key) {
-                        continue;
-                    }
-                    let watch = Self::pr_watch(&b, &rpc, &plugin, id, &key, params);
-                    gh.watches.insert(id.clone(), PrWatch { key, params: params.clone(), watch: Some(watch), retry: github::Retry::new() });
-                }
-                if !trimmed {
+                if gh.prs.len() == kept {
                     return;
                 }
                 gh.shared.clone().map(|s| (s, json_value(&Json::Object(gh.prs.clone()))))
@@ -2538,21 +2812,43 @@ impl Bridge {
 
     /// A session's pull request watch ended of itself (an error, the
     /// engine gone): started again after its wait, if it's still wanted
-    /// as it was.
+    /// as it was. One whose chat isn't there to watch (its folder isn't a
+    /// checkout on its device, the device is offline) is set aside instead,
+    /// until its chat or device changes (`github_wake`).
     fn github_ended(self: &Rc<Self>, plugin: &str, session: &str, key: &str, why: &str) {
-        let wait = {
+        let ended = {
             let mut all = self.gh.borrow_mut();
-            let Some(w) = all.get_mut(plugin).and_then(|gh| gh.watches.get_mut(session)).filter(|w| w.key == key) else {
-                return;
-            };
-            w.watch = None;
-            w.retry.ended()
+            let Some(gh) = all.get_mut(plugin) else { return };
+            gh.watches.ended(session, key, why, Instant::now())
+        };
+        let wait = match ended {
+            github::Ended::Stale => return,
+            github::Ended::Parked => {
+                return eprintln!("zeron-zgx: plugin {plugin}: {session}'s pull request watch ended ({why}); set aside until its chat or device changes");
+            }
+            github::Ended::Wait(wait) => wait,
         };
         eprintln!("zeron-zgx: plugin {plugin}: {session}'s pull request watch ended ({why}); again in {}s", wait.as_secs());
         let me = Rc::downgrade(self);
         let (plugin, session, key) = (plugin.to_string(), session.to_string(), key.to_string());
         self.tasks.spawn(async move {
             zgx::timer::sleep(wait).await;
+            if let Some(b) = me.upgrade() {
+                b.github_start(&plugin, &session, &key);
+            }
+        });
+    }
+
+    /// Session `session`'s watch of `key` started again, if it's still
+    /// shown as it was, and neither watched nor set aside.
+    fn github_start(self: &Rc<Self>, plugin: &str, session: &str, key: &str) {
+        let due = |b: &Bridge| b.gh.borrow().get(plugin).and_then(|gh| gh.watches.due(session, key));
+        if due(self).is_none() {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        let (plugin, session, key) = (plugin.to_string(), session.to_string(), key.to_string());
+        self.tasks.spawn(async move {
             let Some(rpc) = engine::get().connection(Duration::from_secs(5)).await else {
                 // (No engine yet: waited for again, longer.)
                 if let Some(b) = me.upgrade() {
@@ -2561,20 +2857,46 @@ impl Bridge {
                 return;
             };
             let Some(b) = me.upgrade() else { return };
-            let params = {
-                let all = b.gh.borrow();
-                match all.get(&plugin).and_then(|gh| gh.watches.get(&session)) {
-                    Some(w) if w.key == key && w.watch.is_none() => w.params.clone(),
-                    _ => return,
-                }
-            };
-            let watch = Self::pr_watch(&b, &rpc, &plugin, &session, &key, &params);
             let mut all = b.gh.borrow_mut();
-            match all.get_mut(&plugin).and_then(|gh| gh.watches.get_mut(&session)) {
-                Some(w) if w.key == key && w.watch.is_none() => w.watch = Some(watch),
-                _ => {}
-            }
+            let Some(gh) = all.get_mut(&plugin) else { return };
+            let Some(params) = gh.watches.due(&session, &key) else { return };
+            let watch = Self::pr_watch(&b, &rpc, &plugin, &session, &key, &params);
+            gh.watches.started(&session, &key, watch);
         });
+    }
+
+    /// The session list moved: each set-aside watch whose chat changed
+    /// (its folder, branch or device) or whose device came back online is
+    /// started again. Nothing is read when none is set aside.
+    fn github_wake(self: &Rc<Self>, sessions: &Value) {
+        let mut start = Vec::new();
+        {
+            let mut all = self.gh.borrow_mut();
+            for (plugin, gh) in all.iter_mut() {
+                if !gh.watches.any_parked() {
+                    continue;
+                }
+                let params = |id: &str| -> Option<Json> {
+                    let chats = sessions.field("chats")?.list();
+                    let chat = chats.iter().find(|c| c.field("id").map(text).as_deref() == Some(id))?;
+                    github::watch_params(&value_json(chat))
+                };
+                let online = |device: &str| -> Option<bool> {
+                    let devices = sessions.field("devices")?.list();
+                    let found = devices.iter().find(|d| d.field("id").map(text).as_deref() == Some(device))?;
+                    match found.field("online") {
+                        Some(Value::Bool(online)) => Some(*online),
+                        _ => None,
+                    }
+                };
+                for (session, key, _) in gh.watches.wake(params, online) {
+                    start.push((plugin.clone(), session, key));
+                }
+            }
+        }
+        for (plugin, session, key) in start {
+            self.github_start(&plugin, &session, &key);
+        }
     }
 
     /// A session's pull request, as its watch heard it.
@@ -2582,10 +2904,9 @@ impl Bridge {
         let publish = {
             let mut all = self.gh.borrow_mut();
             let Some(gh) = all.get_mut(plugin) else { return };
-            let Some(w) = gh.watches.get_mut(session) else {
+            if !gh.watches.heard(session) {
                 return;
-            };
-            w.retry.heard();
+            }
             gh.prs.insert(session.to_string(), github::summary(status));
             gh.shared.clone().map(|s| (s, json_value(&Json::Object(gh.prs.clone()))))
         };
@@ -2602,10 +2923,14 @@ impl Bridge {
             eprintln!("zeron-zgx: plugin {plugin}: add_page without \"pages.add\"");
             return;
         }
-        let page = match surfaces::page(asked) {
+        let mut page = match surfaces::page(asked) {
             Ok(page) => page,
             Err(why) => return eprintln!("zeron-zgx: plugin {plugin}: {why}"),
         };
+        // (Daemon, hook S1: a page in Settings is Zeron's own plugins' alone.)
+        if item.json["builtin"].as_bool() != Some(true) {
+            page.as_object_mut().map(|o| o.remove("settings"));
+        }
         {
             let mut pages = self.pages.borrow_mut();
             let list = pages.entry(plugin.to_string()).or_default();
@@ -2755,13 +3080,17 @@ impl Bridge {
                 let id = v.field("id").map(text)?;
                 let label: String = v.field("label").map(text)?.chars().take(LABEL).collect();
                 (plugin_menus::valid_kind(&kind) && !id.is_empty() && !label.trim().is_empty()).then(|| {
-                    Value::record([
+                    let mut fields = vec![
                         ("plugin", Value::from(plugin)),
                         ("plugin_name", Value::from(item.name())),
                         ("kind", Value::from(kind.as_str())),
                         ("id", Value::from(id.as_str())),
                         ("label", Value::from(label.as_str())),
-                    ])
+                    ];
+                    if let Some(only) = plugin_menus::only(v) {
+                        fields.push(("only", only));
+                    }
+                    Value::record(fields)
                 })
             })
             .take(20)
@@ -2770,7 +3099,7 @@ impl Bridge {
         self.publish_menus();
     }
 
-    fn toast(&self, plugin: &str, message: &str) {
+    fn toast(&self, plugin: &str, message: &str, action: Option<Value>) {
         let Some(item) = self.item(plugin) else { return };
         // One a second, each plugin.
         let now = Instant::now();
@@ -2781,7 +3110,11 @@ impl Bridge {
         }
         self.toasted.borrow_mut().insert(plugin.into(), now);
         let message: String = message.chars().take(200).collect();
-        self.request("toast", item.name(), Value::from(message.as_str()));
+        let value = match action {
+            Some(action) => Value::record([("text", Value::from(message.as_str())), ("action", action)]),
+            None => Value::from(message.as_str()),
+        };
+        self.request("toast", item.name(), value);
     }
 
     /// The main window's actions (its scripts', never a plugin's: none is
@@ -2849,6 +3182,20 @@ impl Bridge {
                 }
             }
         });
+        // Daemon: what plugins find as the palette is typed in, and a row
+        // of theirs chosen (palette_sources.rs).
+        host.async_action("plugins.palette_search", {
+            let me = me.clone();
+            move |query| Bridge::palette_search(me.clone(), text(&query))
+        });
+        host.action("plugins.palette_open", {
+            let me = me.clone();
+            move |asked| {
+                if let Some(b) = me.upgrade() {
+                    b.palette_open(&value_json(&asked));
+                }
+            }
+        });
         // A folder setting's folder: the window's dialog, the folder chosen
         // set as its value (its path); a promise of it, or nil.
         host.async_action("plugins.setting_folder", {
@@ -2870,8 +3217,8 @@ impl Bridge {
         });
         // Someone else's plugin, from a .zeron-plugin file or a link (a
         // package, a GitHub release, a git repository). The engine verifies
-        // it first; anyone else's waits for the consent window. Another
-        // device installs from a link only: a file here isn't there.
+        // it first; anyone else's waits for the consent window. A file here
+        // installed on another device is sent there (remote::send_file).
         host.async_action("plugins.install", {
             let me = me.clone();
             move |arg| {
@@ -2880,7 +3227,10 @@ impl Bridge {
                     let given = |name: &str| arg.field(name).map(text).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let device = remote::device_of(&arg);
                     let params = match (given("path"), given("url")) {
-                        (Some(_), _) if device.is_some() => return Err("Another device installs a plugin from a link".into()),
+                        (Some(path), _) if device.is_some() => {
+                            let upload = remote::send_file(&path, |piece| call_on(&me, device.clone(), "StagePluginPackage", piece)).await?;
+                            remote::install_sent(&path, &upload)
+                        }
                         (Some(path), _) => json!({ "path": path }),
                         (None, Some(url)) => json!({ "url": url }),
                         _ => return Err("Choose a plugin file or paste a link".into()),
@@ -3161,9 +3511,20 @@ impl Bridge {
         });
         host.action("zeron.compose.insert", {
             let me = me.clone();
-            move |text_| {
+            move |asked| {
                 if let Some(b) = me.upgrade() {
-                    b.request("compose", "", Value::from(text(&text_).as_str()));
+                    b.request("compose", "", compose(&asked));
+                }
+            }
+        });
+        // Daemon (row 142): the composer given the keys, as Factory's review
+        // panel gives them back once a spec is sent back (`Plu`
+        // R:900984-900987).
+        host.action("zeron.compose.focus", {
+            let me = me.clone();
+            move |_| {
+                if let Some(b) = me.upgrade() {
+                    b.request("compose_focus", "", Value::Nil);
                 }
             }
         });
@@ -3305,6 +3666,52 @@ mod tests {
         assert_eq!(gone, vec!["clock".to_string(), "ping".to_string()]);
     }
 
+    /// `zeron.compose(text)` adds its words as ever; with options, it says
+    /// whether they replace the draft and which chat's (none: the shown).
+    #[test]
+    fn compose_takes_words_alone_or_with_replace_and_a_chat() {
+        assert_eq!(compose(&Value::from("hello")), Value::from("hello"));
+        let asked = json_value(&json!({ "text": "clearer", "replace": true, "session": "s2" }));
+        let out = compose(&asked);
+        assert_eq!(text(out.field("text").unwrap()), "clearer");
+        assert_eq!(out.field("replace"), Some(&Value::from(true)));
+        assert_eq!(text(out.field("session").unwrap()), "s2");
+        // (Only `true` replaces; a blank chat is the one shown; words that
+        // aren't text are none.)
+        let loose = json_value(&json!({ "text": 5, "replace": "yes", "session": "" }));
+        let out = compose(&loose);
+        assert_eq!(text(out.field("text").unwrap()), "");
+        assert_eq!(out.field("replace"), Some(&Value::from(false)));
+        assert!(out.field("session").is_none());
+    }
+
+    /// `zeron.draft_of`: the chat shown's draft (from the composer), or
+    /// another chat's (kept), with its chat and its chips by kind and name
+    /// alone; a new chat's has no chat; a chat with none, nothing.
+    #[test]
+    fn a_chats_draft_is_read_where_it_is_kept_without_paths() {
+        let kept = json_value(&json!({
+            "s2": { "text": "kept words", "cargo": [{ "kind": "file", "name": "a.rs", "path": "/Users/me/a.rs" }] },
+            "": { "text": "new chat words", "cargo": [] },
+        }));
+        let (here, shown) = (Value::from("s1"), Value::from("typing now"));
+        let cargo = json_value(&json!([{ "kind": "image", "name": "shot.png", "path": "/tmp/shot.png" }]));
+        let out = draft_of("s1", &here, &shown, &cargo, &kept);
+        assert_eq!(value_json(&out), json!({ "text": "typing now", "session": "s1", "attachments": [{ "kind": "image", "name": "shot.png" }] }));
+        let out = draft_of("s2", &here, &shown, &cargo, &kept);
+        assert_eq!(value_json(&out), json!({ "text": "kept words", "session": "s2", "attachments": [{ "kind": "file", "name": "a.rs" }] }));
+        assert!(!out.to_json().contains("/Users/me"), "never a path");
+        // A chat with no draft: nothing written, nothing carried.
+        let out = draft_of("s9", &here, &shown, &cargo, &kept);
+        assert_eq!(value_json(&out), json!({ "text": "", "session": "s9", "attachments": [] }));
+        // A new chat's draft, kept while a chat shows: no chat.
+        let out = draft_of("", &here, &shown, &cargo, &kept);
+        assert_eq!(value_json(&out), json!({ "text": "new chat words", "attachments": [] }));
+        // Before the app has made its states: nothing, not an error.
+        let out = draft_of("s1", &Value::Nil, &Value::Nil, &Value::Nil, &Value::Nil);
+        assert_eq!(text(out.field("text").unwrap()), "");
+    }
+
     /// R21: a plugin's review comment goes on the chat shown alone, with
     /// at most the 40 lines of code that are sent (a 20,000-character
     /// snippet once rode along unseen, onto any chat's draft).
@@ -3325,6 +3732,23 @@ mod tests {
         assert!(text(comment(&wide, "s1").unwrap().field("snippet").unwrap()).len() <= COMMENT_BYTES);
     }
 
+    /// A plugin's ask of the draft is take, put, swap or drop, under a key
+    /// of 1 to 64 characters; nothing else rides along to the app.
+    #[test]
+    fn a_draft_ask_is_take_put_or_drop_with_a_key() {
+        let ask = |v: Json| draft_ask(&json_value(&v));
+        let took = ask(json!({ "op": "take", "key": "stash", "extra": "dropped" })).expect("a take");
+        assert_eq!(value_json(&took), json!({ "op": "take", "key": "stash" }));
+        assert!(ask(json!({ "op": "put", "key": "k".repeat(64) })).is_some());
+        assert!(ask(json!({ "op": "drop", "key": "é" })).is_some());
+        assert!(ask(json!({ "op": "swap", "key": "stash" })).is_some());
+        assert!(ask(json!({ "op": "send", "key": "stash" })).is_none(), "not an op");
+        assert!(ask(json!({ "op": "take", "key": "" })).is_none(), "no key");
+        assert!(ask(json!({ "op": "take" })).is_none(), "no key");
+        assert!(ask(json!({ "op": "take", "key": "k".repeat(65) })).is_none(), "too long");
+        assert!(ask(json!({ "op": "take", "key": "a\nb" })).is_none(), "a control character");
+    }
+
     #[test]
     fn only_a_plugin_on_loads_from_its_snapshot_with_its_grants() {
         let on = item(json!({
@@ -3341,6 +3765,23 @@ mod tests {
             json["status"] = json!(status);
             assert!(item(json).plugin().is_none(), "{status} must not load");
         }
+    }
+
+    /// B10 (R26): the sidebar's notice names the plugin allowed to narrow
+    /// it, as installed, never what the plugin writes in `by`.
+    #[test]
+    fn the_sidebar_filter_is_named_by_the_one_plugin_allowed_to_set_it() {
+        let at = |id: &str, name: &str, change: &[&str]| {
+            item(json!({ "id": id, "name": name, "status": "on", "snapshot": "/s", "permissions": ["ui.change"], "ui": { "change": change } }))
+        };
+        let focus = at("focus", "Focus", &["#sidebar"]);
+        let badge = at("badge", "Badge", &["#bar"]);
+        let quiet = at("quiet", "Quiet", &[".session-row"]);
+        let want = |items: &[&Item]| items.iter().filter_map(|i| i.plugin()).collect::<Vec<_>>();
+        let items = vec![focus.clone(), badge.clone(), quiet.clone()];
+        assert_eq!(filter_by(&want(&[&focus, &badge]), &items), Value::from("Focus"));
+        assert_eq!(filter_by(&want(&[&badge]), &items), Value::Nil, "none allowed");
+        assert_eq!(filter_by(&want(&[&focus, &quiet]), &items), Value::Nil, "two allowed: which one isn't known");
     }
 
     #[test]

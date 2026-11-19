@@ -292,6 +292,15 @@ pub struct ModelContext {
     pub binary_version: Option<String>,
 }
 
+/// Daemon: the chat a `/` list is asked for ([`Harness::chat_commands`]).
+#[derive(Clone, Debug, Default)]
+pub struct ChatCommands {
+    /// The chat's session on this harness, once it has one.
+    pub session: Option<String>,
+    /// The chat's run options, stamped as a run's are (child chat).
+    pub model_options: serde_json::Map<String, serde_json::Value>,
+}
+
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> HarnessId;
@@ -405,6 +414,14 @@ pub trait Harness: Send + Sync {
         _cwd: &std::path::Path,
     ) -> Result<Vec<SlashCommand>, HarnessError> {
         self.commands().await
+    }
+    /// Daemon: the commands one chat's `/` offers; by default its folder's.
+    async fn chat_commands(
+        &self,
+        cwd: &std::path::Path,
+        _chat: &ChatCommands,
+    ) -> Result<Vec<SlashCommand>, HarnessError> {
+        self.commands_for(cwd).await
     }
     /// Project-scoped skills; None means this provider does not advertise skills.
     async fn skills(

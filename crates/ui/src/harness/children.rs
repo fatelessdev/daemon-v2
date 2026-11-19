@@ -156,7 +156,7 @@ mod tests {
         if droid {
             chat.config = Some(
                 serde_json::from_value(serde_json::json!({
-                    "harness": "droid", "model": null, "reasoning": null, "sandbox": "workspace-write",
+                    "harness": zeron_proto::DROID_SLUG, "model": null, "reasoning": null, "sandbox": "workspace-write",
                 }))
                 .expect("config"),
             );

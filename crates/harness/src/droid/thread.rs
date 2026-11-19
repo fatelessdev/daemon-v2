@@ -23,6 +23,10 @@ use super::system_blocks;
 
 const HOOK_PREFIX: &str = "hook-";
 
+/// What Droid saves as a waiting call's result until it has one
+/// (`TOOL_RESULT_PENDING_MARKER`, `@factory/common/sessionV2`).
+const TOOL_RESULT_PENDING: &str = "__TOOL_RESULT_PENDING__";
+
 /// The id of the reply opened for a streamed call that no message holds yet
 /// (`pendingAssistantMessageId`); the saved reply takes its place.
 pub fn stand_in_id(call: &str) -> String {
@@ -55,6 +59,15 @@ pub struct Piece {
     pub created_at: i64,
     pub updated_at: i64,
     pub parts: Vec<MessagePart>,
+}
+
+/// A call as the session's messages hold it ([`Thread::call`]): its tool's
+/// name, its input, and once it came its result (`isError`, output).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub name: String,
+    pub input: Value,
+    pub result: Option<(bool, Option<String>)>,
 }
 
 /// One session's messages.
@@ -413,7 +426,12 @@ impl Thread {
     /// message's block): onto its call's card.
     pub fn result(&mut self, block: &Value) {
         let id = string(block, "toolUseId");
-        if id.is_empty() {
+        // A call still waiting (on a permission, a review) holds Droid's
+        // placeholder in the saved session until it runs; that's no result,
+        // and the call stays waiting until its own result comes, as the
+        // desktop app's rows pass it by (`Y6e`'s `f.content === kqt`,
+        // R:344756; `TOOL_RESULT_PENDING_MARKER`).
+        if id.is_empty() || block["content"] == TOOL_RESULT_PENDING {
             return;
         }
         let (name, input) = self.calls.get(id).cloned().unwrap_or_default();
@@ -459,6 +477,18 @@ impl Thread {
     /// A person's image by its part's id: (media type, base64 data).
     pub fn image(&self, part: &str) -> Option<&(String, String)> {
         self.images.get(part)
+    }
+
+    /// A call by its tool use id, as the session's messages hold it: what
+    /// the desktop app's transcript card reads (`Wjn`'s `input`, `result`,
+    /// `isError`, R:408508).
+    pub fn call(&self, id: &str) -> Option<Call> {
+        let (name, input) = self.calls.get(id)?;
+        let result = match self.results.get(id) {
+            Some(AgentEvent::ToolResult { is_error, output, .. }) => Some((*is_error, output.clone())),
+            _ => None,
+        };
+        Some(Call { name: name.clone(), input: input.clone(), result })
     }
 
     /// The turn holding the last message was stopped.
@@ -814,6 +844,7 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
         output_lines: None,
         output,
         diff: None,
+        preview_paths: Vec::new(),
         output_ref: None,
         diff_ref: None,
         diff_stats: None,
@@ -990,6 +1021,38 @@ mod tests {
             {"type": "tool_use", "id": "t1", "name": "AskUser", "input": {}},
         ]}));
         assert!(thread.pieces(&state()).is_empty());
+    }
+
+    /// B21 (R28/R29 B2): a call that waits on the person (here a mission
+    /// proposal) is saved with Droid's placeholder result. Loaded, it still
+    /// waits; answered after the load, it shows the result that comes.
+    #[test]
+    fn a_call_answered_after_the_load_waits_until_its_result_comes() {
+        let mut thread = Thread::default();
+        thread.load(&[
+            text("u1", "user", "PROPOSE_MISSION"),
+            json!({"id": "a1", "role": "assistant", "createdAt": 11, "content": [
+                {"type": "tool_use", "id": "t1", "name": "ProposeMission", "input": {"title": "Rollout", "proposal": "# Rollout"}},
+            ]}),
+            json!({"id": "r1", "role": "tool", "createdAt": 12, "content": [
+                {"type": "tool_result", "toolUseId": "t1", "content": TOOL_RESULT_PENDING},
+            ]}),
+        ]);
+        let card = |thread: &Thread| {
+            let pieces = thread.pieces(&state());
+            match pieces.iter().flat_map(|p| &p.parts).find(|p| p.id() == "t1") {
+                Some(MessagePart::Tool { resolved, .. }) => *resolved,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(!card(&thread), "the loaded proposal still waits");
+        assert_eq!(thread.call("t1").map(|c| c.result), Some(None));
+        let accepted = r#"{"accepted":true,"missionDir":"m"}"#;
+        thread.result(&json!({"toolUseId": "t1", "content": accepted, "isError": false}));
+        // The part keeps no output (`fold_event_into_parts`); the card reads
+        // the result with the call (`ReadReviewInput`, `Thread::call`).
+        assert!(card(&thread), "the answered proposal no longer waits");
+        assert_eq!(thread.call("t1").and_then(|c| c.result), Some((false, Some(accepted.to_owned()))));
     }
 
     #[test]

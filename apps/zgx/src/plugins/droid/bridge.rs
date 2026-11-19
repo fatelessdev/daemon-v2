@@ -1,0 +1,469 @@
+//! The window's side of a plugin's Droid (droid.rs): each plugin's
+//! `plugin.<id>.droid` and its actions, and what they share while any
+//! page shows the workstreams: the one broadcast watch, the read every
+//! `REFRESH` and as the window comes to the front, and the window's chats
+//! (sessions.rs `with_chats`) as they change. The automations' side is
+//! automations_bridge.rs. Bridge methods of Daemon's own, kept out of mod.rs
+//! (which calls `droid_expose` once per plugin, beside its GitHub).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::{rc::Rc, time::Duration};
+
+use serde_json::{Value as Json, json};
+use zgx_script::{ScriptHost, Shared, Value};
+
+use super::super::{Bridge, call, json_value};
+use super::automations::{Landed, READ_BOUND};
+use super::{Heard, WORKING_STATES, WORKSTREAMS};
+
+/// The window's lead chats, for the message box's words in them
+/// (ui/screens/chat/droid_words, H4).
+const LEADS: &str = "chat.droid_leads";
+/// Those chats' workstreams and spaces, for file links into a shared folder
+/// (ui/screens/chat/droid_links, B16e).
+const SPACES: &str = "chat.droid_spaces";
+/// Daemon: the lead chats whose launch runs or failed (new_workstream.rs).
+const LAUNCHES: &str = "chat.droid_launches";
+
+impl Bridge {
+    /// Plugin `id`'s Droid: its `plugin.<id>.droid`, what it asks
+    /// (`droid_call`; a rule a form asks as it types, now: `droid_rule`), and
+    /// whether it wants the workstreams or the automations kept up to date
+    /// (`droid_watch`, `droid_watch_automations`, true while its page shows),
+    /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs),
+    /// what it says in a chat's working word's place (`droid_turn_word`), a
+    /// workstream's listeners read (`droid_watch_listeners`,
+    /// listeners_bridge.rs), a Ledger workstream's progress report read
+    /// (`droid_watch_progress`, progress_bridge.rs), a workstream's Shared
+    /// files tab drawn (`droid_watch_files`, files_bridge.rs) and a
+    /// workstream's roster shown (`droid_watch_roster`, roster_bridge.rs).
+    pub(in crate::plugins) fn droid_expose(&self, id: &str) {
+        let host = &self.host;
+        let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
+        self.droid.borrow_mut().shared.insert(id.to_string(), shared);
+        // (The OpenCode Go allowance, for the chip's ring: go_usage.rs.)
+        self.me().droid_go_usage();
+        let me = Rc::downgrade(&self.me());
+        let plugin = id.to_string();
+        host.async_action(format!("plugin.{id}.droid_call"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| {
+                let (me, plugin) = (me.clone(), plugin.clone());
+                // (Answered in automations_bridge.rs. The workstreams asked
+                // this way are rows of this reply, which isn't kept: what the
+                // pages show is the window's one read's (`droid_list`), so an
+                // answer landing late never overwrites a newer listing.)
+                async move { Bridge::droid_answer(me, plugin, asked).await }
+            }
+        });
+        host.function(format!("plugin.{id}.droid_rule"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked| Bridge::droid_rule(&me, &plugin, &asked)
+        });
+        host.action(format!("plugin.{id}.droid_watch_automations"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_automations(&plugin, on.truthy());
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch_session"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_session(&plugin, &asked);
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch_listeners"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_listeners(&plugin, &asked);
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch_progress"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_progress(&plugin, &asked);
+                }
+            }
+        });
+        // A workstream's Shared files tab drawn (files_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_files"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_files(&plugin, &asked);
+                }
+            }
+        });
+        // The Missions page shown (missions_page_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_missions"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_missions(&plugin, on.truthy());
+                }
+            }
+        });
+        // Daemon: a mission shown (mission_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_mission"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_mission(&plugin, &asked);
+                }
+            }
+        });
+        // A workstream's roster shown (roster_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_roster"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_roster(&plugin, &asked);
+                }
+            }
+        });
+        // Daemon: the reviews the chats wait on (spec_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_reviews"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |on: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_reviews(&plugin, on.truthy());
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_turn_word"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_turn_word(&plugin, &asked);
+                }
+            }
+        });
+        host.action(format!("plugin.{id}.droid_watch"), move |on: Value| {
+            if let Some(b) = me.upgrade() {
+                b.droid_watch(&plugin, on.truthy());
+            }
+        });
+    }
+
+    /// A plugin's page showing the workstreams, or gone: the window's watch
+    /// and what it follows held while any shows them, let go when none
+    /// does. Each showing reads the listing again.
+    fn droid_watch(self: &Rc<Self>, plugin: &str, on: bool) {
+        // (Let go of whatever the plugin: one turned off or removed as its
+        // page goes still lets go.)
+        if on && !self.item(plugin).is_some_and(|i| i.may("droid")) {
+            return eprintln!("zeron-zgx: plugins: {plugin}: droid_watch without \"droid\"");
+        }
+        let was = {
+            let mut d = self.droid.borrow_mut();
+            let was = d.held();
+            if on {
+                d.watching.insert(plugin.to_string());
+            } else {
+                d.watching.remove(plugin);
+            }
+            was
+        };
+        self.droid_held(was, on);
+    }
+
+    /// The watch, the chats and the read held (`held`, once `was` not: a
+    /// page's or a roster's), or let go once nothing holds them; `on`, a
+    /// showing, which reads the listing again.
+    pub(super) fn droid_held(self: &Rc<Self>, was: bool, on: bool) {
+        let (first, let_go) = {
+            let mut d = self.droid.borrow_mut();
+            if !d.held() {
+                d.watch = None;
+                d.stale();
+                d.retry.heard();
+                (false, std::mem::take(&mut d.following))
+            } else {
+                (!was, Vec::new())
+            }
+        };
+        // (Dropped with no borrow held.)
+        drop(let_go);
+        if first {
+            self.droid_follow();
+            self.droid_refresh();
+        }
+        if on {
+            self.droid_start();
+            self.droid_list();
+        }
+    }
+
+    /// While a page shows the workstreams: the window's chats as they change
+    /// (the window's `sessions` moving, sessions.rs publishing what it
+    /// heard), and the window coming back to the front, which reads them
+    /// again, as the GPUI app's `harness_refocus` does.
+    fn droid_follow(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let sessions = self.host.shared("sessions", Value::Nil).signal();
+        let runtime = ui.runtime.clone();
+        let me = Rc::downgrade(self);
+        // (Runs at once: the chats read before the first listing lands.)
+        let chats = ui.runtime.effect(move || {
+            sessions.with(|_| ());
+            if let Some(b) = me.upgrade() {
+                runtime.untracked(|| b.droid_chats());
+            }
+        });
+        let active = ui.observe_window_active();
+        let mut was = active.with_untracked(|a| *a);
+        let runtime_front = ui.runtime.clone();
+        let me = Rc::downgrade(self);
+        let front = ui.runtime.effect(move || {
+            let now = active.get();
+            if now && !was && let Some(b) = me.upgrade() {
+                b.droid_list();
+            }
+            // (A roster's unread marks: an agent is seen only at the front.)
+            if let Some(b) = me.upgrade() {
+                runtime_front.untracked(|| b.droid_roster_focused(now));
+            }
+            was = now;
+        });
+        let mut d = self.droid.borrow_mut();
+        if !d.held() {
+            return;
+        }
+        d.following = vec![chats, front];
+    }
+
+    /// The window's chats read again: published when a row may have moved.
+    fn droid_chats(self: &Rc<Self>) {
+        let moved = crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
+        // (A roster's lead chat, and who waits on you.)
+        let asking = self.droid_roster_chats();
+        if moved || asking {
+            self.droid_publish();
+        }
+    }
+
+    /// The workstreams read every `REFRESH` while a page shows them, every
+    /// `PACE` while a roster does (`pace`; one loop a window, ending once
+    /// nothing holds them).
+    fn droid_refresh(self: &Rc<Self>) {
+        if std::mem::replace(&mut self.droid.borrow_mut().refreshing, true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            loop {
+                let Some(pace) = me.upgrade().map(|b| b.droid.borrow().pace()) else { return };
+                zgx::timer::sleep(pace).await;
+                let Some(b) = me.upgrade() else { return };
+                {
+                    let mut d = b.droid.borrow_mut();
+                    if !d.held() {
+                        d.refreshing = false;
+                        return;
+                    }
+                }
+                b.droid_list();
+            }
+        });
+    }
+
+    /// The broadcast watch started, unless it's held or on its way.
+    fn droid_start(self: &Rc<Self>) {
+        {
+            let mut d = self.droid.borrow_mut();
+            if d.watch.is_some() || d.starting || !d.held() {
+                return;
+            }
+            d.starting = true;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            let rpc = crate::engine::get().connection(Duration::from_secs(5)).await;
+            let Some(b) = me.upgrade() else { return };
+            b.droid.borrow_mut().starting = false;
+            let Some(rpc) = rpc else { return b.droid_ended("no engine") };
+            if !b.droid.borrow().held() {
+                return;
+            }
+            let (heard, ended) = (me.clone(), me.clone());
+            let watch = rpc.watch_ending(
+                WORKING_STATES,
+                json!({}),
+                move |broadcast| {
+                    if let Some(b) = heard.upgrade() {
+                        b.droid_heard(&broadcast);
+                    }
+                },
+                move |why| {
+                    if let Some(b) = ended.upgrade() {
+                        b.droid_ended(&why);
+                    }
+                },
+            );
+            b.droid.borrow_mut().watch = Some(watch);
+        });
+    }
+
+    /// The workstreams read again, then published: one read on its way at
+    /// a time, and at most one more wanted after it. A read that failed, or
+    /// had no answer within `READ_BOUND` (deviation 130), keeps what was
+    /// last listed (with nothing listed, the page shows what the chats alone
+    /// give); the next is the next `REFRESH`'s, as the GPUI section's.
+    pub(super) fn droid_list(self: &Rc<Self>) {
+        let Some(ticket) = self.droid.borrow_mut().read_wanted() else { return };
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            let answer = call(WORKSTREAMS, json!({})).await;
+            if let Some(b) = me.upgrade() {
+                b.droid_listed(ticket, answer);
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(READ_BOUND).await;
+            if let Some(b) = me.upgrade() {
+                b.droid_listed(ticket, Err(format!("Droid's daemon did not answer {WORKSTREAMS} within {} s", READ_BOUND.as_secs())));
+            }
+        });
+    }
+
+    /// Try `ticket` of the workstreams' read landed (its answer, or the
+    /// bound passing, whichever is first; the other is then stale).
+    fn droid_listed(self: &Rc<Self>, ticket: u64, answer: Result<Json, String>) {
+        let why = answer.as_ref().err().cloned();
+        let landed = self.droid.borrow_mut().read_answered(ticket, answer.ok());
+        let Landed::Done { again } = landed else { return };
+        if let Some(why) = why {
+            eprintln!("zeron-zgx: plugins: the workstreams weren't read: {why}");
+        }
+        // (The chats as they are now, with the listing: a lead's chat can
+        // get its session without the window's `sessions` moving, and its
+        // row would be listed twice, by session and by chat.)
+        crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
+        self.droid_roster_chats();
+        self.droid_publish();
+        // (The listeners', the Ledger's and the Shared files tabs' folders,
+        // as the listing leaves them.)
+        self.droid_listeners_listed();
+        self.droid_progress_listed();
+        self.droid_files_listed();
+        if again {
+            self.droid_list();
+        }
+    }
+
+    fn droid_heard(self: &Rc<Self>, broadcast: &Json) {
+        let heard = {
+            let mut d = self.droid.borrow_mut();
+            d.retry.heard();
+            d.heard(broadcast)
+        };
+        match heard {
+            Heard::Same => {}
+            Heard::Moved => self.droid_publish(),
+            Heard::Unlisted => self.droid_list(),
+        }
+    }
+
+    /// The watch ended of itself (Droid's daemon or the engine gone): what it
+    /// said is stale, and it's started again after its wait.
+    fn droid_ended(self: &Rc<Self>, why: &str) {
+        let wait = {
+            let mut d = self.droid.borrow_mut();
+            d.watch = None;
+            if !d.held() {
+                return;
+            }
+            d.stale();
+            d.retry.ended()
+        };
+        self.droid_publish();
+        eprintln!("zeron-zgx: plugins: Droid's working states ended ({why}); again in {}s", wait.as_secs());
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(wait).await;
+            if let Some(b) = me.upgrade() {
+                b.droid_start();
+                b.droid_list();
+            }
+        });
+    }
+
+    /// What the window holds, to each plugin that shows it and may.
+    pub(super) fn droid_publish(&self) {
+        // (The Ledger's reports read since, parsed once a version; the
+        // rosters' unread marks brought up to date.)
+        self.droid.borrow_mut().sync_progress();
+        self.droid.borrow_mut().roster_settle(chrono::Utc::now().timestamp_millis());
+        // (The lead's agent tool rows name agents as the roster does.)
+        crate::droid_agent_group::set_peers(self.droid.borrow().peers());
+        // (The message box's words in a lead's chat: H4.)
+        let leads = self.droid.borrow().lead_chats();
+        self.host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
+        // (A launching lead's message box holds its Send: hook C1.)
+        let launches = self.droid.borrow().launches.published();
+        self.host.shared(LAUNCHES, json_value(&json!({}))).set(json_value(&launches));
+        // (A mission chat's message box holds its Send: `dYd`.)
+        self.droid_mission_locks();
+        let spaces = self.droid.borrow().lead_spaces();
+        self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
+        let (value, to): (Value, Vec<Shared>) = {
+            let d = self.droid.borrow();
+            let to = d
+                .showing()
+                .into_iter()
+                .filter(|p| self.item(p).is_some_and(|i| i.may("droid")))
+                .filter_map(|p| d.shared.get(p).cloned())
+                .collect();
+            let mut published = d.published();
+            host_pictures(&self.host, &mut published);
+            (json_value(&published), to)
+        };
+        // (Set with no borrow held: the plugins' effects run at once.)
+        for shared in to {
+            shared.set(value.clone());
+        }
+    }
+}
+
+/// An open shared file that is a picture, as a plugin may show it (B16c):
+/// its bytes, kept as a file by the proxy (files.rs `shown_file`), decoded
+/// once and lent as the host's image (`host:<key>`; a plugin's own images
+/// come only from its folder). `doc.image` names it; a picture that won't
+/// decode has none (Factory's `Foc` falls back to "Could not show this
+/// file").
+pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
+    thread_local! {
+        static LENT: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    }
+    let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) else { return };
+    for tab in files.values_mut() {
+        // (`get_mut`: indexing would make an `open` where none is.)
+        let Some(doc) = tab.get_mut("open").and_then(|o| o.get_mut("doc")).filter(|d| d.is_object()) else { continue };
+        let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
+        let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
+        let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+        let lent = LENT.with_borrow_mut(|lent| {
+            *lent.entry(key.clone()).or_insert_with(|| {
+                match std::fs::read(&file).map_err(|e| e.to_string()).and_then(|b| zgx_gpu::assets::decode_image(&b).map_err(|e| e.to_string())) {
+                    Ok(image) => {
+                        host.image(&key, Some(image));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            })
+        });
+        if lent {
+            doc["image"] = json!(format!("host:{key}"));
+        }
+    }
+}

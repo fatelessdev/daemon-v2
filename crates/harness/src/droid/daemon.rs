@@ -17,12 +17,16 @@
 //!   else, or that can't be identified, is stopped too. Only a program known
 //!   not to be Factory's, that doesn't answer HTTP, is left alone, and then
 //!   the error says so in the desktop's words.
+//! - After that first check the desktop app trusts any daemon answering on
+//!   the port. Zeron's engine still asks whether it is the one it spawned,
+//!   and stops a stray as it would at the first check ([`stray`]; the user's
+//!   decision, deviation 133).
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -72,8 +76,8 @@ fn read_health(reply: &str) -> Health {
     }
 }
 
-fn health() -> Health {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
+fn health(port: u16) -> Health {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
         return Health::NoResponse;
     };
@@ -91,7 +95,22 @@ fn health() -> Health {
 }
 
 fn listening() -> bool {
-    health() == Health::Daemon
+    health(PORT) == Health::Daemon
+}
+
+/// Whether this process looks after Factory's port, as the desktop app looks
+/// after its daemon's: only when its Droid port is Factory's. A test's own
+/// daemon (`ZERON_DROID_DAEMON_PORT`, [`super::daemon_client::port`]) is only
+/// connected, as a chat's `daemon_host` treats it (`mod.rs`, `if port ==
+/// daemon::PORT`), so such an engine never checks, stops or starts anything
+/// on Factory's port. Daemon's test plumbing, not a Factory behaviour.
+fn keeps_factory_port(port: u16) -> bool {
+    port == PORT
+}
+
+/// The Droid port this process's runs use (its env, not a run's).
+fn droid_port() -> u16 {
+    super::daemon_client::port(&Default::default())
 }
 
 /// `XH`: whether what holds the port goes. Only a program known not to be
@@ -106,8 +125,31 @@ fn must_stop(health: Health, identity: Identity) -> bool {
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// This process has cleared the port: a daemon answering now is the one it
-/// started, not one to replace. The app's `state === Running` guard.
+/// started, not one to replace, unless it is a [`stray`]. The app's
+/// `state === Running` guard.
 static LAUNCHED: AtomicBool = AtomicBool::new(false);
+
+/// The pid of the daemon this process last spawned ([`start`]); 0 before it
+/// spawned one. The spawned `droid daemon` holds the port itself, not a child
+/// of it (seen on Windows, 2026-11-15, B13: the listener Windows named was
+/// the spawned pid every time it named one).
+static OWN: AtomicU32 = AtomicU32::new(0);
+
+fn own_pid() -> Option<u32> {
+    Some(OWN.load(Ordering::Relaxed)).filter(|pid| *pid > 0)
+}
+
+/// The pid of a stray holding the port: a listener that isn't the daemon
+/// this process spawned. Only when both are known: Windows often names no
+/// listener, or pid 0, while a daemon listens (`reference/zgx-test-launch.md`),
+/// and an unknown holder is left alone, so the engine never stops its own
+/// daemon on a missed lookup. Daemon's rule, not Factory's (deviation 133).
+fn stray(own: Option<u32>, listener: Option<u32>) -> Option<u32> {
+    match (own, listener) {
+        (Some(own), Some(pid)) if own > 0 && pid > 0 && pid != own => Some(pid),
+        _ => None,
+    }
+}
 
 /// Why the port can't host our daemon, in the desktop app's words
 /// (`startInternal`'s `not_factory` / `zombie_socket` / `privilege_barrier`).
@@ -143,11 +185,36 @@ enum Port {
 /// Clear the port before a start, as the desktop app does (`XH`). A daemon
 /// this launch already started stays.
 fn check_port() -> Result<Port, HarnessError> {
-    let health = health();
-    if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
+    check_port_on(droid_port())
+}
+
+/// [`check_port`] for a process whose Droid port is `port`. One that isn't
+/// Factory's ([`keeps_factory_port`]) leaves Factory's port alone: what
+/// answers on its own port is a test's daemon, only connected. Past that
+/// guard `port` is [`PORT`]; the checks below use `port` all the same, so a
+/// test reaching them with a port of its own never probes Factory's.
+///
+/// Once the port was cleared, a daemon answering on it is ours unless
+/// Windows names another pid on it ([`stray`]); a stray goes as anything did
+/// at the first check.
+fn check_port_on(port: u16) -> Result<Port, HarnessError> {
+    if !keeps_factory_port(port) {
         return Ok(Port::Ready);
     }
-    let Some(pid) = daemon_process::listener(PORT) else {
+    let health = health(port);
+    let listener = if health == Health::Daemon && LAUNCHED.load(Ordering::Relaxed) {
+        let own = own_pid();
+        // Without a pid of our own there's nothing to compare: no lookup.
+        let listener = own.and_then(|_| daemon_process::listener(port));
+        let Some(pid) = stray(own, listener) else {
+            return Ok(Port::Ready);
+        };
+        tracing::warn!(target: "zeron_harness::droid", pid, own = own.unwrap_or_default(), "a stray droid daemon holds the droid daemon's port, not the one this engine started");
+        Some(pid)
+    } else {
+        daemon_process::listener(port)
+    };
+    let Some(pid) = listener else {
         return match health {
             Health::NoResponse => {
                 LAUNCHED.store(true, Ordering::Relaxed);
@@ -165,7 +232,7 @@ fn check_port() -> Result<Port, HarnessError> {
     }
     tracing::warn!(target: "zeron_harness::droid", pid, ?health, ?identity, "stopping what holds the droid daemon's port");
     let tree = health == Health::Daemon || identity == Identity::Factory;
-    match daemon_process::stop(pid, PORT, tree) {
+    match daemon_process::stop(pid, port, tree) {
         daemon_process::Stopped::Gone => {
             LAUNCHED.store(true, Ordering::Relaxed);
             Ok(Port::Free)
@@ -240,10 +307,18 @@ fn start(exe: &Path) -> std::io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     detach(&mut cmd);
-    cmd.spawn()?;
+    let own = cmd.spawn()?.id();
+    OWN.store(own, Ordering::Relaxed);
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
         if listening() {
+            // Something took the port before our daemon could: not ours. The
+            // next check stops it and starts again ([`check_port_on`]).
+            if let Some(pid) = stray(Some(own), daemon_process::listener(PORT)) {
+                return Err(std::io::Error::other(format!(
+                    "a stray droid daemon (pid {pid}) holds port {PORT}, not the one started (pid {own})"
+                )));
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -257,7 +332,20 @@ fn start(exe: &Path) -> std::io::Result<()> {
 /// installed. Only the app's background engine may call this: its first check
 /// replaces whatever daemon is on the port, so a test or a second process that
 /// did would take down the daemon in use.
+///
+/// An engine whose Droid port is overridden (a test engine on a `serve.ts`
+/// Droid) keeps nothing: its daemon is only connected, as `daemon_host`
+/// treats it. Without this a test engine stopped the user's daemon on
+/// Factory's port and started one with the test's Droid home
+/// (`docs/zgx/findings/5.21-test-engine-droid-port.md`). The launch script
+/// in the `verify-droid-harness` skill finds this message in the engine's
+/// exe before it launches one, so keep its words.
 pub fn keep_running() {
+    let port = droid_port();
+    if !keeps_factory_port(port) {
+        tracing::info!(target: "zeron_harness::droid", port, "droid daemon keeper off: the droid port is overridden");
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("zeron-droid-daemon".into())
         .spawn(|| {
@@ -334,5 +422,56 @@ mod tests {
         assert!(must_stop(NoResponse, Unverifiable));
         // `not_factory`: the only case left alone.
         assert!(!must_stop(NoResponse, NotFactory));
+    }
+
+    /// The spawned pid is the listener itself (B13 saw no launcher in
+    /// between), so only that pid is ours.
+    #[test]
+    fn the_daemon_this_engine_spawned_is_not_a_stray() {
+        assert_eq!(stray(Some(23896), Some(23896)), None);
+    }
+
+    #[test]
+    fn another_pid_on_the_port_is_a_stray() {
+        assert_eq!(stray(Some(23896), Some(17128)), Some(17128));
+        // A child of ours is not ours: the spawned daemon holds the port.
+        assert_eq!(stray(Some(23896), Some(23897)), Some(23897));
+    }
+
+    /// Windows often names no listener, or pid 0, while a daemon listens:
+    /// unknown is left alone, never stopped.
+    #[test]
+    fn an_unknown_listener_is_not_a_stray() {
+        assert_eq!(stray(Some(23896), None), None);
+        assert_eq!(stray(Some(23896), Some(0)), None);
+    }
+
+    /// Before this engine spawned a daemon (one it found at its first check
+    /// answered, but no pid could be read) there's nothing to compare.
+    #[test]
+    fn without_a_daemon_of_its_own_nothing_is_a_stray() {
+        assert_eq!(stray(None, Some(17128)), None);
+        assert_eq!(stray(Some(0), Some(17128)), None);
+        assert_eq!(stray(None, None), None);
+    }
+
+    #[test]
+    fn only_an_engine_on_factorys_port_keeps_it() {
+        assert!(keeps_factory_port(37643));
+        assert!(keeps_factory_port(PORT));
+        for port in [0, 1, 37642, 37644, 40123, u16::MAX] {
+            assert!(!keeps_factory_port(port), "{port}");
+        }
+    }
+
+    /// The overridden branch answers before any probe: no connection, no
+    /// listener lookup, no stop. Port 0 can't be listened on, so even with
+    /// the guard broken this test would find nothing to stop, and it never
+    /// probes Factory's port.
+    #[test]
+    fn an_overridden_port_leaves_factorys_port_alone() {
+        let launched = LAUNCHED.load(Ordering::Relaxed);
+        assert!(matches!(check_port_on(0), Ok(Port::Ready)));
+        assert_eq!(LAUNCHED.load(Ordering::Relaxed), launched, "nothing was cleared");
     }
 }

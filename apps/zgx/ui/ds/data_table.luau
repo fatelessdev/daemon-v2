@@ -2,7 +2,8 @@
 -- header over a hairline, hairlines between rows, a row washed under the
 -- pointer. Its first column's text lines up with the words around it; the
 -- wash hangs past the text either side by a cell's padding. Columns share
--- the width evenly unless given one (`w`), each cell holding to one line.
+-- the width evenly unless given one (`w`); what's too long for its column
+-- wraps, the header's too, and a row's cells line up along their first line.
 -- For a reply's markdown table, see ds/markdown; this is for data a screen
 -- or a visual lays out itself, whose cells may be any node.
 --
@@ -12,7 +13,16 @@
 --     cell = function(r, c) return ui.text { … } end,
 --   }
 
-export type Column = { label: string?, align: ("start" | "center" | "end")?, w: number? }
+export type Column = {
+	label: string?,
+	align: ("start" | "center" | "end")?,
+	w: number?,
+	-- (Daemon: a header that sorts its column, as the Droid plugin's
+	-- automations list sorts by title: pressed, `on_sort`; its arrow up or
+	-- down while `sort` says so, its room kept while it's "none".)
+	sort: ("none" | "asc" | "desc")?,
+	on_sort: (() -> ())?,
+}
 export type Props = {
 	columns: { Column },
 	-- How many rows (and columns, if more than `columns` names).
@@ -21,7 +31,19 @@ export type Props = {
 	cell: (row: number, column: number) -> Node,
 	hover: boolean?,
 	label: string?,
+	-- (Daemon: a row that opens what it shows, as the Droid plugin's
+	-- automations list opens one; its name for assistive technology.)
+	on_row: ((row: number) -> ())?,
+	row_label: ((row: number) -> string)?,
+	-- (Daemon: a row of a list that keeps its own selection, keys and menu,
+	-- as the Droid plugin's shared files: what the caller adds to a row's
+	-- box (a ref, its selected wash, its press and keys), and the row
+	-- wrapped in something of its own (its context menu).)
+	row_props: ((row: number) -> { [string]: any })?,
+	wrap_row: ((row: number, node: Node) -> Node)?,
 }
+
+local Icon = require("@self/icon")
 
 local JUSTIFY = { start = "start", center = "center", ["end"] = "end" }
 
@@ -41,7 +63,7 @@ return function(props: Props): Node
 			w = if col.w then ui.raw(col.w, "the column's width, as the data asks") else nil,
 			px = "$space.3",
 			py = "$space.2",
-			items = "center",
+			items = "start",
 			justify = JUSTIFY[col.align or "start"],
 			overflow = "hidden",
 			content,
@@ -58,21 +80,48 @@ return function(props: Props): Node
 		local head: { Node } = {}
 		for c = 1, count do
 			local col = columns[c] or {}
-			table.insert(
-				head,
-				cell(
-					c,
-					ui.text {
-						col.label or "",
-						literal = true,
-						truncate = true,
-						text_size = "$zeron.visual.text.sm.size",
-						line_height = "$zeron.visual.text.sm.line",
-						weight = "$font.weight.medium",
-						color = "$text.secondary",
-					}
-				)
-			)
+			local text = ui.text {
+				col.label or "",
+				literal = true,
+				wrap = true,
+				min_w = 0,
+				text_size = "$zeron.visual.text.sm.size",
+				line_height = "$zeron.visual.text.sm.line",
+				weight = "$font.weight.medium",
+				color = "$text.secondary",
+			}
+			local words: Node = text
+			local sort = col.on_sort
+			if sort then
+				local way = col.sort or "none"
+				-- (Its room kept while unsorted, as a slot's glyph is:
+				-- command_palette, code_editor's search.)
+				local arrow = ui.div {
+					w = 12,
+					h = 12,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					color = "$text.tertiary",
+					if way == "none" then nil else Icon { name = if way == "asc" then "alt-arrow-up" else "alt-arrow-down", size = 12 },
+				}
+				local at_end = col.align == "end"
+				words = ui.row {
+					min_w = 0,
+					items = "center",
+					gap = "$space.1",
+					cursor = "pointer",
+					role = "button",
+					focusable = true,
+					label = col.label,
+					on_click = function()
+						sort()
+					end,
+					if at_end then arrow else text,
+					if at_end then text else arrow,
+				}
+			end
+			table.insert(head, cell(c, words))
 		end
 		table.insert(out, ui.row { class = "data-table-head", w_full = true, head })
 	end
@@ -89,13 +138,26 @@ return function(props: Props): Node
 		for c = 1, count do
 			table.insert(cells, cell(c, props.cell(r, c)))
 		end
-		table.insert(out, ui.row {
+		local open = props.on_row
+		local box: { [any]: any } = {
 			class = "data-table-row",
 			w_full = true,
 			rounded = "$radius.md",
 			hover = if hover then { bg = "$hover" } else nil,
+			cursor = if open then "pointer" else nil,
+			role = if open then "button" else nil,
+			focusable = if open then true else nil,
+			label = if open and props.row_label then props.row_label(r) else nil,
+			on_click = if open then function()
+				open(r)
+			end else nil,
 			cells,
-		})
+		}
+		for k, v in if props.row_props then props.row_props(r) else {} do
+			box[k] = v
+		end
+		local row = ui.row(box)
+		table.insert(out, if props.wrap_row then props.wrap_row(r, row) else row)
 	end
 	return ui.column {
 		class = "data-table",

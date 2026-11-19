@@ -262,7 +262,7 @@ mod tests {
         fresh.created_at = "2026-11-06T00:00:00Z".parse().unwrap();
         fresh.config = Some(
             serde_json::from_value(serde_json::json!({
-                "harness": "droid", "model": null, "reasoning": null, "sandbox": "workspace-write",
+                "harness": zeron_proto::DROID_SLUG, "model": null, "reasoning": null, "sandbox": "workspace-write",
                 "modelOptions": {"missionMode": "v2"},
             }))
             .unwrap(),

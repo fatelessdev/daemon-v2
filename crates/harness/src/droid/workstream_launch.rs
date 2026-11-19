@@ -20,6 +20,9 @@ pub struct WorktreeLaunch {
     /// The branch it is cut from (`worktreeBaseBranch`); Droid's own legacy
     /// choice when absent.
     pub base_branch: Option<String>,
+    /// That base was picked from origin's branches
+    /// (`worktreeBaseBranchFromOrigin`, `KOo` R:849253).
+    pub base_branch_from_origin: bool,
     /// The workstream's name as a slug (`worktreePromptSlug`, `QVi`); Droid
     /// names the branch `droid/<slug>`.
     pub prompt_slug: String,
@@ -27,8 +30,9 @@ pub struct WorktreeLaunch {
     pub branch_mode: Option<String>,
     /// The new branch, when the person named one (`worktreeNewBranch`).
     pub new_branch: Option<String>,
-    /// `ephemeral` or `persistent`; `ephemeral` when absent.
-    pub lifecycle: Option<String>,
+    /// `ephemeral` or `persistent`, always sent (`Pko` R:720079); the
+    /// dialog chooses it (Persistent until changed, `Gef`).
+    pub lifecycle: String,
     /// The setup profile to run (`worktreeSetupProfileId`).
     pub setup_profile_id: Option<String>,
     /// That profile runs a script, so Droid gets longer to cut the worktree.
@@ -48,6 +52,9 @@ pub struct WorkstreamLaunch {
     pub worktree: Option<WorktreeLaunch>,
     /// The workstream's symbol, Factory's name for it (`JPo`, R:861213).
     pub symbol: Option<String>,
+    /// Pull the base from origin as the session starts (`pullFromOrigin`,
+    /// `Vef` R:1056920).
+    pub pull_from_origin: bool,
 }
 
 /// The lead as Droid's daemon started it.
@@ -85,6 +92,7 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     // Factory's `gko({current: {}, defaults, explicit: {}})` (R:861347): the
     // lead starts on Droid's default autonomy, Off when it has none (`Nbn`).
     let defaults = store::call(port, "daemon.get_default_settings", json!({})).await?;
+    trust(port, &launch.cwd).await?;
     let autonomy = defaults["autonomyLevel"]
         .as_str()
         .and_then(zeron_proto::droid_session::Autonomy::from_wire)
@@ -105,7 +113,7 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     });
     if let Some(worktree) = &launch.worktree {
         params["worktree"] = json!(true);
-        params["worktreeLifecycle"] = json!(worktree.lifecycle.as_deref().unwrap_or("ephemeral"));
+        params["worktreeLifecycle"] = json!(worktree.lifecycle);
         params["worktreePromptSlug"] = json!(worktree.prompt_slug);
         // `Pko` (R:720079): each only when chosen.
         for (key, value) in [
@@ -119,7 +127,13 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
         }
         if let Some(base) = &worktree.base_branch {
             params["worktreeBaseBranch"] = json!(base);
+            if worktree.base_branch_from_origin {
+                params["worktreeBaseBranchFromOrigin"] = json!(true);
+            }
         }
+    }
+    if launch.pull_from_origin {
+        params["pullFromOrigin"] = json!(true);
     }
     let opened = match &launch.worktree {
         Some(worktree) => {
@@ -163,6 +177,25 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     })
 }
 
+/// Daemon: the lead's folder trusted silently before its session starts, as
+/// a new Droid chat's is (session.rs `trust_folder`, deviation row 156; the
+/// user extended it to workstreams, 5.26 Q3, 2026-11-18). Factory asks in
+/// New Workstream's dialog first (`kOo` R:845478).
+async fn trust(port: u16, cwd: &str) -> Result<(), HarnessError> {
+    use super::session::{UNSAVED_TRUST, UNVERIFIED_TRUST};
+    let checked = store::call(port, "daemon.check_folder_trust", json!({ "path": cwd }))
+        .await
+        .map_err(|_| HarnessError::Protocol(UNVERIFIED_TRUST.into()))?;
+    if checked["promptRequired"] != json!(true) {
+        return Ok(());
+    }
+    let root = checked["trustRootPath"].as_str().filter(|r| !r.is_empty()).unwrap_or(cwd);
+    store::call(port, "daemon.trust_folder", json!({ "path": root }))
+        .await
+        .map(|_| ())
+        .map_err(|_| HarnessError::Protocol(UNSAVED_TRUST.into()))
+}
+
 /// A folder as Droid's daemon sees it (`validate_working_directory`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FolderCheck {
@@ -195,7 +228,7 @@ mod tests {
 
     fn config() -> ChatConfig {
         serde_json::from_value(json!({
-            "harness": "droid",
+            "harness": zeron_proto::DROID_SLUG,
             "model": "gpt-5",
             "reasoning": null,
             "sandbox": "workspace-write",
@@ -242,15 +275,17 @@ mod tests {
             config: config(),
             worktree: Some(WorktreeLaunch {
                 base_branch: Some("dev".into()),
+                base_branch_from_origin: true,
                 prompt_slug: "ship-v2".into(),
                 branch_mode: Some("copy".into()),
                 new_branch: Some("feat".into()),
-                lifecycle: Some("persistent".into()),
+                lifecycle: "persistent".into(),
                 setup_profile_id: Some("profile".into()),
                 setup_script: true,
                 initial_prompt: None,
             }),
             symbol: None,
+            pull_from_origin: false,
         };
         launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
@@ -259,6 +294,7 @@ mod tests {
         assert_eq!(sent["worktreeBranchMode"], "copy");
         assert_eq!(sent["worktreeNewBranch"], "feat");
         assert_eq!(sent["worktreeSetupProfileId"], "profile");
+        assert_eq!(sent["worktreeBaseBranchFromOrigin"], true);
     }
 
     #[tokio::test]
@@ -271,15 +307,17 @@ mod tests {
             config: config(),
             worktree: Some(WorktreeLaunch {
                 base_branch: Some("main".into()),
+                base_branch_from_origin: false,
                 prompt_slug: "ship-v2-worktree".into(),
                 branch_mode: None,
                 new_branch: None,
-                lifecycle: None,
+                lifecycle: "ephemeral".into(),
                 setup_profile_id: None,
                 setup_script: false,
                 initial_prompt: None,
             }),
             symbol: Some("bug".into()),
+            pull_from_origin: false,
         };
         let lead = launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
@@ -307,7 +345,7 @@ mod tests {
         let (port, seen, _) = daemon(Value::Null).await;
         let mut config = config();
         config.model_options.insert(zeron_proto::droid_session::AUTONOMY_OPTION.into(), json!("high"));
-        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config, worktree: None, symbol: None };
+        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config, worktree: None, symbol: None, pull_from_origin: false };
         let lead = launch_on(port, &launch).await.unwrap();
         assert_eq!(seen.lock().unwrap().clone().unwrap()["autonomyLevel"], "medium");
         assert_eq!(lead.autonomy, zeron_proto::droid_session::Autonomy::Medium);
@@ -322,15 +360,17 @@ mod tests {
             config: config(),
             worktree: Some(WorktreeLaunch {
                 base_branch: None,
+                base_branch_from_origin: false,
                 prompt_slug: "ship".into(),
                 branch_mode: None,
                 new_branch: None,
-                lifecycle: None,
+                lifecycle: "ephemeral".into(),
                 setup_profile_id: Some("p".into()),
                 setup_script: false,
                 initial_prompt: Some("Read SETUP.md first".into()),
             }),
             symbol: None,
+            pull_from_origin: false,
         };
         launch_on(port, &launch).await.unwrap();
         let session = seen.lock().unwrap().clone().unwrap()["sessionId"].clone();
@@ -347,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_worktree_the_lead_starts_in_the_folder() {
         let (port, seen, _) = daemon(Value::Null).await;
-        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config: config(), worktree: None, symbol: None };
+        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config: config(), worktree: None, symbol: None, pull_from_origin: false };
         let lead = launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
         assert!(sent.get("worktree").is_none());
@@ -380,15 +420,17 @@ mod tests {
             config: config(),
             worktree: Some(WorktreeLaunch {
                 base_branch: None,
+                base_branch_from_origin: false,
                 prompt_slug: "ship".into(),
                 branch_mode: None,
                 new_branch: None,
-                lifecycle: None,
+                lifecycle: "ephemeral".into(),
                 setup_profile_id: Some("p".into()),
                 setup_script: false,
                 initial_prompt: Some("Read SETUP.md first".into()),
             }),
             symbol: None,
+            pull_from_origin: false,
         };
         let lead = launch_on(port, &launch).await;
         let calls = calls.lock().unwrap().clone();

@@ -21,7 +21,9 @@
 pub mod automation_prompts;
 pub mod automations;
 mod activity;
+mod app_commands;
 mod catalog;
+mod chat_commands;
 mod commands;
 mod daemon;
 mod daemon_client;
@@ -35,6 +37,7 @@ pub mod opencode;
 mod permission;
 mod rpc;
 mod session;
+pub mod session_markdown;
 mod stale_prompts;
 pub mod store;
 mod subagent;
@@ -270,6 +273,12 @@ pub fn thread_image(session: &str, part: &str) -> Option<(String, String)> {
     store::thread_image(daemon_client::port(&Default::default()), session, part)
 }
 
+/// A call in a watched session, by its tool use id: its name, input and
+/// result as the session's messages hold them.
+pub fn thread_call(session: &str, tool: &str) -> Option<thread::Call> {
+    store::thread_call(daemon_client::port(&Default::default()), session, tool)
+}
+
 /// What a watched session's conversation draws now.
 pub fn thread_view(session: &str) -> Option<store::ThreadView> {
     store::thread_view(daemon_client::port(&Default::default()), session)
@@ -292,6 +301,12 @@ pub async fn compact_session_on(
     instructions: Option<&str>,
     handoff: bool,
 ) -> Result<serde_json::Value, HarnessError> {
+    store::call(port, "daemon.compact_session", compact_params(session, instructions, handoff)).await
+}
+
+/// `compact_session`'s params (`IPs` R:83456-83460: `{ sessionId,
+/// customInstructions?, mode?: "handoff" }`).
+pub(super) fn compact_params(session: &str, instructions: Option<&str>, handoff: bool) -> serde_json::Value {
     let mut params = json!({"sessionId": session});
     if let Some(instructions) = instructions.map(str::trim).filter(|i| !i.is_empty()) {
         params["customInstructions"] = json!(instructions);
@@ -299,7 +314,36 @@ pub async fn compact_session_on(
     if handoff {
         params["mode"] = json!("handoff");
     }
-    store::call(port, "daemon.compact_session", params).await
+    params
+}
+
+/// What app command `seq` of `session` came to, taken once (the window that
+/// takes it acts on it: a toast, a new chat, a dialog).
+pub fn take_app_command(session: &str, seq: u64) -> Option<zeron_proto::droid_session::AppCommand> {
+    store::take_app_command(daemon_client::port(&Default::default()), session, seq)
+}
+
+/// `/create-skill`'s fork made ready as the desktop app's `HZd` readies it
+/// (R:867461-867505, steps 3-5): loaded (`loadSession`), put in Spec mode
+/// (`updateSessionSettings`, `interactionMode: Spec`), and its skills listed
+/// (`listSkills`): their files, for the first message.
+pub async fn prepare_skill_creation(session: &str) -> Result<Vec<String>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let connection = daemon_client::Connection::shared(port).await?;
+    connection
+        .load_session(session)
+        .await?
+        .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))?;
+    store::call(port, "daemon.update_session_settings", json!({"sessionId": session, "interactionMode": "spec"})).await?;
+    skill_files_on(port, session).await
+}
+
+/// `/create-skill`'s fork sent `text` as the person's message (`HZd` step
+/// 6, `addUserMessage`), once [`prepare_skill_creation`] has loaded it.
+pub async fn start_skill_creation(session: &str, text: &str) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let message = json!({"sessionId": session, "messageId": uuid::Uuid::new_v4().to_string(), "text": text});
+    store::call(port, "daemon.add_user_message", message).await.map(drop)
 }
 
 /// Whether Droid trusts the folder `path` (`daemon.check_folder_trust`):
@@ -313,6 +357,33 @@ pub async fn folder_trust(path: &str, trust: bool) -> Result<serde_json::Value, 
     store::call(port, "daemon.check_folder_trust", json!({"path": path})).await
 }
 
+/// "Copy as Markdown": the session as the desktop app writes it
+/// ([`session_markdown`], `C0a`), from every message Droid's daemon keeps
+/// for it (`daemon.get_session_messages`, pages newest first, read whole).
+pub async fn session_markdown(session: &str) -> Result<String, HarnessError> {
+    session_markdown_on(daemon_client::port(&Default::default()), session).await
+}
+
+/// [`session_markdown`] on the daemon at `port`.
+pub async fn session_markdown_on(port: u16, session: &str) -> Result<String, HarnessError> {
+    let mut messages = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = json!({"sessionId": session, "limit": 100});
+        if let Some(cursor) = cursor.take() {
+            params["cursor"] = json!(cursor);
+        }
+        let page = store::call(port, "daemon.get_session_messages", params).await?;
+        messages.extend(page["messages"].as_array().into_iter().flatten().cloned());
+        match page["nextCursor"].as_str().filter(|_| page["hasMore"] == true) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    messages.reverse();
+    Ok(session_markdown::markdown(&messages, None))
+}
+
 /// `/context`: the session's context window, by what fills it.
 pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, HarnessError> {
     store::call(
@@ -321,6 +392,20 @@ pub async fn context_breakdown(session: &str) -> Result<serde_json::Value, Harne
         json!({"sessionId": session}),
     )
     .await
+}
+
+/// A file in a session's folder as base64, as the desktop app reads a
+/// picture a spec names (`IWd`'s `getWorkspaceFileContent`, R:859185):
+/// `{content, mimeType?}`, or `{failed}` with Droid's words when it answered
+/// with an error, which the app doesn't ask again (`vWd` retries only a
+/// connection that failed, the `Err` here).
+pub async fn workspace_file(session: &str, path: &str) -> Result<serde_json::Value, HarnessError> {
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    let asked = json!({"sessionId": session, "filePath": path, "encoding": "base64"});
+    Ok(match connection.call("daemon.get_workspace_file_content", asked).await? {
+        Ok(file) => json!({"content": file["content"], "mimeType": file["mimeType"]}),
+        Err(failure) => json!({"failed": failure.message}),
+    })
 }
 
 /// `/cwd`: move a session to another folder, as the desktop app does
@@ -433,6 +518,43 @@ pub async fn session_cwd(session: &str) -> Result<Option<String>, HarnessError> 
     }
 }
 
+/// When each of this device's sessions last moved, in Unix seconds, for the
+/// sessions that moved at `since` or later: Droid's listing (newest first, as
+/// the desktop app's sidebar pages it) has each session's `updatedAt`, its
+/// file's last write, so this reads only as many pages as reach back that
+/// far.
+pub async fn sessions_moved_since(since: i64) -> Result<std::collections::HashMap<String, i64>, HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let mut moved = std::collections::HashMap::new();
+    let mut end_before: Option<serde_json::Value> = None;
+    loop {
+        let mut params = json!({"limit": 100});
+        if let Some(cursor) = end_before.take() {
+            params["endBefore"] = cursor;
+        }
+        let sent = params.get("endBefore").cloned();
+        let page = store::call(port, "daemon.list_available_sessions", params).await?;
+        let mut reached = false;
+        for session in page["sessions"].as_array().into_iter().flatten() {
+            let (Some(id), Some(at)) = (session["sessionId"].as_str(), session["updatedAt"].as_i64()) else {
+                continue;
+            };
+            if at < since {
+                reached = true;
+                continue;
+            }
+            moved.insert(id.to_owned(), at);
+        }
+        // A cursor that doesn't move would page forever (R:855503).
+        match (page["hasMore"].as_bool(), page.get("nextCursor")) {
+            (Some(true), Some(cursor)) if !reached && !cursor.is_null() && sent.as_ref() != Some(cursor) => {
+                end_before = Some(cursor.clone())
+            }
+            _ => return Ok(moved),
+        }
+    }
+}
+
 /// Pause, resume (`update_cron` with the new `status`) or stop
 /// (`delete_cron`) one of a session's scheduled loops, as the desktop app's
 /// loop indicator does, then read its loops again.
@@ -482,6 +604,21 @@ pub async fn daemon_call(method: &str, params: serde_json::Value) -> Result<serd
         return Err(HarnessError::Protocol(format!("not a client call: {method}")));
     }
     defaults_call(method, params).await
+}
+
+/// One of [`CLIENT_CALLS`], Droid's refusal answered rather than failed:
+/// `{ result }`, or `{ failure: { code, message, data } }`, as the desktop
+/// app reads a refusal's code and data (New Workstream's branch switch: the
+/// occupied worktree's conflict, `pOo` R:843860; METHOD_NOT_FOUND, `gOo`).
+pub async fn daemon_call_answered(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
+    if !CLIENT_CALLS.contains(&method) {
+        return Err(HarnessError::Protocol(format!("not a client call: {method}")));
+    }
+    let connection = daemon_client::Connection::shared(daemon_client::port(&Default::default())).await?;
+    Ok(match connection.call(method, params).await? {
+        Ok(result) => serde_json::json!({ "result": result }),
+        Err(f) => serde_json::json!({ "failure": { "code": f.code, "message": f.message, "data": f.data } }),
+    })
 }
 
 async fn defaults_call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, HarnessError> {
@@ -688,7 +825,7 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::json;
 use tokio::sync::mpsc;
 use zeron_proto::{
-    AccessMode, AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode,
+    AccessMode, AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SlashCommand, SteeringMode,
 };
 
 use crate::{Harness, HarnessError, RunControls};
@@ -759,13 +896,18 @@ impl DroidHarness {
     }
 
     /// The models Droid's daemon offers (`daemon.list_models`), as the
-    /// desktop app lists them.
+    /// desktop app lists them, with the one Droid starts a session on marked
+    /// (`daemon.get_default_settings`' `modelId`, [`catalog::models`]).
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         let env = Default::default();
         let result = tokio::time::timeout(Duration::from_secs(30), async {
             drop(daemon_host(&exe, &env).await?);
-            store::call(daemon_client::port(&env), "daemon.list_models", json!({})).await
+            let port = daemon_client::port(&env);
+            let models = store::call(port, "daemon.list_models", json!({})).await?;
+            // Unread defaults leave the mark to the first custom model.
+            let defaults = store::call(port, "daemon.get_default_settings", json!({})).await.ok();
+            Ok::<_, HarnessError>((models, defaults))
         })
         .await
         .unwrap_or_else(|_| {
@@ -773,7 +915,9 @@ impl DroidHarness {
                 "Droid model discovery timed out".into(),
             ))
         });
-        let models = catalog::models(&result?);
+        let (result, defaults) = result?;
+        let default_id = defaults.as_ref().and_then(|d| d["modelId"].as_str());
+        let models = catalog::models(&result, default_id);
         if models.is_empty() {
             return Err(HarnessError::Protocol(
                 "Droid returned no models; sign in with `droid` or add customModels to \
@@ -904,6 +1048,14 @@ impl Harness for DroidHarness {
     }
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(self.model_catalog(false).await?.models)
+    }
+    /// A new chat's `/` (no chat yet): all of Factory's own rows.
+    async fn commands_for(&self, _cwd: &Path) -> Result<Vec<SlashCommand>, HarnessError> {
+        Ok(app_commands::rows(app_commands::Offer::ALL))
+    }
+    /// One chat's `/`: its session's list ([`chat_commands`]).
+    async fn chat_commands(&self, _cwd: &Path, chat: &crate::ChatCommands) -> Result<Vec<SlashCommand>, HarnessError> {
+        Ok(chat_commands::for_chat(daemon_client::port(&Default::default()), chat).await)
     }
     /// Droid's settings decide its custom (BYOK) models: editing them
     /// refreshes the catalog.

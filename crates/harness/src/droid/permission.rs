@@ -3,7 +3,9 @@
 //! - `droid.request_permission` (a batch of tool calls Droid's autonomy level
 //!   does not cover, or a spec to approve): the person picks one of the
 //!   options Droid offers, by Droid's own labels, as the desktop app's
-//!   permission card offers them; a title run refuses.
+//!   permission card offers them; a title run refuses. A spec or a mission
+//!   proposal is a review (its question's prefill), which zgx's Plan tab
+//!   answers, as the desktop app's review panel does (`PLo`, `Plu`).
 //! - `droid.ask_user` (Droid's `AskUser` questionnaire) and
 //!   `droid.pick_options` (a picker over server-supplied rows) become
 //!   [`UserInputQuestion`]s; no answer is Droid's own cancel.
@@ -45,7 +47,10 @@ impl Choices {
             return cancel();
         };
         let mut answer = json!({"selectedOption": value});
-        if SpecRequest::of(question).is_some() {
+        // A review (a spec's, or a mission proposal's: `respondToPermission`'s
+        // `comment`, R:104293) carries its comments.
+        let spec = SpecRequest::of(question).is_some();
+        if spec || is_mission_review(question) {
             if let Some(comment) = answers
                 .iter()
                 .find(|a| a.question_id == spec_comment_id(&question.id))
@@ -53,9 +58,9 @@ impl Choices {
             {
                 answer["comment"] = json!(comment);
             }
-            if value.starts_with(NEW_SESSION_OUTCOME) {
-                answer["clientStartsHandoffSession"] = json!(true);
-            }
+        }
+        if spec && value.starts_with(NEW_SESSION_OUTCOME) {
+            answer["clientStartsHandoffSession"] = json!(true);
         }
         answer
     }
@@ -64,6 +69,19 @@ impl Choices {
 /// `I8t`: the outcomes that build in a new session.
 const NEW_SESSION_OUTCOME: &str = "proceed_new_session";
 const SPEC_HEADER: &str = "Approve spec";
+/// A mission proposal's question (its review is kind Mission, `PLo`
+/// R:870702-870703): the header the GPUI menu had, kept.
+const MISSION_HEADER: &str = "Mission proposal";
+
+/// Whether a question is a mission proposal's review.
+fn is_mission_review(question: &UserInputQuestion) -> bool {
+    question.header == MISSION_HEADER
+        && question
+            .prefill
+            .as_deref()
+            .and_then(|p| serde_json::from_str::<Value>(p).ok())
+            .is_some_and(|p| p["kind"] == "mission")
+}
 
 /// A spec Droid wants approved, as the desktop app's review reads it (`PLo`,
 /// R:870690). It rides on its question's `prefill`, which only the Plan tab
@@ -184,11 +202,21 @@ pub(super) fn decide(params: &Value, read_only: bool) -> Decision {
     }
     let mut question = question(&uses);
     question.options = options.iter().map(|(label, _)| label.clone()).collect();
-    if let [single] = uses.as_slice()
-        && string(single, "confirmationType") == "exit_spec_mode"
-        && let Some(spec) = SpecRequest::from_details(&single["details"], &options)
-    {
-        question.prefill = serde_json::to_string(&spec).ok();
+    // A spec or a mission proposal is a review, not a question: what it
+    // reviews rides in the prefill, its `kind` saying which (`mO`, R:436238).
+    if let [single] = uses.as_slice() {
+        match string(single, "confirmationType") {
+            "exit_spec_mode" => {
+                if let Some(spec) = SpecRequest::from_details(&single["details"], &options)
+                    && let Ok(mut prefill) = serde_json::to_value(&spec)
+                {
+                    prefill["kind"] = json!("spec");
+                    question.prefill = Some(prefill.to_string());
+                }
+            }
+            "propose_mission" => question.prefill = Some(mission_prefill(single, &options).to_string()),
+            _ => {}
+        }
     }
     Decision::Ask {
         question,
@@ -222,6 +250,9 @@ fn question(uses: &[&Value]) -> UserInputQuestion {
                 SPEC_HEADER,
                 format!("Droid wrote a spec{title}. How should it go ahead?"),
             );
+        }
+        if string(single, "confirmationType") == "propose_mission" {
+            return approval::question(MISSION_HEADER, mission_title(single).unwrap_or(MISSION_HEADER));
         }
         return match string(details, "type") {
             "exec" => approval::command(
@@ -299,75 +330,34 @@ pub(super) fn attention_summary(params: &Value, attention: zeron_proto::mission:
     }
 }
 
-/// Mission Control's proposal menu (`MissionProposalConfirmation`).
-pub(super) const PROCEED: &str = "Proceed with the proposal";
-pub(super) const PROCEED_WITH_COMMENT: &str = "Proceed with comment";
-pub(super) const NO_AND_EXPLAIN: &str = "No and explain why";
+/// Whether a request is a mission proposal (`confirmationType`
+/// `propose_mission`, one tool): the person reviews it in the Plan tab,
+/// kind Mission, as the desktop app opens it in its review panel (`PLo`
+/// R:870702-870703), not as Droid TUI's three-option menu.
+pub(super) fn is_mission_proposal(params: &Value) -> bool {
+    matches!(params["toolUses"].as_array().map(Vec::as_slice), Some([single]) if string(single, "confirmationType") == "propose_mission")
+}
 
-/// A `propose_mission` request: the person always decides, at any access
-/// mode, as in Droid's TUI. The proposal itself is in the transcript (the
-/// ProposeMission call); the question carries its title.
-pub(super) fn mission_proposal(params: &Value) -> Option<UserInputQuestion> {
-    let uses = params["toolUses"].as_array()?;
-    let [single] = uses.as_slice() else {
-        return None;
-    };
-    if string(single, "confirmationType") != "propose_mission" {
-        return None;
-    }
-    let title = single["details"]["title"]
+/// A proposal's title (`details.title`, else the tool's input).
+fn mission_title(single: &Value) -> Option<&str> {
+    single["details"]["title"]
         .as_str()
         .or(single["toolUse"]["input"]["title"].as_str())
         .map(str::trim)
-        .filter(|t| !t.is_empty());
-    Some(UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: "Mission proposal".into(),
-        question: title.unwrap_or("Mission proposal").into(),
-        options: vec![PROCEED.into(), PROCEED_WITH_COMMENT.into(), NO_AND_EXPLAIN.into()],
-        multi_select: false,
-        prefill: None,
-        multiline: false,
-    })
+        .filter(|t| !t.is_empty())
 }
 
-/// The proposal's markdown (`details.proposal`, else the tool's input).
-pub(super) fn mission_proposal_body(params: &Value) -> Option<String> {
-    let single = params["toolUses"].as_array()?.first()?;
-    single["details"]["proposal"]
+/// What a mission proposal's review reads, in its question's prefill: the
+/// proposal (`details.proposal`, else the tool's input, as `PLo` reads it),
+/// its title, and Droid's options as (label, outcome). Approving answers
+/// `proceed_once` with the comments; "Request changes" a cancel, then the
+/// comments as a message (`Plu` R:900966-900993).
+fn mission_prefill(single: &Value, options: &[(String, String)]) -> Value {
+    let proposal = single["details"]["proposal"]
         .as_str()
         .or(single["toolUse"]["input"]["proposal"].as_str())
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-}
-
-/// The comment step after "Proceed with comment".
-pub(super) fn mission_comment() -> UserInputQuestion {
-    UserInputQuestion {
-        id: uuid::Uuid::new_v4().to_string(),
-        header: "Mission proposal".into(),
-        question: "Comment: add guidance for the mission".into(),
-        options: vec![],
-        multi_select: false,
-        prefill: None,
-        multiline: true,
-    }
-}
-
-/// What the person picked on the proposal menu: anything but a menu pick
-/// (free text, no answer) is a no, like every approval.
-pub(super) fn mission_choice<'a>(
-    question: &UserInputQuestion,
-    answers: &'a [UserInputAnswer],
-) -> Option<&'a str> {
-    answers
-        .iter()
-        .find(|a| a.question_id == question.id)?
-        .labels
-        .iter()
-        .map(String::as_str)
-        .find(|l| [PROCEED, PROCEED_WITH_COMMENT, NO_AND_EXPLAIN].contains(l))
+        .unwrap_or_default();
+    json!({"kind": "mission", "proposal": proposal, "title": mission_title(single), "options": options})
 }
 
 /// `droid.ask_user`'s questions; each keeps its 1-based index as its id.
@@ -378,7 +368,9 @@ pub(super) fn label_agent(params: &Value, questions: &mut [UserInputQuestion]) {
     let Some(agent) = params["agentTitle"].as_str().filter(|t| !t.is_empty()) else {
         return;
     };
-    for question in questions {
+    // (A mission proposal's review keeps its header: the Plan tab knows it by
+    // it, and the GPUI menu it replaces was never labelled.)
+    for question in questions.iter_mut().filter(|q| !is_mission_review(q)) {
         question.header = if question.header.is_empty() {
             agent.to_owned()
         } else {
@@ -579,6 +571,38 @@ mod tests {
         assert_eq!(question.options.len(), 6);
         let high = choices.answer(&question, &pick(&question, "proceed_auto_run_high"));
         assert_eq!(high["selectedOption"], "proceed_auto_run_high");
+    }
+
+    #[test]
+    fn a_mission_proposal_is_a_review_answered_with_its_comment() {
+        let mut proposal = request(
+            "propose_mission",
+            json!({"proposal": "# Plan\n- build", "title": " Ship it "}),
+            &["proceed_once", "cancel"],
+        );
+        proposal["agentTitle"] = json!("Worker");
+        assert!(is_mission_proposal(&proposal));
+        let (mut question, choices) = asked(decide(&proposal, false));
+        label_agent(&proposal, std::slice::from_mut(&mut question));
+        assert_eq!((question.header.as_str(), question.question.as_str()), ("Mission proposal", "Ship it"));
+        let prefill: Value = serde_json::from_str(question.prefill.as_deref().unwrap()).unwrap();
+        assert_eq!(prefill["kind"], "mission");
+        assert_eq!(prefill["proposal"], "# Plan\n- build");
+        assert_eq!(prefill["options"], json!([["proceed_once", "proceed_once"], ["cancel", "cancel"]]));
+        // Approve Mission: `proceed_once` with the comments (`Plu`).
+        let mut answers = pick(&question, "proceed_once");
+        answers.push(UserInputAnswer { question_id: spec_comment_id(&question.id), labels: vec!["> x (@line:1)\nwhy".into()] });
+        let answer = choices.answer(&question, &answers);
+        assert_eq!(answer, json!({"selectedOption": "proceed_once", "comment": "> x (@line:1)\nwhy"}));
+        // Request changes: a cancel, its comments sent apart.
+        assert_eq!(choices.answer(&question, &pick(&question, "cancel")), json!({"selectedOption": "cancel"}));
+        // A spec carries its kind too, and a new chat starts on the client.
+        let spec = request("exit_spec_mode", json!({"plan": "- a", "supportsClientStartedHandoff": true}), &["proceed_once", "proceed_new_session"]);
+        assert!(!is_mission_proposal(&spec));
+        let (question, choices) = asked(decide(&spec, false));
+        let prefill: Value = serde_json::from_str(question.prefill.as_deref().unwrap()).unwrap();
+        assert_eq!((&prefill["kind"], &prefill["plan"]), (&json!("spec"), &json!("- a")));
+        assert_eq!(choices.answer(&question, &pick(&question, "proceed_new_session"))["clientStartsHandoffSession"], true);
     }
 
     #[test]

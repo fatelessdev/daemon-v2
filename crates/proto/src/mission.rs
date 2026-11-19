@@ -643,6 +643,28 @@ pub fn is_chat_level_option(id: &str) -> bool {
 /// purpose (an automation's run). Only a fresh session takes them.
 pub const DROID_SESSION_OPTION: &str = "droidSession";
 
+/// Daemon: set by the host engine on a Droid run whose chat is a child chat
+/// (a workstream agent, a subagent, a mission worker: the chat has a parent),
+/// so the Droid driver offers no `/rewind-conversation` there, as Factory's
+/// `e2` offers no rewind in a worker, child or called session (R:875760).
+/// Never the chat's own: the host stamps it on every run and replaces a
+/// sender's ([`stamp_child_chat`]).
+pub const CHILD_CHAT_OPTION: &str = "zeronChildChat";
+
+/// Whether the host stamped the run as a child chat's.
+pub fn child_chat(options: &serde_json::Map<String, serde_json::Value>) -> bool {
+    options.get(CHILD_CHAT_OPTION) == Some(&serde_json::Value::Bool(true))
+}
+
+/// The host's stamp: `child` set, anything a sender put there replaced.
+pub fn stamp_child_chat(options: &mut serde_json::Map<String, serde_json::Value>, child: bool) {
+    if child {
+        options.insert(CHILD_CHAT_OPTION.into(), serde_json::Value::Bool(true));
+    } else {
+        options.remove(CHILD_CHAT_OPTION);
+    }
+}
+
 /// A workstream lead chat's model for the agents it spawns (Factory's
 /// roster Settings: "agent model"); unset, they run on the chat's model.
 pub const WORKSTREAM_AGENT_MODEL_OPTION: &str = "workstreamAgentModel";
@@ -918,6 +940,16 @@ pub enum MissionUpdate {
     /// The model the chat's own Droid session runs on, as its
     /// `settings_updated` reports it (the desktop app's `setModelId`).
     SessionModel { model: WorkerModel },
+    /// The mode and autonomy level the chat's own Droid session moved to, as
+    /// its `settings_updated` reports them (the desktop app's
+    /// `applyInteractionSettings`, R:100820-100830): `plan` is Spec mode,
+    /// `autonomy` Droid's wire level. Only what changed is set.
+    SessionMode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autonomy: Option<String>,
+    },
     /// What a workstream agent now needs from the person (`None`: nothing).
     #[serde(rename_all = "camelCase")]
     AgentAttention {
@@ -1049,7 +1081,7 @@ impl MissionSnapshot {
                     self.worker_step.remove(&worker_session_id);
                 }
             },
-            MissionUpdate::SessionModel { .. } => {}
+            MissionUpdate::SessionModel { .. } | MissionUpdate::SessionMode { .. } => {}
             MissionUpdate::AgentAttention {
                 session_id,
                 attention,

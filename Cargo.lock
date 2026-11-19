@@ -1707,7 +1707,7 @@ dependencies = [
 [[package]]
 name = "collections"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "gpui_util",
  "indexmap",
@@ -2295,6 +2295,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2517,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "derive_refineable"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3902,7 +3908,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3988,7 +3994,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.5.2"
-source = "git+https://github.com/zeronsh/gpui-component?rev=59f89243cea79dd70eb7a619b3930c374ef6958a#59f89243cea79dd70eb7a619b3930c374ef6958a"
+source = "git+https://github.com/zeronsh/gpui-component?rev=cab50b071497683a119ae0e4038880f195c0f23f#cab50b071497683a119ae0e4038880f195c0f23f"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4018,7 +4024,7 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -4070,7 +4076,7 @@ dependencies = [
 [[package]]
 name = "gpui_macos"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -4119,7 +4125,7 @@ dependencies = [
 [[package]]
 name = "gpui_macros"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -4130,7 +4136,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "console_error_panic_hook",
  "gpui",
@@ -4143,7 +4149,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "schemars",
  "serde",
@@ -4153,7 +4159,7 @@ dependencies = [
 [[package]]
 name = "gpui_tokio"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "gpui",
@@ -4164,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "log",
@@ -4174,7 +4180,7 @@ dependencies = [
 [[package]]
 name = "gpui_web"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -4198,7 +4204,7 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "ash",
@@ -4228,7 +4234,7 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -4610,7 +4616,7 @@ dependencies = [
 [[package]]
 name = "http_client"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -5436,6 +5442,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
+ "cty",
 ]
 
 [[package]]
@@ -5918,7 +5925,7 @@ checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "anyhow",
  "bindgen 0.71.1",
@@ -7381,7 +7388,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "perf"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "collections",
  "serde",
@@ -8640,7 +8647,7 @@ dependencies = [
 [[package]]
 name = "refineable"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "derive_refineable",
 ]
@@ -9361,7 +9368,7 @@ dependencies = [
 [[package]]
 name = "scheduler"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "async-task",
  "backtrace",
@@ -10208,7 +10215,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sum_tree"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "heapless 0.9.3",
  "log",
@@ -11784,7 +11791,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 [[package]]
 name = "util_macros"
 version = "0.1.0"
-source = "git+https://github.com/zeronsh/zui?rev=b564a34413bb7ef1da04121c4a287758f94993d9#b564a34413bb7ef1da04121c4a287758f94993d9"
+source = "git+https://github.com/zeronsh/zui?rev=15ee7082c4f910618be306166436a6d9fe0451be#15ee7082c4f910618be306166436a6d9fe0451be"
 dependencies = [
  "perf",
  "quote",
@@ -13501,7 +13508,7 @@ dependencies = [
 
 [[package]]
 name = "zatex"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "tiny-skia",
  "ttf-parser",
@@ -13752,12 +13759,13 @@ dependencies = [
 
 [[package]]
 name = "zeron"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "clap",
  "embed-resource",
  "libc",
+ "libmimalloc-sys",
  "mimalloc",
  "serde_json",
  "tempfile",
@@ -13776,7 +13784,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-audio"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "base64 0.22.1",
  "cpal 0.18.2",
@@ -13788,7 +13796,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-cli"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -13804,7 +13812,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-client"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13835,12 +13843,13 @@ dependencies = [
 
 [[package]]
 name = "zeron-doc"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "loro",
  "serde",
  "serde_json",
+ "sha2",
  "similar",
  "thiserror 2.0.20",
  "tracing",
@@ -13849,13 +13858,15 @@ dependencies = [
 
 [[package]]
 name = "zeron-engine"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "core-foundation 0.10.1",
  "dunce",
  "fff-search",
  "flate2",
@@ -13876,6 +13887,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sysinfo",
  "tar",
  "tempfile",
  "thiserror 2.0.20",
@@ -13906,7 +13918,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-harness"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13942,7 +13954,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-launch"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "libc",
  "tempfile",
@@ -13951,14 +13963,14 @@ dependencies = [
 
 [[package]]
 name = "zeron-markdown"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "zeron-mcp"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13980,7 +13992,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-mobile"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -14007,14 +14019,14 @@ dependencies = [
 
 [[package]]
 name = "zeron-mobile-bindgen"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "zeron-notify"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "objc",
  "sha2",
@@ -14023,11 +14035,11 @@ dependencies = [
 
 [[package]]
 name = "zeron-orb"
-version = "0.2.138"
+version = "0.3.7"
 
 [[package]]
 name = "zeron-plugin-guard"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -14035,7 +14047,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-preview"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14065,11 +14077,11 @@ dependencies = [
 
 [[package]]
 name = "zeron-preview-label"
-version = "0.2.138"
+version = "0.3.7"
 
 [[package]]
 name = "zeron-proto"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "pulldown-cmark",
@@ -14080,7 +14092,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-rpc"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14101,15 +14113,16 @@ dependencies = [
 
 [[package]]
 name = "zeron-scene"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "zeron-sync"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
+ "base64 0.22.1",
  "block2 0.6.2",
  "chrono",
  "futures",
@@ -14119,10 +14132,12 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "uuid",
  "zeron-doc",
@@ -14131,7 +14146,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-syntax"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "thiserror 2.0.20",
  "tree-sitter",
@@ -14166,14 +14181,14 @@ dependencies = [
 
 [[package]]
 name = "zeron-term"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "alacritty_terminal",
 ]
 
 [[package]]
 name = "zeron-term-link"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14190,7 +14205,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-text"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
@@ -14207,7 +14222,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-theme"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -14222,7 +14237,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-ui"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -14308,7 +14323,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-update"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "futures",
@@ -14325,11 +14340,11 @@ dependencies = [
 
 [[package]]
 name = "zeron-veil"
-version = "0.2.138"
+version = "0.3.7"
 
 [[package]]
 name = "zeron-visual"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "base64 0.22.1",
  "gltf",
@@ -14341,7 +14356,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-visual-gpu"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "image",
  "pollster 0.4.0",
@@ -14352,11 +14367,13 @@ dependencies = [
 
 [[package]]
 name = "zeron-voice"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "cpal 0.17.3",
  "hound",
+ "ort",
+ "ort-sys",
  "parakeet-rs",
  "reqwest",
  "rubato",
@@ -14369,7 +14386,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-voice-media"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "semver",
@@ -14384,7 +14401,7 @@ dependencies = [
 
 [[package]]
 name = "zeron-voice-session"
-version = "0.2.138"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "futures",

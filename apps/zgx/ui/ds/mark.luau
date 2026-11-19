@@ -18,6 +18,15 @@ export type Name =
 	| "pi"
 	| "hermes"
 	| "muse"
+	| "droid"
+	-- Model providers (an agent's accounts per provider, their API keys):
+	-- one set, one ink each.
+	| "provider-anthropic"
+	| "provider-openai"
+	| "provider-openrouter"
+	| "provider-gemini"
+	| "provider-xai"
+	| "provider-deepseek"
 
 local FILES: { [Name]: string } = {
 	claude = "claude-mark",
@@ -30,11 +39,31 @@ local FILES: { [Name]: string } = {
 	pi = "pi-mark",
 	hermes = "hermes-mark",
 	muse = "muse-mark",
+	droid = "droid-mark",
+	["provider-anthropic"] = "provider-anthropic",
+	["provider-openai"] = "provider-openai",
+	["provider-openrouter"] = "provider-openrouter",
+	["provider-gemini"] = "provider-gemini",
+	["provider-xai"] = "provider-xai",
+	["provider-deepseek"] = "provider-deepseek",
 }
 
 -- Marks drawn in one ink (black, for the white tile): bare, they take the
 -- colour of the text around them instead, or they vanish on dark.
-local MONO: { [Name]: boolean } = { openai = true, grok = true, cursor = true, devin = true, hermes = true }
+local MONO: { [Name]: boolean } = {
+	openai = true,
+	grok = true,
+	cursor = true,
+	devin = true,
+	hermes = true,
+	droid = true,
+	["provider-anthropic"] = true,
+	["provider-openai"] = true,
+	["provider-openrouter"] = true,
+	["provider-gemini"] = true,
+	["provider-xai"] = true,
+	["provider-deepseek"] = true,
+}
 
 local RegistryMark = require("@self/registry_mark")
 

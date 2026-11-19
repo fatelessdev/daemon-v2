@@ -220,13 +220,17 @@ pub fn remove(path: &Path) {
 pub struct Retention {
     current: HashMap<String, String>,
     previous: HashMap<String, (String, Instant)>,
+    /// The first sweep: what was on disk then stays [`KEEP_PREVIOUS`] (an
+    /// open window's own plugins, before it has said which they are).
+    started: Option<Instant>,
 }
 
 impl Retention {
     /// Record the current `{id → hash16}` and delete every snapshot that is
     /// neither current nor an id's previous one superseded under
-    /// [`KEEP_PREVIOUS`] ago. Returns whether some previous one is still kept
-    /// (the caller sweeps again later).
+    /// [`KEEP_PREVIOUS`] ago, nor on disk within [`KEEP_PREVIOUS`] of the
+    /// first sweep. Returns whether one of those is still kept (the caller
+    /// sweeps again later).
     pub fn sweep(
         &mut self,
         plugins_dir: &Path,
@@ -242,6 +246,8 @@ impl Retention {
             now.duration_since(*since) < KEEP_PREVIOUS && current.get(id) != Some(hash)
         });
         self.current = current;
+        let started = *self.started.get_or_insert(now);
+        let starting = now.duration_since(started) < KEEP_PREVIOUS;
         let loaded = plugins_dir.join(LOADED_DIR);
         // (Never through a link: `.loaded`, an id's folder or a snapshot that
         // is one goes as a link, and what it points to stays.)
@@ -275,7 +281,7 @@ impl Retention {
                     remove(&entry.path());
                     continue;
                 }
-                if keep.contains(name.as_str()) {
+                if keep.contains(name.as_str()) || (starting && !name.starts_with(".tmp-")) {
                     empty = false;
                     continue;
                 }
@@ -298,7 +304,7 @@ impl Retention {
                 let _ = std::fs::remove_dir(id_entry.path());
             }
         }
-        !self.previous.is_empty()
+        !self.previous.is_empty() || starting
     }
 }
 
@@ -333,7 +339,10 @@ mod tests {
         let snap2 = ensure(plugins, "focus", &plugins.join("focus"), "1111111111111111", b"{}", &files).unwrap();
 
         let mut retention = Retention::default();
-        let t0 = Instant::now();
+        // (Past the first minute, when what's on disk at start stays.)
+        let start = Instant::now();
+        retention.sweep(plugins, HashMap::new(), start);
+        let t0 = start + KEEP_PREVIOUS;
         retention.sweep(
             plugins,
             [("focus".to_string(), "0123456789abcdef".to_string())].into(),
@@ -362,6 +371,23 @@ mod tests {
         assert!(snap2.exists());
         retention.sweep(plugins, HashMap::new(), t0 + Duration::from_secs(200));
         assert!(!plugins.join(".loaded/focus").exists());
+    }
+
+    /// An engine that starts under an open window sweeps before the window
+    /// has said which of Zeron's own plugins it loads: what's on disk then
+    /// stays a minute, as a superseded one would, and goes after.
+    #[test]
+    fn plugins_snapshots_on_disk_at_start_kept_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path();
+        let files = focus(plugins);
+        let snap = ensure(plugins, "focus", &plugins.join("focus"), "0123456789abcdef0000", b"{}", &files).unwrap();
+        let mut retention = Retention::default();
+        let t0 = Instant::now();
+        assert!(retention.sweep(plugins, HashMap::new(), t0), "a later sweep is owed");
+        assert!(snap.exists(), "a snapshot on disk at start was deleted at once");
+        retention.sweep(plugins, HashMap::new(), t0 + KEEP_PREVIOUS + Duration::from_secs(1));
+        assert!(!plugins.join(".loaded/focus").exists(), "kept past a minute");
     }
 
     fn focus(plugins: &Path) -> FileHashes {

@@ -1,5 +1,6 @@
 -- Settings' pages: General, Appearance, Notifications and Profile (yours,
--- your account included); Providers (this Mac's agents); Members (your
+-- your account included); Providers (this Mac's agents), Devices and
+-- Projects (the folders your sessions work in); Members (your
 -- organization); Cloud and Billing (the account's Cloud, while it has one).
 -- Each is a module of its own with `ID`, `TITLE` and `view`, added to the
 -- shell's settings (screens/shell/settings: the list, the page beside it),
@@ -23,16 +24,20 @@ local notifications = require("@app/screens/settings/notifications")
 local profile = require("@app/screens/settings/profile")
 local providers = require("@app/screens/settings/providers")
 local devices = require("@app/screens/settings/devices")
+local projects_page = require("@app/screens/settings/projects")
 local files = require("@app/screens/settings/files")
 local browser = require("@app/screens/settings/browser")
 local browser_history = require("@app/screens/settings/browser_history")
 local shortcuts = require("@app/screens/settings/shortcuts")
+local voice = require("@app/screens/settings/voice")
 local appshots = require("@app/screens/settings/appshots")
 local members = require("@app/screens/settings/members")
 local about = require("@app/screens/settings/about")
 local cloud_page = require("@app/screens/settings/cloud")
 local billing_page = require("@app/screens/settings/billing")
 local cloud = require("@account/cloud")
+-- Daemon (hook S1): built-in plugins' pages under their Settings heading.
+require("@app/screens/settings/plugin_pages")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 
@@ -64,6 +69,7 @@ add(general, "settings-minimalistic", "Personal")
 add(appearance, "tuning", "Personal")
 add(activity_page, "inbox", "Personal")
 add(notifications, "bell", "Personal")
+add(voice, "microphone", "Personal")
 add(files, "folder", "Personal")
 add(shortcuts, "keyboard", "Personal")
 add(appshots, "gallery", "Personal")
@@ -74,6 +80,7 @@ add(browser, "global", "Browser")
 add(browser_history, "clock-circle", "Browser")
 add(providers, "widget", "Devices")
 add(devices, "laptop", "Devices")
+add(projects_page, "folder-with-files", "Devices")
 add(members, "users-group-rounded", "Organization")
 -- Last, under Zeron's own heading (the shipping app's About and its
 -- updates, in its app menu): after everything, Archived too.

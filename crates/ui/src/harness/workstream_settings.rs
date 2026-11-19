@@ -143,6 +143,8 @@ mod tests {
             description: None,
             reasoning_levels: levels.to_vec(),
             options: Vec::new(),
+            provider: None,
+            default: false,
         }
     }
 

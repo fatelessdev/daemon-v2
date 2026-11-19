@@ -20,6 +20,11 @@
 //!   a chat still in plan mode returns to it.
 //! - REQUESTS. Permission prompts, questions and pickers are answered from
 //!   the run's access mode or asked of the person ([`super::permission`]).
+//! - BACKGROUND PROCESSES. Droid's whole set (the load's, then each
+//!   `background_processes_changed`) goes to Zeron's task list, each with
+//!   its output file; a stop there is Droid's `kill_background_process`, as
+//!   the TUI's background tasks panel stops one. The list changes only when
+//!   Droid reports it again.
 use super::{
     catalog,
     host::{DaemonHost, failed},
@@ -30,7 +35,7 @@ use super::{
     rpc::{Client, Failure, Inbound},
 };
 use super::stale_prompts::{Open, Prompt, Surface, concurrent_surfaces, surfaces_of};
-use crate::{HarnessError, SteerMessage, TurnControl};
+use crate::{HarnessError, OutputSource, SteerMessage, TurnControl};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -43,7 +48,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use zeron_proto::{
-    AgentEvent, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
+    AgentEvent, BackgroundTask, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
     UserInputQuestion,
     droid_session::Autonomy,
     mission::{AgentAttention, MissionCommand, MissionUpdate},
@@ -54,6 +59,11 @@ pub(super) type Input =
 
 /// Droid's own budget for opening a session (its SDK waits as long).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Factory's `cwdValidation.unableToVerifyFolderTrust` (I:3741-3742).
+pub(super) const UNVERIFIED_TRUST: &str = "Unable to verify folder trust. Please try again.";
+/// Factory's `settings.trustFolderDialog` save failure (I:3746).
+pub(super) const UNSAVED_TRUST: &str = "Failed to save trust decision.";
 /// Image types Droid inlines from a path.
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 /// Droid's subagent tools (by tool id): off when Zeron's side chats replace them.
@@ -77,6 +87,10 @@ enum Pending {
     Commands,
     /// `list_skills`, for the same popup.
     Skills,
+    /// One of Factory's app commands sent as Droid's `compact_session`
+    /// ([`Runner::app_command`]): its number, and whether it opened the turn
+    /// its answer ends.
+    AppCommand { seq: u64, name: &'static str, opened: bool },
     /// Anything else: only a refusal matters.
     Other(&'static str),
 }
@@ -102,8 +116,6 @@ pub(super) struct Runner {
     deliveries: HashSet<String>,
     /// The request id of the prompt that opened the running turn.
     opener: Option<String>,
-    /// The chat is in plan mode and an approved plan took Droid out of it.
-    left_plan: bool,
     pub input: Option<Arc<Input>>,
     dialogs: JoinSet<()>,
     /// Droid's requests waiting on the person, by request id.
@@ -150,6 +162,8 @@ pub(super) struct Runner {
     /// The session's custom commands and skills, as last listed.
     commands: Value,
     skills: Value,
+    /// What the `/` list last sent offered of the guarded commands.
+    advertised: super::app_commands::Offer,
     /// Droid's daemon let the session go (idle too long, its process ended,
     /// closed): the run ends, and the next message loads it again, as the
     /// desktop app reloads a session "on next interaction".
@@ -214,7 +228,6 @@ impl Runner {
             pending: HashMap::new(),
             deliveries: HashSet::new(),
             opener: None,
-            left_plan: false,
             input: None,
             dialogs: JoinSet::new(),
             asking: HashMap::new(),
@@ -237,6 +250,7 @@ impl Runner {
             children: HashMap::new(),
             commands: Value::Null,
             skills: Value::Null,
+            advertised: super::app_commands::Offer::ALL,
             unloaded: false,
             reported_model: None,
         }
@@ -308,15 +322,19 @@ impl Runner {
             .filter(|m| !m.is_empty() && *m != "default")
     }
 
-    /// The session settings this run asks for.
-    fn settings(&self) -> Value {
-        // The chat's own level (Medium included), else its access mode's.
-        let autonomy = if self.request.auto_approve {
+    /// The level this run asks for: the chat's own (Medium included), else
+    /// its access mode's.
+    fn autonomy(&self) -> Autonomy {
+        if self.request.auto_approve {
             Autonomy::High
         } else {
             Autonomy::of(&self.request.model_options, self.request.access)
         }
-        .wire();
+    }
+
+    /// The session settings this run asks for.
+    fn settings(&self) -> Value {
+        let autonomy = self.autonomy().wire();
         let mode = if self.mission_mode() || self.lead() {
             "mission"
         } else if self.request.plan {
@@ -451,6 +469,9 @@ impl Runner {
                         self.mission.enter();
                     }
                     self.loaded_mission = self.mission.loaded(&loaded);
+                    // What it already runs in the background, before the
+                    // first change frame, as the session store reads it.
+                    self.report_processes(&loaded["backgroundProcesses"]);
                     // What the session already waits on: Droid doesn't send
                     // it again on a connection it asked, so the load is
                     // where it's read, as the desktop app replays it
@@ -510,6 +531,7 @@ impl Runner {
                 Err(failure) => return Err(failed("load_session", &failure)),
             }
         }
+        self.trust_folder(backlog).await?;
         let mut params = self.settings();
         if self.mission_mode() {
             params["decompSessionType"] = json!("orchestrator");
@@ -550,6 +572,33 @@ impl Runner {
             ));
         }
         Ok(opened["settings"].clone())
+    }
+
+    /// A new session's folder trusted first, as the Factory desktop app's
+    /// `kOo` (R:845478-845650) does before it starts a session on this
+    /// computer, with no dialog (the user, 2026-11-16, 5.24: "Folder trust:
+    /// no dialog"; deviation 156): `daemon.check_folder_trust` on the
+    /// folder and, where it would ask (`promptRequired`), `daemon.trust_folder`
+    /// on its root (`trustRootPath`), as Trust folder does
+    /// (`confirmTrustPrompt` R:845632-845645). A check that fails stops the
+    /// session with Factory's words ("Unable to verify folder trust. Please
+    /// try again.", I:3741-3742), a trust that fails with "Failed to save
+    /// trust decision." (I:3746), as nothing goes on in Factory either.
+    async fn trust_folder(&mut self, backlog: &mut Vec<Inbound>) -> Result<(), HarnessError> {
+        let path = json!({"path": self.request.cwd});
+        let checked = match self.host.call("daemon.check_folder_trust", path, backlog).await? {
+            Ok(checked) => checked,
+            Err(_) => return Err(HarnessError::Protocol(UNVERIFIED_TRUST.into())),
+        };
+        if checked["promptRequired"] != json!(true) {
+            return Ok(());
+        }
+        let root = checked["trustRootPath"].as_str().filter(|r| !r.is_empty()).unwrap_or(&self.request.cwd);
+        let root = json!({"path": root});
+        match self.host.call("daemon.trust_folder", root, backlog).await? {
+            Ok(_) => Ok(()),
+            Err(_) => Err(HarnessError::Protocol(UNSAVED_TRUST.into())),
+        }
     }
 
     async fn call(
@@ -594,10 +643,14 @@ impl Runner {
         let prompt = self.request.prompt.clone();
         let attachments = self.request.attachments.clone();
         let message_id = self.request.env.get(super::MESSAGE_ID_ENV).cloned();
-        let opener = self.submit(&prompt, &attachments, message_id)?;
-        self.begin();
-        self.opener = Some(opener);
-        self.first = true;
+        if let Some(command) = super::app_commands::parse(&prompt, self.offer()) {
+            self.app_command(command).await?;
+        } else {
+            let opener = self.submit(&prompt, &attachments, message_id)?;
+            self.begin();
+            self.opener = Some(opener);
+            self.first = true;
+        }
         for frame in backlog {
             self.frame(frame).await?;
         }
@@ -609,13 +662,56 @@ impl Runner {
             tokio::select! {
                 frame = self.host.next() => self.frame(frame?).await?,
                 steer = steering.recv(), if open => match steer {
-                    Some(steer) => self.steer(steer)?,
+                    Some(steer) => self.steer(steer).await?,
                     None => open = false,
                 },
                 _ = self.turn.stop_requested() => self.stop(),
                 command = self.turn.mission_command_requested() => self.mission_command(command)?,
+                process = self.turn.background_stop_requested() => self.kill_process(&process)?,
             }
         }
+    }
+
+    /// Droid's background processes to Zeron's task list: `snapshot` is its
+    /// whole set (`background_processes_changed`, or a load's
+    /// `backgroundProcesses`), oldest first, each with the file its output
+    /// goes to, as Claude's driver reports its shells. Droid's pid has no
+    /// place in the row (`references/factory-deviations.md`, row 132).
+    fn report_processes(&self, snapshot: &Value) {
+        let processes = super::store::processes(snapshot);
+        let mut tasks: Vec<BackgroundTask> = processes
+            .iter()
+            .map(|process| BackgroundTask {
+                id: process.id.clone(),
+                command: process.command.clone(),
+                description: None,
+                started_at: chrono::DateTime::from_timestamp_millis(process.started_at_ms)
+                    .unwrap_or_default(),
+            })
+            .collect();
+        tasks.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+        self.turn.set_background_processes(tasks);
+        for process in &processes {
+            if let Some(file) = &process.output_file {
+                self.turn
+                    .set_background_output(&process.id, OutputSource::File(file.into()));
+            }
+        }
+    }
+
+    /// The person stopped one of the session's background processes: Droid
+    /// kills it and reports the set without it. A refusal is logged
+    /// ([`Pending::Other`]) and the list stays as Droid reports it, as the
+    /// TUI only logs a failed kill (`BackgroundTasksPanel.tsx:428`). Sent on
+    /// this run's own connection, so it reaches the daemon the session lives
+    /// on.
+    fn kill_process(&mut self, process: &str) -> Result<(), HarnessError> {
+        let id = self.client.request(
+            super::store::KILL_BACKGROUND_PROCESS,
+            super::store::kill_params(&self.session, process),
+        )?;
+        self.pending.insert(id, Pending::Other("kill_background_process"));
+        Ok(())
     }
 
     /// Ask for the session's custom commands and skills (the `/` popup).
@@ -647,17 +743,161 @@ impl Runner {
         self.emit(AgentEvent::Mission { update }).await
     }
 
-    async fn advertise_commands(&self) -> Result<(), HarnessError> {
-        self.emit(AgentEvent::AvailableCommands {
-            commands: super::commands::slash_commands(&self.commands, &self.skills),
-        })
-        .await
+    /// The chat follows the mode and autonomy level its session moved to,
+    /// as the desktop app's composer reads them from the session's
+    /// `settings_updated` (`applyInteractionSettings`, R:100820-100830; `E9`
+    /// R:99340: each field it carries replaces the store's). So an approved
+    /// spec that keeps the work in this chat takes the chat out of plan mode
+    /// at the level picked (`tool-confirmation.ts:661-697`), and its next
+    /// turn doesn't plan again; a new-chat approval leaves the session in
+    /// Spec (:651-659), and the chat with it. Told once per change: Droid's
+    /// echo of what this run asked for moves nothing.
+    async fn follow_mode(&mut self, settings: &Value) -> Result<(), HarnessError> {
+        let plan = settings["interactionMode"]
+            .as_str()
+            .map(|mode| mode == "spec")
+            .filter(|plan| *plan != self.request.plan);
+        let autonomy = settings["autonomyLevel"]
+            .as_str()
+            .and_then(Autonomy::from_wire)
+            .filter(|level| *level != self.autonomy());
+        if plan.is_none() && autonomy.is_none() {
+            return Ok(());
+        }
+        // The run's own settings too, so the next message, sent with the
+        // chat's settings as they now are, reads as no change.
+        if let Some(plan) = plan {
+            self.request.plan = plan;
+        }
+        if let Some(level) = autonomy {
+            self.request
+                .model_options
+                .insert(zeron_proto::droid_session::AUTONOMY_OPTION.to_owned(), json!(level.wire()));
+            self.request.access = level.access();
+        }
+        let update = MissionUpdate::SessionMode {
+            plan,
+            autonomy: autonomy.map(|level| level.wire().to_owned()),
+        };
+        self.emit(AgentEvent::Mission { update }).await
     }
 
+    async fn advertise_commands(&mut self) -> Result<(), HarnessError> {
+        let offer = self.offer();
+        self.advertised = offer;
+        let commands = super::commands::slash_commands(&self.commands, &self.skills, super::app_commands::rows(offer));
+        super::chat_commands::advertised(super::daemon_client::port(&self.request.env), &self.session, &commands);
+        self.emit(AgentEvent::AvailableCommands { commands }).await
+    }
+
+    /// The `/` list sent again when what it offers has changed.
+    async fn readvertise_commands(&mut self) -> Result<(), HarnessError> {
+        if self.offer() != self.advertised {
+            self.advertise_commands().await?;
+        }
+        Ok(())
+    }
+
+    /// The guarded commands offered now: `/create-skill` not while the
+    /// session's mission holds it ([`Mission::holds_skill_creation`]);
+    /// `/rewind-conversation` not in a mission, Droid 1.0's or a Missions 2.0
+    /// lead's, nor in a child chat as the engine stamps it (`nb`'s `e2`,
+    /// R:875760, as the window's Rewind button:
+    /// apps/zgx/src/plugins/droid/rewind.rs `offered`).
+    fn offer(&self) -> super::app_commands::Offer {
+        super::app_commands::Offer::of(
+            &self.request.model_options,
+            self.lead(),
+            self.mission.holds_skill_creation(),
+        )
+    }
+
+    /// One of Factory's app commands in place of a message
+    /// ([`super::app_commands`]; the user, 2026-11-16: "run by the engine").
+    /// `/compress` and `/handoff` are Droid's `compact_session` on this run's
+    /// own connection (no 30 s cap: a summary takes longer), as the desktop
+    /// app's `S3` and `ly` call `compactSession(session, instructions)` and
+    /// `compactSession(session, instructions, "handoff")` (R:876173-876232),
+    /// with no idle check of their own (Droid refuses during a turn).
+    /// `/create-skill` asks Droid nothing: the window opens its dialog with
+    /// the text (`J1`, R:876335-876342). Nor does `/rewind-conversation`:
+    /// the window opens the rewind modal at its list (`nA()`, R:875786-875796,
+    /// with its idle check). What each comes to goes to the
+    /// session store, for the window to take
+    /// ([`super::store::take_app_command`]). An idle session's command is a
+    /// turn of its own, so the chat shows it working until it ends.
+    async fn app_command(&mut self, command: super::app_commands::AppCommand) -> Result<(), HarnessError> {
+        use super::app_commands::AppCommand;
+        let port = super::daemon_client::port(&self.request.env);
+        let seq = super::store::next_command_seq(port, &self.session);
+        let opened = !self.active;
+        if opened {
+            self.begin();
+        }
+        let mut noted = zeron_proto::droid_session::AppCommand {
+            seq,
+            name: command.name().to_owned(),
+            running: true,
+            ..Default::default()
+        };
+        match command {
+            AppCommand::CreateSkill(_) | AppCommand::RewindConversation => {
+                noted.running = false;
+                noted.text = match command {
+                    AppCommand::CreateSkill(text) => text,
+                    _ => None,
+                };
+                super::store::note_app_command(port, &self.session, noted);
+                if opened {
+                    self.end(DoneStatus::Completed).await?;
+                }
+            }
+            AppCommand::Compress(instructions) | AppCommand::Handoff(instructions) => {
+                let handoff = noted.name == "handoff";
+                let params = super::compact_params(&self.session, instructions.as_deref(), handoff);
+                let id = self.client.request("daemon.compact_session", params)?;
+                self.pending.insert(id, Pending::AppCommand { seq, name: if handoff { "handoff" } else { "compress" }, opened });
+                super::store::note_app_command(port, &self.session, noted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Droid answered an app command's `compact_session`: how many messages
+    /// the summary replaced and, for a handoff, its new session; or why not.
+    async fn app_command_done(
+        &mut self,
+        seq: u64,
+        name: &str,
+        opened: bool,
+        result: Result<Value, Failure>,
+    ) -> Result<(), HarnessError> {
+        let port = super::daemon_client::port(&self.request.env);
+        let mut noted = zeron_proto::droid_session::AppCommand {
+            seq,
+            name: name.to_owned(),
+            ..Default::default()
+        };
+        match result {
+            Ok(answer) => {
+                noted.removed = answer["removedCount"].as_u64();
+                noted.new_session = answer["newSessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            Err(failure) => noted.error = Some(failure.message),
+        }
+        super::store::note_app_command(port, &self.session, noted);
+        if opened && self.active {
+            self.end(DoneStatus::Completed).await?;
+        }
+        Ok(())
+    }
+
+    /// Prompts and app commands Droid has yet to answer: the run waits for
+    /// them before it ends.
     fn pending_prompts(&self) -> usize {
         self.pending
             .values()
-            .filter(|p| matches!(p, Pending::Prompt))
+            .filter(|p| matches!(p, Pending::Prompt | Pending::AppCommand { .. }))
             .count()
     }
 
@@ -699,7 +939,7 @@ impl Runner {
         Ok(())
     }
 
-    fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
+    async fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
         // Settings apply on the live session before the prompt they came
         // with: Droid handles requests in order.
         if let Some(next) = steer.config {
@@ -720,14 +960,22 @@ impl Runner {
             self.request.auto_approve = next.auto_approve;
             self.request.plan = next.plan;
             if changed {
-                self.left_plan = false;
                 self.update_settings()?;
             }
+            // Mission mode on or off takes `/rewind-conversation` away or
+            // gives it back.
+            self.readvertise_commands().await?;
         }
-        if !self.active && self.request.plan && self.left_plan {
-            // A new turn of a chat still in plan mode plans again.
-            self.left_plan = false;
-            self.update_settings()?;
+        if let Some(command) = super::app_commands::parse(&steer.prompt, self.offer()) {
+            // Taken here, so delivered: the engine closes the reply at this
+            // boundary and retires the steer, as Droid's echo would have it.
+            let old = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
+            self.emit(AgentEvent::Steered {
+                assistant_message_id: Some(old),
+                next_assistant_message_id: Some(self.assistant.clone()),
+            })
+            .await?;
+            return self.app_command(command).await;
         }
         let id = self.submit(&steer.prompt, &steer.attachments, steer.message_id)?;
         self.deliveries.insert(id.clone());
@@ -1045,6 +1293,11 @@ impl Runner {
             }
             (Pending::Commands | Pending::Skills, Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing commands: {}", failure.message);
+                // The app's own rows stand without Droid's.
+                self.advertise_commands().await?;
+            }
+            (Pending::AppCommand { seq, name, opened }, result) => {
+                self.app_command_done(seq, name, opened, result).await?;
             }
             (Pending::Agents(sent), Ok(listing)) => {
                 for (agent, title) in super::daemon_client::lead_agents(&listing, &self.session) {
@@ -1173,6 +1426,8 @@ impl Runner {
             for event in events {
                 self.emit(event).await?;
             }
+            // The mission took `/create-skill` away or gave it back.
+            self.readvertise_commands().await?;
             // Usage also measures the context, below.
             if string(n, "type") != "session_token_usage_changed" {
                 return Ok(());
@@ -1229,12 +1484,18 @@ impl Runner {
                     self.turn
                         .set_background(n["backgroundWork"].as_u64().unwrap_or(0) as usize);
                 } else if !self.active {
-                    // A wake: Droid resumed on its own (background work ended).
+                    // A wake: Droid resumed on its own (background work
+                    // ended, or a message the run didn't send, such as the
+                    // Plan tab's comments). The host hears it as the wake it
+                    // is ([`TurnControl::note_wake`]), so a parked run takes
+                    // the turn, its questions included (R26 item 7).
+                    self.turn.note_wake();
                     self.begin();
                     self.assistant = uuid::Uuid::new_v4().to_string();
                     self.started().await?;
                 }
             }
+            "background_processes_changed" => self.report_processes(n),
             "agent_turn_completed" if self.active => self.completed(n).await?,
             "error" => {
                 let message = string(n, "message").trim().to_owned();
@@ -1312,16 +1573,15 @@ impl Runner {
                 if settings["tags"].is_array() {
                     self.tags = settings["tags"].clone();
                     self.orchestrator = mission::is_orchestrator(settings);
+                    // A Missions 2.0 lead's tag holds `/rewind-conversation`.
+                    self.readvertise_commands().await?;
                 }
                 if self.orchestrator
                     && let Some(event) = mission::settings(&settings["missionSettings"])
                 {
                     self.emit(event).await?;
                 }
-                if self.request.plan && settings["interactionMode"].as_str().is_some_and(|m| m != "spec")
-                {
-                    self.left_plan = true;
-                }
+                self.follow_mode(settings).await?;
             }
             _ => {}
         }
@@ -1526,54 +1786,6 @@ impl Runner {
         }
         let input = self.input.clone();
         match method {
-            "daemon.request_permission" if permission::mission_proposal(params).is_some() => {
-                let question = permission::mission_proposal(params).expect("checked");
-                // Droid pins the proposal into its transcript above the menu;
-                // here it reads as the reply's own markdown.
-                if let Some(proposal) = permission::mission_proposal_body(params) {
-                    let _ = self.tx.try_send(Ok(AgentEvent::TextDelta {
-                        text: format!("
-
-{proposal}
-
-"),
-                    }));
-                }
-                let Some(input) = input else {
-                    return self.client.reply(&id, json!({"selectedOption": "cancel"}));
-                };
-                let client = self.client.clone();
-                let reply_to = id.clone();
-                let task = self.dialogs.spawn(async move {
-                    let answers = (input)(vec![question.clone()]).await.unwrap_or_default();
-                    // The TUI's mapping: both proceeds approve once, the
-                    // comment rides along; "No and explain why" cancels and
-                    // the person explains in the chat.
-                    let answer = match permission::mission_choice(&question, &answers) {
-                        Some(permission::PROCEED) => json!({"selectedOption": "proceed_once"}),
-                        Some(permission::PROCEED_WITH_COMMENT) => {
-                            let comment = permission::mission_comment();
-                            let typed = (input)(vec![comment.clone()]).await.unwrap_or_default();
-                            match typed
-                                .iter()
-                                .find(|a| a.question_id == comment.id)
-                                .map(|a| a.labels.join("
-"))
-                            {
-                                Some(text) if !text.trim().is_empty() => {
-                                    json!({"selectedOption": "proceed_once", "comment": text.trim()})
-                                }
-                                Some(_) => json!({"selectedOption": "proceed_once"}),
-                                None => json!({"selectedOption": "cancel"}),
-                            }
-                        }
-                        _ => json!({"selectedOption": "cancel"}),
-                    };
-                    let _ = client.reply(&reply_to, answer);
-                });
-                self.keep_asking(id, method, params, task);
-                Ok(())
-            }
             "daemon.request_permission" => {
                 match permission::decide(params, false) {
                     Decision::Answer(answer) => self.client.reply(&id, answer),
@@ -1722,4 +1934,471 @@ fn cache_usage(usage: &Value) -> Option<CacheUsage> {
             cache_write_tokens: count("cacheCreationTokens"),
             output_tokens: count("outputTokens"),
         })
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use super::super::daemon_client::tests::fake_daemon;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn request(resume: Option<&str>) -> RunRequest {
+        RunRequest {
+            mcp: None,
+            prompt: "hi".into(),
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: ".".into(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            access: Default::default(),
+            plan: false,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: resume.map(str::to_owned),
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+        }
+    }
+
+    /// A run on the fake daemon on `port`, and the stream of what it emits.
+    async fn runner(port: u16, resume: Option<&str>) -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>) {
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        (Runner::new(host, tx, request(resume)), rx)
+    }
+
+    /// Droid's snapshot of two processes, the newer one first and writing
+    /// to `output` (the shape `background_processes_changed` and a load's
+    /// `backgroundProcesses` share).
+    fn snapshot(output: &Path) -> Value {
+        json!({"capturedAtMs": 5_000, "processes": [
+            {"id": "tool-2", "pid": 42, "command": "npm run dev", "startedAtMs": 2_000,
+             "toolUseId": "tool-2", "outputFile": output.to_string_lossy()},
+            {"id": "tool-1", "pid": 41, "command": "cargo watch", "startedAtMs": 1_000},
+        ]})
+    }
+
+    fn task(id: &str, command: &str, started_ms: i64) -> BackgroundTask {
+        BackgroundTask {
+            id: id.into(),
+            command: command.into(),
+            description: None,
+            started_at: chrono::DateTime::from_timestamp_millis(started_ms).unwrap(),
+        }
+    }
+
+    fn output_file() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("dev.log");
+        std::fs::write(&output, "ready on :3000\n").unwrap();
+        (dir, output)
+    }
+
+    #[tokio::test]
+    async fn a_change_frame_lists_the_processes_and_an_empty_one_clears_them() {
+        let port = fake_daemon(|_| vec![]).await;
+        let (mut runner, _events) = runner(port, None).await;
+        let (_dir, output) = output_file();
+        let mut frame = snapshot(&output);
+        frame["type"] = json!("background_processes_changed");
+        runner.notification(&frame).await.unwrap();
+
+        let listed = runner.turn.watch_background_processes().borrow().clone();
+        assert_eq!(listed, vec![task("tool-1", "cargo watch", 1_000), task("tool-2", "npm run dev", 2_000)]);
+        let tail = runner.turn.background_output("tool-2").unwrap();
+        assert!(tail.text.contains("ready on :3000"), "{tail:?}");
+        assert!(runner.turn.background_output("tool-1").unwrap().text.is_empty());
+
+        let empty = json!({"type": "background_processes_changed", "capturedAtMs": 6_000, "processes": []});
+        runner.notification(&empty).await.unwrap();
+        assert!(runner.turn.watch_background_processes().borrow().is_empty());
+        assert!(runner.turn.background_output("tool-2").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_loaded_session_seeds_the_list_from_its_load() {
+        let (_dir, output) = output_file();
+        let loaded = json!({"settings": {}, "backgroundProcesses": snapshot(&output)});
+        let port = fake_daemon(move |frame| match frame["method"].as_str().unwrap() {
+            "daemon.load_session" => vec![json!({"type": "response", "id": frame["id"], "result": loaded})],
+            "daemon.update_session_settings" => vec![json!({"type": "response", "id": frame["id"], "result": {}})],
+            _ => vec![],
+        })
+        .await;
+        let (mut runner, _events) = runner(port, Some("s-1")).await;
+        runner.open(&mut Vec::new()).await.unwrap();
+
+        let listed = runner.turn.watch_background_processes().borrow().clone();
+        assert_eq!(listed, vec![task("tool-1", "cargo watch", 1_000), task("tool-2", "npm run dev", 2_000)]);
+        assert!(runner.turn.background_output("tool-2").unwrap().text.contains("ready on :3000"));
+    }
+
+    #[tokio::test]
+    async fn a_stop_from_the_task_list_kills_the_process_on_droids_daemon() {
+        let (calls_tx, mut calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.initialize_session" => vec![
+                    json!({"type": "notification", "method": super::super::daemon_client::SESSION_NOTIFICATION,
+                        "params": {"sessionId": session, "notification": {"type": "background_processes_changed",
+                            "capturedAtMs": 1_000, "processes": [{"id": "tool-1", "pid": 41, "command": "npm run dev", "startedAtMs": 1_000}]}}}),
+                    json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}}),
+                ],
+                "daemon.kill_background_process" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"killed": true}})]
+                }
+                _ => vec![],
+            }
+        })
+        .await;
+        let (mut runner, _events) = runner(port, None).await;
+        let turn = runner.turn.clone();
+        let (_steer, mut steering) = mpsc::channel(1);
+        let run = tokio::spawn(async move { runner.run(&mut steering).await });
+
+        let mut listed = turn.watch_background_processes();
+        tokio::time::timeout(WAIT, listed.wait_for(|tasks| !tasks.is_empty()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(turn.stop_background_process("tool-1"));
+
+        let mut session = None;
+        let killed = tokio::time::timeout(WAIT, async {
+            loop {
+                let (method, params) = calls.recv().await.unwrap();
+                match method.as_str() {
+                    "daemon.initialize_session" => session = Some(params["sessionId"].clone()),
+                    "daemon.kill_background_process" => return params,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(killed["processId"], "tool-1");
+        assert_eq!(Some(&killed["sessionId"]), session.as_ref());
+        run.abort();
+    }
+    /// A fake daemon that opens a session and answers `compact_session`
+    /// with `compacted`, telling each call it hears.
+    async fn compacting_daemon(compacted: Value) -> (u16, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (calls_tx, calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.initialize_session" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}})]
+                }
+                "daemon.compact_session" => vec![json!({"type": "response", "id": frame["id"], "result": compacted.clone()})],
+                _ => vec![],
+            }
+        })
+        .await;
+        (port, calls)
+    }
+
+    /// Run `prompt` to its end on the daemon at `port`: what it emitted.
+    async fn run_to_end(port: u16, prompt: &str) -> Vec<AgentEvent> {
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let mut asked = request(None);
+        asked.prompt = prompt.into();
+        asked.env.insert("ZERON_DROID_DAEMON_PORT".into(), port.to_string());
+        let mut runner = Runner::new(host, tx, asked);
+        let (steer, mut steering) = mpsc::channel(1);
+        drop(steer);
+        tokio::time::timeout(WAIT, runner.run(&mut steering)).await.unwrap().unwrap();
+        drop(runner);
+        let mut events = Vec::new();
+        while let Ok(Ok(event)) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn a_typed_compress_is_droids_compaction_not_a_message() {
+        let (port, mut calls) = compacting_daemon(json!({"newSessionId": null, "removedCount": 5})).await;
+        let events = run_to_end(port, "/compress keep the API notes").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message"), "never sent to Droid as a message");
+        let (_, compact) = heard.iter().find(|(m, _)| m == "daemon.compact_session").unwrap();
+        assert_eq!(compact["customInstructions"], "keep the API notes", "S3: compactSession(session, instructions)");
+        assert!(compact.get("mode").is_none());
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })),
+            "the turn it opened ends with Droid's answer"
+        );
+        let commands = events.iter().find_map(|e| match e {
+            AgentEvent::AvailableCommands { commands } => Some(commands.clone()),
+            _ => None,
+        });
+        assert!(commands.is_none_or(|c| c[0].name == "compress"));
+        let session = session.as_str().unwrap();
+        let taken = super::super::store::take_app_command(port, session, 1).expect("noted for the window");
+        assert_eq!((taken.name.as_str(), taken.removed, taken.running), ("compress", Some(5), false));
+    }
+
+    #[tokio::test]
+    async fn a_typed_handoff_asks_for_a_new_session_and_create_skill_asks_droid_nothing() {
+        let (port, mut calls) = compacting_daemon(json!({"newSessionId": "s-new", "removedCount": 9})).await;
+        run_to_end(port, "/handoff").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        let (_, compact) = heard.iter().find(|(m, _)| m == "daemon.compact_session").unwrap();
+        assert_eq!(compact["mode"], "handoff", "ly: compactSession(session, instructions, \"handoff\")");
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!((taken.name.as_str(), taken.new_session.as_deref()), ("handoff", Some("s-new")));
+
+        let (port, mut calls) = compacting_daemon(json!({})).await;
+        let events = run_to_end(port, "/create-skill  Triage CI ").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message" || m == "daemon.compact_session"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!((taken.name.as_str(), taken.text.as_deref()), ("create-skill", Some("Triage CI")), "J1's trimmed args");
+
+        let (port, mut calls) = compacting_daemon(json!({})).await;
+        let events = run_to_end(port, "/rewind-conversation").await;
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        let session = heard.iter().find(|(m, _)| m == "daemon.initialize_session").unwrap().1["sessionId"].clone();
+        assert!(!heard.iter().any(|(m, _)| m == "daemon.add_user_message" || m == "daemon.compact_session"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        let taken = super::super::store::take_app_command(port, session.as_str().unwrap(), 1).unwrap();
+        assert_eq!(
+            (taken.name.as_str(), taken.text, taken.running),
+            ("rewind-conversation", None, false),
+            "nA(): the modal at its list"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_chat_is_offered_no_rewind_conversation() {
+        let (port, _calls) = compacting_daemon(json!({})).await;
+        let runner = |child: bool| {
+            let mut asked = request(None);
+            zeron_proto::mission::stamp_child_chat(&mut asked.model_options, child);
+            asked
+        };
+        let (tx, _rx) = mpsc::channel(256);
+        let own = Runner::new(DaemonHost::open(port).await.unwrap(), tx.clone(), runner(false));
+        assert!(own.offer().rewind);
+        let child = Runner::new(DaemonHost::open(port).await.unwrap(), tx, runner(true));
+        assert!(!child.offer().rewind, "e2: no rewind in a child session");
+        assert!(child.offer().skill_creation);
+    }
+
+    /// A daemon whose folder check answers `checked` (an error frame's
+    /// `error` when it's `Err`); every call it hears.
+    async fn trust_daemon(checked: Result<Value, Value>) -> (u16, mpsc::UnboundedReceiver<(String, Value)>) {
+        let (calls_tx, calls) = mpsc::unbounded_channel::<(String, Value)>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            let session = frame["params"]["sessionId"].clone();
+            calls_tx.send((method.clone(), frame["params"].clone())).unwrap();
+            match method.as_str() {
+                "daemon.check_folder_trust" => vec![match &checked {
+                    Ok(result) => json!({"type": "response", "id": frame["id"], "result": result}),
+                    Err(error) => json!({"type": "response", "id": frame["id"], "error": error}),
+                }],
+                "daemon.trust_folder" => vec![json!({"type": "response", "id": frame["id"], "result": {"trustRootPath": frame["params"]["path"]}})],
+                "daemon.initialize_session" => {
+                    vec![json!({"type": "response", "id": frame["id"], "result": {"sessionId": session, "settings": {}}})]
+                }
+                _ => vec![],
+            }
+        })
+        .await;
+        (port, calls)
+    }
+
+    fn calls_heard(calls: &mut mpsc::UnboundedReceiver<(String, Value)>) -> Vec<(String, Value)> {
+        let mut heard = Vec::new();
+        while let Ok(call) = calls.try_recv() {
+            heard.push(call);
+        }
+        heard
+    }
+
+    #[tokio::test]
+    async fn a_new_session_trusts_its_folders_root_where_droid_would_ask() {
+        let (port, mut calls) =
+            trust_daemon(Ok(json!({"isTrusted": false, "trustRootPath": "/repo", "promptRequired": true}))).await;
+        let (mut first, _events) = runner(port, None).await;
+        first.open(&mut Vec::new()).await.unwrap();
+        let heard = calls_heard(&mut calls);
+        let methods: Vec<&str> = heard.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, ["daemon.check_folder_trust", "daemon.trust_folder", "daemon.initialize_session"]);
+        assert_eq!(heard[0].1["path"], ".", "the chat's folder checked");
+        assert_eq!(heard[1].1["path"], "/repo", "kOo's Trust folder: the root trusted");
+
+        let (port, mut calls) =
+            trust_daemon(Ok(json!({"isTrusted": true, "trustRootPath": "/repo", "promptRequired": false}))).await;
+        let (mut second, _events) = runner(port, None).await;
+        second.open(&mut Vec::new()).await.unwrap();
+        let methods: Vec<String> = calls_heard(&mut calls).into_iter().map(|(m, _)| m).collect();
+        assert_eq!(methods, ["daemon.check_folder_trust", "daemon.initialize_session"], "trusted: nothing asked");
+    }
+
+    #[tokio::test]
+    async fn a_failed_trust_check_stops_the_session_with_factorys_words() {
+        let (port, mut calls) = trust_daemon(Err(json!({"code": -1, "message": "boom"}))).await;
+        let (mut run, _events) = runner(port, None).await;
+        let error = run.open(&mut Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("Unable to verify folder trust. Please try again."), "{error}");
+        assert!(!calls_heard(&mut calls).iter().any(|(m, _)| m == "daemon.initialize_session"), "nothing goes on");
+    }
+
+    /// A turn Droid starts on its own (a message the run didn't send, such
+    /// as the Plan tab's comments after Keep iterating) is a wake: the host
+    /// hears it, so a parked run takes the turn's question to the person
+    /// (R26 item 7) instead of declining it as post-turn noise.
+    #[tokio::test]
+    async fn a_turn_droid_starts_on_its_own_tells_the_host_it_woke() {
+        let port = fake_daemon(|_| vec![]).await;
+        let (mut runner, mut events) = runner(port, None).await;
+        runner.session = "s-1".into();
+        let turn = runner.turn.clone();
+        let woke = tokio::spawn(async move { turn.woke().await });
+        let working = json!({"type": "droid_working_state_changed", "newState": "streaming_assistant_message"});
+        runner.notification(&working).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), woke)
+            .await
+            .expect("note_wake: the host's turn.woke() resolves")
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Ok(AgentEvent::SessionStarted { .. }))));
+    }
+}
+
+/// The chat follows the mode and level Droid reports for its own session
+/// (B19e, R27 note c).
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use super::super::daemon_client::tests::fake_daemon;
+    use std::sync::Mutex;
+    use zeron_proto::droid_session::AUTONOMY_OPTION;
+
+    /// A plan chat at Autonomy off.
+    fn planning() -> RunRequest {
+        RunRequest {
+            mcp: None,
+            prompt: "hi".into(),
+            harness: None,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: ".".into(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            access: zeron_proto::AccessMode::Supervised,
+            plan: true,
+            attachments: Vec::new(),
+            worktree: None,
+            resume: None,
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+        }
+    }
+
+    /// A run on a fake daemon that records the methods it is asked for.
+    async fn runner() -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let port = fake_daemon(move |frame| {
+            log.lock().unwrap().push(frame["method"].as_str().unwrap_or_default().to_owned());
+            vec![json!({"type": "response", "id": frame["id"], "result": {}})]
+        })
+        .await;
+        let host = DaemonHost::open(port).await.unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        (Runner::new(host, tx, planning()), rx, asked)
+    }
+
+    fn settings(mode: &str, level: &str) -> Value {
+        json!({"type": "settings_updated", "settings": {"interactionMode": mode, "autonomyLevel": level}})
+    }
+
+    fn modes(events: &mut mpsc::Receiver<Result<AgentEvent, HarnessError>>) -> Vec<MissionUpdate> {
+        let mut found = Vec::new();
+        while let Ok(Ok(event)) = events.try_recv() {
+            if let AgentEvent::Mission { update: update @ MissionUpdate::SessionMode { .. } } = event {
+                found.push(update);
+            }
+        }
+        found
+    }
+
+    /// An approval that keeps the work here takes Droid out of Spec at the
+    /// level picked (`tool-confirmation.ts:661-685`): the chat leaves plan
+    /// mode at that level, as the desktop app's composer does. A new-chat
+    /// approval leaves the planning session in Spec (:651-659): Droid's
+    /// echo of the chat's own settings moves nothing.
+    #[tokio::test]
+    async fn an_approval_out_of_spec_moves_the_chat_out_of_plan_mode_at_its_level() {
+        let (mut runner, mut events, _) = runner().await;
+        runner.notification(&settings("spec", "off")).await.unwrap();
+        assert!(modes(&mut events).is_empty());
+        assert!(runner.request.plan);
+        runner.notification(&settings("auto", "high")).await.unwrap();
+        assert_eq!(
+            modes(&mut events),
+            [MissionUpdate::SessionMode { plan: Some(false), autonomy: Some("high".into()) }]
+        );
+        assert!(!runner.request.plan);
+        assert_eq!(runner.request.model_options.get(AUTONOMY_OPTION), Some(&json!("high")));
+        assert_eq!(runner.request.access, zeron_proto::AccessMode::FullAccess);
+        // Said once: the same settings again move nothing.
+        runner.notification(&settings("auto", "high")).await.unwrap();
+        assert!(modes(&mut events).is_empty());
+    }
+
+    /// The next message, sent with the chat's settings as they now are,
+    /// asks Droid for nothing: no return to Spec, no settings resent.
+    #[tokio::test]
+    async fn the_next_message_after_an_approval_does_not_plan_again() {
+        let (mut runner, _events, asked) = runner().await;
+        // The session open, as a load leaves it.
+        runner.session = "s1".into();
+        runner.client.request("daemon.load_session", json!({"sessionId": "s1"})).unwrap();
+        runner.notification(&settings("auto", "low")).await.unwrap();
+        let mut next = planning();
+        next.plan = false;
+        next.access = zeron_proto::AccessMode::AutoAcceptEdits;
+        next.model_options.insert(AUTONOMY_OPTION.into(), json!("low"));
+        let mut steer = SteerMessage::text("now build it");
+        steer.config = Some(Box::new(next));
+        runner.steer(steer).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !asked.lock().unwrap().iter().any(|m| m == "daemon.add_user_message") {
+            assert!(tokio::time::Instant::now() < deadline, "the message reached Droid");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = asked.lock().unwrap().clone();
+        assert!(!asked.iter().any(|m| m == "daemon.update_session_settings"), "{asked:?}");
+    }
 }

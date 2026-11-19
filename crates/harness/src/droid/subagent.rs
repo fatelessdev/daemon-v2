@@ -132,6 +132,8 @@ impl Transcript {
                                     // A subagent's transcript names no tool
                                     // here to read a command's code from.
                                     exit_code: None,
+                                    preview_paths: Vec::new(),
+                                    image_payloads: Vec::new(),
                                 });
                             }
                         }
