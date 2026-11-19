@@ -264,6 +264,10 @@ end }
 
 `run` returns the answer, or `error()` fails the call. It runs as a task, so it can await (`ui.fetch`). `call.chat` is the chat that called. Tools run while Zeron is open on this device; a plugin with a [service](#services) can answer them there instead, with no window open.
 
+### Archiving a Droid chat (Daemon, hook A1)
+
+Every archive goes through Zeron's `ui/screens/shell/sidebar.luau` `M.archive` (the row's menu, ⌘⇧A, the palette, a side chat's corner). Daemon's hook there asks `ui/screens/shell/droid_archive.luau` `claim(id)` first: while the `droid` plugin is on, a chat whose harness is `acp.daemon-droid` and that has a Droid session is not archived by Zeron but handed on as the window shared `chat.droid_archive` (`{ n, chat }`, readable by plugins through `grants.rs` `SHARED_READ`). The Droid plugin (`plugins-builtin/droid/archive_guard.luau`, placed at `#titlebar-actions`) answers it: it archives the chat, or, when that would delete the last session's managed worktree, opens the worktree delete dialog instead (Factory's archive guard). Once the chat leaves the list, the page leaves it as `M.archive` would. With the plugin off nothing is claimed and Zeron archives as before.
+
 ### Review comments on the composer
 
 `zeron.compose_comment` leaves a review comment on a file or a diff on a chat's draft (`session`; without one, the draft shown), as the files pane leaves its own: a chip in the composer naming the file and lines (`graph.rs:10–12`), its note under it. Nothing goes until the person sends. Then, after their words, every comment goes in Zeron's review comments block, as production's composer writes it (crates/ui `comments.rs`), so the agent reads each as its file, its lines, its side and its note, with the code under it:
