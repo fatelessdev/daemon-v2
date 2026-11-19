@@ -12,7 +12,19 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >   - **B28 merged** into `daemon/droid` (`f4432f7a`): `bc374114` the loops pill (B28a), `e2c791d9` the sidebar's Workstreams section after Pinned (B28b, hook W1 in `ui/ds/sidebar.luau`; the old Workstreams page retired; row 116 closed, row 217 added). The keep-file is `briefs/B28-handoff.md` (merge it into `reference/`). Its worktree and branch are removed.
 >   - **R38's fixes settled** (`briefs/R38-fixes-handoff.md`): bug 6 fixed (`453c16ad`, the palette lists each id once). Bug 2 is not a Daemon bug: the test window filled the whole monitor, so the approval bar sat under the taskbar; `front.ps1` (git-ignored) now fits the window to the work area, not yet run. Bug 3: no gap found in the code, so it goes to the in-app check.
 >   - **Open for the user:** row 217. The Workstreams section has Zeron's title (it folds), with no Factory "…" menu (Hide section, New section). That was the builder's call, not the user's. **Decided: the user kept Zeron's fold (session 42); row 217 updated.**
-> - **Next:** the round's in-app check (Haiku), with these items:
+> - **R39 ran** (the round's in-app check, `briefs/R39-in-app-check.md`, Result checked against the shots). PASS: the Workstreams section, its "+", its fold, the team's state, the handoff, Mission mode, the header after a reload. **Bugs to fix:**
+>   - (A) a waiting agent's chat reads "Interrupted";
+>   - (B) B17d's fold hides in Zeron's work group;
+>   - (C) the Mission details tab doesn't reopen after a relaunch;
+>   - (D) maybe: no mission header until a reload.
+>
+>   **Rig fixes:**
+>   - `front.ps1` parks the cursor in the screen's corner, which shows the user's auto-hidden taskbar over the composer's chip row and the panel's foot. That alone was R38's bug 2 and R39's BLOCKED 6a-c.
+>   - `MAKE_LOOPS`: Droid didn't offer the scripted model its Loop tool.
+>   - The seed's folder isn't a project for New Workstream.
+>
+>   Then rerun the BLOCKED items (2 loops, 5 worktree lead and palette, 6a-c).
+> - **Older next steps (R39 has run them):** the round's in-app check (Haiku), with these items:
 >   - B28's pill and section, and 5.32's "after A/B" items;
 >   - R38 bug 2 with the fitted window: Approve Mission, then the mission starts;
 >   - bug 3: an accepted mission's tab after a relaunch;

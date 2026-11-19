@@ -66,4 +66,30 @@ As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screens
 
 ## Result
 
-(Filled in by the planning session after checking the evidence.)
+2026-11-19, Haiku 5.5 at high, on `45c73966`. Evidence `.claude/skills/verify-droid-harness/evidence/20261119T124224Z-r39-in-app/` (`checks.md`, shots 00-38). 37643 kept by 26896 before and after (`-Check` PASS). The planning session checked shots 03, 13, 16, 30b, 34, 35 itself.
+
+| Item | Result | Proof |
+|---|---|---|
+| 1 Workstreams section | PASS | after Pinned, before Projects; the lead only there (00, 01) |
+| 1a "+" | PASS | shows on hover, opens New Workstream (01, 02) |
+| 1b fold | PASS (count unconfirmed) | folds and opens (03, 04). No count in 03, but the pointer was still over the title, where the "+" takes the count's place by design (hook W1); not a bug unless the count is also missing with the pointer away |
+| 1c drag to Pinned | PASS, weak | the row stayed; the drag may not have engaged (08) |
+| 2 loops pill | BLOCKED (rig) | the scripted model was offered 15 tools, not Droid's Loop tool, so `MAKE_LOOPS` made no loop (10) |
+| 3a team state | PASS | the lead's row shows the question mark while Asker waits (13) |
+| 3b Asker's waiting words (R35 1c, `8f993387`) | **FAIL** | Asker's chat reads "Interrupted" over its question card (13) |
+| 3c B17d's fold | **FAIL** | "Started 1 agent · New agent Asker" shows only inside Zeron's folded "Worked for 1s" (13 folded, 16 opened) |
+| 4 handoff (R35 4, `36b6b708`) | PASS | link opens the old chat; not stuck on "Sending..." after 30 s (17-19) |
+| 5, 5a, 5b worktree lead | BLOCKED (rig) | the seed's folder `W` wasn't in New Workstream's folder list |
+| 5c palette (bug 6) | NOT RUN | |
+| 6a-6c picker gear, cache row, B26a | BLOCKED (rig) | the composer's chip row (model, access, path) sits under the taskbar in every shot: `front.ps1` parks the cursor at the screen's corner, which shows the user's auto-hidden taskbar (30b) |
+| 7 New Mission, Mission mode | PASS | access chip "Low Autonomy Mission"; no onboarding dialog, so 9.3 again not reached (32, 33) |
+| 7a Approve Mission (bug 2) | PASS (rig) | the bar sits under the shown taskbar, the same cause as 6 (34); pressed through the inspector: accepted (35) |
+| 7b header, Pause/Resume | **FAIL?** | no mission header right after acceptance (35); it shows after the reload (36). Seen once |
+| 9a header after reload | PASS | "MISSION / Lighthouse rollout / AWAITING INPUT / Progress 0/0" (36) |
+| 9a Mission details tab (bug 3) | **FAIL** | not reopened by itself after the reload; opened by hand (37, 38) |
+| 9b Workstreams after reload | PASS | (36) |
+| 9c loops after reload | BLOCKED | no loop |
+
+**Bugs for the fixer:** (A) a waiting agent's chat reads "Interrupted" (R35a's fix doesn't hold live); (B) B17d's agent fold hides inside Zeron's folded work group; (C) the Mission details tab doesn't reopen after a relaunch (R38's bug 3 again, now with an accepted mission); (D) maybe: no mission header until a reload.
+
+**Rig fixes before the next check:** `front.ps1` must park the cursor away from the screen's edges (the user's taskbar auto-hides; that alone explains R38's bug 2 and R39's 6a-c); serve.ts's `MAKE_LOOPS` needs Droid to offer the Loop tool to the scripted model; New Workstream needs the seed's folder `W` as a project. Stderr: `droid-mark.svg` os error 3 in `.loaded` after the relaunch; layout warnings `ds/sidebar.luau:4300` (overflow 27.3, x12).
