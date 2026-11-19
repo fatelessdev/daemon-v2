@@ -197,3 +197,9 @@ The user set the rule for these: "fuck the factory 1:1 rule fuck the terminal ru
 ## 2026-11-19, session 39: the user
 
 - **The mission worker's unsaved model falls back to the orchestrator's, as the validator's does (Q4).** Asked after `ab8d5d9c`: Droid's built-in worker model is Opus 5.5 (`DEFAULT_GENERAL_SETTINGS.missionModelSettings.workerModel`); under the user's BYOK airgap it is blocked and `coerceModelToOrgPolicy` runs `getFirstAllowedModel()`, while Settings › Missions names Opus 5.5. The user: "Yes, same as validator". Built in Droid (`SettingsService.getMissionWorkerModel`, daemon-core `resolveMissionModelSettings`), deviation row 199 or a new row.
+
+## 2026-11-19, session 41
+
+- **Consolidation (the user):** "consolidate them all into 1 branch without losing any other extra work in any other branches or worktrees". Everything is on `daemon/droid` (memory `one-branch`). Side threads: one backlog, `references/backlog.md`. Old evidence and `%TEMP%x` deleted.
+- **Install the Droid fix (the user):** "Screw that, install that." `~/bin/droid.exe` replaced, the user's Droid on 37643 restarted from it.
+- **5.32, decided from the code by the planning session:** the loops pill goes where Factory draws it, over the message box, at the existing hook `chat.composer.head` (no change to Zeron's files; the spot already works live, R35). The Workstreams sidebar section is built as the user decided on 2026-11-14 ("(a)", leads listed only there).
