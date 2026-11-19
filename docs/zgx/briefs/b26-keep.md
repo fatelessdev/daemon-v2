@@ -1,7 +1,7 @@
 ---
 title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
 kind: builder's notes (not a finding)
-checked: b40a6c85
+checked: 2b117f92
 sources:
   - crates/harness/src/droid/catalog.rs
   - crates/harness/src/droid/mod.rs
@@ -11,6 +11,10 @@ sources:
   - apps/zgx/src/chat.rs
   - apps/zgx/ui/screens/chat/composer.luau
   - .claude/skills/verify-droid-harness/ (worktree copy, untracked)
+  - apps/zgx/src/plugins/droid/session_defaults.rs
+  - apps/zgx/src/plugins/droid/session_defaults_bridge.rs
+  - apps/zgx/plugins-builtin/droid/session_defaults.luau
+  - apps/zgx/src/plugins/droid/page_tests_b22.rs
 ---
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planning session to merge into `reference/` (likely `zgx-droid-proxy.md`).
@@ -20,12 +24,19 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - `DroidHarness::discover_models` (`crates/harness/src/droid/mod.rs`): `daemon.list_models`, then `daemon.get_default_settings` (its failure only drops the mark), then `catalog::models(result, default_id)` (`catalog.rs`), which marks `default` on `modelId`'s row, else the first `isCustom` row.
 - Engine: `EngineRpc::list_models(harness, force)` (`crates/engine/src/rpc.rs`, top of `impl EngineRpc`) is the `ListModels` arm's body; `relist_droid()` forces Droid's after `UpdateDroidDefaults` with `modelId` and after `DroidDaemonCall` `daemon.upsert_custom_model` / `daemon.delete_custom_model`.
 - Caching: `model_catalogs::list_with_lease` keys memory and disk by `ModelContext`, which for Droid hashes the **contents** of `.factory/settings.json`, `settings.local.json`, `auth-deployment.json` under `FACTORY_HOME_OVERRIDE` or home (`crates/harness/src/model_context.rs` `droid_files`, `hash_files`). So any settings save already makes the next unforced `ListModels` re-ask Droid.
-- Droid's harness id on the wire is `acp.daemon-droid`; `"droid"` is refused (BadParams). `apps/zgx/src/plugins/droid/workstream_settings_bridge.rs` asks `{harness: "droid"}`: suspect.
+- Droid's harness id on the wire is `acp.daemon-droid`; `"droid"` is refused (BadParams). Send `zeron_proto::HarnessId::Droid`, never a string; `every_harness_the_proxy_names_is_one_the_engine_knows` (`workstream_settings.rs`) scans the plugin's `.rs` files for a wrong one.
 
 ## zgx's side
 
 - zgx keeps its own catalog copy (`apps/zgx/src/chat.rs` `load_catalog`, `models` map). It is re-read only by the `chat.catalog` action (all agents, forced) or `crate::chat::accounts_changed(device, harness)` (one agent, forced, `""` = this device). A proxy that saves a default model or a custom model calls `crate::chat::accounts_changed("", "acp.daemon-droid")` after.
 - The composer picks a new chat's model with `default_of` (`apps/zgx/ui/screens/chat/composer.luau:90-103`): the agent's `default` row, else its first.
+
+## The Session Defaults page (B26b, B26c)
+
+- Proxy: `session_defaults.rs` holds the logic (`OPS` `sd_get`/`sd_set`/`sd_override`, `page(defaults)` builds every row keyed by Droid's request field, with `locked` naming the settings level that manages it, and `patch_for(key, value)` turns a pick into Droid's patch); `session_defaults_bridge.rs` does the I/O (`DroidDefaults`, then `save(patch)` through `UPDATE_DROID_DEFAULTS`). `sd_override` reads the overrides fresh and saves the whole `compactionTokenLimitPerModel` map, as Factory sends it.
+- Wiring a new op: `droid.rs` (`mod` lines, the `call()` arm, an `Asked` variant), `automations_bridge.rs` (the `Asked` arm), `droid.luau` (`M.session_defaults.<fn>` calling `ask(op, args)`).
+- Page: `plugins-builtin/droid/session_defaults.luau`, registered with `zeron.page { settings = "Daemon" }`; strings in `locales/en.json` under `sd`. `@ds/icon_button` exports a table: `require("@ds/icon_button").IconButton`.
+- Page tests: `page_tests_b22.rs` `page_in` answers each proxy op with canned data (add an arm for a new page's op) and renders the page from a `ui/droid_*_fixture.luau`; assert on texts and on the ops the page sends.
 
 ## Testing on a real Droid
 
