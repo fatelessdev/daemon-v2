@@ -380,12 +380,15 @@ return function(zeron: any, droid: any)
 					if opened or not panel or not orchestrator or not m or m.state ~= "ready" then
 						return
 					end
-					opened = true
-					-- (Said on stderr, so an in-app check can tell an opener
-					-- that never fired from a tab lost on its way: R38/R39's
-					-- bug 3.)
-					print(`droid: mission: opening Mission details of {orchestrator} from {chat}`)
+					-- (Opened once the frame is done, and marked then: a
+					-- timer made here goes with this effect's next run, as
+					-- the mission's frames come in a burst at launch, so
+					-- each run asks again until one opens it.)
 					ui.after(0, function()
+						if opened then
+							return
+						end
+						opened = true
 						M.tab(panel, orchestrator)
 					end)
 				end)

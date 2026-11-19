@@ -186,6 +186,12 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
     let tries = missions.show("droid", "c-orch", true).tries;
     assert!(missions.heard("c-orch", tries[0].ticket, &frame, |_| false));
     let mission = json!(missions.published(|_| Some("orch".into()), chrono::Utc::now().timestamp_millis()));
+    // (Its next frame, a moment later: the mission's log moved.)
+    let mut moved = frame.clone();
+    moved["progressLog"].as_array_mut().unwrap().push(json!({ "type": "milestone_started", "timestamp": "2026-11-18T10:01:00Z", "title": "Polish" }));
+    assert!(missions.heard("c-orch", tries[0].ticket, &moved, |_| false));
+    let mission_moved = json!(missions.published(|_| Some("orch".into()), chrono::Utc::now().timestamp_millis()));
+    assert_ne!(mission, mission_moved);
     let models = json!([
         { "id": "sonnet", "label": "Sonnet", "efforts": ["low", "medium", "high"] },
         { "id": "opus", "label": "Opus", "efforts": ["low", "medium", "high"] },
@@ -205,7 +211,12 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
     publish(&mut app, json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": {} }));
     assert!(heard(&told, "droid_watch_mission").contains(&json!({ "chat": "c-orch", "on": true })), "{:?}", told.borrow());
     assert!(heard(&told, "open_tab").is_empty(), "not before the mission is heard");
-    publish(&mut app, json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": mission }));
+    // R39/R40 bug C: ready, and moved again before the next frame (a
+    // launch's burst of frames): the tab still opens, once. (A deferred open
+    // made in the opener's effect went with that effect's next run.)
+    let droid = app.host.shared("plugin.droid.droid", Value::Nil);
+    droid.set(json_value(&json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": mission })));
+    droid.set(json_value(&json!({ "mission_chats": { "c-orch": "c-orch" }, "mission": mission_moved })));
     app.frames(5);
     let opened = heard(&told, "open_tab");
     assert_eq!(opened.len(), 1, "opened once: {opened:?}");
