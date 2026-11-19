@@ -707,6 +707,10 @@
     "skip_user_testing": "Skip user testing",
     "skip_user_testing_description": "Skip the user testing validation phase at milestone boundaries."
   },
+  "mode_defaults": {
+    "confirm": "Confirm",
+    "cancel": "Back"
+  },
   "wd": {
     "title": "Workstream Defaults",
     "failed": "Failed to load or save workstream defaults.",

@@ -36,6 +36,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
         let heard = told.clone();
         // The Custom Models editor, kept as the bridge keeps it.
         let editor: std::rc::Rc<std::cell::RefCell<Option<super::custom_model_editor::Editor>>> = Default::default();
+        // "Set defaults for {mode} Mode", kept as the bridge keeps it.
+        let panel: std::rc::Rc<std::cell::RefCell<Option<super::mode_defaults::Panel>>> = Default::default();
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
@@ -125,6 +127,51 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                             None => Ok(view(&open)),
                         },
                         Cm::Close => {
+                            *open = None;
+                            Ok(Json::Null)
+                        }
+                    }
+                }
+                // Set defaults (B26h): the proxy's own panel over Droid's
+                // defaults; a Confirm records its saves and its chat, and
+                // answers what a new chat takes.
+                Ok(super::Asked::ModeDefaults(op)) => {
+                    use super::mode_defaults::{Op as Md, Panel};
+                    let defaults = json!({
+                        "modelId": "opus",
+                        "reasoningEffort": "xhigh",
+                        "autonomyLevel": "medium",
+                        "availableModels": [
+                            { "id": "opus", "displayName": "Opus 5.5", "supportedReasoningEfforts": ["medium", "high", "xhigh"] },
+                            { "id": "haiku", "displayName": "Haiku 5", "supportedReasoningEfforts": ["low", "medium"], "defaultReasoningEffort": "medium" },
+                        ],
+                    });
+                    let mut open = panel.borrow_mut();
+                    let view = |p: &Option<Panel>| p.as_ref().map_or(Json::Null, |p| json!({ "panel": p.view() }));
+                    match op {
+                        Md::Open { mode } => {
+                            *open = Some(Panel::open(mode, defaults));
+                            Ok(view(&open))
+                        }
+                        Md::Pick { key, value } => {
+                            if let Some(p) = open.as_mut() {
+                                p.pick(&key, &value);
+                            }
+                            Ok(view(&open))
+                        }
+                        Md::Confirm { chat } => {
+                            let p = open.take().expect("open");
+                            heard.borrow_mut().push(("md_saved".into(), json!(p.changes())));
+                            heard.borrow_mut().push(("md_chat".into(), json!(chat)));
+                            // (The open chat's config as the bridge sets it.)
+                            let mut config = json!({ "harness": "acp.daemon-droid", "model": "opus", "reasoning": "xhigh", "access": "supervised", "modelOptions": {} });
+                            if let (Some(apply), Some(_)) = (p.applied(), &chat) {
+                                super::mode_defaults::onto_config(&mut config, &apply);
+                                heard.borrow_mut().push(("md_config".into(), config));
+                            }
+                            Ok(json!({ "done": true, "apply": p.applied().as_ref().map(super::mode_defaults::for_new_chat) }))
+                        }
+                        Md::Close => {
                             *open = None;
                             Ok(Json::Null)
                         }
@@ -406,4 +453,113 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     }
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// "Set defaults for {mode} Mode" (B26h, findings 5.29 section 4): the
+/// model picker's gear on the Droid tab (hook M1) opens the composer's
+/// mode's dialog, a model picked moves its reasoning to one it supports
+/// (`V2e`), and Confirm saves each changed row in order and applies each
+/// to the chat as Factory's `onApplyCurrentValue` does (Q6): an open chat's
+/// config takes the model, reasoning and autonomy level; a new chat's
+/// composer takes them, and Spec's rows as its model options. Another
+/// agent's tab has no gear.
+#[test]
+fn set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat() {
+    let told = Told::default();
+    let mut app = page_in("droid_mode_defaults_fixture.luau", told.clone());
+    app.frames(10);
+    // (The picker opens folded onto the chosen model; a click on it opens
+    // it out, with the tabs and the search row the gear sits in.)
+    let open_out = |app: &mut TestApp, chosen: &str| {
+        app.click("#chat-composer >> role:button \"Model\"");
+        app.frames(5);
+        app.click(&format!("role:option \"{chosen}\""));
+        app.frames(10);
+    };
+    let gear = |app: &mut TestApp| {
+        open_out(app, "Opus 5.5");
+        assert!(app.wait_until(|a| a.shown("#model-picker-defaults")), "the gear on Droid's tab: {}", app.tree());
+        app.click("#model-picker-defaults");
+    };
+    gear(&mut app);
+    assert!(app.wait_until(|_| !asked(&told, "md_open").is_empty()), "asked: {:?}", told.borrow());
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Set defaults for Normal Mode\"")), "{}", app.tree());
+    assert_eq!(asked(&told, "md_open"), vec![json!({ "op": "md_open", "mode": "normal" })]);
+    for text in ["Reasoning", "Autonomy", "Extra High"] {
+        assert!(app.tree().contains(text), "{text}: {}", app.tree());
+    }
+    app.click("#droid-md-modelId");
+    app.frames(5);
+    app.click("role:menuitem \"Haiku 5\"");
+    // (Haiku has no Extra High: its own default.)
+    assert!(app.wait_until(|a| !a.tree().contains("Extra High")), "{}", app.tree());
+    let autonomy = |app: &mut TestApp, level: &str| {
+        app.click("#droid-md-autonomyLevel");
+        app.frames(5);
+        app.click(&format!("#droid-md-autonomyLevel >> role:menuitem \"{level}\""));
+        app.frames(10);
+    };
+    autonomy(&mut app, "High");
+    app.click("role:button \"Confirm\"");
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"Set defaults for Normal Mode\"")), "{}", app.tree());
+    let heard = |key: &str| -> Vec<Json> { told.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect() };
+    assert_eq!(heard("md_saved"), vec![json!([["modelId", "haiku"], ["reasoningEffort", "medium"], ["autonomyLevel", "high"]])], "{:?}", told.borrow());
+    assert_eq!(heard("md_chat"), vec![json!("c-open")]);
+    // (The level with its nearest access mode, as the chip writes them:
+    // full access is no `access` at all.)
+    assert_eq!(
+        heard("md_config"),
+        vec![json!({ "harness": "acp.daemon-droid", "model": "haiku", "reasoning": "medium", "modelOptions": { "droidAutonomy": "high" } })]
+    );
+
+    // A new chat in Plan: Spec's rows.
+    app.host.shared("droid_mode_defaults_fixture.session", Value::Nil).set(Value::from(""));
+    app.host.shared("droid_mode_defaults_fixture.plan", Value::Nil).set(Value::Bool(true));
+    app.frames(10);
+    gear(&mut app);
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Set defaults for Spec Mode\"")), "{}", app.tree());
+    assert!(app.tree().contains("Default spec mode model") && app.tree().contains("Same as main"), "{}", app.tree());
+    app.click("role:button \"Back\"");
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"Set defaults for Spec Mode\"")), "{}", app.tree());
+    assert!(!asked(&told, "md_close").is_empty(), "{:?}", told.borrow());
+    // Confirmed, Spec's model and reasoning are the new chat's options.
+    gear(&mut app);
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Set defaults for Spec Mode\"")), "{}", app.tree());
+    app.frames(10);
+    app.click("role:button \"Default spec mode model\"");
+    app.frames(5);
+    app.click("#droid-md-specModeModelId >> role:menuitem \"Haiku 5\"");
+    app.frames(10);
+    app.click("role:button \"Confirm\"");
+    let shared = |app: &TestApp, key: &str| value_json(&app.host.shared(key, Value::Nil).signal().get());
+    assert!(app.wait_until(|a| shared(a, "droid_mode_defaults_fixture.options")["droidSpecModel"] == "haiku"), "{}", app.tree());
+    let spec_effort = shared(&app, "droid_mode_defaults_fixture.options")["droidSpecReasoning"].clone();
+    assert!(spec_effort == "low" || spec_effort == "medium", "Haiku's: {spec_effort}");
+    assert_eq!(shared(&app, "droid_mode_defaults_fixture.model"), json!("acp.daemon-droid/opus"), "the main model stays");
+
+    // A new chat in Normal: Confirm's model, reasoning and level are the
+    // composer's.
+    app.host.shared("droid_mode_defaults_fixture.plan", Value::Nil).set(Value::Bool(false));
+    app.frames(10);
+    gear(&mut app);
+    assert!(app.wait_until(|a| a.shown("role:dialog \"Set defaults for Normal Mode\"")), "{}", app.tree());
+    app.frames(10);
+    app.click("#droid-md-modelId");
+    app.frames(5);
+    app.click("#droid-md-modelId >> role:menuitem \"Haiku 5\"");
+    app.frames(10);
+    autonomy(&mut app, "Low");
+    app.click("role:button \"Confirm\"");
+    assert!(app.wait_until(|a| shared(a, "droid_mode_defaults_fixture.model") == json!("acp.daemon-droid/haiku")), "{}", app.tree());
+    assert_eq!(shared(&app, "droid_mode_defaults_fixture.effort"), json!("medium"));
+    assert_eq!(shared(&app, "droid_mode_defaults_fixture.access"), json!("low"));
+    assert_eq!(heard("md_chat").last(), Some(&Json::Null));
+
+    // Another agent's tab: no gear.
+    app.host.shared("droid_mode_defaults_fixture.model", Value::Nil).set(Value::from("acp.codex/gpt"));
+    app.frames(10);
+    open_out(&mut app, "GPT");
+    assert!(app.shown("role:tab \"Codex\""), "opened out: {}", app.tree());
+    assert!(app.find("#model-picker-defaults").is_none(), "{}", app.tree());
+    assert_eq!(app.error(), None);
 }

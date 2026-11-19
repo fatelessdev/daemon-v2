@@ -704,6 +704,8 @@ return {
 	["ds.model_picker.model"] = "Model",
 	["ds.model_picker.search_starred"] = "Search starred models…",
 	["ds.model_picker.search_agent"] = "Search {agent} models…",
+	["ds.model_picker.set_defaults"] = "Set defaults",
+	["ds.model_picker.set_defaults_label"] = "Set model defaults",
 	["ds.model_picker.search_all"] = "Search models…",
 	["ds.model_picker.no_starred"] = "No starred models",
 	["ds.model_picker.no_starred_hint"] = "Star a model to keep it here",

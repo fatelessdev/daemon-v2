@@ -83,6 +83,10 @@ export type Props = {
 	account_group: ((harness: string, provider: string?) -> AccountGroup?)?,
 	on_account: ((harness: string, id: string) -> ())?,
 	on_accounts_open: (() -> ())?,
+	-- Daemon (hook M1, findings 5.29): for the agent whose tab shows, what
+	-- the gear beside the search does ("Set defaults", Factory's
+	-- R:190200-190215), or nil for no gear.
+	defaults: ((harness: string) -> (() -> ())?)?,
 	model: State<string?>,
 	effort: State<string?>,
 	fast: State<boolean>?,
@@ -855,6 +859,27 @@ return ui.component(function(props: Props): Node
 			return m ~= nil and m.harness == viewed()
 		end,
 		trailing_item = star,
+		search_trail = if props.defaults
+			then function(close: () -> ()): Node?
+				return ui.show(function(): boolean
+					return (props.defaults :: any)(viewed()) ~= nil
+				end, IconButton {
+					id = "model-picker-defaults",
+					icon = "settings",
+					label = locale.t("ds.model_picker.set_defaults_label"),
+					tooltip = locale.s("ds.model_picker.set_defaults"),
+					size = "sm",
+					tone = "quiet",
+					on_click = function()
+						local go = (props.defaults :: any)(viewed())
+						close()
+						if go then
+							go()
+						end
+					end,
+				})
+			end
+			else nil,
 		-- Starred and nothing starred: how to star one. A search that finds
 		-- nothing: what it looked for, and where.
 		empty = function(q: string): Dropdown.Empty

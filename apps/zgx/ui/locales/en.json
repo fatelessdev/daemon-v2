@@ -890,6 +890,8 @@
       "model": "Model",
       "search_starred": "Search starred models…",
       "search_agent": "Search {agent} models…",
+      "set_defaults": "Set defaults",
+      "set_defaults_label": "Set model defaults",
       "search_all": "Search models…",
       "no_starred": "No starred models",
       "no_starred_hint": "Star a model to keep it here",

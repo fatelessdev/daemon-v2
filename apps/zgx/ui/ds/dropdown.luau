@@ -107,6 +107,9 @@ export type Props = {
 	-- The search field's placeholder (a function follows what it names);
 	-- `false`, no search.
 	search: (string | Message | boolean | () -> string)?,
+	-- Daemon (hook M1, findings 5.29): drawn at the search field's end,
+	-- handed what closes the panel (the model picker's "Set defaults").
+	search_trail: ((close: () -> ()) -> Node?)?,
 	-- Which items show at all (a tab's), before the search narrows them.
 	filter: ((item: Item) -> boolean)?,
 	-- Called as the panel opens.
@@ -1193,6 +1196,11 @@ return ui.component(function(props: Props): Node
 								end)
 							end,
 						})),
+						if props.search_trail
+							then props.search_trail(function()
+								open:set(false)
+							end)
+							else nil,
 					}
 					section(field)
 				end

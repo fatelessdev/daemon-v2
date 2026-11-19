@@ -70,6 +70,9 @@ require("./mission_defaults")(zeron, droid, parts)
 require("./workstream_defaults")(zeron, droid, parts)
 -- Then Custom Models (custom_models.luau; B26e).
 require("./custom_models")(zeron, droid, parts)
+-- The model picker's "Set defaults for {mode} Mode", asked by its gear on
+-- the Droid tab (mode_defaults.luau; B26h, hook M1).
+require("./mode_defaults")(zeron, droid, parts)
 -- Workstream settings, in Settings under "Daemon", and the leads' "Settings"
 -- (workstream_settings.luau; B22d).
 require("./workstream_settings")(zeron, droid, parts)

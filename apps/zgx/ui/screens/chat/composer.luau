@@ -205,7 +205,7 @@ local function Composer(): Node
 	AccessLevels.follow(access, access_levels, new_chat)
 	-- Daemon: a plugin's mode asked of a new chat (Droid's Mission), and
 	-- Mission and Plan one at a time (screens/chat/chat_modes).
-	ChatModes.follow(options, plan, model, new_chat)
+	ChatModes.follow(options, plan, model, new_chat, effort, access)
 
 	-- In: what the session says (or the defaults, arriving on a new chat).
 	-- `applied`: what the choices were set to from the session, so only a
@@ -1293,6 +1293,8 @@ local function Composer(): Node
 				return store.catalog:get().models
 			end,
 			accounts = accounts.accounts,
+			-- Daemon (hook M1): Droid's "Set defaults for {mode} Mode".
+			defaults = ChatModes.defaults(session_id, plan, options),
 			account_group = accounts.account_group,
 			on_account = accounts.on_account,
 			on_accounts_open = accounts.on_accounts_open,

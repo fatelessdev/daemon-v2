@@ -41,6 +41,10 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // claimed by the chat (ui/screens/chat/droid_links), for the Droid
     // plugin to open: `{ n, at, lead, workstream, path }`.
     ("chat.droid_link", None),
+    // Daemon (hook M1, B26h): the model picker's gear asking the Droid
+    // plugin for "Set defaults for {mode} Mode": `{ seq, session, mode }`
+    // (ui/screens/chat/chat_modes).
+    ("chat.mode_defaults_asked", None),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),

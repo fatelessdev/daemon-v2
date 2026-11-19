@@ -742,6 +742,24 @@ return function(id: string): any
 			return ask("sd_override", { model = model, limit = limit })
 		end,
 	}
+	-- Daemon: "Set defaults for {mode} Mode" (mode_defaults.rs), kept by the
+	-- proxy: opened on a mode ("normal", "spec", "mission"), a row picked,
+	-- Confirm (`{panel}` with its error, or `{done, apply?}`), Cancel. Each
+	-- answers `{panel = view}` while it's open.
+	M.mode_defaults = {
+		open = function(mode: string): any
+			return ask("md_open", { mode = mode })
+		end,
+		pick = function(key: string, value: string): any
+			return ask("md_pick", { key = key, value = value })
+		end,
+		confirm = function(chat: string?): any
+			return ask("md_confirm", { chat = chat })
+		end,
+		close = function(): any
+			return ask("md_close", {})
+		end,
+	}
 	-- Daemon: Settings › Custom Models (custom_models.rs): Droid's custom
 	-- models as rows; one removed by its index and model, as the list
 	-- (`revision`) had it, answered with the list again.

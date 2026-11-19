@@ -17,13 +17,36 @@
 --                                its model's agent (`mode_harness`), its
 --                                folder (`mode_folder`)
 --   chat_modes.with(provided, read)  `provided` with those added
---   chat_modes.follow(options, plan, model, new_chat)
---                                a plugin's ask applied to a new chat;
+--   chat_modes.follow(options, plan, model, new_chat, effort?, access?)
+--                                a plugin's ask applied to a new chat
+--                                (Set defaults' Confirm, Q6, also asks
+--                                `effort`, `access` and several `options`);
 --                                Mission and Plan kept apart
+--   chat_modes.defaults(session, plan, options)
+--                                the model picker's gear (hook M1) for
+--                                Droid: asks the plugin through
+--                                `chat.mode_defaults_asked`, `{ seq,
+--                                session, mode }` ("normal", "spec" while
+--                                Plan is on, "mission" while Mission is),
+--                                as the composer's mode (R:833026)
 
 local M = {}
 
 local asked = ui.shared("chat.mode_asked", nil :: any)
+local defaults_asked = ui.shared("chat.mode_defaults_asked", nil :: any)
+local DROID = "acp.daemon-droid"
+
+function M.defaults(session: any, plan: State<boolean>, options: State<{ [string]: string }>): (harness: string) -> (() -> ())?
+	return function(harness: string): (() -> ())?
+		if harness ~= DROID then
+			return nil
+		end
+		return function()
+			local mode = if plan:peek() then "spec" elseif (options:peek() or {}).missionMode == "on" then "mission" else "normal"
+			defaults_asked:set { seq = ((defaults_asked:peek() or {}).seq or 0) + 1, session = session:peek() or "", mode = mode }
+		end
+	end
+end
 
 -- The composer's states and what it knows, as the hook provides them.
 export type States = {
@@ -52,7 +75,7 @@ function M.with(provided: { [string]: any }, read: { [string]: any }): { [string
 	return out
 end
 
-function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean)
+function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean, effort: State<string?>?, access: State<string?>?)
 	local seen = (asked:peek() or {}).seq
 	ui.effect(function()
 		local a = asked:get()
@@ -67,9 +90,20 @@ function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, mo
 		if type(a.option) == "string" then
 			now[a.option] = if type(a.value) == "string" and a.value ~= "" then a.value else nil
 		end
+		if type(a.options) == "table" then
+			for key, value in a.options do
+				now[key] = if type(value) == "string" and value ~= "" then value else nil
+			end
+		end
 		ui.batch(function()
 			if type(a.model) == "string" and a.model ~= model:peek() then
 				model:set(a.model)
+			end
+			if effort and type(a.effort) == "string" then
+				effort:set(a.effort)
+			end
+			if access and type(a.access) == "string" then
+				access:set(a.access)
 			end
 			options:set(now)
 			if a.option == "missionMode" and now.missionMode == "on" then
