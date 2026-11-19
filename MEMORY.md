@@ -58,6 +58,7 @@ Rules for this file (the user, 2026-11-10):
 - [decide-from-code-dont-ask](#decide-from-code-dont-ask): Questions the code can answer (Factory's behaviour, a default, how a row reads) are decided and recorded, not put to the user; look choices aren't asked either (2026-11-18)
 - [follow-ups-to-the-builder](#follow-ups-to-the-builder): Send fixes and missing tests for a step back to the agent that built it (it holds the context), not to a fresh agent
 - [one-branch](#one-branch): Since 2026-11-19 everything lives on `daemon/droid` in the main checkout; worktrees only while two builders run, merged back and removed
+- [one-subagent-when-low](#one-subagent-when-low): Once more than half the 5-hour window is used, run one subagent at a time, not two
 
 ## pwsh7-audit-gate
 
@@ -716,3 +717,12 @@ On 2026-11-18 (session 36), the user was annoyed at being asked where Create-wit
 
 **Why:** the user lost track of five or six parallel lines and wants one place for all work.
 **How to apply:** work on `daemon/droid` in `C:\Users\dashi\Documents\daemon-v2`, notes and code together. When two builders must run at once, give the second a short-lived worktree branch, merge it back as soon as it's reviewed, and remove the worktree and branch the same day. Never leave a branch or worktree behind at the end of a session. Related: [[droid-harness]], [[follow-ups-to-the-builder]].
+
+## one-subagent-when-low
+
+*feedback*
+
+2026-11-19 (session 42), the user: "whenever you are low on usage, like less than 50%, you don't need to open two sub agents. You only need to open one." Read as: once less than half of the 5-hour window is left (`get_usage` above 50% used), run one subagent at a time. Below 50% used, the user's earlier cap of two at once still holds.
+
+**Why:** two subagents at once burn the remaining window twice as fast, and a subagent dies with the window (session 42 started two at 75% used).
+**How to apply:** check `mcp__ccd_session_mgmt__get_usage` before starting a subagent. Above 50% used, queue the second piece behind the first instead of running both. Related: [[stop-at-95-percent]], [[follow-ups-to-the-builder]].
