@@ -441,17 +441,21 @@ return function(id: string): any
 				count[team] = nil
 			end
 		end
+		-- (Told once the frame is done; the ask stays until a timer tells it.)
+		local function soon(team: string)
+			ui.after(0, function()
+				if asking[team] then
+					tell(team)
+				end
+			end)
+		end
 		local function shown(team: string?, by: number)
 			if team == nil or team == "" then
 				return
 			end
 			count[team] = (count[team] or 0) + by
-			if not asking[team] then
-				asking[team] = true
-				ui.after(0, function()
-					tell(team)
-				end)
-			end
+			asking[team] = true
+			soon(team)
 		end
 		return function(workstream: string | () -> string?): () -> string?
 			local current: string? = nil
@@ -462,6 +466,13 @@ return function(id: string): any
 						shown(current, -1)
 						current = now
 						shown(current, 1)
+					end
+					-- (A timer made here goes with this effect's next run, and
+					-- every publish runs it again: at a relaunch they come in a
+					-- burst, so each run asks again until one tells the host;
+					-- R41 bug C.)
+					for team in asking do
+						soon(team)
 					end
 				end)
 			else

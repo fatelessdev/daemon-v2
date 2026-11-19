@@ -229,6 +229,8 @@ local function Composer(): Node
 						if v == nil then
 							v = NONE[k]
 						end
+						-- Daemon: never Mission (screens/chat/chat_modes).
+						v = ChatModes.recalled(k, v)
 						if not equal(locals[k]:peek(), v) then
 							locals[k]:set(v)
 						end

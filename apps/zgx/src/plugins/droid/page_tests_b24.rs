@@ -255,6 +255,53 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
 
+/// R41: Mission is never what a new chat starts with. The new-chat page
+/// keeps its own settings for the next new chat and the next launch,
+/// options included, but Factory's new session never recalls Mission
+/// (`czd`'s `recalledInteraction`, R:846018-846021: `p !== Da.Mission ? p :
+/// void 0`); it is on only as New Mission or the switch asks (`ke`,
+/// R:850483). On Zeron's chat fixture, Mission asked as New Mission asks it.
+#[test]
+fn a_new_chat_never_starts_in_mission_mode_after_one_did() {
+    let storage = std::env::temp_dir().join(format!("zgx-r41b-mission-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&storage);
+    std::fs::create_dir_all(&storage).unwrap();
+    let launch = || {
+        let (entry, storage) = (crate::ui_dir().join("chat_fixture.luau"), storage.clone());
+        let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, entry).storage(storage));
+        app.ui.scene.borrow_mut().resize(900., 700.);
+        app.frames(10);
+        app.host.run_command("go_new");
+        app.frames(30);
+        app
+    };
+    let options = |app: &TestApp| app.host.states().into_iter().find(|(n, _)| n == "chat_options" || n.ends_with("::chat_options")).map(|(_, v)| value_json(&v)).unwrap_or(Json::Null);
+    let mut app = launch();
+    assert_eq!(app.error(), None);
+    // Another of the model's options picked, then Mission asked.
+    app.host.set_state("chat_options", json_value(&json!({ "lead": "sol" }))).unwrap();
+    app.frames(10);
+    app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r41b:1" })));
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol", "missionMode": "on" }), "Mission taken");
+    // The next new chat: the page's option back, Mission not.
+    app.host.run_command("go_s1");
+    app.frames(30);
+    app.host.run_command("go_new");
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol" }), "the next new chat");
+    // Mission asked again, then a relaunch.
+    app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r41b:2" })));
+    app.frames(30);
+    assert_eq!(options(&app)["missionMode"], json!("on"));
+    app.host.save();
+    drop(app);
+    let app = launch();
+    assert_eq!(options(&app), json!({ "lead": "sol" }), "after a relaunch");
+    assert_eq!(app.error(), None);
+    let _ = std::fs::remove_dir_all(&storage);
+}
+
 /// The overlay (a popover's panel, a modal) `node` shows in, if any.
 fn overlay_of(app: &TestApp, node: zgx::scene::NodeId) -> Option<zgx::scene::NodeId> {
     let overlays: Vec<_> = app.ui.portals().into_iter().map(|(_, overlay)| overlay).collect();
@@ -491,6 +538,18 @@ fn the_mission_header_pauses_a_running_mission_and_resumes_a_paused_one_resuming
     let told = Told::default();
     let mut app = page_in("droid_mission_header_fixture.luau", told.clone(), answer, Rc::new(|_: &Json| Ok(json!({}))));
     assert_eq!(app.error(), None);
+    // R41 bug C: the mission's chats first heard, then another publish
+    // before the next frame (a relaunch's burst: the listing, the rosters):
+    // the header still asks for the mission. (Its ask, deferred in the
+    // effect that follows the chat, went with that effect's next run.)
+    let droid = app.host.shared("plugin.droid.droid", Value::Nil);
+    let chats = json!({ "mission_chats": { "c-orch": "c-orch", "c-work": "c-orch" }, "mission_workers": { "c-work": "w-sess" }, "mission": {} });
+    droid.set(json_value(&chats));
+    let mut listed = chats.clone();
+    listed["workstreams"] = json!([]);
+    droid.set(json_value(&listed));
+    app.frames(5);
+    assert!(heard(&told, "droid_watch_mission").contains(&json!({ "chat": "c-orch", "on": true })), "the mission asked for: {:?}", told.borrow());
     publish(&mut app, heard_now(&missions));
     let tree = app.tree();
     assert_eq!(tree.matches("#droid-mission-header ").count(), 2, "over both chats: {tree}");
