@@ -203,3 +203,7 @@ The user set the rule for these: "fuck the factory 1:1 rule fuck the terminal ru
 - **Consolidation (the user):** "consolidate them all into 1 branch without losing any other extra work in any other branches or worktrees". Everything is on `daemon/droid` (memory `one-branch`). Side threads: one backlog, `references/backlog.md`. Old evidence and `%TEMP%x` deleted.
 - **Install the Droid fix (the user):** "Screw that, install that." `~/bin/droid.exe` replaced, the user's Droid on 37643 restarted from it.
 - **5.32, decided from the code by the planning session:** the loops pill goes where Factory draws it, over the message box, at the existing hook `chat.composer.head` (no change to Zeron's files; the spot already works live, R35). The Workstreams sidebar section is built as the user decided on 2026-11-14 ("(a)", leads listed only there).
+
+## 2026-11-19, session 42
+
+- **Row 217 (the user):** "Keep Zeron's fold". The sidebar's Workstreams section keeps Zeron's section title (a click folds it), with no Factory "..." menu (Hide section, New section).

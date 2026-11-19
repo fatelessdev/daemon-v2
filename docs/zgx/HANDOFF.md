@@ -11,7 +11,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 > - **Done in session 42** (two Opus builders in parallel, both reviewed):
 >   - **B28 merged** into `daemon/droid` (`f4432f7a`): `bc374114` the loops pill (B28a), `e2c791d9` the sidebar's Workstreams section after Pinned (B28b, hook W1 in `ui/ds/sidebar.luau`; the old Workstreams page retired; row 116 closed, row 217 added). The keep-file is `briefs/B28-handoff.md` (merge it into `reference/`). Its worktree and branch are removed.
 >   - **R38's fixes settled** (`briefs/R38-fixes-handoff.md`): bug 6 fixed (`453c16ad`, the palette lists each id once). Bug 2 is not a Daemon bug: the test window filled the whole monitor, so the approval bar sat under the taskbar; `front.ps1` (git-ignored) now fits the window to the work area, not yet run. Bug 3: no gap found in the code, so it goes to the in-app check.
->   - **Open for the user:** row 217. The Workstreams section has Zeron's title (it folds), with no Factory "…" menu (Hide section, New section). That was the builder's call, not the user's.
+>   - **Open for the user:** row 217. The Workstreams section has Zeron's title (it folds), with no Factory "…" menu (Hide section, New section). That was the builder's call, not the user's. **Decided: the user kept Zeron's fold (session 42); row 217 updated.**
 > - **Next:** the round's in-app check (Haiku), with these items:
 >   - B28's pill and section, and 5.32's "after A/B" items;
 >   - R38 bug 2 with the fitted window: Approve Mission, then the mission starts;
