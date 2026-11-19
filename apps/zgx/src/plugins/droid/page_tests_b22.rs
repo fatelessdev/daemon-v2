@@ -73,6 +73,17 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         "mission": { "validationWorkerModel": { "disabled": false, "source": null } },
                     },
                 }))),
+                // Custom Models (B26e): the proxy's rows from Droid's list of
+                // two, one invalid; a removal answers with the first alone.
+                Ok(super::Asked::CustomModels(op)) => {
+                    let first = json!({ "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true, "editableConfig": {} });
+                    let second = json!({ "rawIndex": 1, "model": "glm-5", "provider": "anthropic", "isValid": false });
+                    let models = match op {
+                        super::custom_models::Op::List => json!([first, second]),
+                        super::custom_models::Op::Remove { .. } => json!([first]),
+                    };
+                    Ok(super::custom_models::page(&json!({ "models": models, "revision": "r1" })))
+                }
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
@@ -291,6 +302,34 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
     app.click("role:button \"Save\"");
     app.frames(5);
     assert_eq!(asked(&told, "sd_set")[1], json!({ "op": "sd_set", "key": "orchestratorCompactionTokenLimit", "value": "500000" }), "{:?}", told.borrow());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// Settings › Custom Models (B26e; Factory's `ZFo`, `Fyu`, `Nyu`): Droid's
+/// custom models listed with Factory's words (the count, a row's provider,
+/// its `model · baseUrl · key` line, "Invalid"); Remove asks first in a
+/// dialog naming the model, and only its confirm sends the removal by the
+/// row's index and model and the list's revision; the list is then drawn
+/// from Droid's answer.
+#[test]
+fn custom_models_lists_droids_and_removes_one_after_asking() {
+    let told = Told::default();
+    let mut app = page_in("droid_custom_models_fixture.luau", told.clone());
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 2")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["Kimi", "OpenAI-compatible", "kimi-k3 · https://api.example.com/v1 · ••••abcd", "glm-5", "Anthropic", "Invalid", "Use models with your own API keys (BYOK)."] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.click("role:button \"Remove glm-5\"");
+    app.frames(10);
+    assert!(app.tree().contains("Remove glm-5 from this computer?"), "{}", app.tree());
+    assert!(asked(&told, "cm_remove").is_empty(), "asked first: {:?}", told.borrow());
+    app.click("role:button \"Remove Model\"");
+    app.frames(10);
+    assert_eq!(asked(&told, "cm_remove"), vec![json!({ "op": "cm_remove", "index": 1, "model": "glm-5", "revision": "r1" })], "{:?}", told.borrow());
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 1")), "{}", app.tree());
+    assert!(!app.tree().contains("button \"Remove glm-5\""), "{}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

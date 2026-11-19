@@ -715,6 +715,22 @@
     "discard": "Discard",
     "save": "Save"
   },
+  "cm": {
+    "title": "Custom Models",
+    "title_count": "Custom Models · {total}",
+    "description": "Use models with your own API keys (BYOK). Keys stay on this computer and are never sent to Factory.",
+    "failed": "Failed to load custom models from the local Droid service.",
+    "old_droid": "Update and restart Droid to edit complete custom model configurations.",
+    "empty": "No custom models yet. Add one to use your own API keys.",
+    "invalid": "Invalid",
+    "invalid_tooltip": "This entry is incomplete or invalid and won't appear in the model picker.",
+    "remove": "Remove",
+    "remove_label": "Remove {name}",
+    "remove_title": "Remove Custom Model",
+    "remove_body": "Remove {name} from this computer? This deletes its entry (including the stored API key) from ~/.factory/settings.json.",
+    "remove_confirm": "Remove Model",
+    "cancel": "Cancel"
+  },
   "ws_settings": {
     "title": "Workstream settings",
     "menu": "Settings",

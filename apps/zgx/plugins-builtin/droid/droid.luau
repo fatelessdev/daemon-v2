@@ -742,6 +742,17 @@ return function(id: string): any
 			return ask("sd_override", { model = model, limit = limit })
 		end,
 	}
+	-- Daemon: Settings › Custom Models (custom_models.rs): Droid's custom
+	-- models as rows; one removed by its index and model, as the list
+	-- (`revision`) had it, answered with the list again.
+	M.custom_models = {
+		list = function(): any
+			return ask("cm_list", {})
+		end,
+		remove = function(index: number, model: string, revision: string): any
+			return ask("cm_remove", { index = index, model = model, revision = revision })
+		end,
+	}
 	function M.launches(): any
 		workstreams()
 		return (heard:get() or {}).launches

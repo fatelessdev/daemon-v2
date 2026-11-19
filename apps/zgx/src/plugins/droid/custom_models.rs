@@ -1,0 +1,78 @@
+//! Daemon: Settings › Custom Models (findings 5.29, B26e), as the Factory
+//! desktop app's page decides it (`ZFo` R:951825-952060, rows `Fyu`, the
+//! remove dialog `Nyu`, words `zku` I:5750, `Hku`, `$ku`): Droid's custom
+//! models read with `daemon.list_custom_models` and one removed with
+//! `daemon.delete_custom_model { rawIndex, expectedModel, expectedRevision }`
+//! (`FDo` R:792279), through the engine's `DroidDaemonCall`. This file is the
+//! rules: the rows the page draws and what Remove sends. The editor (Add
+//! Model, Edit) comes with B26f.
+
+use serde_json::{Value as Json, json};
+
+use super::custom_model_form::{Summary, provider_label};
+
+pub const OPS: &[&str] = &["cm_list", "cm_remove"];
+pub const DAEMON_CALL: &str = "DroidDaemonCall";
+pub const LIST: &str = "daemon.list_custom_models";
+pub const DELETE: &str = "daemon.delete_custom_model";
+/// `failedToLoadCustomModels`, shown when Droid gives no words of its own
+/// (`Nxt`).
+pub const LOAD_FAILED: &str = "Failed to load custom models from the local Droid service.";
+/// `failedToRemoveCustomModel`, the same way.
+pub const REMOVE_FAILED: &str = "Failed to remove custom model";
+
+#[derive(Debug, PartialEq)]
+pub enum Op {
+    List,
+    /// The row the dialog named, as the list the page holds had it.
+    Remove { index: u64, model: String, revision: String },
+}
+
+pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
+    Some(match op {
+        "cm_list" => Ok(Op::List),
+        "cm_remove" => match (asked["index"].as_u64(), asked["model"].as_str(), asked["revision"].as_str()) {
+            (Some(index), Some(model), Some(revision)) => Ok(Op::Remove { index, model: model.to_owned(), revision: revision.to_owned() }),
+            _ => Err(REMOVE_FAILED.into()),
+        },
+        _ => return None,
+    })
+}
+
+/// What Remove sends (`ZFo`'s `w`).
+pub fn delete_params(index: u64, model: &str, revision: &str) -> Json {
+    json!({ "rawIndex": index, "expectedModel": model, "expectedRevision": revision })
+}
+
+/// Droid's words for a failure, else Factory's (`Nxt`).
+pub fn words(error: &str, fallback: &str) -> String {
+    if error.trim().is_empty() { fallback.to_owned() } else { error.to_owned() }
+}
+
+/// The page from Droid's list: each row (`Fyu`) its name (`displayName ??
+/// model`), its provider, "Invalid" when Droid says so, and its second line
+/// `model · baseUrl · apiKeyMask`; the revision a removal or an edit must
+/// name. Without one, Droid is too old to edit (`updateAndRestartDroidToEdit`).
+pub fn page(listing: &Json) -> Json {
+    let rows: Vec<Json> = listing["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Summary::from_value)
+        .map(|row| {
+            let mut meta = vec![row.model.clone()];
+            meta.extend(row.base_url.clone());
+            meta.extend(row.api_key_mask.clone());
+            json!({
+                "index": row.raw_index,
+                "model": row.model,
+                "name": row.name(),
+                "provider": provider_label(&row.provider, row.bedrock),
+                "meta": meta.join(" · "),
+                "invalid": !row.valid,
+                "editable": row.editable.is_some(),
+            })
+        })
+        .collect();
+    json!({ "total": rows.len(), "models": rows, "revision": listing["revision"] })
+}

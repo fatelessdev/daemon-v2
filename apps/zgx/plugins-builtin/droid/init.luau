@@ -68,6 +68,8 @@ require("./session_defaults")(zeron, droid, parts)
 -- (mission_defaults.luau, workstream_defaults.luau; B26d).
 require("./mission_defaults")(zeron, droid, parts)
 require("./workstream_defaults")(zeron, droid, parts)
+-- Then Custom Models (custom_models.luau; B26e).
+require("./custom_models")(zeron, droid, parts)
 -- Workstream settings, in Settings under "Daemon", and the leads' "Settings"
 -- (workstream_settings.luau; B22d).
 require("./workstream_settings")(zeron, droid, parts)
