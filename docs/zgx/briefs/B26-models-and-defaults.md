@@ -28,7 +28,7 @@
 - **Script mode row done**, `30ee9d9e`: row 204 (Q11).
 - **B26 is built.** Left: the save journeys were not rerun for B26b-i (B26h and B26i have no journey; the validator fallback needs a `droid.exe` built from `ab8d5d9c`, and the rig's is the main checkout's); nothing driven in the app; nothing merged into `daemon/droid` or pushed.
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
-- Keep-file: `briefs/b26-keep.md`.
+- Keep-file: `reference/zgx-droid-models-and-defaults.md` (was `briefs/b26-keep.md`).
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs/README.md`, "Every brief". The user's go-ahead: "Okay i like them build them all" (2026-11-18).
 
@@ -40,4 +40,4 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs
 
 **Each step:** its one test as 5.29 names it, red on the old code first; deviation rows in the same change; commit on the zgx branch once green and reviewed (nothing pushed), the message saying how it was verified.
 
-**Report:** don't hand back before the tests have run; scratch scripts named `b26-*`; at the end the commits, tests, what's not done and one `b26-keep.md`. Near your context limit, write a "Where it stands" section at the top of this file and stop.
+**Report:** don't hand back before the tests have run; scratch scripts named `b26-*`; at the end the commits, tests, what's not done and one `reference/zgx-droid-models-and-defaults.md`. Near your context limit, write a "Where it stands" section at the top of this file and stop.
