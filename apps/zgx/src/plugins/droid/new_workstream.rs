@@ -34,7 +34,13 @@ pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
 pub const DROID_DEFAULTS: &str = "DroidDefaults";
 pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
 
-pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branch_rule", "ws_start", "ws_discard"];
+pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branches", "ws_branch_rule", "ws_start", "ws_discard"];
+
+/// `DroidDaemonCall`'s three reads behind the branch field (`fpn`, `WOo`,
+/// `hpn`; R:844420, R:849253).
+pub const LIST_GIT_BRANCHES: &str = "daemon.list_git_branches";
+pub const LIST_SETUP_PROFILES: &str = "daemon.list_worktree_setup_profiles";
+pub const LIST_MANAGED_WORKTREES: &str = "daemon.list_managed_worktrees";
 
 /// Factory's name limit (`zui`, R:1056556).
 pub const NAME_MAX: usize = 120;
@@ -68,6 +74,8 @@ pub enum Op {
     /// This device's projects, and the one to start from (the open chat's).
     Folders { chat: Option<String> },
     Check { path: String },
+    /// The folder's branches and setup profiles (`ws_branches`).
+    Branches { path: String },
     /// The branch field's words, list and guard (`ws_branch_rule`).
     BranchRule { path: String, title: String, query: String, mode: Option<BranchMode>, choice: Choice, listing: Listing },
     Start(Form),
@@ -79,6 +87,7 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
     Some(match op {
         "ws_folders" => Ok(Op::Folders { chat: field("chat") }),
         "ws_check_folder" => field("path").map(|path| Op::Check { path }).ok_or_else(|| "Which folder?".to_string()),
+        "ws_branches" => field("path").map(|path| Op::Branches { path }).ok_or_else(|| "Which folder?".to_string()),
         "ws_branch_rule" => Ok(Op::BranchRule {
             path: field("path").unwrap_or_default(),
             title: asked["title"].as_str().unwrap_or_default().to_string(),
@@ -142,6 +151,55 @@ pub fn checked(reply: Result<Json, String>) -> Json {
         Ok(check) => json!({ "error": check["error"], "git": check["isGitRepository"] == true }),
         Err(why) => json!({ "error": why, "git": false }),
     }
+}
+
+/// `ws_branches`' answer from Droid's three reads: `branches`, the
+/// `list_git_branches` answer with `inWorktree` (the folder is one of
+/// Droid's managed worktrees: `KOo`'s `ae`, paths compared lowercased as
+/// `TOo` compares them); `profiles` `[{ id, name, shared, script,
+/// initialPrompt }]` (`lGd` R:849635; `shared` a repository's, "Shared by
+/// repository"); `lastUsedProfileId`, `repoRoot`; and which read failed,
+/// for the plugin's toasts (`failedToLoadProfiles`,
+/// `failedToLoadManagedWorktrees`, I:3621-3622). Without the branches,
+/// the folder's branch field can't show: that read's failure is the answer's.
+pub fn branches(path: &str, listing: Result<Json, String>, profiles: Result<Json, String>, managed: Result<Json, String>) -> Result<Json, String> {
+    let mut listing = listing?;
+    let same = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let here = same(path);
+    let in_worktree = managed.as_ref().is_ok_and(|m| {
+        m["worktrees"].as_array().into_iter().flatten().any(|w| w["path"].as_str().is_some_and(|p| same(p) == here))
+    });
+    listing["inWorktree"] = json!(in_worktree);
+    let (rows, last, root) = match &profiles {
+        Ok(list) => (
+            list["profiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    let text = |k: &str| p[k].as_str().map(str::trim).filter(|v| !v.is_empty());
+                    Some(json!({
+                        "id": text("id")?,
+                        "name": text("name").unwrap_or_else(|| text("id").unwrap_or_default()),
+                        "shared": p["source"] == "repository",
+                        "script": text("script").is_some(),
+                        "initialPrompt": text("initialPrompt"),
+                    }))
+                })
+                .collect::<Vec<_>>(),
+            list["lastUsedProfileId"].clone(),
+            list["repoRoot"].clone(),
+        ),
+        Err(_) => (vec![], Json::Null, Json::Null),
+    };
+    Ok(json!({
+        "branches": listing,
+        "profiles": rows,
+        "lastUsedProfileId": last,
+        "repoRoot": root,
+        "profilesFailed": profiles.is_err(),
+        "managedFailed": managed.is_err(),
+    }))
 }
 
 /// The lead's chat config: a Droid chat in workstream mode on Droid's

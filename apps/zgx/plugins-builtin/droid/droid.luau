@@ -706,6 +706,15 @@ return function(id: string): any
 		check = function(path: string): any
 			return ask("ws_check_folder", { path = path })
 		end,
+		-- The branch field (B27, branch_choice.rs): a git folder's branches
+		-- and setup profiles, and the rules' answer for a choice (its
+		-- trigger, note, list, and the verdict on a mode asked for).
+		branches = function(path: string): any
+			return ask("ws_branches", { path = path })
+		end,
+		branch_rule = function(asked: { [string]: any }): any
+			return ask("ws_branch_rule", asked)
+		end,
 		start = function(form: { [string]: any }): any
 			return ask("ws_start", form)
 		end,

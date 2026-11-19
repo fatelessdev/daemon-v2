@@ -346,7 +346,7 @@ impl Choice {
         self.worktree && (self.pull_from_origin || (self.base.is_some() && self.base_from_origin))
     }
 
-    /// `ws_branch_rule`'s answer: the trigger, the note, the list for
+    /// `ws_branch_rule`'s answer: the trigger, the base, the note, the list for
     /// `query` (local and, with origin included, origin) and the verdict on
     /// a mode change when one is asked.
     pub fn rule(&self, l: &Listing, path: &str, title: &str, query: &str, mode: Option<BranchMode>) -> Json {
@@ -359,6 +359,8 @@ impl Choice {
         });
         json!({
             "branch": shown,
+            // (What "Create branch" names as its base, `Luo`.)
+            "base": self.base(l),
             "aria": self.aria(l),
             "note": self.location_note(l, path, title),
             "branches": filtered(&l.branches, query, shown.as_deref()),

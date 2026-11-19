@@ -42,9 +42,28 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
             let answer = match super::call(&v, |p| p == "droid") {
-                Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [{ "space": "sp1", "name": "billing", "path": r"C:\work/billing" }], "start": 0 })),
-                Ok(super::Asked::NewWorkstream(Op::Check { .. })) => Ok(json!({ "error": null, "git": false })),
-                Ok(super::Asked::NewWorkstream(Op::Start(_))) => Ok(json!({ "chat": "c-new" })),
+                Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [
+                    { "space": "sp1", "name": "billing", "path": r"C:\work/billing" },
+                    { "space": "sp2", "name": "shop", "path": "C:/work/shop" },
+                ], "start": 0 })),
+                // (The shop is a git repository; billing a plain folder.)
+                Ok(super::Asked::NewWorkstream(Op::Check { path })) => Ok(json!({ "error": null, "git": path.ends_with("shop") })),
+                // B27b: the proxy's own answer from Droid's three reads, and
+                // its rules; Start's launch recorded as the engine gets it.
+                Ok(super::Asked::NewWorkstream(Op::Branches { path })) => super::new_workstream::branches(
+                    &path,
+                    Ok(json!({ "isGitRepository": true, "branches": ["main", "dev", "feature/tags"], "currentBranch": "main", "defaultBranch": "main", "checkedOutBranches": [] })),
+                    Ok(json!({ "profiles": [
+                        { "id": "p1", "name": "Node install", "script": "npm ci", "source": "local" },
+                        { "id": "p2", "name": "Docs only", "initialPrompt": "Read the docs", "source": "repository" },
+                    ], "repoRoot": "C:/work/shop" })),
+                    Ok(json!({ "worktrees": [] })),
+                ),
+                Ok(super::Asked::NewWorkstream(Op::BranchRule { path, title, query, mode, choice, listing })) => Ok(choice.rule(&listing, &path, &title, &query, mode)),
+                Ok(super::Asked::NewWorkstream(Op::Start(form))) => {
+                    heard.borrow_mut().push((super::new_workstream::LAUNCH_DROID_WORKSTREAM.into(), super::new_workstream::launch_params(&form)));
+                    Ok(json!({ "chat": "c-new" }))
+                }
                 Ok(super::Asked::NewWorkstream(Op::Discard { .. })) => Ok(json!({ "title": "Port billing", "symbol": "bug", "path": "C:/work/billing", "space": "sp1" })),
                 // Workstream settings: the proxy's own rules over a lead's config.
                 Ok(super::Asked::WorkstreamSettings(super::workstream_settings::Op::List)) => {
@@ -305,6 +324,62 @@ fn new_workstream_lines_up_as_zerons_dialogs_and_starts_only_when_asked() {
     app.click("role:button \"Start\"");
     assert!(app.wait_until(|a| !asked(&told, "ws_start").is_empty()), "{:?}", told.borrow());
     assert_eq!(asked(&told, "ws_start")[0]["title"], json!("a".repeat(119)));
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// New Workstream's branch field (B27b; findings 5.30 W1, the user's
+/// layout D): shown for a git folder only, its panel the branches then
+/// "Run in a worktree" with the worktree's rows under it. Turned on, with
+/// Persistent, a setup profile and a base picked, Start launches with
+/// Factory's fields (`KOo` prepareSubmit R:849253): the lifecycle, the
+/// base, the profile, and no branch mode for a branch copy.
+#[test]
+fn new_workstream_launches_in_the_worktree_its_branch_field_chose() {
+    let told = Told::default();
+    let mut app = page(told.clone());
+    publish(&mut app, &Launches::default());
+    app.click("#droid-new-workstream-open");
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t.starts_with("The orchestrator starts in"))), "{}", app.tree());
+    assert!(app.find("#droid-new-workstream-branch").is_none(), "no branch field for a plain folder: {}", app.tree());
+
+    app.click("#droid-new-workstream-folder");
+    assert!(app.wait_until(|a| a.find("role:option ~\"shop\"").is_some()), "{}", app.tree());
+    app.click("role:option ~\"shop\"");
+    assert!(app.wait_until(|a| a.shown("#droid-new-workstream-branch")), "the branch field for a git folder: {}", app.tree());
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t == r"The orchestrator starts in C:\work\shop on main. Agents on this machine share that checkout.")), "{:?}", app.texts());
+
+    app.click("#droid-new-workstream-branch");
+    app.frames(5);
+    app.click("role:switch \"Run in a worktree\"");
+    assert!(app.wait_until(|a| a.find("role:menuitem \"Lifecycle\"").is_some()), "the worktree's rows unfold: {}", app.tree());
+    // (Each row's choices open beside it; each pick waits for its row.)
+    let pick = |app: &mut TestApp, what: &str| {
+        assert!(app.wait_until(|a| a.find(what).is_some()), "{what}: {}", app.tree());
+        app.click(what);
+        app.frames(5);
+    };
+    pick(&mut app, "role:menuitem \"Lifecycle\"");
+    pick(&mut app, "role:option ~\"Persistent\"");
+    pick(&mut app, "role:menuitem \"Setup profile\"");
+    pick(&mut app, "role:option \"Node install\"");
+    pick(&mut app, "role:option \"dev\"");
+    let note = r"The orchestrator starts in a new worktree of C:\work\shop, cut from dev on a branch named after the workstream. Agents on this machine share it.";
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t == note)), "{:?}", app.texts());
+
+    app.type_text("role:textbox \"Workstream name\"", "Ship tags");
+    let named = r"The orchestrator starts in a new worktree of C:\work\shop on droid/ship-tags-task, cut from dev. Agents on this machine share it.";
+    assert!(app.wait_until(|a| a.texts().iter().any(|t| t == named)), "{:?}", app.texts());
+    app.click("role:button \"Start\"");
+    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "{}", app.tree());
+    let launch = told.borrow().iter().find(|(k, _)| k == super::new_workstream::LAUNCH_DROID_WORKSTREAM).map(|(_, v)| v.clone()).expect("launched");
+    assert_eq!(launch["cwd"], "C:/work/shop");
+    assert_eq!(
+        launch["worktree"],
+        json!({ "lifecycle": "persistent", "baseBranch": "dev", "promptSlug": "ship-tags-task", "setupProfileId": "p1", "setupScript": true }),
+        "{launch}"
+    );
+    assert!(launch.get("pullFromOrigin").is_none(), "{launch}");
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

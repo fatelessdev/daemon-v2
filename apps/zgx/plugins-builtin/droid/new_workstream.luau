@@ -10,8 +10,9 @@
 -- as Edit project's (the user, 2026-11-18): no "↵ to start" (Zeron's
 -- dialog shows only its words and its buttons; Enter is its confirm;
 -- deviation 182). Start makes the lead's chat and opens it at once, the
--- dialog closed; the launch runs on in the proxy (new_workstream.rs). No
--- branch field yet (Q4).
+-- dialog closed; the launch runs on in the proxy (new_workstream.rs). A
+-- git folder gets the branch field under it (branch_field.luau, B27b),
+-- and Start carries its choice.
 --
 -- The chat, while its launch runs or failed and nothing is in it yet (Q6):
 -- Factory's welcome block over the transcript, its step at its foot, or the
@@ -164,6 +165,7 @@ end)
 
 return function(zeron, droid, parts)
 	local M = {}
+	local BranchField = require("./branch_field")(zeron, droid, parts)
 	local opened = ui.state("droid.new_workstream.open", 0)
 	-- The last open acted on: a dialog mounted again later (the Workstreams
 	-- page left, then shown) opens nothing for it.
@@ -194,11 +196,16 @@ return function(zeron, droid, parts)
 		local folder_error = ui.use_state(nil :: string?)
 		local error = ui.use_state(nil :: string?)
 		local busy = ui.use_state(false)
+		-- The folder is a git repository (`isGitRepository`, R:1056990), and
+		-- the branch field's choice with the branches it was made on.
+		local git = ui.use_state(false)
+		local branch = ui.use_state(nil :: any)
 
 		-- The folder checked as it is picked; an answer for a folder since
 		-- left (its check slower than the next pick's) says nothing.
 		local function check(p: string?)
 			folder_error:set(nil)
+			git:set(false)
 			if not p then
 				return
 			end
@@ -207,6 +214,7 @@ return function(zeron, droid, parts)
 				if path:peek() == p then
 					checking:set(false)
 					folder_error:set(if type(c.error) == "string" then c.error else nil)
+					git:set(c.git == true)
 				end
 			end, function(err: any)
 				if path:peek() == p then
@@ -252,7 +260,13 @@ return function(zeron, droid, parts)
 			busy:set(true)
 			error:set(nil)
 			local p = path:peek() :: string
-			droid.new_workstream.start({ title = trimmed(), symbol = symbol:peek(), path = p, space = space_of(p) or ui.null }):after(function(answer: any)
+			local form = { title = trimmed(), symbol = symbol:peek(), path = p, space = space_of(p) or ui.null }
+			local b = branch:peek()
+			if git:peek() and b then
+				form.choice = b.choice
+				form.branches = b.branches
+			end
+			droid.new_workstream.start(form):after(function(answer: any)
 				busy:set(false)
 				props.open:set(false)
 				parts.open_chat(answer)
@@ -387,7 +401,11 @@ return function(zeron, droid, parts)
 							return zeron.s("new_workstream.checking")
 						end
 						local p = path:get()
-						return if p then zeron.s("new_workstream.location", { path = shown_path(p) }) else ""
+						-- (A git folder's note is the branch field's, under it.)
+						if not p or git:get() then
+							return ""
+						end
+						return zeron.s("new_workstream.location", { path = shown_path(p) })
 					end,
 					error = function(): string?
 						return folder_error:get()
@@ -456,6 +474,18 @@ return function(zeron, droid, parts)
 						end,
 					},
 				},
+				ui.show(function(): boolean
+					return git:get() and path:get() ~= nil and not checking:get()
+				end, BranchField {
+					path = function(): string?
+						return path:get()
+					end,
+					shown = shown_path,
+					title = trimmed,
+					out = branch,
+					button = field_button,
+					width = FIELD_W,
+				}),
 				-- Start refused: Edit project's alert row (project_editor.luau
 				-- 739-758).
 				ui.show(function(): boolean

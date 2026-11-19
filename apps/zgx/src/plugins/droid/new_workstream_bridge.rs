@@ -19,6 +19,18 @@ impl Bridge {
                 crate::sessions::with_spaces(|spaces| nw::folders(spaces, chats, here.unwrap_or_default(), chat.as_deref()))
             })),
             Op::Check { path } => Ok(nw::checked(call(nw::CHECK_DROID_FOLDER, json!({ "path": path })).await)),
+            Op::Branches { path } => {
+                let cwd = json!({ "cwd": path });
+                let read = |method: &'static str, params: Json| async move {
+                    call(super::custom_models::DAEMON_CALL, json!({ "method": method, "params": params })).await
+                };
+                // (One after another: the window's tasks run on one thread,
+                // and each is a quick local read.)
+                let listing = read(nw::LIST_GIT_BRANCHES, cwd.clone()).await;
+                let profiles = read(nw::LIST_SETUP_PROFILES, cwd).await;
+                let managed = read(nw::LIST_MANAGED_WORKTREES, json!({})).await;
+                nw::branches(&path, listing, profiles, managed)
+            }
             Op::BranchRule { path, title, query, mode, choice, listing } => {
                 Ok(choice.rule(&listing, &path, &title, &query, mode))
             }
