@@ -100,6 +100,8 @@ mod new_workstream;
 mod new_workstream_bridge;
 mod workstream_settings;
 mod workstream_settings_bridge;
+mod session_defaults;
+mod session_defaults_bridge;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
@@ -176,6 +178,8 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         Some(op) if new_workstream::OPS.contains(&op) => new_workstream::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::NewWorkstream),
         // Daemon: Workstream settings (workstream_settings.rs).
         Some(op) if workstream_settings::OPS.contains(&op) => workstream_settings::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::WorkstreamSettings),
+        // Daemon: Settings › Session Defaults (session_defaults.rs).
+        Some(op) if session_defaults::OPS.contains(&op) => session_defaults::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::SessionDefaults),
         // A workstream's Shared files tab (files.rs).
         Some(op) if files::OPS.contains(&op) => files::call(op, asked).unwrap_or_else(|| Err(UNKNOWN.into())).map(Asked::Files),
         // Its additions and downloads (files_transfers.rs).
@@ -242,6 +246,8 @@ pub enum Asked {
     NewWorkstream(new_workstream::Op),
     /// Daemon: Workstream settings (workstream_settings.rs).
     WorkstreamSettings(workstream_settings::Op),
+    /// Daemon: Settings › Session Defaults (session_defaults.rs).
+    SessionDefaults(session_defaults::Op),
     /// Daemon: a mission's settings, pause or resume (mission_bridge.rs).
     Mission(mission_bridge::Op),
     /// The Missions page's row pressed (missions_page.rs).

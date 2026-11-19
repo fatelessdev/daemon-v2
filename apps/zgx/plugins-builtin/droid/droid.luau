@@ -726,6 +726,17 @@ return function(id: string): any
 			return ask("ws_pick", { chat = chat, field = field, value = value })
 		end,
 	}
+	-- Daemon: Settings › Session Defaults (session_defaults.rs): the rows
+	-- from Droid's defaults; a row saved by Droid's request field ("" for a
+	-- row's null choice), answered with the rows again.
+	M.session_defaults = {
+		get = function(): any
+			return ask("sd_get", {})
+		end,
+		set = function(key: string, value: any): any
+			return ask("sd_set", { key = key, value = value })
+		end,
+	}
 	function M.launches(): any
 		workstreams()
 		return (heard:get() or {}).launches

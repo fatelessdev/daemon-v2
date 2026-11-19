@@ -641,6 +641,33 @@
       "start": "Starting your workstream"
     }
   },
+  "sd": {
+    "title": "Session Defaults",
+    "failed": "Failed to load or save session defaults.",
+    "general": "General",
+    "general_description": "Model and behavior defaults for new sessions.",
+    "modelId": "Default model",
+    "no_models": "No models available",
+    "reasoningEffort": "Default reasoning level",
+    "interactionMode": "Default interaction mode",
+    "autonomyLevel": "Default autonomy level",
+    "imageGenerationModel": "Default image model",
+    "imageGenerationModel_description": "Model the generate_image tool uses. Your organization may set a default you can override.",
+    "caching": "Promote Anthropic conversation caches to 1hr",
+    "caching_description": "Promote eligible Anthropic conversation caches to a one-hour lifetime. System prompt caching always uses a one-hour lifetime.",
+    "spec": "Spec Mode",
+    "spec_description": "Defaults used when planning sessions in spec mode.",
+    "specModeModelId": "Default spec mode model",
+    "specModeReasoningEffort": "Default spec mode reasoning level",
+    "specSaveDir": "Spec save directory",
+    "specSaveDir_description": "User home saves to {user}. Project saves into the project's {dir}/docs at session start, falling back to user home outside a project. Custom picks a fixed directory for every session.",
+    "spec_user": "User home",
+    "spec_project": "Project",
+    "spec_custom": "Custom",
+    "spec_custom_pick": "Custom…",
+    "browse": "Browse…",
+    "picker_failed": "Failed to open directory picker"
+  },
   "ws_settings": {
     "title": "Workstream settings",
     "menu": "Settings",

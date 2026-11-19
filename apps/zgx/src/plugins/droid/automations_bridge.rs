@@ -94,6 +94,7 @@ impl Bridge {
             // Daemon: New Workstream (new_workstream_bridge.rs).
             Asked::NewWorkstream(op) => Bridge::droid_new_workstream(me.clone(), op).await,
             Asked::WorkstreamSettings(op) => Bridge::droid_workstream_settings(me.clone(), op).await,
+            Asked::SessionDefaults(op) => Bridge::droid_session_defaults(op).await,
             // Daemon: a mission's (mission_bridge.rs).
             Asked::Mission(op) => Bridge::droid_mission_op(me.clone(), op).await,
             // The Missions page's row (missions_page_bridge.rs).

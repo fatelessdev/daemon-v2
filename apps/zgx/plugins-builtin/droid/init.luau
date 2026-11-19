@@ -61,6 +61,9 @@ local ledger = require("./ledger_pane")(zeron, droid, parts)
 -- (5.26 Q10), and the launch in the lead's chat (new_workstream.luau).
 local new_workstream = require("./new_workstream")(zeron, droid, parts)
 local Button = require("@ds/button")
+-- Session Defaults, in Settings under "Daemon" first, as Factory's nav has
+-- it (session_defaults.luau; B26b).
+require("./session_defaults")(zeron, droid, parts)
 -- Workstream settings, in Settings under "Daemon", and the leads' "Settings"
 -- (workstream_settings.luau; B22d).
 require("./workstream_settings")(zeron, droid, parts)
