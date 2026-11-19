@@ -183,3 +183,4 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 - 2026-11-19 session 39: the user chose the worker's fallback to the orchestrator's model; built by the B26 builder `7fbe2616` (row 199), reviewed.
 - 2026-11-19 session 39: B27a `437990ce` (branch rules, origin launch fields), reviewed; B27b-f left. Handoff rewritten. 75% used.
 - 2026-11-19 session 39: B27b stopped half-done at the user's word, WIP `d2012f93` (page test green, Droid set not run, rows owed); handoff in the B27 brief `b9c52613`.
+- 2026-11-19 session 40: B27 builder (resumed once after a network error): B27b `59473c01`, B27c `47fb355b`, B27d `351f82f3`, B27e `df78ecd1`; rows 92, 103, 205-214; engine and harness diffs reviewed. B27f not started (stopped at 73%). Droid carry-over `a93043e0` on `daemon/droid` (own checkout), droid.exe built, not installed.

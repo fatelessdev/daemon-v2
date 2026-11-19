@@ -1,18 +1,25 @@
 ---
-title: New Workstream's branch rules and worktree launch on zgx (B27a)
+title: Worktrees and branches on zgx (B27a-e)
 kind: builder's reference (B27's keep-file)
-checked: 437990ce
+checked: df78ecd1
 sources:
   - apps/zgx/src/plugins/droid/branch_choice.rs
+  - apps/zgx/src/plugins/droid/branch_switch.rs
+  - apps/zgx/src/plugins/droid/worktree_rules.rs
+  - apps/zgx/src/plugins/droid/worktrees.rs
+  - apps/zgx/src/plugins/droid/worktrees_bridge.rs
+  - apps/zgx/plugins-builtin/droid/branch_field.luau
+  - apps/zgx/plugins-builtin/droid/worktrees_page.luau
+  - apps/zgx/plugins-builtin/droid/worktree_delete.luau
   - apps/zgx/src/plugins/droid/new_workstream.rs
   - apps/zgx/src/plugins/droid/new_workstream_bridge.rs
   - crates/engine/src/droid_session.rs
   - crates/harness/src/droid/workstream_launch.rs
 ---
 
-# New Workstream's branch rules and worktree launch (B27a)
+# Worktrees and branches on zgx (B27a-e)
 
-Map for B27b-f. Factory lines: R = `references/re/factory-re/extracted/pretty/renderer-index.js`, I = `i18n-en.js` (main checkout). The decodes are also a row of `references/re/factory-map.md` ("New Workstream's branch field and worktree").
+Map for B27f and whoever touches these next. Factory lines: R = `references/re/factory-re/extracted/pretty/renderer-index.js`, I = `i18n-en.js` (main checkout). The decodes are also a row of `references/re/factory-map.md` ("New Workstream's branch field and worktree").
 
 ## Where the rules live
 
@@ -31,12 +38,31 @@ Map for B27b-f. Factory lines: R = `references/re/factory-re/extracted/pretty/re
 - In a worktree the list is selection-only: a pick sets `base` (+`baseFromOrigin` if from the origin list), Create sets `newBranch`.
 - Not yet decoded: whether "Create branch" resets the mode (`qOo`, the branch selection hook), the paging in `rLi`'s list (`Ibr`).
 
-## B27b (WIP `d2012f93`)
+## B27b-c: the branch field, its switch and origin sync (`59473c01`, `47fb355b`)
 
-- `plugins-builtin/droid/branch_field.luau`: the field; state per dialog, rules asked of `ws_branch_rule` on every change (a sequence number drops stale answers); `props.out` holds `{ choice, branches }` for Start. Remembered: `zeron.store` "worktree.default", "worktree.lifecycle", "worktree.profiles" (repo root to id, "none" for without).
+- `plugins-builtin/droid/branch_field.luau`: the field; state per dialog, rules asked of `ws_branch_rule` on every change (a sequence number drops stale answers); `props.out` holds `{ choice, branches, switching }` for Start. Remembered (`zeron.store`): "worktree.default", "worktree.lifecycle", "worktree.profiles" (repo root to id, "none"), "worktree.include_origin", "worktree.pull_from_origin".
 - `plugins-builtin/droid/menu_row.luau`: label, muted value, chevron; a `Dropdown { submenu }` beside it.
-- `qOo` (R:849230): picking a base replaces the selection (new branch and mode cleared); naming a new branch keeps the base and resets the mode to Copy; the folder changed clears it.
-- Page tests: ds Dropdown items are `role:option` named with their letter tile and description ("P Persistent Multi-session…"); select with `~"Persistent"`. `QVi` pads "Ship tags" to `ship-tags-task` (pads from the word count, not from the start).
+- `qOo` (R:849230): picking a base replaces the selection; naming a new branch keeps the base and resets the mode to Copy; the folder changed clears it.
+- `branch_switch.rs` (op `ws_checkout`): `Switch` asks first while Daemon's chats there run (`busy_chats`, Q11), then `daemon.checkout_git_branch` through `DroidDaemonCall { answered: true }` (harness `daemon_call_answered`: `{result}` or `{failure:{code,message,data}}`), answering `needsResolution` (the uncommitted dialog), `checkedOut`, `unsupported`, or a toast with "Go there" (Q7: Daemon's chat there; hook T1 = a plugin toast with a button, `zeron.toast(text, {label, open})`).
+- Page tests: ds Dropdown items are `role:option` named with their letter tile and description; select with `~"Persistent"`. `QVi` pads "Ship tags" to `ship-tags-task`.
+
+## B27d: Settings › Daemon › Worktrees (`351f82f3`)
+
+- `worktrees_page.luau` (page id `worktrees`, `settings = "Daemon"`, opened as `zeron.open({ settings = "droid-worktrees" })`); ops `wt_settings`, `wt_limit`, `wt_profiles`, `wt_profile_rule` (answers a locale key, "name" / "content"), `wt_profile_save`, `wt_profile_delete`, `wt_profile_copy`.
+- Q8 option C: the folder row shows Zeron's folder; the managed engine keeps Droid's `worktreeDirectory` on it (`crates/engine/src/droid_session.rs` `follow_worktree_folder`, set only by `run_managed` through `follow_worktrees()`, so tests never write to a Droid on the port). Not verified against a live Droid.
+- The limit: ds `NumberStepper` without min/max (it clamps; Factory reverts), the proxy's `valid_limit` decides; `{limit: null}` = put back, nothing sent.
+- Failures are Factory's notices over the rows (`A`, `g`), as Callouts, not toasts.
+
+## B27e: managed worktrees and the delete dialog (df78ecd1)
+
+- Ops `wt_managed` (`managed_repos(list, chats)`: per root, ephemeral/persistent, sessions with Daemon's chat id), `wt_inspect` (`inspection`, `fef`'s fallbacks), `wt_delete` (`cleanup_params`; then `worktrees::after_cleanup` = the toast key and the `Mutate setChatArchived` calls for chats bound to `archivedSessionIds`).
+- `worktree_delete.luau`: one dialog for the window. `M.open { path, reason = "delete" | "archive", sessions?, branch? }`, `M.Dialog()` (mount once), `M.deleting` (paths, `T4e`: a path being deleted opens nothing), `M.done` (moves when a deletion ends; lists re-read on it). Its states are `ui.state` keys `droid.wt_delete.*`, so every `require` shares them. B27e mounts it in the page; B27f should mount it window-wide instead (the archive comes from anywhere) and remove the page's mount.
+- A closed ds Dialog stays in the test tree (hidden): assert on the list, not on a path that the dialog also shows. Long texts are cut at ~60 characters in `app.tree()`.
+
+## B27f: the archive guard (not built)
+
+- 5.30 section 3: hook A1 in `ui/screens/shell/sidebar.luau` `M.archive` (`if droid_archive.claim(id) then return end`), a Daemon file `ui/screens/shell/droid_archive.luau`, `chat.droid_worktree_chats` published by the bridge (beside `chat.droid_spaces` in `bridge.rs` `droid_publish`) and `chat.droid_archive` added to `grants.rs` `SHARED_READ`; the plugin reacts with `archive_check {chat}` (fresh `list_managed_worktrees`, `ZLo` R:874361 + `TOo` R:845237: the last live non-worker session of a managed worktree) and opens `worktree_delete` with reason Archive, else archives (`Mutate setChatArchived`).
+- Mount: `zeron.place { at = "#titlebar-actions", after = … }` (title_bar.luau:75 builds the row on every route; check Settings).
 
 ## Known test state
 
