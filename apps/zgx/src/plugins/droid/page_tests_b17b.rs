@@ -261,21 +261,30 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
 
     // Q6's auto-open: the lead spawns an agent, a new activation: the
     // Agents tab opens by itself (R:904112-904145, R:907478-907500).
+    // R41 A (`d33cc56f`): the spawn published, and the roster moved again
+    // before the next frame (a burst, as frames come at a launch): the tab
+    // still opens, once. (A deferred open made in the card's effect went
+    // with that effect's next run, which no longer saw the spawn as new.)
     let tabs = said(&told, "open_tab").len();
-    {
+    let spawn = |title: &str| {
         let mut p = play.proxy.borrow_mut();
         let mut mission = zeron_proto::mission::MissionSnapshot::default();
         mission.agent_attention.insert("a2".into(), zeron_proto::mission::AgentAttention::Permission);
         // (A spawn shows while its lead works, as the proxy's own test.)
         p.heard(&json!({ "sessionId": "lead", "state": "executing_tool", "changedAtMs": now.timestamp_millis() }));
-        let spawn = json!([{ "toolUseId": "t9", "title": "Bench", "calledAtMs": now.timestamp_millis(), "settled": false, "failed": false }]);
+        let spawn = json!([{ "toolUseId": "t9", "title": title, "calledAtMs": now.timestamp_millis(), "settled": false, "failed": false }]);
         p.roster_heard("lead", 1, &json!({ "mission": mission, "spawns": spawn }), now.timestamp_millis());
-    }
-    pump(&mut app, &play);
+    };
+    spawn("Bench");
+    publish(&app, &play);
+    spawn("Bench runner");
+    publish(&app, &play);
     let rows = play.proxy.borrow().published()["roster"]["lead"]["rows"].clone();
     assert!(rows.as_array().is_some_and(|r| r.iter().any(|r| r["pending"] == true)), "the spawn's row: {rows}");
-    assert!(app.wait_until(|_| said(&told, "open_tab").len() == tabs + 1), "no auto-open: {:?}", told.borrow());
+    app.frames(10);
+    assert_eq!(said(&told, "open_tab").len(), tabs + 1, "opened once: {:?}", told.borrow());
     assert_eq!(said(&told, "open_tab").last().unwrap()["kind"], "droid-agents");
+    ok(&app, &told, "auto-open");
 }
 
 /// The automation mark's hover card (B17f; Factory's `s1o` R:507988 and
