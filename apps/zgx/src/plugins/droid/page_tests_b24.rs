@@ -290,6 +290,21 @@ fn a_new_chat_never_starts_in_mission_mode_after_one_did() {
     app.host.run_command("go_new");
     app.frames(30);
     assert_eq!(options(&app), json!({ "lead": "sol" }), "the next new chat");
+    // New Mission (R42 item 2): Mission asked over the Missions page (a
+    // plugin's page, the composer a new chat's under it), then the new chat
+    // opened, as `mission_mode.new_mission` does: Mission kept.
+    app.host.run_command("go_plugin");
+    app.frames(30);
+    app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r42:1" })));
+    app.frames(30);
+    app.host.run_command("go_new");
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol", "missionMode": "on" }), "New Mission's new chat");
+    // Then New chat (the sidebar's, ⌘N) on that page: a new chat without
+    // Mission, as Factory's new session never recalls it.
+    app.host.run_command("go_new");
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol" }), "New chat on a Mission new-chat page");
     // Mission asked again, then a relaunch.
     app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r41b:2" })));
     app.frames(30);

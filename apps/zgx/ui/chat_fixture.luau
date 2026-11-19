@@ -2115,6 +2115,15 @@ ui.command {
 		route.new_chat("atlas")
 	end,
 }
+-- A plugin's page (Daemon: Droid's Missions page, whose New Mission asks
+-- its mode there and then opens a new chat).
+ui.command {
+	id = "go_plugin",
+	title = "A plugin's page",
+	run = function()
+		route.plugin_page("droid", "missions")
+	end,
+}
 
 -- The catalog changing: an agent arriving with its models, and none at all
 -- (signed out of every agent, or still looking).

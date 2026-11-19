@@ -35,6 +35,8 @@
 --                           ({ project }; `take_project()` reads and clears);
 --                           otherwise the composer keeps the one last
 --                           picked on the new-chat page
+--   route.new_again:get()   (Daemon) a count of new chats asked on the
+--                           new-chat page already shown (screens/chat/chat_modes)
 --   route.settings(page?)   to settings (a page's id; else the one shown
 --                           last, General at first)
 --   route.leave_settings()  back where the chats were
@@ -536,6 +538,7 @@ end)
 -- state: a reload in between keeps it.)
 M.device_pick = ui.state("shell_device_pick", nil :: { device: string }?)
 M.project_pick = ui.state("shell_project_pick", nil :: { project: string? }?)
+M.new_again = ui.state("shell_new_again", 0)
 function M.take_project(): { project: string? }?
 	local pick = M.project_pick:peek()
 	if pick then
@@ -661,6 +664,8 @@ function M.new_chat(project: string?, device: string?)
 		end
 		if at().name ~= "home" then
 			go("home")
+		else
+			M.new_again:set(M.new_again:peek() + 1)
 		end
 	end)
 end

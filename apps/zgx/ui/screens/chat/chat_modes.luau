@@ -17,11 +17,17 @@
 --                                its model's agent (`mode_harness`), its
 --                                folder (`mode_folder`)
 --   chat_modes.with(provided, read)  `provided` with those added
---   chat_modes.follow(options, plan, model, new_chat, effort?, access?)
+--   chat_modes.follow(options, plan, model, new_chat, effort?, access?, again?)
 --                                a plugin's ask applied to a new chat
 --                                (Set defaults' Confirm, Q6, also asks
 --                                `effort`, `access` and several `options`);
---                                Mission and Plan kept apart
+--                                Mission and Plan kept apart; and Mission
+--                                off as a new chat is asked on the new-chat
+--                                page already shown (`again`, route's
+--                                `new_again`: New chat, ⌘N), as Factory's
+--                                new session never recalls it (`czd`,
+--                                R:846018-846021). New Mission asks Mission
+--                                before its move home, so it stays
 --   chat_modes.recalled(field, value)
 --                                what the new-chat page puts back of a
 --                                choice it kept: all of it but Mission, as
@@ -92,7 +98,22 @@ function M.recalled(field: string, value: any): any
 	return out
 end
 
-function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean, effort: State<string?>?, access: State<string?>?)
+function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean, effort: State<string?>?, access: State<string?>?, again: State<number>?)
+	if again then
+		local heard = again:peek()
+		ui.effect(function()
+			local n = again:get()
+			if n == heard then
+				return
+			end
+			heard = n
+			local now = options:peek()
+			local next = M.recalled("options", now)
+			if new_chat() and next ~= now then
+				options:set(next)
+			end
+		end)
+	end
 	local seen = (asked:peek() or {}).seq
 	ui.effect(function()
 		local a = asked:get()
