@@ -22,12 +22,26 @@
   - The pages have not been driven in the app.
   - The chip ring through hook A1 has no test of its own.
   - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
-- **B26h under way, uncommitted in the worktree** (the user overrode the usage stop). Edited so far:
-  - Hook M1: `ui/ds/dropdown.luau` `search_trail(close)`; `ui/ds/model_picker.luau` `defaults(harness)` and the gear `#model-picker-defaults`, with words in `ui/locales/en.json` and `ui/ds/locale_en.luau`.
-  - `ui/screens/chat/chat_modes.luau`: `M.defaults(session, plan, options)` writes `chat.mode_defaults_asked {seq, session, mode}`, and `follow` takes an `effort` for the new chat's Q6.
-  - `ui/screens/chat/composer.luau` fills `defaults` and passes `effort` to `follow`. `grants.rs` lets plugins read `chat.mode_defaults_asked`.
-  - To do: proxy `mode_defaults.rs` and its bridge (ops `md_open`, `md_pick`, `md_confirm`, `md_close`, built on `session_defaults::page`), plugin `mode_defaults.luau` placed at `hook:chat.composer.head`, the test, and row 75. The template composer has no `chat.composer.head` or ChatModes, so it isn't hooked.
-- **Next:** B26h as above, then B26i (cache-hit row on hook K1, its row per Q9). Rows still owed: row 75 rewritten (Q5/Q6), cache-hit row (Q9), Script mode (Q11).
+- **B26h stopped, not green**, on the user's word. Its work is in WIP commit `e9a2a3fe` on the zgx branch ("WIP B26h (not green): ..."). Both checkouts are clean.
+  - **Built:**
+    - Hook M1: `ui/ds/dropdown.luau` `search_trail(close)`; `ui/ds/model_picker.luau` `defaults(harness)` and the gear `#model-picker-defaults` ("Set defaults" / "Set model defaults"); `ui/ds/composer.luau` forwards `defaults`; `ui/screens/chat/composer.luau` fills it.
+    - `ui/screens/chat/chat_modes.luau`: `M.defaults(session, plan, options)` writes `chat.mode_defaults_asked {seq, session, mode}`, and `follow(..., effort)` lets a new chat take the reasoning too (Q6).
+    - `grants.rs` lets plugins read the ask.
+    - Proxy `mode_defaults.rs` and `mode_defaults_bridge.rs`.
+    - The plugin's `mode_defaults.luau`.
+    - Fixture `ui/droid_mode_defaults_fixture.luau`.
+    - Tests: property test `a_picked_models_reasoning_is_one_it_supports` passes but has never been run red; page test `set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat` in `page_tests_b22.rs` fails.
+  - **The failing test:** it fails at line 469 in its first run (now the `md_open` wait just before that line). The gear is found and clicked and the picker closes, but the plugin never asks `md_open`.
+  - **Best guess at the cause:** the plugin's effect in `mode_defaults.luau` never matches the ask. Either it can't see `chat.mode_defaults_asked` written by the fixture's script in the test host, or its `chat()` (from the `session` context, a computed) isn't "c-open".
+    - First try: print `asked:get()` and `chat()` from inside the effect.
+    - Then check whether `files_link.luau`'s `chat.droid_link` read works the same way in a page test.
+  - **Left:**
+    - the page test green, and both tests red then green;
+    - lint (the scratch module, see "How to lint");
+    - row 75 rewritten per Q5/Q6. Spec's model and autonomy are not applied to the chat because a zgx chat's config has no field for them; this needs a row;
+    - the template composer `ui/templates/zeron-v2/screens/chat/composer.luau` (it has `chat.composer.head` but no ChatModes), and whether to hook it;
+    - the final B26h commit (squash the WIP), then these notes.
+- **Next:** finish B26h as above, then B26i (cache-hit row on hook K1, its row per Q9). Rows still owed: row 75 (Q5/Q6), cache-hit row (Q9), Script mode (Q11).
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 

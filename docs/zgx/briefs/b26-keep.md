@@ -65,6 +65,21 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - `@ds/progress` `ProgressBar` wants `value` as a state or a function, never a bare number (that is a runtime error at progress.luau:41).
 - Zeron's chip ring ink (`context_usage.usage_ink`): warning from 0.8, danger from 0.95.
 
+## Set defaults for {mode} Mode (B26h, WIP `e9a2a3fe`)
+
+- **Hook M1:**
+  - `ds/dropdown.luau` `search_trail = function(close) -> Node?` sits at the search field's end, and `close` shuts the panel.
+  - `ds/model_picker.luau` `defaults = function(harness) -> (() -> ())?` draws the gear `#model-picker-defaults` for the tab shown (`viewed()`).
+  - `ds/composer.luau` passes `defaults` through; `screens/chat/composer.luau` sets `defaults = ChatModes.defaults(session_id, plan, options)`.
+- **The ask:** `chat.mode_defaults_asked = {seq, session, mode}`, written by `chat_modes.luau` `M.defaults` for `acp.daemon-droid` only. `mode` is "spec" while Plan is on, "mission" while `missionMode == "on"`, else "normal". Plugins may read it (grants.rs `SHARED_READ`).
+- **The wider `chat.mode_asked`:** `chat_modes.follow(options, plan, model, new_chat, effort)` also applies `a.effort`, so a new chat takes Confirm's model and reasoning.
+- **The proxy:**
+  - `src/plugins/droid/mode_defaults.rs` has `Mode` (rows as GPUI's `harness/mode_defaults.rs`) and `Panel {open, pick, view, changes, applied}`, built on `session_defaults::page` with the draft written where Droid reports it (`missionModelSettings.*` goes to `missionSettings.*`; a drafted validator is marked `source: "user"`).
+  - `mode_defaults_bridge.rs` keeps one `Panel` in a static `Mutex`.
+  - Confirm sends one `UpdateDroidDefaults` per changed row, then an open Droid chat's model and reasoning through `Mutate setChatConfig`. It answers `{done, apply = {model, effort}}` for a new chat.
+- **The plugin:** `plugins-builtin/droid/mode_defaults.luau` is placed at `hook:chat.composer.head`. It opens on an ask whose `session` matches its own, draws a `@ds/dialog` with a `@ds/select` per row (`#droid-md-<key>`), and writes `chat.mode_asked` for a new chat after Confirm. Words: `md.confirm` "Confirm", `md.cancel` "Back" (Factory's `HMu`).
+- **zgx `TestApp::find`** returns an `Option`: use `is_some` / `is_none`.
+
 ## Testing on a real Droid
 
 - Journey `default-model` (`journeys/default-model.ts`) starts a rig Droid, rewrites its settings (two custom models, `sessionDefaultSettings.model`), restarts it, then copies `wider/b26_engine.rs` into `crates/engine/tests/` and runs `cargo test -p zeron-engine --test b26_engine -- --ignored` with `VERIFY_DAEMON_PORT`, `FACTORY_HOME_OVERRIDE`, `DROID_EXECUTABLE`; removes the file after. Run from PowerShell with vcvars64 loaded. The engine test pattern (an `EngineCore::assemble` with a `DroidHarness`, `rpc_service().handle`) is `wider/r26_engine.rs`'s.
