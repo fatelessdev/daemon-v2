@@ -405,16 +405,15 @@ fn subagents(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
 /// (?? High), the worker's (`missionSettings.workerModel` ?? the
 /// session's), the validator's, and the two switches (off unless saved).
 /// Locks come from `management.mission` (`Gz` R:1009364). The validator's
-/// model nobody saved shows as the orchestrator's (5.29 Q4, row 199), not
-/// Factory's `zTe` (GPT_6_1_SOL), which Droid's `resolveMissionModelSettings`
-/// fills in and a BYOK Droid can't run.
+/// is what Droid answers: nobody saved one, Droid runs and reports the
+/// orchestrator's (5.29 Q4, row 199; `resolveMissionModelSettings`), not
+/// Factory's `zTe` (GPT_6_1_SOL).
 fn missions(defaults: &Json, models: &[Json], session_model: &str, rows: &mut Map<String, Json>) {
     let lock = |key: &str| lock_words(&defaults["management"]["mission"][key]);
     let settings = &defaults["missionSettings"];
     let orchestrator = defaults["missionOrchestratorModel"].as_str().unwrap_or(session_model);
     let worker = settings["workerModel"].as_str().unwrap_or(session_model);
-    let validator_saved = !defaults["management"]["mission"]["validationWorkerModel"]["source"].is_null();
-    let validator = settings["validationWorkerModel"].as_str().filter(|_| validator_saved).unwrap_or(orchestrator);
+    let validator = settings["validationWorkerModel"].as_str().unwrap_or_default();
     let pair = [
         ("missionOrchestratorModel", "orchestratorModel", orchestrator, "missionOrchestratorReasoningEffort", "orchestratorReasoningEffort", defaults["missionOrchestratorReasoningEffort"].as_str()),
         ("missionModelSettings.workerModel", "workerModel", worker, "missionModelSettings.workerReasoningEffort", "workerReasoningEffort", settings["workerReasoningEffort"].as_str()),
@@ -512,9 +511,9 @@ mod tests {
     }
 
     proptest! {
-        /// Mission Defaults' models, for any defaults: the validator's
-        /// model nobody saved shows as the orchestrator's (5.29 Q4), a saved
-        /// one as saved; the orchestrator's falls back to the session's
+        /// Mission Defaults' models, for any defaults: the validator's is
+        /// Droid's answer (which names the orchestrator's when nobody saved
+        /// one, row 199); the orchestrator's falls back to the session's
         /// model and the worker's to the session's as Factory's (`zQo`);
         /// every row's value is one of its choices (`Sx`).
         #[test]
@@ -523,7 +522,6 @@ mod tests {
             orchestrator in prop::option::of("[a-d]"),
             worker in prop::option::of("[a-d]"),
             validator in "[a-e]",
-            validator_source in prop::option::of(prop_oneof![Just("user"), Just("project")]),
             listed in prop::collection::btree_set("[a-e]", 0..4),
         ) {
             let defaults = json!({
@@ -531,7 +529,7 @@ mod tests {
                 "availableModels": listed.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
                 "missionOrchestratorModel": orchestrator,
                 "missionSettings": { "workerModel": worker, "validationWorkerModel": validator },
-                "management": { "mission": { "validationWorkerModel": { "disabled": false, "source": validator_source } } },
+                "management": { "mission": { "validationWorkerModel": { "disabled": false, "source": null } } },
             });
             let page = page(&defaults);
             let rows = &page["rows"];
@@ -539,8 +537,7 @@ mod tests {
             let orchestrator_shown = orchestrator.clone().unwrap_or(session_model.clone());
             prop_assert_eq!(&rows["missionOrchestratorModel"]["value"], &json!(orchestrator_shown));
             prop_assert_eq!(&rows["missionModelSettings.workerModel"]["value"], &json!(worker.clone().unwrap_or(session_model)));
-            let validator_shown = if validator_source.is_some() { validator.clone() } else { orchestrator_shown };
-            prop_assert_eq!(&rows["missionModelSettings.validationWorkerModel"]["value"], &json!(validator_shown));
+            prop_assert_eq!(&rows["missionModelSettings.validationWorkerModel"]["value"], &json!(validator));
             for key in ["missionOrchestratorModel", "missionModelSettings.workerModel", "missionModelSettings.validationWorkerModel", "orchestratorCompactionTokenLimit"] {
                 let row = &rows[key];
                 prop_assert!(row["value"] == "" || row["choices"].as_array().unwrap().iter().any(|c| c["value"] == row["value"]), "{} not offered", key);

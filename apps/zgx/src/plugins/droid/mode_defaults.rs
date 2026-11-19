@@ -186,13 +186,7 @@ pub struct Panel {
 fn set(defaults: &mut Json, key: &str, value: &str) {
     let value = if value.is_empty() { Json::Null } else { json!(value) };
     match key.strip_prefix("missionModelSettings.") {
-        Some(field) => {
-            defaults["missionSettings"][field] = value;
-            // (A drafted validator is the user's own: section 3's rule.)
-            if field == "validationWorkerModel" {
-                defaults["management"]["mission"]["validationWorkerModel"]["source"] = json!("user");
-            }
-        }
+        Some(field) => defaults["missionSettings"][field] = value,
         None => defaults[key] = value,
     }
 }

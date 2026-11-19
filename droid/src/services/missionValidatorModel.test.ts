@@ -1,0 +1,54 @@
+// Daemon (factory-deviations row 199, the user's Q4): with no validator model
+// saved, a mission's validator runs the orchestrator's model, not Factory's
+// MISSION_VALIDATION_WORKER_MODEL (GPT_6_1_SOL), which a BYOK Droid can't run.
+import { describe, expect, mock, test } from 'bun:test';
+import fc from 'fast-check';
+
+import { DEFAULT_GENERAL_SETTINGS } from '@factory/common/settings';
+import { CLI_MODELS } from '@factory/utils/llm';
+
+// (The reconstructed legacy-model upgrades meet an import cycle when
+// SettingsService is loaded on its own; nothing here reaches them.)
+mock.module('@factory/daemon-core/legacy-model-upgrades', () => ({
+  LegacyModelUpgradePhase: { Fork: 'fork', SessionCreate: 'session_create' },
+  LegacyModelUpgradeSlot: { SpecMode: 'specMode' },
+  applyLegacyModelUpgradesToGeneral: (general: unknown) => general,
+  createLegacyModelUpgradeLayerProvider: () => undefined,
+  hasLegacyModelCandidate: () => false,
+  readLegacyModelSlotValues: () => ({}),
+  reportLegacyModelUpgrades: () => undefined,
+  resolveLegacyModelUpgradesForGeneral: (general: unknown) => general,
+}));
+const { getSettingsService } = await import('./SettingsService');
+const { resolveMissionModelSettings } = await import('@factory/daemon-core/utils/settings');
+
+describe('the mission validator model', () => {
+  test('is the one saved, else the orchestrator model, as the daemon reports it', () => {
+    const service = getSettingsService();
+    const model = fc.option(fc.constantFrom(...CLI_MODELS), { nil: undefined });
+    fc.assert(
+      fc.property(model, model, (orchestrator, validator) => {
+        service.resetForTesting();
+        // As the hierarchy merges them: the built-in level, then the user's.
+        const missionModelSettings = {
+          ...DEFAULT_GENERAL_SETTINGS.missionModelSettings,
+          ...(validator ? { validationWorkerModel: validator } : {}),
+        };
+        (service as unknown as { settings: object }).settings = {
+          general: {
+            ...DEFAULT_GENERAL_SETTINGS,
+            ...(orchestrator ? { missionOrchestratorModel: orchestrator } : {}),
+            missionModelSettings,
+          },
+        };
+        const runs = validator ?? service.getMissionOrchestratorModel();
+        expect(service.getMissionValidationWorkerModel()).toBe(runs);
+        expect(service.getMissionModelSettings().validationWorkerModel).toBe(runs);
+        // What daemon.get_default_settings answers (`missionSettings`), the
+        // orchestrator's model given as the runner takes it.
+        const reported = resolveMissionModelSettings(missionModelSettings, orchestrator ?? service.getMissionOrchestratorModel());
+        expect(reported.validationWorkerModel).toBe(runs);
+      })
+    );
+  });
+});

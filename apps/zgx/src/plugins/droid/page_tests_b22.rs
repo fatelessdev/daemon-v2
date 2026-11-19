@@ -58,8 +58,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                 Ok(super::Asked::WorkstreamSettings(_)) => Ok(Json::Null),
                 // Session Defaults, Missions, Workstream Defaults (B26b-d):
                 // the proxy's rows from a Droid answer, the same after a
-                // save. Nobody saved the validator's model: Droid's own
-                // fills it in.
+                // save. Nobody saved the validator's model: Droid answers
+                // the orchestrator's (row 199).
                 Ok(super::Asked::SessionDefaults(_)) => Ok(super::session_defaults::page(&json!({
                     "modelId": "opus",
                     "reasoningEffort": "high",
@@ -70,7 +70,7 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     ],
                     "compactionTokenLimitPerModel": { "haiku": 300000 },
                     "missionOrchestratorModel": "haiku",
-                    "missionSettings": { "workerModel": "opus", "validationWorkerModel": "gpt-6-1-sol", "skipScrutiny": true },
+                    "missionSettings": { "workerModel": "opus", "validationWorkerModel": "haiku", "skipScrutiny": true },
                     "orchestratorCompactionTokenLimit": 300000,
                     "management": {
                         "interactionMode": { "disabled": true, "source": "project" },
@@ -357,8 +357,7 @@ fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
 /// sections with Factory's words, a locked row naming who manages it, an
 /// unavailable model marked, an override listed, a tier inheriting, and a
 /// pick saved by Droid's request field. Its siblings (B26d): Missions with
-/// `zQo`'s rows, the validator nobody saved shown as the orchestrator's
-/// (Q4); Workstream Defaults' budget a draft, saved only with Save.
+/// `zQo`'s rows; Workstream Defaults' budget a draft, saved only with Save.
 #[test]
 fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
     let told = Told::default();
@@ -374,7 +373,6 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
     ] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
-    assert!(!tree.contains("gpt-6-1-sol"), "the validator nobody saved: {tree}");
     assert!(!tree.contains("Discard"), "no draft yet: {tree}");
     app.click("role:button \"Default model\"");
     app.frames(5);

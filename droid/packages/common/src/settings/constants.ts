@@ -585,7 +585,11 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   missionModelSettings: {
     workerModel: ModelID.CLAUDE_OPUS_5_5,
     workerReasoningEffort: ReasoningEffort.High,
-    validationWorkerModel: ModelID.GPT_6_1_SOL,
+    // Daemon (factory-deviations row 199, the user's Q4): no built-in
+    // validator model. Unsaved, the validator runs the mission
+    // orchestrator's model (SettingsService.getMissionValidationWorkerModel,
+    // daemon-core resolveMissionModelSettings), not Factory's GPT_6_1_SOL,
+    // which a BYOK Droid can't run.
     validationWorkerReasoningEffort: ReasoningEffort.High,
   },
   subagentModelSettings: {},
