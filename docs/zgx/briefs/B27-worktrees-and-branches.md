@@ -3,7 +3,7 @@
 ## Where it stands (session 39, 2026-11-19)
 
 - **B27a done:** `437990ce` on `claude/zgx-upstream-merge-349f10`. `branch_choice.rs` (Factory's base, launch fields, guard, notes, slug with NFKD), op `ws_branch_rule`, Start/Discard carry the choice, engine + harness `baseBranchFromOrigin`/`pullFromOrigin`, the harness's ephemeral default gone, engine exe rebuilt. Its proptest was red on GPUI's rules, then green; zgx Droid set 241 passed. Row 103 updated (still open until B27c); factory-map row added. Map for the next builder: `briefs/b27-keep.md`.
-- **Not started:** B27b-f (the stop was the 5-hour budget, 73% after B27a). B27b starts from the keep-file: the plugin's field and panel call `ws_branch_rule` and pass `choice` + `branches` to `ws_start`; `ws_branches` (list_git_branches + list_worktree_setup_profiles) is B27b's to add.
+- **B27b in progress (uncommitted in the zgx worktree):** Rust side written, not yet compiled: op `ws_branches` (`new_workstream.rs` `branches()`, bridge reads `list_git_branches`, `list_worktree_setup_profiles`, `list_managed_worktrees` through `DroidDaemonCall`), `droid.luau` `new_workstream.branches`/`branch_rule`. Next: the Luau field in `new_workstream.luau` (layout D: search + list, Create branch, "Run in a worktree" switch with inline rows via a new `menu_row.luau`), locale words, the page test in `page_tests_b22.rs`. B27c-f not started.
 - **Known:** 6 of the harness's 9 `workstream_launch` tests fail on HEAD too (their mock daemon doesn't answer `daemon.check_folder_trust`); not fixed.
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs/README.md`, "Every brief". The user's go-ahead: "Okay i like them build them all" (2026-11-18).
