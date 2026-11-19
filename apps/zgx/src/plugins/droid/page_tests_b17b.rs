@@ -33,6 +33,9 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
     let heard = told.clone();
     let app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+        // (The app's lint, as its entry turns it on: what the plugin draws
+        // here keeps to the theme's tokens, R41 A.)
+        host.design_lint(zgx_script::DesignLint::Warn);
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
@@ -127,6 +130,8 @@ fn asked(told: &Told, op: &str) -> Vec<Json> {
 fn ok(app: &TestApp, told: &Told, at: &str) {
     assert_eq!(app.error(), None, "{at}");
     assert!(said(told, "problem").is_empty() && said(told, "toast").is_empty(), "{at}: {:?}", told.borrow());
+    let lint: Vec<String> = app.host.warnings().into_iter().filter(|w| w.contains("design lint")).collect();
+    assert!(lint.is_empty(), "{at}: {lint:#?}");
 }
 
 /// The rows' names as drawn, top to bottom.

@@ -129,8 +129,8 @@ return function(zeron: any, droid: any, Agents: any)
 			return ui.column {
 				id = "droid-lead-cards",
 				w_full = true,
-				gap = 6,
-				pb = 6,
+				gap = "$space.1",
+				pb = "$space.1",
 				ui.show(function(): boolean
 					return card() ~= nil
 				end, ui.div {

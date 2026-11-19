@@ -14,7 +14,7 @@ local function chip(id: string, kind: string, title: string): Node
 		class = "panel-tab",
 		provide = { panel = id, plugin_tab = `droid:{kind}` },
 		h = 28,
-		gap = 4,
+		gap = "$space.1",
 		items = "center",
 		ui.text { title },
 		ui.row { class = "panel-tab-end", w = 20, h = 20 },
@@ -56,7 +56,7 @@ return ui.column {
 		w = 420,
 		grow = 1,
 		provide = { session = "c-lead", panel = "fixture-panel" },
-		ui.row { id = "chips", gap = 8, chip("chip-agents", "droid-agents", "Agents"), chip("chip-files", "droid-files", "Shared files") },
+		ui.row { id = "chips", gap = "$space.2", chip("chip-agents", "droid-agents", "Agents"), chip("chip-files", "droid-files", "Shared files") },
 		ui.column {
 			w_full = true,
 			grow = 1,
