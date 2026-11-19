@@ -207,3 +207,8 @@ The user set the rule for these: "fuck the factory 1:1 rule fuck the terminal ru
 ## 2026-11-19, session 42
 
 - **Row 217 (the user):** "Keep Zeron's fold". The sidebar's Workstreams section keeps Zeron's section title (a click folds it), with no Factory "..." menu (Hide section, New section).
+
+## 2026-11-19, session 43
+
+- **Retire GPUI with upstream (the user).** Upstream Zeron deleted the GPUI desktop app (`fee8cfa1`, "Retire the GPUI desktop app (v2)": `crates/ui`, about 267,000 lines, its CI and scripts). Asked with three options (merge only up to before it; retire with upstream; keep `crates/ui` as Daemon-only), the user chose "Retire GPUI with upstream". So the merge takes the deletion, and Daemon's frozen GPUI harness mode (`crates/ui/src/harness/`) goes with it; git history keeps it as the behaviour reference. No more GPUI Daemon builds; the installed GPUI Daemon stays as it is until zgx is packaged as Daemon.
+- **R41's smaller items, decided from the code:** the palette keeping its query between opens is Zeron's own (`ui/ds/command_palette.luau`, no Daemon change), and the design-lint line `screens/shell/updates.luau:861` is in Zeron's own file; both left to Zeron, as the lint banner was in session 36.
