@@ -1,7 +1,7 @@
 ---
 title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
 kind: builder's notes (not a finding)
-checked: a5eca5c5
+checked: 84250116
 sources:
   - crates/harness/src/droid/catalog.rs
   - crates/harness/src/droid/mod.rs
@@ -44,6 +44,13 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - All three pages read one `sd_get` answer: `session_defaults.rs` `page()` builds every row (Missions' by `missionOrchestratorModel` / `missionModelSettings.<field>`, the budget by `orchestratorCompactionTokenLimit`). A new saveable key goes into `ROWS`; a numeric one into `patch_for`'s number arm.
 - Droid fills `missionSettings` with its own models (`resolveMissionModelSettings`, `droid/packages/daemon-core/src/utils/settings.ts:524`); whether one was saved is `management.mission.<field>.source` (null = nobody).
 - The page fixture `ui/droid_session_defaults_fixture.luau` draws all three pages, one under the other; a test that opens a lower page's Select resizes the scene tall first, and picks an option inside the menu's visible part (a long menu scrolls).
+
+## Custom Models (B26e)
+
+- Proxy `apps/zgx/src/plugins/droid/custom_models.rs` (rules: `page(listing)` rows `{index, model, name, provider, meta, invalid, editable}` with `total` and `revision`; `delete_params`; `words(error, fallback)` as Factory's `Nxt`) and `custom_models_bridge.rs` (`DroidDaemonCall {method, params}`; after a removal `crate::chat::accounts_changed("", acp.daemon-droid)`). Droid's delete and upsert answer with `{models, revision}`.
+- `custom_model_form.rs` is GPUI's, carried whole (presets, `FormState`, `fields`, `validate`, `Summary`, `picker_ids`), for B26f's editor.
+- Page `plugins-builtin/droid/custom_models.luau`; its page test uses `ui/droid_custom_models_fixture.luau` and `page_in`'s `CustomModels` arm (a list of two, a removal answering with one).
+- zgx's `Cargo.toml` names `url = "2"` (already in the lock through ureq); a dependency change needs one build without `--locked` (use `--offline`) to write the lock, then `--locked` again.
 
 ## Testing on a real Droid
 
