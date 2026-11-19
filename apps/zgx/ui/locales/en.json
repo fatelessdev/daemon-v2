@@ -670,7 +670,13 @@
         "no_limit": "Context limit not reported",
         "capacity": "{n} token capacity",
         "waiting": "Waiting for context usage",
-        "unreported": "Context usage not reported by this agent yet"
+        "unreported": "Context usage not reported by this agent yet",
+        "cache": "Cache hits {rate}",
+        "cache_last": "last call {rate}",
+        "cache_session": "This session",
+        "cache_last_call": "Last call",
+        "cache_counts": "{cached} cached · {uncached} uncached · {written} written",
+        "cache_output": "{n} output"
       }
     },
     "markdown": {

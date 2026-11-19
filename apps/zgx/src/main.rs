@@ -34,6 +34,7 @@ mod acp_registry;
 mod agents;
 mod appshots;
 mod auth;
+mod cache_row;
 mod carried_settings;
 mod chat;
 mod cloud;

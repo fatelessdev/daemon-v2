@@ -431,7 +431,7 @@ struct LetGo {
     built: HashMap<Rc<str>, Built>,
     built_model: Option<Option<String>>,
     context: Option<f64>,
-    context_usage: (Option<f64>, Option<f64>),
+    context_usage: (Option<f64>, Option<f64>, Option<Json>),
 }
 
 /// How long a chat let go of is kept for a view to open again, and how many
@@ -670,8 +670,9 @@ struct Open {
     heard: bool,
     context: Option<f64>,
     /// What the context holds as the agent last reported it: tokens in it
-    /// and the window's size (either may be missing), for the ring's card.
-    context_usage: (Option<f64>, Option<f64>),
+    /// and the window's size (either may be missing), for the ring's card,
+    /// with its cache row when the agent reports the split (`cache_row`).
+    context_usage: (Option<f64>, Option<f64>, Option<Json>),
     queue: Vec<Json>,
     /// Its messages on their way and not yet taken by its agent, as the engine's
     /// `WatchWaitingMessages` lists them (none from an engine without it).
@@ -2060,7 +2061,7 @@ impl View {
             if let Some(usage) = frame.get("contextUsage").filter(|u| !u.is_null()) {
                 let (tokens, window) = (usage["tokens"].as_f64(), usage["window"].as_f64());
                 open.context = tokens.zip(window).filter(|(_, w)| *w > 0.).map(|(t, w)| (t / w).min(1.));
-                open.context_usage = (tokens, window);
+                open.context_usage = (tokens, window, crate::cache_row::row(usage));
             }
             // Opened with all its rows (another view's, or its own with the
             // model's name moved): not down to the newest few, until the
@@ -5920,6 +5921,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         ("context", open.context.map(Value::Num).unwrap_or(Value::Nil)),
         ("context_tokens", open.context_usage.0.map(Value::Num).unwrap_or(Value::Nil)),
         ("context_window", open.context_usage.1.map(Value::Num).unwrap_or(Value::Nil)),
+        ("context_cache", open.context_usage.2.as_ref().map(crate::plugins::json_value).unwrap_or(Value::Nil)),
         ("ask", ask),
         ("queue", Value::List(queue.into())),
         ("waiting", waiting_value(&open.waiting)),

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b2752fa164b34610255904646ee1eea2699dc98cd51115fd9c5593986b210227 # shrinks to session = (0, 0, 0, 0), last = Some((0, 167558, 1, 0))

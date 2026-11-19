@@ -670,7 +670,13 @@
         "no_limit": "未报告上下文上限",
         "capacity": "容量 {n} tokens",
         "waiting": "正在等待上下文用量",
-        "unreported": "此智能体尚未报告上下文用量"
+        "unreported": "此智能体尚未报告上下文用量",
+        "cache": "缓存命中 {rate}",
+        "cache_last": "上次调用 {rate}",
+        "cache_session": "本次会话",
+        "cache_last_call": "上次调用",
+        "cache_counts": "已缓存 {cached} · 未缓存 {uncached} · 已写入 {written}",
+        "cache_output": "输出 {n}"
       }
     },
     "markdown": {

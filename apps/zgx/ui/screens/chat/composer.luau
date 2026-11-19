@@ -1299,13 +1299,14 @@ local function Composer(): Node
 			on_account = accounts.on_account,
 			on_accounts_open = accounts.on_accounts_open,
 			-- What its context holds (the ring shows once a window is
-			-- reported, its card saying the numbers).
+			-- reported, its card saying the numbers). Daemon (hook K1):
+			-- with how well the prompt cache held, when the agent says.
 			usage = function(): ds.ComposerUsage?
 				local s = open()
 				if not s or (s.context_tokens == nil and s.context_window == nil) then
 					return nil
 				end
-				return { tokens = s.context_tokens, window = s.context_window }
+				return { tokens = s.context_tokens, window = s.context_window, cache = s.context_cache }
 			end,
 			-- Daemon: a click on the ring runs a plugin's "context" item for
 			-- the chat (the Droid plugin's breakdown, B15a).
