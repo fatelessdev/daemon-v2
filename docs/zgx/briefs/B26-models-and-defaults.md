@@ -23,7 +23,8 @@
   - The chip ring through hook A1 has no test of its own.
   - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
 - **B26h done**, `abb11b40` (the WIP squashed): the gear on Droid's tab of the model picker (hook M1), the plugin's dialog, Confirm saving each changed row and applying it to the chat as Factory's `onApplyCurrentValue` (model, reasoning, autonomy, spec model and reasoning, orchestrator model). The WIP's failing test was the test's fault: zgx's picker opens folded and its search row (and the gear) shows only once opened out. Rows 75 (rewritten), 139 (extended). Tests: page test `set_defaults_saves_the_modes_rows_and_applies_them_to_the_chat` and property `a_picked_models_reasoning_is_one_it_supports`, both red then green.
-- **Now: step 2, the validator's fallback in Droid (row 199)**, then B26i if the window allows.
+- **Validator fallback made real in Droid**, `ab8d5d9c` (row 199 rewritten): Droid's built-in defaults no longer name GPT_6_1_SOL as the validator; unsaved, `SettingsService.getMissionValidationWorkerModel` runs the orchestrator's model and daemon-core's `resolveMissionModelSettings` reports it; zgx's display-only fallback is gone. A real Droid answers `management.*.source` "builtin" (not null) for the built-in level, so that fallback never fired anyway. Test: `droid/src/services/missionValidatorModel.test.ts` (fast-check), red then green. The installed `~/bin/droid.exe` lacks it until merged into `daemon/droid` and installed.
+- **Now: B26i** (the cache-hit row, hook K1).
 - **Next:** B26i (cache-hit row on hook K1, its row per Q9), then the Script mode row (Q11).
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
