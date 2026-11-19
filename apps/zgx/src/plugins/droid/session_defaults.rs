@@ -402,17 +402,17 @@ fn subagents(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
 
 /// Mission Defaults (`zQo` R:1009447-1009920), keyed by the field each
 /// saves: the orchestrator's model (saved ?? the session's) and reasoning
-/// (?? High), the worker's (`missionSettings.workerModel` ?? the
-/// session's), the validator's, and the two switches (off unless saved).
-/// Locks come from `management.mission` (`Gz` R:1009364). The validator's
-/// is what Droid answers: nobody saved one, Droid runs and reports the
-/// orchestrator's (5.29 Q4, row 199; `resolveMissionModelSettings`), not
-/// Factory's `zTe` (GPT_6_1_SOL).
+/// (?? High), the worker's, the validator's, and the two switches (off
+/// unless saved). Locks come from `management.mission` (`Gz` R:1009364).
+/// The worker's and the validator's are what Droid answers, which always
+/// names one: nobody saved one, Droid runs and reports the orchestrator's
+/// (5.29 Q4 and session 39, row 199; `resolveMissionModelSettings`), not
+/// Factory's built-in Opus 5.5 or `zTe` (GPT_6_1_SOL).
 fn missions(defaults: &Json, models: &[Json], session_model: &str, rows: &mut Map<String, Json>) {
     let lock = |key: &str| lock_words(&defaults["management"]["mission"][key]);
     let settings = &defaults["missionSettings"];
     let orchestrator = defaults["missionOrchestratorModel"].as_str().unwrap_or(session_model);
-    let worker = settings["workerModel"].as_str().unwrap_or(session_model);
+    let worker = settings["workerModel"].as_str().unwrap_or_default();
     let validator = settings["validationWorkerModel"].as_str().unwrap_or_default();
     let pair = [
         ("missionOrchestratorModel", "orchestratorModel", orchestrator, "missionOrchestratorReasoningEffort", "orchestratorReasoningEffort", defaults["missionOrchestratorReasoningEffort"].as_str()),
@@ -512,15 +512,15 @@ mod tests {
 
     proptest! {
         /// Mission Defaults' models, for any defaults: the validator's is
-        /// Droid's answer (which names the orchestrator's when nobody saved
-        /// one, row 199); the orchestrator's falls back to the session's
-        /// model and the worker's to the session's as Factory's (`zQo`);
-        /// every row's value is one of its choices (`Sx`).
+        /// Droid's answer for the worker and the validator (which names the
+        /// orchestrator's when nobody saved one, row 199); the orchestrator's
+        /// falls back to the session's model as Factory's (`zQo`); every
+        /// row's value is one of its choices (`Sx`).
         #[test]
         fn the_mission_rows_show_what_droid_runs(
             session in prop::option::of("[a-c]"),
             orchestrator in prop::option::of("[a-d]"),
-            worker in prop::option::of("[a-d]"),
+            worker in "[a-d]",
             validator in "[a-e]",
             listed in prop::collection::btree_set("[a-e]", 0..4),
         ) {
@@ -536,7 +536,7 @@ mod tests {
             let session_model = session.clone().or_else(|| listed.iter().next().cloned()).unwrap_or_default();
             let orchestrator_shown = orchestrator.clone().unwrap_or(session_model.clone());
             prop_assert_eq!(&rows["missionOrchestratorModel"]["value"], &json!(orchestrator_shown));
-            prop_assert_eq!(&rows["missionModelSettings.workerModel"]["value"], &json!(worker.clone().unwrap_or(session_model)));
+            prop_assert_eq!(&rows["missionModelSettings.workerModel"]["value"], &json!(worker));
             prop_assert_eq!(&rows["missionModelSettings.validationWorkerModel"]["value"], &json!(validator));
             for key in ["missionOrchestratorModel", "missionModelSettings.workerModel", "missionModelSettings.validationWorkerModel", "orchestratorCompactionTokenLimit"] {
                 let row = &rows[key];

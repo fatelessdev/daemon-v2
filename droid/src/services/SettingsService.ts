@@ -2412,7 +2412,9 @@ export class SettingsService implements SettingsLike {
   public getMissionWorkerModel(): string {
     const storedModel =
       this.settings.general?.missionModelSettings?.workerModel ??
-      getDefaultModelIdOrFallback();
+      // Daemon (factory-deviations row 199, session 39): unsaved, the
+      // orchestrator's model, as the validator's.
+      this.getMissionOrchestratorModel();
 
     let workerModel = this.resolveLatestModelAliasForRead(storedModel);
 
@@ -2455,11 +2457,12 @@ export class SettingsService implements SettingsLike {
     const modelExists = isBuiltIn || customModel !== null;
 
     if (!modelExists) {
-      const fallbackModel = getDefaultModelIdOrFallback();
+      // Daemon (row 199): the orchestrator's model, as the validator's.
+      const fallbackModel = this.getMissionOrchestratorModel();
 
       logException(
         new Error('Model not found'),
-        'Mission worker model not found, falling back to default',
+        'Mission worker model not found, falling back to the orchestrator model',
         {
           selectedModel: workerModel,
           fallbackModelId: fallbackModel,

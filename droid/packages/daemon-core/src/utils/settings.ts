@@ -521,11 +521,11 @@ function getAvailableOutputStyles(
 }
 
 /**
- * Daemon (factory-deviations row 199, the user's Q4): `orchestratorModel`
- * is the mission orchestrator's model as the runner takes it (saved, else
- * the session's), which an unsaved validator runs
- * (SettingsService.getMissionValidationWorkerModel), not Factory's
- * MISSION_VALIDATION_WORKER_MODEL.
+ * Daemon (factory-deviations row 199, the user's Q4 and session 39):
+ * `orchestratorModel` is the mission orchestrator's model as the runner takes
+ * it (saved, else the session's), which an unsaved worker and validator run
+ * (SettingsService.getMissionWorkerModel / getMissionValidationWorkerModel),
+ * not Factory's built-in CLAUDE_OPUS_5_5 / MISSION_VALIDATION_WORKER_MODEL.
  */
 export function resolveMissionModelSettings(
   configuredSettings: MissionModelSettings | undefined,
@@ -536,6 +536,7 @@ export function resolveMissionModelSettings(
     workerModel:
       configuredSettings?.workerModel ??
       defaults?.workerModel ??
+      orchestratorModel ??
       MISSION_ORCHESTRATOR_MODEL,
     workerReasoningEffort:
       configuredSettings?.workerReasoningEffort ??
