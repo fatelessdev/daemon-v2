@@ -36,3 +36,22 @@ As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screens
 ## Result
 
 First try (2026-11-18, session 37, Haiku): NOT RUN. `zgx-test.ps1 -DryRun` refused, rightly: the B26 builder's uncommitted engine edits were newer than the engine binary. Lesson: an in-app check needs the worktree clean (no builder or test writer mid-edit) and both binaries built from that commit. Evidence `20261118T173800Z-r37-in-app` (serve.ts, seed and proposal ran; everything started was stopped; 37643 untouched, pid 25092). Rerun after B26a is committed and the binaries rebuilt.
+
+**Third try** (2026-11-18, Haiku, on `b40a6c85`): launched (`-Check` PASS twice, 37643 kept by 25092), drove items 1-7, then stalled when the 5-hour limit ran out, before writing `checks.md` or doing item 5 (reload). The planning session stopped its leftover zgx, engine and serve.ts (37643 still 25092) and read the screenshots itself. Evidence `20261118T180236Z-r37c-in-app`.
+
+| Item | Result | Proof |
+|---|---|---|
+| 1 Missions page | PASS | `#droid-missions` "Mission Control", `#droid-missions-new` "New Mission", filter All/Running/Paused/Completed (tree-01, 07) |
+| 2 Mission mode | PASS | 02a: the access panel has "Mission · Autonomous Multi-Agent Execution" with its switch on, under Plan mode; the chip reads "Low Autonomy Mission" |
+| 2a/2b Mission and Plan one at a time | likely PASS | shots 02b, 02c, 04a, 04b taken; not looked at by the planning session |
+| 3 readiness buttons | not reached | the test folder's gate didn't offer them (no onboarding warning seen) |
+| 4a header | PASS | 06b: MISSION · Lighthouse rollout · AWAITING INPUT, Time —, Progress 0/0, Usage 330 tok |
+| 4b Pause/Resume | not shown | Awaiting input shows neither (the scripted mission never runs) |
+| 4c panel | PASS (Mission tab) | 06b: Mission details (Model with Skip scrutiny / Skip user testing, Experimental; Features 0/0; Progress Log "Mission accepted") |
+| 4d sidebar mark | PASS, look note | 06b/07: flag + "Mission" on the row; with 0 features no count; the mark squeezes the title to "Scripted ti" |
+| 4e Missions page lists it | PASS | 07: two "Lighthouse rollout" rows |
+| 6 B26a model | not judged | shots 09-10c taken; not looked at |
+| 7 Workstream settings model list | **FAIL, bug confirmed** | 14: Orchestrator model and reasoning greyed "Choose…" (the bridge asks harness `"droid"`) |
+| 5 reload | not reached | |
+
+Also seen: the lint banner reads 32 findings (24 before B24); one is in Daemon's `mission_tab.luau:429:11` `lint[component-id]`. Shot 15 caught another app's window instead of zgx and was deleted (privacy). Left for a later check: readiness buttons, Pause/Resume on a running mission, reload, B26a's picker.
