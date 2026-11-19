@@ -27,7 +27,10 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > - **R40 ran (session 42; `briefs/R40-in-app-check.md`, Result checked against shots 12, 15, 45).**
 >   - **Pass:** the loops pill, the worktree lead and its archive guard, the picker gear, the cache row, Approve Mission, and the header after approval and after a relaunch. B and D are not bugs.
->   - **Next, diagnose and fix:**
+>   - **E FIXED `bdae131a`** (session 42; the shell sidebar listed one chat twice when the host's frame named it twice; red/green; wide run 408, 2 known). Reviewed.
+>   - **C narrowed, not fixed** (`38d546fd`, `briefs/R39-fixes-handoff.md` C, probe tests `briefs/r39c-probe.patch`): the panel keeps a tab asked for early; suspect the host's silent `pcall` at launch, the panel key moving once sessions load, or a later reset.
+>   - **Next, after C:** the attention card that didn't draw in R40 item 2 (not E's cause, per its builder), then a short recheck: the crash gone (open a Droid session from the palette's find), A's waiting words, bug 6's restore, C after a relaunch, the loops pill after a relaunch.
+>   - **Was next (kept for history):**
 >     - (E) the duplicate-key crash, back after `453c16ad`: two pinned "Spec desk" chats, then the palette;
 >     - (C) the Mission details tab after a relaunch: the opener fires at launch, but the tab isn't added;
 >     - then recheck A (the attention card didn't draw, maybe E's crash) and bug 6's restore.
