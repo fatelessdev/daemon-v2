@@ -46,6 +46,24 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The brief: fix
   - A line but no tab: the request was lost between `plugin.droid.open_tab` and `state.open`.
   - The fastest repro after that is a headless test on `shell_fixture.luau` with the real Droid plugin's opener.
 
+### C after R40 (session 42, stopped near the context limit; not fixed)
+
+- **R40 narrowed it** (`R40-in-app-check.md` Result; evidence `20261119T134846Z-r40-in-app/`, `checks.md` lines 75-93, shots 43-45):
+  - Right after approval the tab opened by itself (43).
+  - After the relaunch, the opener's line fired once at launch, before any click (stderr line 36, `… of e692e389… from e692e389…`).
+  - Yet the panel was closed, and opened by hand it showed its home with no tab (45).
+  - So the request is lost after the plugin asks: somewhere between `plugin.droid.open_tab` and the panel's state, or the tab is added and lost afterwards.
+- **Ruled out headless** (both green on today's code, so neither is the bug; kept as `docs/zgx/briefs/r39c-probe.patch`, not committed as tests):
+  1. `Panel.open_plugin_tab("a3", …)` on the shell fixture at launch, with the route at home, then a3 opened and the panel opened: the tab is there.
+  2. Launch, open a3, close; relaunch with the same storage (a3 restored); at frame 1 the same call; then the panel opened: the tab is there.
+  So `screens/panel` (`open_plugin_tab`, `state.key`/`state.open`) keeps a tab asked before the chat's page or panel exists, at least on the fixture's timings.
+- **Left to check, in order:**
+  1. The host half at launch: `src/plugins/mod.rs` `open_tab` (~2612, `self.item(plugin)`, `may("panel.tabs")`, `surfaces::tab`) → `fn request` (~1941) → `ui/screens/plugins/init.luau` ~434-449 (`done` is a plain `ui.state`, not kept across runs; zgx `persist.rs`) → `run` → `pcall(require, "@app/screens/panel")` (~382; a failure there is silent). A one-line `print` in that `pcall`'s failure branch, and in `open_plugin_tab` when `state.key` gives nil, would show which.
+  2. Whether the panel's key moves after launch: `state.luau` `lead_of` (~70) reads `sessions.now.children`. If the mission chat is listed there as an `agent` or `worker` child once the sessions load, a tab opened under `chat:<id>` would later be looked up under `chat:<parent>`.
+  3. Whether a later launch step resets the panel: `front.ps1`'s fit (`ui/screens/shell/fit.luau`), or a script reload (`templates/.live`) remaking `screens/panel/state.luau`.
+  - The fastest proof is a page test in `src/plugins/` with the real Droid plugin and the real host (`page_tests_b24`'s `page_in`), asking the opener before `screens/panel` has been required.
+- **The log line** (`964d0bec`) stays until C is fixed. Zeron's own openers don't log, so remove it with the fix.
+
 ## D: no mission header right after acceptance. UNCONFIRMED
 
 - Seen once (shot 35, taken right after the inspector's click). Its `find` searched for "awaiting approval", "Resuming" and "Pause". The header in the AWAITING INPUT state contains none of those words, so only the picture counts.

@@ -1,0 +1,72 @@
+diff --git a/apps/zgx/src/agent_split_tests.rs b/apps/zgx/src/agent_split_tests.rs
+index 0fdf99e1..2c5a7c51 100644
+--- a/apps/zgx/src/agent_split_tests.rs
++++ b/apps/zgx/src/agent_split_tests.rs
+@@ -127,6 +127,38 @@ fn a_roster_click_opens_the_agent_beside_its_lead_with_the_leads_panel() {
+     assert_eq!(route(&app).as_deref(), Some("g2"));
+ }
+ 
++/// R39 C: a plugin's tab asked for a chat at launch, before that chat is
++/// shown (the Droid plugin's Mission details opener fires as a mission
++/// chat restored at launch is first ready), is in the chat's panel once
++/// the chat shows and its panel opens.
++#[test]
++fn a_plugins_tab_asked_at_launch_is_in_its_chats_panel_once_shown() {
++    let storage = std::env::temp_dir().join(format!("zgx-launch-tab-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&storage);
++    std::fs::create_dir_all(&storage).unwrap();
++    let launch = || {
++        let (fixture, storage) = (ui().join("shell_fixture.luau"), storage.clone());
++        let mut app = TestApp::new(move |runtime| ScriptHost::new(runtime, fixture).storage(storage));
++        app.ui.scene.borrow_mut().resize(1400., 860.);
++        app
++    };
++    // The chat left open; then a launch, the chat restored, its tab asked
++    // as the launch begins, before its page and panel are there.
++    let mut app = launch();
++    app.frames(30);
++    app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
++    app.frames(30);
++    drop(app);
++    let mut app = launch();
++    app.frames(1);
++    run(&mut app, "fixture.plugin_tab_a3");
++    if app.find("#panel-strip >> role:tab \"Mission details\"").is_none() {
++        run(&mut app, "fixture.panel_on");
++    }
++    assert!(app.find("#panel-strip >> role:tab \"Mission details\"").is_some(), "the tab asked at launch is gone:
++{}", app.tree());
++}
++
+ /// Daemon (B24d, findings 5.27 HW1-HW4): a mission's worker opened in
+ /// place of its orchestrator (the Sessions tab's click, decisions.md
+ /// session 35) shows the orchestrator's panel, as Factory's worker view
+diff --git a/apps/zgx/ui/shell_fixture.luau b/apps/zgx/ui/shell_fixture.luau
+index 7d5c68d1..cecd0a1e 100644
+--- a/apps/zgx/ui/shell_fixture.luau
++++ b/apps/zgx/ui/shell_fixture.luau
+@@ -1434,6 +1434,24 @@ for _, g in { "g1", "g2" } do
+ 		}
+ 	end
+ end
++-- Daemon (R39 C): a plugin's tab asked for a chat at launch, before the
++-- chat is shown (the Droid plugin's Mission details opener on a mission
++-- chat restored at launch), as screens/plugins hands it to the panel; and
++-- the panel opened (the title bar's Panel) (src/agent_split_tests.rs).
++ui.command {
++	id = "fixture.plugin_tab_a3",
++	title = "Fixture: a plugin's tab for Tidy the tests",
++	run = function()
++		require("@app/screens/panel").open_plugin_tab("a3", { plugin = "droid", kind = "droid-mission", title = "Mission details", data = { chat = "a3", key = "droid-mission:a3" } })
++	end,
++}
++ui.command {
++	id = "fixture.panel_on",
++	title = "Fixture: the panel opened",
++	run = function()
++		require("@app/screens/shell/view").set_files(true)
++	end,
++}
+ -- Daemon (B24d): Tidy the tests as a mission's orchestrator, with a
+ -- worker's child chat (src/agent_split_tests.rs): opened in place, as the
+ -- Droid plugin's Sessions tab opens it, or beside (a Ctrl+click).
