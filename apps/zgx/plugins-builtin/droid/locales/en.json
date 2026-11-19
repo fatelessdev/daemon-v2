@@ -476,6 +476,24 @@
       "you": "You"
     }
   },
+  "loops": {
+    "resume": "Resume loop",
+    "pause": "Pause loop",
+    "stop": "Stop loop",
+    "scheduled": "Scheduled loops",
+    "status": {
+      "running_now": "{cadence} · running now",
+      "paused": "{cadence} · paused",
+      "error": "{cadence} · error",
+      "error_with_message": "{cadence} · error: {error}",
+      "next_run": "{cadence} · next {next}"
+    },
+    "with_fires": "{description} · ran {n}×",
+    "running": "{n, plural, one {# loop · running} other {# loops · running}}",
+    "label": "Scheduled loops: {label}",
+    "could_not_refresh": "Couldn’t refresh",
+    "update_failed": "Failed to update loop"
+  },
   "session_commands": {
     "compressed": "{n, plural, =0 {Nothing to compress yet} one {Compressed # message into a summary} other {Compressed # messages into a summary}}",
     "compress_failed": "Failed to compress session",

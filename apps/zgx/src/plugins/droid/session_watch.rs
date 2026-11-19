@@ -20,7 +20,9 @@
 //! Markdown" (copy_markdown.rs, Factory's `isMissionAgent`); `working = true`
 //! while Droid works and `waiting = true` while it waits on the person
 //! (R35: the turn foot's liveness and Factory's waiting line).
-//! Room is left for the queue's loops and the returned draft (findings 5.16).
+//! And `loops` while the session has scheduled loops (loops.rs `published`,
+//! Factory's loop indicator), each row `busy` while an action on it is on
+//! its way (`loop_busy`). Room is left for the returned draft (findings 5.16).
 //!
 //! And what the plugin says of a chat in its turn's working word's place
 //! (`Words`): the status line worded, which the window's `chat.turn_word`
@@ -128,6 +130,9 @@ struct Watched<W> {
     /// Daemon: whether the chat is a mission's agent (copy_markdown.rs), as
     /// of the window's chats.
     agent: bool,
+    /// The loops with an action on its way (Factory's `pendingLoopIds`,
+    /// loops.rs `busy_of`).
+    busy: BTreeSet<String>,
     /// How long its next end waits before it's tried again.
     again: Again,
 }
@@ -185,6 +190,7 @@ impl<W, E> Sessions<W, E> {
                 events: Vec::new(),
                 rewind: false,
                 agent: false,
+                busy: BTreeSet::new(),
                 again: Again::new(),
             });
             w.plugins.insert(plugin.to_string());
@@ -295,6 +301,20 @@ impl<W, E> Sessions<W, E> {
         entry(w, self.continues.get(chat)).is_some()
     }
 
+    /// Chat `chat`'s loop `cron` busy (an action on it on its way) or no
+    /// longer, as Factory's `Btu` holds `pendingLoopIds`: whether what's
+    /// published moved.
+    pub fn loop_busy(&mut self, chat: &str, cron: &str, on: bool) -> bool {
+        let Some(w) = self.chats.get_mut(chat) else { return false };
+        let was = entry(w, self.continues.get(chat));
+        if on {
+            w.busy.insert(cron.to_string());
+        } else {
+            w.busy.remove(cron);
+        }
+        entry(w, self.continues.get(chat)) != was
+    }
+
     /// Daemon: handoff chat `chat` continues `from` (`{ chat, title }`).
     pub fn continue_from(&mut self, chat: &str, from: Json) {
         self.continues.insert(chat.to_string(), from);
@@ -366,7 +386,7 @@ impl<W, E> Sessions<W, E> {
 }
 
 /// What a shown chat publishes: nothing for a chat that isn't Droid's or
-/// whose session hasn't said anything; else `{ status?, events?,
+/// whose session hasn't said anything; else `{ status?, loops?, events?,
 /// continues? }`. Daemon: while `/compress` or `/handoff` summarizes, the
 /// status is `compressing` with its spinner (deviation 43; the plugin words
 /// it Factory's `droidStatusIndicator.compacting`).
@@ -379,6 +399,10 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
         e.insert("status".into(), json!({ "key": "compressing", "spins": true }));
     } else if let Some(line) = StatusLine::of(state) {
         e.insert("status".into(), status(&line));
+    }
+    // The session's loops, while it has one (Factory's pill, loops.rs).
+    if let Some(loops) = super::loops::published(&state.loops, state.loops_stale, &w.busy) {
+        e.insert("loops".into(), loops);
     }
     if !w.events.is_empty() {
         e.insert("events".into(), json!(w.events));

@@ -35,6 +35,15 @@ impl Bridge {
             b.droid.borrow_mut().automations.set_pausing(id, Some(*pause));
             b.droid_publish();
         }
+        // (A loop's Pause, Resume or Stop on its way: its row waits, as
+        // Factory's `Btu` holds `pendingLoopIds`; loops.rs.)
+        let looping = super::loops::busy_of(&asked);
+        if let (Some((chat, cron)), Some(b)) = (&looping, me.upgrade()) {
+            let moved = b.droid.borrow_mut().sessions.loop_busy(chat, cron, true);
+            if moved {
+                b.droid_publish();
+            }
+        }
         let answer = match answered {
             Asked::Local(value) => Ok(value),
             Asked::Listed(asked) => me.upgrade().map(|b| b.droid.borrow().automations.filtered(&asked)).ok_or_else(|| "This plugin isn't on".to_string()),
@@ -107,6 +116,12 @@ impl Bridge {
             if let Some((id, _)) = &pausing {
                 b.droid.borrow_mut().automations.set_pausing(id, None);
                 b.droid_publish();
+            }
+            if let Some((chat, cron)) = &looping {
+                let moved = b.droid.borrow_mut().sessions.loop_busy(chat, cron, false);
+                if moved {
+                    b.droid_publish();
+                }
             }
             if acts {
                 b.droid_automations_list();

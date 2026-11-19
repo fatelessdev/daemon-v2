@@ -92,6 +92,10 @@ require("./status_line")(zeron, droid)
 -- (session_commands.luau; B15a).
 require("./session_commands")(zeron, droid)
 
+-- A Droid chat's scheduled loops, Factory's pill over its message box
+-- (loops.luau; findings 5.16, 5.32 A).
+require("./loops")(zeron, droid)
+
 -- Droid's sessions found by what they say, in the command palette
 -- (session_search.luau; B15c).
 require("./session_search")(zeron, droid)

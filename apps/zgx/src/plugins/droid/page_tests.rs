@@ -746,6 +746,15 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
+        // (B28a: a loop's action asked; a Stop refused, as Droid's daemon
+        // refuses a cron it no longer has.)
+        let asks = heard.clone();
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            let asked = value_json(&asked);
+            asks.borrow_mut().push(("droid_call".into(), asked.to_string()));
+            let answer = if asked["action"]["kind"] == "stopLoop" { Err("Cron not found".to_string()) } else { Ok(json!(null)) };
+            async move { answer.map(|v| json_value(&v)) }
+        });
     });
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
@@ -816,7 +825,63 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     let tree = app.tree();
     assert!(tree.contains("\"chat-c: working\""), "{tree}");
     assert!(!tree.contains("Interrupted"), "{tree}");
+
+    // B28a, the loops pill over the message box (loops.luau): the proxy's
+    // watch heard a session with two loops (one paused, one that has run
+    // three times), published as session_watch.rs does it; Factory's pill
+    // (`Kyl`, its label `Pyl`), its list (`qyl`, `Vyl`), and a row's Pause
+    // asked of the session and holding the row busy until answered
+    // (`pendingLoopIds`, loops.rs `busy_of`); a refused Stop is Factory's
+    // toast.
+    use zeron_proto::droid_session::{DroidSessionState, SessionLoop};
+    let mut sessions: super::session_watch::Sessions<(), ()> = Default::default();
+    let chats = json!([{ "id": "chat-a", "config": { "harness": zeron_proto::DROID_SLUG }, "harnessSessionId": "s-a" }]);
+    let ticket = sessions.show("droid", "chat-a", true, None, &chats).tries[0].ticket;
+    let mut state = DroidSessionState::new("s-a");
+    state.loops = vec![
+        SessionLoop { id: "cron-b".into(), status: "paused".into(), expression: "0 */2 * * *".into(), prompt: "tidy the branch".into(), fire_count: 3, ..Default::default() },
+        SessionLoop { id: "cron-a".into(), status: "active".into(), expression: "*/5 * * * *".into(), prompt: "check the build\nthen report".into(), ..Default::default() },
+    ];
+    assert!(sessions.heard("chat-a", ticket, &serde_json::to_value(&state).unwrap()));
+    assert!(app.find("droid-loops").is_none(), "no pill before the session has a loop: {}", app.tree());
+    publish(&app, json!({ "sessions": sessions.published() }));
+    let label = "Scheduled loops: 2 loops active \u{b7} every 5m";
+    assert!(app.wait_until(|a| a.find(&format!("role:button \"{label}\"")).is_some()), "{}", app.tree());
+    assert!(app.tree().contains("\"2 loops active \u{b7} every 5m\""), "{}", app.tree());
+    app.click(&format!("role:button \"{label}\""));
+    assert!(app.wait_until(|a| a.find("droid-loops-list").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"SCHEDULED LOOPS\"") && tree.contains("\"2\""), "{tree}");
+    assert!(tree.contains("\"check the build\"") && tree.contains("\"every 5m\""), "live first, its prompt's first line: {tree}");
+    assert!(tree.contains("\"every 2h \u{b7} paused \u{b7} ran 3\u{d7}\""), "{tree}");
+    assert!(tree.find("check the build") < tree.find("tidy the branch"), "{tree}");
+    assert!(app.find("droid-loop-resume-cron-b").is_some() && app.find("droid-loop-pause-cron-b").is_none(), "{tree}");
+
+    app.click("droid-loop-pause-cron-a");
+    let asked = |window: &Told| -> Vec<serde_json::Value> { said(window, "droid_call").iter().map(|c| serde_json::from_str(c).unwrap()).collect() };
+    assert!(app.wait_until(|_| asked(&window).len() == 1), "{:?}", window.borrow());
+    let pause = asked(&window)[0].clone();
+    assert_eq!((&pause["op"], &pause["chat"], &pause["action"]), (&json!("session_act"), &json!("chat-a"), &json!({ "kind": "pauseLoop", "cronId": "cron-a" })));
+    assert!(matches!(super::call(&pause, |p| p == "droid"), Ok(super::Asked::SessionOp(_))), "a session action a plugin may ask");
+    // (The bridge holds it busy while it's on its way, as automations_bridge.rs does.)
+    let (chat, cron) = super::loops::busy_of(&pause).expect("a loop's action");
+    assert!(sessions.loop_busy(&chat, &cron, true));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    let line = |app: &mut TestApp, id: &str| app.tree().lines().find(|l| l.contains(&format!("#{id}"))).unwrap_or_default().to_string();
+    assert!(app.wait_until(|a| line(a, "droid-loop-pause-cron-a").contains("disabled")), "{}", app.tree());
+    assert!(line(&mut app, "droid-loop-stop-cron-a").contains("disabled") && !line(&mut app, "droid-loop-stop-cron-b").contains("disabled"), "{}", app.tree());
+    assert!(sessions.loop_busy(&chat, &cron, false));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    assert!(app.wait_until(|a| !line(a, "droid-loop-pause-cron-a").contains("disabled")), "{}", app.tree());
+
+    // Stop, with no confirmation; refused: Factory's toast and the reason.
+    app.click("droid-loop-stop-cron-b");
+    assert!(app.wait_until(|_| asked(&window).len() == 2), "{:?}", window.borrow());
+    assert_eq!(asked(&window)[1]["action"], json!({ "kind": "stopLoop", "cronId": "cron-b" }));
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+    assert!(app.wait_until(|_| toasts(&told).contains(&"Failed to update loop: Cron not found".to_string())), "{:?}", told.borrow());
     assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
 
 /// A Ledger workstream's Migration tab (ledger_pane.luau) in its lead's
