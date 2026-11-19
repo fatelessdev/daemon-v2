@@ -1,7 +1,7 @@
 ---
 title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
 kind: builder's notes (not a finding)
-checked: 2b117f92
+checked: a5eca5c5
 sources:
   - crates/harness/src/droid/catalog.rs
   - crates/harness/src/droid/mod.rs
@@ -37,6 +37,13 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - Wiring a new op: `droid.rs` (`mod` lines, the `call()` arm, an `Asked` variant), `automations_bridge.rs` (the `Asked` arm), `droid.luau` (`M.session_defaults.<fn>` calling `ask(op, args)`).
 - Page: `plugins-builtin/droid/session_defaults.luau`, registered with `zeron.page { settings = "Daemon" }`; strings in `locales/en.json` under `sd`. `@ds/icon_button` exports a table: `require("@ds/icon_button").IconButton`.
 - Page tests: `page_tests_b22.rs` `page_in` answers each proxy op with canned data (add an arm for a new page's op) and renders the page from a `ui/droid_*_fixture.luau`; assert on texts and on the ops the page sends.
+
+## The defaults pages' frame (B26d)
+
+- `plugins-builtin/droid/defaults_page.luau` is the frame of every page over Droid's defaults: `require("./defaults_page")(zeron, droid, parts) { id, title, failed, key?, build = function(kit) return function(state) return { sections } end end }`. `kit` has `row(key)`, `save(key, value, back, done?)`, `shown`, `empty`, `locked_words`, `SelectRow { key, label?, description? }`, `SwitchRow { key, label, description }`, `SELECT_W`. A row's label defaults to `sd.<key>`; dotted keys need an explicit label.
+- All three pages read one `sd_get` answer: `session_defaults.rs` `page()` builds every row (Missions' by `missionOrchestratorModel` / `missionModelSettings.<field>`, the budget by `orchestratorCompactionTokenLimit`). A new saveable key goes into `ROWS`; a numeric one into `patch_for`'s number arm.
+- Droid fills `missionSettings` with its own models (`resolveMissionModelSettings`, `droid/packages/daemon-core/src/utils/settings.ts:524`); whether one was saved is `management.mission.<field>.source` (null = nobody).
+- The page fixture `ui/droid_session_defaults_fixture.luau` draws all three pages, one under the other; a test that opens a lower page's Select resizes the scene tall first, and picks an option inside the menu's visible part (a long menu scrolls).
 
 ## Testing on a real Droid
 
