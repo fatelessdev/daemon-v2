@@ -22,6 +22,14 @@
 --                                (Set defaults' Confirm, Q6, also asks
 --                                `effort`, `access` and several `options`);
 --                                Mission and Plan kept apart
+--   chat_modes.recalled(field, value)
+--                                what the new-chat page puts back of a
+--                                choice it kept: all of it but Mission, as
+--                                Factory's new session never recalls Mission
+--                                (`czd`'s `recalledInteraction`,
+--                                R:846018-846021); it is on only as New
+--                                Mission or the switch asks it (`ke`,
+--                                R:850483)
 --   chat_modes.defaults(session, plan, options)
 --                                the model picker's gear (hook M1) for
 --                                Droid: asks the plugin through
@@ -72,6 +80,15 @@ function M.with(provided: { [string]: any }, read: { [string]: any }): { [string
 	for k, v in read do
 		out[k] = v
 	end
+	return out
+end
+
+function M.recalled(field: string, value: any): any
+	if field ~= "options" or type(value) ~= "table" or value.missionMode == nil then
+		return value
+	end
+	local out = table.clone(value)
+	out.missionMode = nil
 	return out
 end
 
