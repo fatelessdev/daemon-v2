@@ -52,8 +52,10 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     Ok(json!({ "workstreams": [{ "chat": "c-lead", "title": "Port billing", "fields": super::workstream_settings::fields(&config, &models) }] }))
                 }
                 Ok(super::Asked::WorkstreamSettings(_)) => Ok(Json::Null),
-                // Session Defaults (B26b, B26c): the proxy's rows from a
-                // Droid answer, the same after a save.
+                // Session Defaults, Missions, Workstream Defaults (B26b-d):
+                // the proxy's rows from a Droid answer, the same after a
+                // save. Nobody saved the validator's model: Droid's own
+                // fills it in.
                 Ok(super::Asked::SessionDefaults(_)) => Ok(super::session_defaults::page(&json!({
                     "modelId": "opus",
                     "reasoningEffort": "high",
@@ -63,7 +65,13 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         { "id": "old", "displayName": "Old", "disabled": true },
                     ],
                     "compactionTokenLimitPerModel": { "haiku": 300000 },
-                    "management": { "interactionMode": { "disabled": true, "source": "project" } },
+                    "missionOrchestratorModel": "haiku",
+                    "missionSettings": { "workerModel": "opus", "validationWorkerModel": "gpt-6-1-sol", "skipScrutiny": true },
+                    "orchestratorCompactionTokenLimit": 300000,
+                    "management": {
+                        "interactionMode": { "disabled": true, "source": "project" },
+                        "mission": { "validationWorkerModel": { "disabled": false, "source": null } },
+                    },
                 }))),
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
@@ -244,7 +252,9 @@ fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
 /// Settings › Session Defaults (B26b, B26c; Factory's `Fzu`): its four
 /// sections with Factory's words, a locked row naming who manages it, an
 /// unavailable model marked, an override listed, a tier inheriting, and a
-/// pick saved by Droid's request field.
+/// pick saved by Droid's request field. Its siblings (B26d): Missions with
+/// `zQo`'s rows, the validator nobody saved shown as the orchestrator's
+/// (Q4); Workstream Defaults' budget a draft, saved only with Save.
 #[test]
 fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
     let told = Told::default();
@@ -255,15 +265,32 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
         "General", "Model and behavior defaults for new sessions.", "Default reasoning level", "Managed by project settings",
         "Promote Anthropic conversation caches to 1hr", "Spec Mode", "Spec save directory", "Compaction", "Default compaction token limit",
         "Haiku", "Add override", "Enable threshold compaction", "Subagent Task Models", "Light task model", "Inherit (Low)",
+        "Mission Defaults", "Orchestrator model", "Worker reasoning level", "Validator model", "Skip scrutiny", "Skip user testing",
+        "Orchestrator compaction budget", "300K",
     ] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
+    assert!(!tree.contains("gpt-6-1-sol"), "the validator nobody saved: {tree}");
+    assert!(!tree.contains("Discard"), "no draft yet: {tree}");
     app.click("role:button \"Default model\"");
     app.frames(5);
     assert!(app.tree().contains("Old (unavailable)"), "{}", app.tree());
     app.click("role:menuitem \"Haiku\"");
     app.frames(5);
     assert_eq!(asked(&told, "sd_set"), vec![json!({ "op": "sd_set", "key": "modelId", "value": "haiku" })], "{:?}", told.borrow());
+
+    // (The three pages one under the other: all of them on screen.)
+    app.ui.scene.borrow_mut().resize(1300., 4000.);
+    app.frames(5);
+    app.click("role:button \"Orchestrator compaction budget\"");
+    app.frames(5);
+    app.click("role:menuitem \"500K\"");
+    app.frames(5);
+    assert!(app.tree().contains("Discard"), "{}", app.tree());
+    assert_eq!(asked(&told, "sd_set").len(), 1, "a draft isn't saved: {:?}", told.borrow());
+    app.click("role:button \"Save\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "sd_set")[1], json!({ "op": "sd_set", "key": "orchestratorCompactionTokenLimit", "value": "500000" }), "{:?}", told.borrow());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

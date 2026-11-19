@@ -64,6 +64,10 @@ local Button = require("@ds/button")
 -- Session Defaults, in Settings under "Daemon" first, as Factory's nav has
 -- it (session_defaults.luau; B26b).
 require("./session_defaults")(zeron, droid, parts)
+-- Then Missions and Workstream Defaults, as Factory's nav orders them
+-- (mission_defaults.luau, workstream_defaults.luau; B26d).
+require("./mission_defaults")(zeron, droid, parts)
+require("./workstream_defaults")(zeron, droid, parts)
 -- Workstream settings, in Settings under "Daemon", and the leads' "Settings"
 -- (workstream_settings.luau; B22d).
 require("./workstream_settings")(zeron, droid, parts)

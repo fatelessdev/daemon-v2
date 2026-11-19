@@ -5,8 +5,9 @@
 //! user's own defaults, 5.29 Q10) and each row saved as it is picked with
 //! `UpdateDroidDefaults` (`daemon.update_session_defaults`). This file is
 //! the rules: the rows Factory draws from Droid's answer, and the patch a
-//! pick sends. General and Spec Mode now; Compaction and Subagent Task
-//! Models with B26c.
+//! pick sends: General, Spec Mode, Compaction and Subagent Task Models,
+//! and for the sibling pages (B26d) Mission Defaults (`zQo`) and Workstream
+//! Defaults' budget (row 91), read from the same answer.
 //!
 //! Left out, as Daemon has no Factory account (deviation 196): preference
 //! sync, the Droid Core model row, the legacy-model warning, hiding models
@@ -69,6 +70,15 @@ const ROWS: &[&str] = &[
     "compactionModel",
     "compactionThresholdCheckEnabled",
     "subagentAutonomyLevel",
+    "missionOrchestratorModel",
+    "missionOrchestratorReasoningEffort",
+    "missionModelSettings.workerModel",
+    "missionModelSettings.workerReasoningEffort",
+    "missionModelSettings.validationWorkerModel",
+    "missionModelSettings.validationWorkerReasoningEffort",
+    "missionModelSettings.skipScrutiny",
+    "missionModelSettings.skipUserTesting",
+    "orchestratorCompactionTokenLimit",
 ];
 
 /// The Task tool's tiers (`dfe`; GPUI's `subagent_defaults.rs` `Tier`), with
@@ -101,7 +111,7 @@ pub fn patch_for(key: &str, value: Json) -> Json {
         };
     }
     match key {
-        "compactionTokenLimit" => json!({ key: value.as_str().and_then(|v| v.parse::<u64>().ok()).map_or(value.clone(), Json::from) }),
+        "compactionTokenLimit" | "orchestratorCompactionTokenLimit" => json!({ key: value.as_str().and_then(|v| v.parse::<u64>().ok()).map_or(value.clone(), Json::from) }),
         "subagentAutonomyLevel" if value.as_str() == Some("inherit") => json!({ key: Json::Null }),
         _ => patch_of(key, value),
     }
@@ -198,7 +208,10 @@ fn text<'a>(defaults: &'a Json, key: &str) -> &'a str {
 /// Why a row is locked (`jm` R:797457 with `O9o` R:833008's words,
 /// I:3853-3857), or none.
 fn locked(defaults: &Json, key: &str) -> Json {
-    let lock = &defaults["management"][key];
+    lock_words(&defaults["management"][key])
+}
+
+fn lock_words(lock: &Json) -> Json {
     if lock["disabled"] != true {
         return Json::Null;
     }
@@ -387,6 +400,52 @@ fn subagents(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
     }
 }
 
+/// Mission Defaults (`zQo` R:1009447-1009920), keyed by the field each
+/// saves: the orchestrator's model (saved ?? the session's) and reasoning
+/// (?? High), the worker's (`missionSettings.workerModel` ?? the
+/// session's), the validator's, and the two switches (off unless saved).
+/// Locks come from `management.mission` (`Gz` R:1009364). The validator's
+/// model nobody saved shows as the orchestrator's (5.29 Q4, row 199), not
+/// Factory's `zTe` (GPT_6_1_SOL), which Droid's `resolveMissionModelSettings`
+/// fills in and a BYOK Droid can't run.
+fn missions(defaults: &Json, models: &[Json], session_model: &str, rows: &mut Map<String, Json>) {
+    let lock = |key: &str| lock_words(&defaults["management"]["mission"][key]);
+    let settings = &defaults["missionSettings"];
+    let orchestrator = defaults["missionOrchestratorModel"].as_str().unwrap_or(session_model);
+    let worker = settings["workerModel"].as_str().unwrap_or(session_model);
+    let validator_saved = !defaults["management"]["mission"]["validationWorkerModel"]["source"].is_null();
+    let validator = settings["validationWorkerModel"].as_str().filter(|_| validator_saved).unwrap_or(orchestrator);
+    let pair = [
+        ("missionOrchestratorModel", "orchestratorModel", orchestrator, "missionOrchestratorReasoningEffort", "orchestratorReasoningEffort", defaults["missionOrchestratorReasoningEffort"].as_str()),
+        ("missionModelSettings.workerModel", "workerModel", worker, "missionModelSettings.workerReasoningEffort", "workerReasoningEffort", settings["workerReasoningEffort"].as_str()),
+        (
+            "missionModelSettings.validationWorkerModel",
+            "validationWorkerModel",
+            validator,
+            "missionModelSettings.validationWorkerReasoningEffort",
+            "validationWorkerReasoningEffort",
+            settings["validationWorkerReasoningEffort"].as_str(),
+        ),
+    ];
+    for (model_key, model_lock, model, effort_key, effort_lock, effort) in pair {
+        let effort = effort.unwrap_or("high");
+        rows.insert(model_key.into(), json!({ "value": model, "choices": keep(models.to_vec(), model, model), "locked": lock(model_lock) }));
+        rows.insert(effort_key.into(), json!({ "value": effort, "choices": efforts(defaults, model, effort), "locked": lock(effort_lock) }));
+    }
+    for key in ["skipScrutiny", "skipUserTesting"] {
+        rows.insert(format!("missionModelSettings.{key}"), json!({ "on": settings[key] == true, "locked": lock(key) }));
+    }
+}
+
+/// Workstream Defaults' one row (row 91): the orchestrator compaction
+/// budget (`missionDefaultsV2Section` R:1031635), 500K unless saved
+/// (`LPl` R:502224), with Factory's limits and a saved one off the list
+/// kept by `Out`'s name.
+fn budget(defaults: &Json, rows: &mut Map<String, Json>) {
+    let saved = defaults["orchestratorCompactionTokenLimit"].as_u64().unwrap_or(500_000);
+    rows.insert("orchestratorCompactionTokenLimit".into(), limit_row(defaults, "orchestratorCompactionTokenLimit", saved));
+}
+
 /// The page's rows from Droid's answer, keyed by the request field each
 /// saves. A model the list lacks is kept, by its id (`Sx`).
 pub fn page(defaults: &Json) -> Json {
@@ -429,6 +488,8 @@ pub fn page(defaults: &Json) -> Json {
     rows.insert("specSaveDir".into(), spec_dir(defaults));
     compaction(defaults, &models, &mut rows);
     subagents(defaults, &models, &mut rows);
+    missions(defaults, &models, &model, &mut rows);
+    budget(defaults, &mut rows);
     json!({ "rows": rows, "empty": defaults["availableModels"].as_array().is_none_or(|l| l.is_empty()) })
 }
 
@@ -451,6 +512,41 @@ mod tests {
     }
 
     proptest! {
+        /// Mission Defaults' models, for any defaults: the validator's
+        /// model nobody saved shows as the orchestrator's (5.29 Q4), a saved
+        /// one as saved; the orchestrator's falls back to the session's
+        /// model and the worker's to the session's as Factory's (`zQo`);
+        /// every row's value is one of its choices (`Sx`).
+        #[test]
+        fn the_mission_rows_show_what_droid_runs(
+            session in prop::option::of("[a-c]"),
+            orchestrator in prop::option::of("[a-d]"),
+            worker in prop::option::of("[a-d]"),
+            validator in "[a-e]",
+            validator_source in prop::option::of(prop_oneof![Just("user"), Just("project")]),
+            listed in prop::collection::btree_set("[a-e]", 0..4),
+        ) {
+            let defaults = json!({
+                "modelId": session,
+                "availableModels": listed.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+                "missionOrchestratorModel": orchestrator,
+                "missionSettings": { "workerModel": worker, "validationWorkerModel": validator },
+                "management": { "mission": { "validationWorkerModel": { "disabled": false, "source": validator_source } } },
+            });
+            let page = page(&defaults);
+            let rows = &page["rows"];
+            let session_model = session.clone().or_else(|| listed.iter().next().cloned()).unwrap_or_default();
+            let orchestrator_shown = orchestrator.clone().unwrap_or(session_model.clone());
+            prop_assert_eq!(&rows["missionOrchestratorModel"]["value"], &json!(orchestrator_shown));
+            prop_assert_eq!(&rows["missionModelSettings.workerModel"]["value"], &json!(worker.clone().unwrap_or(session_model)));
+            let validator_shown = if validator_source.is_some() { validator.clone() } else { orchestrator_shown };
+            prop_assert_eq!(&rows["missionModelSettings.validationWorkerModel"]["value"], &json!(validator_shown));
+            for key in ["missionOrchestratorModel", "missionModelSettings.workerModel", "missionModelSettings.validationWorkerModel", "orchestratorCompactionTokenLimit"] {
+                let row = &rows[key];
+                prop_assert!(row["value"] == "" || row["choices"].as_array().unwrap().iter().any(|c| c["value"] == row["value"]), "{} not offered", key);
+            }
+        }
+
         /// A model's compaction override, added or removed: an added one is
         /// saved only as a whole number above 0, for that model alone; a
         /// removed one is gone; every other model's limit is as it was

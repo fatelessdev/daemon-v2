@@ -691,6 +691,30 @@
     "tier_heavy_model": "Heavy task model",
     "reasoning": "Reasoning level"
   },
+  "md": {
+    "title": "Missions",
+    "heading": "Mission Defaults",
+    "description": "Configure models for the mission orchestrator, workers, and validators. These choices apply to multi-agent missions.",
+    "failed": "Failed to load or save mission defaults.",
+    "orchestrator_model": "Orchestrator model",
+    "orchestrator_reasoning": "Orchestrator reasoning level",
+    "worker_model": "Worker model",
+    "worker_reasoning": "Worker reasoning level",
+    "validator_model": "Validator model",
+    "validator_reasoning": "Validator reasoning level",
+    "skip_scrutiny": "Skip scrutiny",
+    "skip_scrutiny_description": "Skip the scrutiny validation phase at milestone boundaries.",
+    "skip_user_testing": "Skip user testing",
+    "skip_user_testing_description": "Skip the user testing validation phase at milestone boundaries."
+  },
+  "wd": {
+    "title": "Workstream Defaults",
+    "failed": "Failed to load or save workstream defaults.",
+    "budget": "Orchestrator compaction budget",
+    "budget_description": "Applies to every workstream orchestrator, including running ones, whatever model it uses. Capped at the model’s context window.",
+    "discard": "Discard",
+    "save": "Save"
+  },
   "ws_settings": {
     "title": "Workstream settings",
     "menu": "Settings",
