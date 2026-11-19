@@ -57,6 +57,7 @@ Rules for this file (the user, 2026-11-10):
 - [few-high-value-tests](#few-high-value-tests): 2026-11-17 the user dropped mutation testing and wants few, high-value tests to save tokens; the banned list stays
 - [decide-from-code-dont-ask](#decide-from-code-dont-ask): Questions the code can answer (Factory's behaviour, a default, how a row reads) are decided and recorded, not put to the user; look choices aren't asked either (2026-11-18)
 - [follow-ups-to-the-builder](#follow-ups-to-the-builder): Send fixes and missing tests for a step back to the agent that built it (it holds the context), not to a fresh agent
+- [one-branch](#one-branch): Since 2026-11-19 everything lives on `daemon/droid` in the main checkout; worktrees only while two builders run, merged back and removed
 
 ## pwsh7-audit-gate
 
@@ -706,3 +707,12 @@ On 2026-11-18 (session 36), the user was annoyed at being asked where Create-wit
 
 **Why:** the 5-hour window is the constraint; re-deriving context is the expensive path.
 **How to apply:** a fix, missing test or review finding on a step goes to that step's builder via SendMessage while it's resumable; start a fresh agent only when the builder is gone or the work is unrelated. Related: [[research-on-fable-build-on-opus]].
+
+## one-branch
+
+*project*
+
+2026-11-19 (session 41), the user: "consolidate them all into 1 branch without losing any other extra work". `daemon/workstream-parity` (notes, memory, packaging), the zgx code branch `claude/zgx-upstream-merge-349f10` and the R35 fixes were merged into `daemon/droid` (`2b428fdd`, `4112f0f2`); those branches, the zgx worktree and the `daemon-v2-droid-carry` checkout are gone. The zgx worktree's git-ignored skill files (`zgx-test.ps1`, `wider/`, `journeys/`, `zgx/` helpers) were copied into the main checkout first. Kept: `droid/upstream` (Factory's pristine Droid). Side threads are in one backlog, `references/backlog.md`.
+
+**Why:** the user lost track of five or six parallel lines and wants one place for all work.
+**How to apply:** work on `daemon/droid` in `C:\Users\dashi\Documents\daemon-v2`, notes and code together. When two builders must run at once, give the second a short-lived worktree branch, merge it back as soon as it's reviewed, and remove the worktree and branch the same day. Never leave a branch or worktree behind at the end of a session. Related: [[droid-harness]], [[follow-ups-to-the-builder]].

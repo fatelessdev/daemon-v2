@@ -44,4 +44,23 @@ As R26's End: the table (item, PASS / FAIL / BLOCKED, one line of proof, screens
 
 ## Result
 
-(Filled in by the planning session.)
+2026-11-19, Haiku 5.5 at high, on `83bf8fbe` (before R35's fixes). Evidence `.claude/skills/verify-droid-harness/evidence/20261119T101329Z-r38-in-app/` (`checks.md`, shots). 37643 kept by 25092 before and after (`-Check` PASS). The planning session read `checks.md` and the archive guard's notes against the shots' names; the bugs went to a builder (session 41).
+
+| Item | Result | Proof |
+|---|---|---|
+| 1 branch field | PARTIAL | branch row "main", search, origin-sync gear, Create branch, Run in a worktree (Persistent, profile); no "Include origin branches" row (02-04) |
+| 1a worktree launch | PASS | worktree `~/.zeron/worktrees/d6cc1669/work` on `droid/kestrel-worktree-task` (git); the UI shows no folder (05) |
+| 1b branch switch | PASS | no dialog; `W` on `feature/kestrel` (06) |
+| 2, 2a, 2b Worktrees page, profiles, limit | PASS | 08, 13-15 |
+| 3 delete dialog | PASS | "Deleting this worktree will also archive 1 associated session.", Cancel kept it (16) |
+| 4 archive guard, worktree lead | **FAIL** | archived at once (17, 18); the managed list names the worktree's session "New Session", so the lead may not be the worktree's session |
+| 4 plain chat | PASS | archived at once (35, 36) |
+| 5, 5a Settings pages and a save | PASS | 21a-26, 22, 33 |
+| 6 picker gear, 7 cache row, 8 B26a model | BLOCKED | the scripted chat's picker showed only "Scripted" (27-8, 28-8, 29); 7: no turns after relaunch |
+| 9 Missions page, Mission mode, Plan off | PASS | 23b, 24, 25, 25a, 25b |
+| 9.3 readiness | BLOCKED | no onboarding dialog |
+| 9.4 accept the proposal | **FAIL** (BLOCKED in the report) | no Approve control, only a disabled "Request changes"; the turn stays "Musing" (27-9, 27b, 27c) |
+| 9.4a-d header, panel, mark | PARTIAL | header AWAITING INPUT 0/0, no Pause; Mission details but no Sessions tab; mark without a count (0 features) |
+| 10 reload | PARTIAL | header, mark, workstream back; Mission details tab not reopened |
+
+Also seen: the palette crashed once, "Something went wrong: duplicate virtual list child key", with "Spec desk" listed twice (19, 20).
