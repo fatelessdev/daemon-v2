@@ -85,7 +85,20 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     let first = json!({ "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true,
                         "editableConfig": { "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1" }, "redactedSecrets": [["apiKey"]] });
                     let second = json!({ "rawIndex": 1, "model": "glm-5", "provider": "anthropic", "isValid": false });
-                    let list = |models: Json| super::custom_models::page(&json!({ "models": models, "revision": "r1" }));
+                    // (With the OpenCode Go allowance as the engine answers it,
+                    // the week 85% used once a Go key is kept: B26g.)
+                    let list = |models: Json| {
+                        let listing = json!({ "models": models, "revision": "r1" });
+                        let go = listing["models"].as_array().unwrap().iter().any(|m| m["baseUrl"].as_str().is_some_and(super::custom_model_editor::is_go_base_url));
+                        let usage = json!({ "configured": go, "usage": if go { json!({ "meters": [
+                            { "label": "5 hours", "percent": 12.0, "limited": false },
+                            { "label": "Weekly", "percent": 85.0, "limited": false },
+                            { "label": "Monthly", "percent": 40.0, "limited": false },
+                        ] }) } else { Json::Null } });
+                        let mut page = super::custom_models::page(&listing);
+                        page["go"] = super::go_usage::section(&listing, &Ok(usage));
+                        page
+                    };
                     let view = |e: &Option<Editor>| e.as_ref().map_or(Json::Null, |e| json!({ "editor": e.view() }));
                     let mut open = editor.borrow_mut();
                     match op {
@@ -106,7 +119,7 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                             Some(params) => {
                                 *open = None;
                                 heard.borrow_mut().push(("upsert".into(), params.clone()));
-                                let added = json!({ "rawIndex": 2, "model": params["model"], "provider": params["provider"], "displayName": params["configuration"]["displayName"], "isValid": true, "editableConfig": {} });
+                                let added = json!({ "rawIndex": 2, "model": params["model"], "provider": params["provider"], "displayName": params["configuration"]["displayName"], "baseUrl": params["configuration"]["baseUrl"], "isValid": true, "editableConfig": {} });
                                 Ok(json!({ "list": list(json!([first, second, added])) }))
                             }
                             None => Ok(view(&open)),
@@ -365,6 +378,7 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     assert_eq!(asked(&told, "cm_remove"), vec![json!({ "op": "cm_remove", "index": 1, "model": "glm-5", "revision": "r1" })], "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.tree().contains("Custom Models · 1")), "{}", app.tree());
     assert!(!app.tree().contains("button \"Remove glm-5\""), "{}", app.tree());
+    assert!(!app.tree().contains("OpenCode Go usage"), "no Go model, no key: {}", app.tree());
 
     app.click("#droid-cm-add");
     assert!(app.wait_until(|a| a.tree().contains("Add Custom Model")), "{}", app.tree());
@@ -384,6 +398,12 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     let config = &upsert[0]["configuration"];
     assert_eq!((config["model"].as_str(), config["apiKey"].as_str(), config["baseUrl"].as_str()), (Some("deepseek-v4.1-flash"), Some("oc_sk_test"), Some("https://opencode.ai/inference/go/openai/v1")), "{upsert:?}");
     assert_eq!(upsert[0]["expectedRevision"], "r1");
+    // The Go model saved: its allowance under the list (deviation 109).
+    let tree = app.tree();
+    assert!(tree.contains("OpenCode Go usage"), "{tree}");
+    for (window, used) in [("5 hours", "12%"), ("Weekly", "85%"), ("Monthly", "40%")] {
+        assert!(tree.contains(window) && tree.contains(used), "{window} {used}: {tree}");
+    }
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

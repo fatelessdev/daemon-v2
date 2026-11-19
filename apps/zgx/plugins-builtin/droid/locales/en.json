@@ -746,7 +746,11 @@
     "keep_provider": "Keep current provider",
     "change_provider": "Change provider",
     "change_retained": "Your model ID and compatible settings are retained. Transport-specific credentials and connection fields may be removed. Review the new provider before using it.",
-    "change_bearer": "Anthropic Bearer mode will be removed. The new API format uses its default authentication transport."
+    "change_bearer": "Anthropic Bearer mode will be removed. The new API format uses its default authentication transport.",
+    "go_title": "OpenCode Go usage",
+    "go_window_resets": "{window}: {words}",
+    "go_none": "This key's OpenCode workspace has no Go subscription.",
+    "go_unconfigured": "Save an OpenCode Go model with its key to see its limits here."
   },
   "ws_settings": {
     "title": "Workstream settings",

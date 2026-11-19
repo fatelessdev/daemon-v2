@@ -106,6 +106,7 @@ mod custom_model_editor;
 mod custom_model_form;
 mod custom_models;
 mod custom_models_bridge;
+mod go_usage;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]

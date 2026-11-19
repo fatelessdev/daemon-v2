@@ -1110,6 +1110,13 @@ end
 -- is: asked for as it's first seen. An agent that keeps a login per model
 -- provider shows only the model's provider's: switching its ChatGPT
 -- account never touches its Claude one.
+--
+-- Daemon (hook A1, findings 5.29 Q8): an agent's accounts for a model that
+-- the agent itself doesn't report, as a plugin publishes them
+-- (`chat.model_accounts`, `{ [harness] = { [model] = { account } } }`, rows
+-- shaped as `agents.on_device`'s): OpenCode Go's allowance for a Droid model
+-- on OpenCode Go (apps/zgx/src/plugins/droid/go_usage.rs).
+local more_accounts = ui.shared("chat.model_accounts", {} :: { [string]: { [string]: { any } } })
 function M.model_accounts(device: () -> string?): any
 	ui.effect(function()
 		agents.watch_device(account_key(device()))
@@ -1120,12 +1127,13 @@ function M.model_accounts(device: () -> string?): any
 	end
 	return {
 		accounts = function(harness: string, model: string, provider: string?): { any }?
-			local all = listed(harness)
+			local more = (more_accounts:get()[harness] or {})[model]
+			local all = more or listed(harness)
 			if not all then
 				return nil
 			end
 			local list = all
-			if provider and per_provider(harness, all) then
+			if not more and provider and per_provider(harness, all) then
 				list = {}
 				for _, a in all do
 					if a.provider == provider then

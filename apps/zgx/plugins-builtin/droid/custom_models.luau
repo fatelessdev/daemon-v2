@@ -21,6 +21,8 @@ local EmptyState = require("@ds/empty_state")
 local skeleton = require("@ds/skeleton")
 local Badge = require("@ds/badge").Badge
 local Icon = require("@ds/icon")
+local progress = require("@ds/progress")
+local provider_card = require("@ds/provider_card")
 
 local PAGE = "custom_models"
 
@@ -145,6 +147,64 @@ return function(zeron, droid, parts)
 				return now ~= nil and now.revision ~= nil and not removing:get()
 			end
 
+			-- Daemon (deviation 109): the OpenCode Go allowance under the list, as
+			-- GPUI's page drew it (`render_go_usage`): each window's meter in the
+			-- accounts' look (ds/provider_card's), their resets over them, or
+			-- why there are none. From go_usage.rs `section`.
+			local function go_meter(w: any): Node
+				local tone = if w.used >= 0.95 then "danger" elseif w.used >= 0.8 then "warning" else "accent"
+				return ui.row {
+					gap = "$space.2",
+					items = "center",
+					ui.text { w.label, w = 64, shrink = 0, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+					ui.div {
+						w = 160,
+						shrink = 0,
+						progress.ProgressBar { value = function(): number
+							return w.used
+						end, tone = tone :: any, size = "thin", w_full = true, label = w.label },
+					},
+					ui.text {
+						`{math.floor(w.used * 100 + 0.5)}%`,
+						w = 34,
+						shrink = 0,
+						align = "right",
+						tabular = true,
+						text_size = "$font.size.xs",
+						line_height = "$font.line.xs",
+						color = if tone == "accent" then "$text.tertiary" else `$zeron.tone.{tone}.ink`,
+					},
+				}
+			end
+			local function go_section(go: any): Node?
+				if not go then
+					return nil
+				end
+				local body: { Node } = {}
+				local function note(text: string)
+					table.insert(body, ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
+				end
+				if go.state == "ok" then
+					local resets: { string } = {}
+					for _, w in go.meters or {} do
+						local words = provider_card.reset_words(w.resets)
+						table.insert(resets, if words then zeron.s("cm.go_window_resets", { window = w.label, words = words }) else w.label)
+					end
+					note(table.concat(resets, " · "))
+					for _, w in go.meters or {} do
+						table.insert(body, go_meter(w))
+					end
+				elseif go.state == "error" then
+					note(go.error or "")
+				else
+					note(zeron.s(if go.state == "none" then "cm.go_none" else "cm.go_unconfigured"))
+				end
+				return SettingsUI.Section {
+					title = zeron.t("cm.go_title"),
+					SettingsUI.Group { ui.column { id = "droid-cm-go", gap = "$space.2", p = "$space.4", table.unpack(body) } },
+				}
+			end
+
 			local function model_row(row: any): Node
 				return SettingsUI.Row {
 					label = row.name,
@@ -249,6 +309,7 @@ return function(zeron, droid, parts)
 						},
 						table.unpack(body),
 					},
+					if now then go_section(now.go) else nil,
 				})
 			end, { w_full = true, items = "center" })
 

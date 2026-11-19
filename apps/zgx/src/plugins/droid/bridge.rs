@@ -42,6 +42,8 @@ impl Bridge {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
         self.droid.borrow_mut().shared.insert(id.to_string(), shared);
+        // (The OpenCode Go allowance, for the chip's ring: go_usage.rs.)
+        self.me().droid_go_usage();
         let me = Rc::downgrade(&self.me());
         let plugin = id.to_string();
         host.async_action(format!("plugin.{id}.droid_call"), {

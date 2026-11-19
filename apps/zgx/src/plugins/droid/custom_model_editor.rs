@@ -321,12 +321,17 @@ impl Editor {
 /// `GO_BASE_URL`, `is_go_base_url`).
 const GO_BASE_URL: &str = "https://opencode.ai/inference/go";
 
+/// Whether a base URL is OpenCode Go's (the allowance covers only those).
+pub fn is_go_base_url(url: &str) -> bool {
+    let url = url.trim().trim_end_matches('/');
+    url == GO_BASE_URL || url.starts_with(&format!("{GO_BASE_URL}/"))
+}
+
 /// The OpenCode Go credential Daemon keeps for the allowance, from a saved
 /// configuration on Go's endpoint (`SetOpenCodeGoKey`; deviation 109).
 pub fn go_key(params: &Json) -> Option<Json> {
     let config = &params["configuration"];
-    let url = config["baseUrl"].as_str()?.trim().trim_end_matches('/');
-    if !(url == GO_BASE_URL || url.starts_with(&format!("{GO_BASE_URL}/"))) {
+    if !is_go_base_url(config["baseUrl"].as_str()?) {
         return None;
     }
     let key = config["apiKey"].as_str().filter(|k| !k.is_empty())?;

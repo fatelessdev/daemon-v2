@@ -4,17 +4,44 @@
 //! daemon. The open editor is kept here, one at a time as Factory's modal.
 //! After a removal or a save the engine lists Droid's catalog again (row
 //! 195) and the composer's own copy is read again, so the picker follows.
+//! Each listing also reads the OpenCode Go allowance (go_usage.rs): the
+//! page's meters, and the window's `chat.model_accounts` for the chip's ring,
+//! read every `go_usage::POLL` as well.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use serde_json::{Value as Json, json};
+use zgx_script::Shared;
 
-use super::super::{Bridge, call};
+use super::super::{Bridge, call, json_value};
+use super::go_usage;
 use super::custom_model_editor::{self as editor, Editor};
 use super::custom_model_form::Summary;
 use super::custom_models::{self as cm, Op};
 
 static OPEN: Mutex<Option<Editor>> = Mutex::new(None);
+
+thread_local! {
+    /// The window's `chat.model_accounts`, once the poll started.
+    static ACCOUNTS: RefCell<Option<Shared>> = const { RefCell::new(None) };
+}
+
+/// The allowance read for a listing: the window's accounts set from it, and
+/// the page's section.
+async fn go_read(listing: &Json) -> Json {
+    let usage = call(go_usage::USAGE, json!({})).await;
+    if let Ok(usage) = &usage {
+        let accounts = json_value(&go_usage::accounts(listing, usage));
+        ACCOUNTS.with(|a| {
+            if let Some(shared) = a.borrow().as_ref() {
+                shared.set(accounts);
+            }
+        });
+    }
+    go_usage::section(listing, &usage)
+}
 
 async fn daemon(method: &str, params: Json) -> Result<Json, String> {
     call(cm::DAEMON_CALL, json!({ "method": method, "params": params })).await
@@ -33,15 +60,43 @@ async fn suggest() {
     }
 }
 
+/// A listing as the page draws it, with the allowance's section.
+async fn shown(listing: &Json) -> Json {
+    let mut page = cm::page(listing);
+    page["go"] = go_read(listing).await;
+    page
+}
+
 impl Bridge {
+    /// The allowance read every `go_usage::POLL` while the window lives
+    /// (GPUI's ring's poll); once, however many plugins have a Droid.
+    pub(super) fn droid_go_usage(self: &Rc<Self>) {
+        if ACCOUNTS.with(|a| a.borrow().is_some()) {
+            return;
+        }
+        let shared = self.host.shared(go_usage::ACCOUNTS, json_value(&json!({})));
+        ACCOUNTS.with(|a| *a.borrow_mut() = Some(shared));
+        self.tasks.spawn(async move {
+            loop {
+                if let Ok(listing) = daemon(cm::LIST, json!({})).await {
+                    go_read(&listing).await;
+                }
+                zgx::timer::sleep(go_usage::POLL).await;
+            }
+        });
+    }
+
     pub(super) async fn droid_custom_models(op: Op) -> Result<Json, String> {
         match op {
-            Op::List => daemon(cm::LIST, json!({})).await.map(|l| cm::page(&l)).map_err(|e| cm::words(&e, cm::LOAD_FAILED)),
+            Op::List => {
+                let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
+                Ok(shown(&listing).await)
+            }
             Op::Remove { index, model, revision } => {
                 let after = daemon(cm::DELETE, cm::delete_params(index, &model, &revision)).await.map_err(|e| cm::words(&e, cm::REMOVE_FAILED))?;
                 crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
                 // Droid answers with the list as it now is (`FDo`).
-                Ok(cm::page(&after))
+                Ok(shown(&after).await)
             }
             // The editor opens on the list as Droid has it now (its
             // revision is what a save must name).
@@ -74,7 +129,7 @@ impl Bridge {
                         }
                         *OPEN.lock().unwrap() = None;
                         crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
-                        Ok(json!({ "list": cm::page(&answer) }))
+                        Ok(json!({ "list": shown(&answer).await }))
                     }
                     Err(error) => {
                         if let Some(open) = OPEN.lock().unwrap().as_mut() {
