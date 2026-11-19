@@ -8,10 +8,14 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > **State as of 2026-11-19, end of session 42: B28 merged; R39/R40's bugs fixed headless (A `9a67d6ed`, E `bdae131a`, C `2e454282`, the timer flaw `d33cc56f` + `6ee5988a`).**
 >
-> **Next: run `briefs/R41-in-app-check.md`** (a Haiku check). Its first try was blocked because the auto-mode permission check refused to launch `wider/serve.ts`; get the user's OK for that launch first.
+> **R41 ran at the end of session 42** (`briefs/R41-in-app-check.md`, Result checked against shots 10 and 23). PASS: no duplicate-key banner (E), the Plan tab opens by itself, the palette after a restore (bug 6), Approve Mission and its tab. **Nothing it found is fixed yet (the user's word).**
 >
-> Then:
-> - fix what R41 finds;
+> **Next: fix what R41 found, in this order** (details and repros in its Result):
+> 1. A seeded lead never shows in the Workstreams section (blocked R41 item 2: the attention card and A's waiting words).
+> 2. C still fails, and worse: after a relaunch the accepted mission's chat has no Mission details tab **and no header**.
+> 3. Smaller: the mission header stays "AWAITING INPUT" after Approve; a new chat starts with Mission on; the palette keeps its last query; two design-lint lines (`updates.luau:861`, `lead_cards.luau:129`); the rig's `b5_wake_lead.ts` import path.
+>
+> Then rerun R41's items 2 and 5 (reload and loops pill). Then:
 > - add tests for the Agents-tab and files-link timer fixes;
 > - housekeeping: merge `briefs/b27-keep.md` and `briefs/B28-handoff.md` into `reference/`, then the upstream Zeron merge.
 >
