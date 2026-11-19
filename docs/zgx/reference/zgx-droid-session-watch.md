@@ -20,6 +20,9 @@ sources:
   - apps/zgx/ui/screens/chat/session.luau
   - apps/zgx/ui/ds/transcript.luau
   - apps/zgx/ui/droid_status_line_fixture.luau
+  - apps/zgx/plugins-builtin/droid/loops.luau
+  - apps/zgx/src/plugins/droid/automations_bridge.rs
+  - apps/zgx/src/plugins/droid/loops.rs
 ---
 
 Written by B7's builder (2026-11-15), committed in `70d36d8e`. Checked again at B12's commit (session 19): B11 and B12 added their own actions and per-workstream counters beside these (`droid.luau` `per_team`), and nothing in this chain moved; `droid.session(chat)` is `droid.luau` 262, `droid.turn_word` 348.
@@ -44,3 +47,13 @@ Written by B7's builder (2026-11-15), committed in `70d36d8e`. Checked again at 
 - `zgx test ui` (the Luau `ui/tests/*.test.luau` runner) isn't installed on this laptop; the hook is covered by the headless page test `page_tests.rs` `the_status_line_stands_in_its_own_chats_working_word` with `ui/droid_status_line_fixture.luau` (two chats, real `TurnGlue`).
 - Factory's strings were checked in `references/re/factory-re/extracted`: "Compressing session history. The session will continue automatically when done." and "Retrying the model request (attempt ${t.attempt})...".
 - Deviation row 43 covers the placement (GPUI and zgx).
+
+## The loops pill (B28a, `bc374114`; checked at `e2c791d9`)
+
+- **Rules:** `src/plugins/droid/loops.rs`, the frozen GPUI `crates/ui/src/harness/loops.rs` carried over. `published(loops, stale, busy)` gives `{ pill = { summary, running?, tone, pulsing }, count, stale, rows }`. `busy_of(asked)` names the `(chat, cron)` that a `session_act` pauseLoop/resumeLoop/stopLoop holds busy.
+- **Publishing:** `session_watch.rs` `entry()` adds `loops` to `sessions[chat]`. `Sessions::loop_busy(chat, cron, on)` holds a row busy (Factory's `pendingLoopIds`). `automations_bridge.rs` `droid_answer` sets it before the call and clears it after, beside the automations' `pausing`.
+- **Drawing:** `plugins-builtin/droid/loops.luau`, placed `after` `hook:chat.composer.head`. It draws the pill (a secondary sm Button) and its popover list; the rows are redrawn on a string digest. A refused action shows the toast "Failed to update loop: {why}".
+  - Lists use `role = "group"`: zgx has no `region` role.
+- **Words:** the `loops.*` block in `plugins-builtin/droid/locales/en.json`.
+- **Test:** `page_tests.rs` `the_status_line_stands_in_its_own_chats_working_word` checks B28a's pill, list, busy row and refused Stop. Fixture: `ui/droid_status_line_fixture.luau`, which has a `chat.composer.head` div.
+- Not yet seen with a loops chat the app lists (R41 item 5 BLOCKED).
