@@ -63,3 +63,48 @@ fn a_plugins_finds_show_as_sessions_with_their_snippets_and_open_through_it() {
     assert!(app.wait_until(|_| !opened.borrow().is_empty()), "{}", app.tree());
     assert_eq!(opened.borrow()[0], json!({ "plugin": "droid", "row": "s-1" }));
 }
+
+/// R38 bug 6: the palette fed one row twice does not fail ("duplicate
+/// virtual list child key"). A chat just restored from Archived, still in
+/// the archived listing as the host next publishes it, matches a search
+/// twice (`session:<chat>`); a plugin that finds one session twice gives
+/// `find:<plugin>:<row>` twice. Each is listed once.
+#[test]
+fn the_palette_lists_a_row_given_twice_once() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
+    let mut app = TestApp::new(move |runtime| {
+        let host = ScriptHost::new(runtime, path.clone());
+        host.async_action("plugins.palette_search", move |_query: Value| {
+            let row = json!({ "plugin": "droid", "id": "s-1", "label": "Cache the build", "section": "In Sessions", "hint": "3 matches" });
+            let rows = json!([row.clone(), row]);
+            async move { Ok::<_, String>(json_value(&rows)) }
+        });
+        host
+    });
+    app.ui.scene.borrow_mut().resize(1240., 820.);
+    app.frames(30);
+    assert_eq!(app.error(), None, "the shell failed");
+    // "Fix the build" (a1) in the chats and, still, in the archived listing.
+    let sessions = app.host.shared("sessions", Value::Nil);
+    let mut now = value_json(&sessions.signal().with_untracked(Value::clone));
+    let a1 = now["chats"].as_array().unwrap().iter().find(|c| c["id"] == "a1").cloned().expect("a1 listed");
+    now["archived"].as_array_mut().unwrap().push(a1);
+    sessions.set(json_value(&now));
+    app.frames(5);
+
+    assert!(app.host.run_command("shell.palette"));
+    assert!(app.wait_until(|app| app.find(FIELD).is_some()), "the palette never opened");
+    app.frames(10);
+    app.type_text(FIELD, "build");
+    assert!(app.wait_until(|app| app.tree().contains("Cache the build")), "{:?} {}", app.error(), app.tree());
+    app.frames(10);
+    assert_eq!(app.error(), None);
+    // (The palette's list alone: the sidebar lists the chat too.)
+    let tree = app.tree();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut lines = tree.lines().skip_while(|l| !l.contains("#palette-list"));
+    let head = lines.next().unwrap_or_else(|| panic!("no list: {tree}"));
+    let list: String = lines.take_while(|l| indent(l) > indent(head)).collect::<Vec<_>>().join("\n");
+    assert_eq!(list.matches("\"Fix the build\"").count(), 1, "{list}");
+    assert_eq!(list.matches("\"Cache the build\"").count(), 1, "{list}");
+}

@@ -834,7 +834,16 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local matched: { Item } = {}
 		local new_hits: { [string]: { [string]: { number } } } = {}
+		-- (Daemon, R38 bug 6: each id listed once, the first given: a row is
+		-- keyed by its id, and the list fails on a key it meets twice. A
+		-- chat just unarchived can be in both of the host's lists for a
+		-- moment; a plugin can find one session twice.)
+		local listed: { [string]: boolean } = {}
 		for _, item in pool do
+			if listed[item.id] then
+				continue
+			end
+			listed[item.id] = true
 			local order = placed[item]
 			local archived = item.session ~= nil and item.session.archived == true
 			local s = 0
@@ -889,6 +898,10 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				if i > SEARCH_MOST then
 					break
 				end
+				if listed[item.id] then
+					continue
+				end
+				listed[item.id] = true
 				local kind = scope_of(item)
 				n_all += 1
 				n_kind[kind] = (n_kind[kind] or 0) + 1
