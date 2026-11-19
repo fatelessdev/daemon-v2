@@ -6,7 +6,26 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move from GPUI to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-19, end of session 41 (one branch; R38 run; R38 bug 1 fixed; B28 stopped mid-build).**
+> **State as of 2026-11-19, session 42: B28 built and merged; R38's fixes settled. Next: the round's in-app check.**
+>
+> - **Done in session 42** (two Opus builders in parallel, both reviewed):
+>   - **B28 merged** into `daemon/droid` (`f4432f7a`): `bc374114` the loops pill (B28a), `e2c791d9` the sidebar's Workstreams section after Pinned (B28b, hook W1 in `ui/ds/sidebar.luau`; the old Workstreams page retired; row 116 closed, row 217 added). The keep-file is `briefs/B28-handoff.md` (merge it into `reference/`). Its worktree and branch are removed.
+>   - **R38's fixes settled** (`briefs/R38-fixes-handoff.md`): bug 6 fixed (`453c16ad`, the palette lists each id once). Bug 2 is not a Daemon bug: the test window filled the whole monitor, so the approval bar sat under the taskbar; `front.ps1` (git-ignored) now fits the window to the work area, not yet run. Bug 3: no gap found in the code, so it goes to the in-app check.
+>   - **Open for the user:** row 217. The Workstreams section has Zeron's title (it folds), with no Factory "…" menu (Hide section, New section). That was the builder's call, not the user's.
+> - **Next:** the round's in-app check (Haiku), with these items:
+>   - B28's pill and section, and 5.32's "after A/B" items;
+>   - R38 bug 2 with the fitted window: Approve Mission, then the mission starts;
+>   - bug 3: an accepted mission's tab after a relaunch;
+>   - bug 1: R38 items 1a and 4;
+>   - R38's BLOCKED items 6, 7, 8, 9.3, 9.4b;
+>   - R35 items 1c and 4;
+>   - B17d's folds.
+>
+>   Then fix what it finds, then the housekeeping:
+>   - merge `briefs/b27-keep.md` and `B28-handoff.md` into `reference/`;
+>   - the upstream Zeron merge.
+>
+> **Session 41's state, older:**
 >
 > - **One branch now (the user, session 41):** everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2` (merges `2b428fdd`, `4112f0f2`). The zgx worktree, `daemon/workstream-parity`, `claude/*` and the `daemon-v2-droid-carry` checkout are gone; only `droid/upstream` is kept. **Wherever older notes say "the zgx worktree" or "the zgx branch", read the main checkout and `daemon/droid`.** Memory `one-branch`. Nothing pushed (`daemon/droid` is about 1,580 commits ahead of origin). An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is left, held open by some process: delete it when it lets go.
 > - **Done in session 41:** B27's keep-file is `reference/zgx-droid-worktrees.md`; hook A1 is in `apps/zgx/docs/plugins.md`; **R35's three fixes** (`8f993387` waiting words and liveness, `36b6b708` the stuck "Sending…", `850e331c` row 216), headless only (335 passed); **R38** ran (`briefs/R38-in-app-check.md`, Result); the testing policy is on `daemon/droid` with fast-check (`b3050dcc`); **the new `droid.exe` (row 199's validator and worker fallback) is installed** in `~/bin` and the user's Droid on 37643 was restarted from it (pid 26896, the user's word); the side threads are one backlog, `references/backlog.md`; evidence older than R37 deleted.
