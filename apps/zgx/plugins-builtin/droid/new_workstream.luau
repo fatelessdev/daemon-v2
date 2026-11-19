@@ -101,7 +101,7 @@ local field_button = ui.component(function(props: any): Node
 		return props.invalid ~= nil and props.invalid()
 	end
 	return ui.button {
-		id = props.id,
+		id = props.button_id,
 		label = props.label,
 		h = control.H.md,
 		w = if props.square then control.H.md else nil,
@@ -341,7 +341,7 @@ return function(zeron, droid, parts)
 							label = symbol_label,
 							trigger = function(menu: any): Node
 								return field_button {
-									id = "droid-new-workstream-symbol",
+									button_id = "droid-new-workstream-symbol",
 									label = symbol_label,
 									menu = menu,
 									square = true,
@@ -422,7 +422,7 @@ return function(zeron, droid, parts)
 						},
 						trigger = function(menu: any): Node
 							return field_button {
-								id = "droid-new-workstream-folder",
+								button_id = "droid-new-workstream-folder",
 								label = zeron.t("new_workstream.working_directory"),
 								menu = menu,
 								invalid = function(): boolean
@@ -564,7 +564,7 @@ return function(zeron, droid, parts)
 						items = "start",
 						Icon { name = card[1] :: any, size = 16 },
 						ui.column {
-							gap = "$space.0_5",
+							gap = "$zeron.space.hair",
 							min_w = 0,
 							Text { zeron.t(`launch.{card[2]}_title`), style = "body" },
 							Text { zeron.t(`launch.{card[2]}_body`), style = "caption", tone = "tertiary" },

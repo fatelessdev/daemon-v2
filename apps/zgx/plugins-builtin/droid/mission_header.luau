@@ -31,7 +31,7 @@ local ProgressBar = require("@ds/progress").ProgressBar
 
 -- `nLo`'s tones as Zeron's (as the Missions page has them).
 local TONE: { [string]: string } = { active = "accent", done = "success", paused = "neutral", waiting = "warning" }
-local DOT: { [string]: string } = { active = "$accent.solid", done = "$success.solid", paused = "$text.tertiary", waiting = "$warning.solid" }
+local DOT: { [string]: string } = { active = "$accent", done = "$success", paused = "$text.tertiary", waiting = "$warning" }
 
 -- `e3r`: hh:mm:ss.
 local function clock(ms: number?): string

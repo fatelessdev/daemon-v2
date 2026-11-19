@@ -136,7 +136,7 @@ return function(zeron: any, droid: any)
 	-- `onUpdateSettings({ modelId, reasoningEffort })`); a level moved, alone.
 	-- What the picker fills in itself (an unset level shown as the model's
 	-- own) is no pick and isn't sent.
-	local ModelRow = ui.component(function(props: { id: string, label: string, model: () -> string?, effort: () -> string?, send: (model: string?, effort: string?) -> () }): Node
+	local ModelRow = ui.component(function(props: { row_id: string, label: string, model: () -> string?, effort: () -> string?, send: (model: string?, effort: string?) -> () }): Node
 		local held_model = follow(props.model)
 		local held_effort = follow(props.effort)
 		local model = {
@@ -175,7 +175,7 @@ return function(zeron: any, droid: any)
 			end,
 		}
 		return ui.row {
-			id = props.id,
+			id = props.row_id,
 			w_full = true,
 			items = "center",
 			justify = "between",
@@ -426,7 +426,7 @@ return function(zeron: any, droid: any)
 			return section(
 				heading(zeron.t("mission.models.title")),
 				ModelRow {
-					id = "droid-mission-model-orchestrator",
+					row_id = "droid-mission-model-orchestrator",
 					label = zeron.s("mission.models.orchestrator"),
 					model = function(): string?
 						return own:get().model
@@ -443,7 +443,7 @@ return function(zeron: any, droid: any)
 					end,
 				},
 				ModelRow {
-					id = "droid-mission-model-worker",
+					row_id = "droid-mission-model-worker",
 					label = zeron.s("mission.models.worker"),
 					model = model_of("worker"),
 					effort = effort_of("worker"),
@@ -452,7 +452,7 @@ return function(zeron: any, droid: any)
 					end,
 				},
 				ModelRow {
-					id = "droid-mission-model-validator",
+					row_id = "droid-mission-model-validator",
 					label = zeron.s("mission.models.validator"),
 					model = model_of("validator"),
 					effort = effort_of("validator"),

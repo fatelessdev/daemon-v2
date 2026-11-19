@@ -39,7 +39,8 @@ local TONES: { [string]: any } = {
 	left = { token = "text", alpha = 0.11 },
 	right = { token = "text", alpha = 0.07 },
 	wall = { token = "text", alpha = 0.07 },
-	outline = "$border.strong",
+	-- (Quoted: a stroke's colour by name, not the `outline` style.)
+	["outline"] = "$border.strong",
 	slot = "$border",
 }
 
