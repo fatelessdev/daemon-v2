@@ -1,7 +1,7 @@
 ---
-title: The sidebar's Workstreams section on zgx (B28b, hook W1)
+title: The sidebar's Workstreams section on zgx (B28b, hook W1), and the leads it draws
 kind: builder's notes (not a finding)
-checked: e2c791d99d7c7d3e8e1d3fedeabba17b6698c8d4
+checked: 26417de422a29327ac1dbbf74a03570244b921cf
 sources:
   - apps/zgx/src/plugins/droid.rs
   - apps/zgx/src/plugins/grants.rs
@@ -11,6 +11,11 @@ sources:
   - apps/zgx/plugins-builtin/droid/workstreams_section.luau
   - apps/zgx/plugins-builtin/droid/new_workstream.luau
   - apps/zgx/docs/plugins.md
+  - apps/zgx/src/plugins/droid/bridge.rs
+  - apps/zgx/src/plugins/droid/automations_bridge.rs
+  - apps/zgx/src/plugins/droid/session_search.rs
+  - apps/zgx/plugins-builtin/droid/session_search.luau
+  - apps/zgx/ui/screens/shell/palette_finds.luau
 ---
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. From B28's keep-file (B28b `e2c791d9`, merged `f4432f7a`). Factory sources are named in each file's head comment and the commit messages; research in findings 5.32 B. The proxy's listing and re-read are in `zgx-droid-roster.md` ("Where each piece is", `bridge.rs`).
@@ -43,6 +48,14 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. From B28's kee
 - **Docs:** `apps/zgx/docs/plugins.md`, section "The sidebar's Workstreams section (Daemon, hook W1)".
 - **Deviations:** row 116 is closed; row 217 is added (Zeron's section title, with no menu and no "Beta").
 
+## A lead Droid made, in the app (R41 part A; deviation 218)
+
+- **When the listing is read** (`src/plugins/droid/bridge.rs`): while anything holds `droid_watch` (the section's plugin does, so always while the window shows), `ListMissionsV2` is read on each showing (`droid_held`), every `REFRESH` (30 s; `PACE` while a roster shows, `droid_refresh`), when the window comes to the front (`droid_follow`), and when a broadcast names a session not listed (`Heard::Unlisted` → `droid_list`). A lead Droid makes after launch is listed within one of those.
+- **Which leads are drawn:** `droid.rs` `workstreams()` (~893) makes a row for every listed lead, its `chat` the first chat on this device whose `harnessSessionId` is the lead. `workstreams_section.luau` and `droid_workstreams.luau` keep only rows with a `chat` (Zeron's sidebar rows are chat ids). A lead no chat holds (made straight on Droid, as the rig's seed makes it) is listed but drawn nowhere. The user kept that (deviation 218; Factory lists every unarchived session with messages, R:1058103-1058116).
+- **How such a lead gets a chat:** the palette. Droid's content search (`session_search.rs`, `SearchDroidSessions` → `daemon.search_sessions`, titles too) gives the "In Sessions" rows, after Zeron's own finds and files (`ui/screens/shell/palette_finds.luau`). Choosing one (`session_search.luau` → `droid.search_open` → `automations_bridge.rs` `open_session`) opens the chat holding it, else makes one bound with `Bound::Run` (no `mission_v2` option, as the GPUI shell's `open_droid_search_hit`). The lead is then in the section.
+- `droid.workstream.open` / `Proxy::opening` / `Opening::Resume` (`automations_bridge.rs` ~63-66, the retired page's resume of an unheld lead with `Bound::Lead`) have no caller since B28b.
+- **The rig:** `wider/r26_seed.ts` and `wider/b5_wake_lead.ts` print `find Runner<stamp>` (the lead's wake message, a palette word); `wider/r26_droid.ts loops` renames its session `Loops proof <stamp>` and prints `find <title>`. A chat made from the palette has the app's own id, never the session's.
+
 ## Tests
 
 - `page_tests_b22.rs` `a_workstreams_lead_is_listed_in_its_section_and_its_plus_opens_new_workstream` checks B28b with the real shell sidebar. Fixture: `ui/droid_workstreams_section_fixture.luau`. It checks the section's order, the lead out of its project, the symbol, the "Working" roll-up, and the "+" opening the dialog.
@@ -51,6 +64,6 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. From B28's kee
 
 ## Open
 
-- Seen in the app: R39 passed the section, its "+", its fold and the team state. R41: a lead seeded by the rig never showed in it (R41 fixes, part A).
+- Seen in the app: R39 passed the section, its "+", its fold and the team state. R41: a lead seeded by the rig never showed in it; explained, and kept as the user's deviation 218 ("A lead Droid made" above).
 - A lead with no symbol keeps its harness mark. Factory's row for a symbol-less mission was not decoded.
 - Whether Factory's section "+" is always shown or only on hover was not decoded. Zeron's hover corner is used.

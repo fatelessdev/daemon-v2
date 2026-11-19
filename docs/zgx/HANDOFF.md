@@ -336,7 +336,7 @@ The testing policy is on `daemon/droid` (AGENTS.md "Testing rules"; proptest and
 | `briefs/B13-engine-accepts-only-its-daemon.md` | B13 (the user's yes, session 17): after its first check the engine still checks that 37643's daemon is the one it spawned, and closes a stray | The planning session |
 | `briefs/B6-in-app-check.md` | The in-app check's method and evidence rules (run 1 of B5/B6); the template for the round's final check | The planning session |
 | `reference/README.md` | The rules for builders' references | The planning session |
-| `reference/zgx-plugin-ui.md` | zgx's `ds` components, plugin SDK, page layouts | From keep-files |
+| `reference/zgx-plugin-ui.md` | zgx's `ds` components, plugin SDK, page layouts; timers inside effects, burst tests, the design lint and a relaunch in page tests (R41) | From keep-files |
 | `reference/zgx-droid-proxy.md` | The Droid proxy's read code, actions, published shape | From keep-files |
 | `reference/zgx-droid-session-watch.md` | B7: the session watch, `chat.turn_word`, the turn foot hook, `OWN_ACTIONS`; B28a's loops pill | From B7's keep-file |
 | `reference/droid-background-tasks.md` | B9: Zeron's task-list surface and Droid's driver pieces | From B9's keep-file |
@@ -344,9 +344,9 @@ The testing policy is on `daemon/droid` (AGENTS.md "Testing rules"; proptest and
 | `reference/zgx-plugin-snapshots.md` | B18d: who writes and sweeps `.loaded`, the 60 s start rule, the windowless-engine gap | From B18d's keep-file |
 | `reference/zgx-droid-shared-files.md` | B16a and B16b: the Shared files tab, its proxy side (rules, reader, asks, published shape) and the plugin's tab, keys and openers | From B16a's and B16b's notes |
 | `reference/zgx-droid-models-and-defaults.md` | B26: Droid's model catalog and default mark, the defaults pages' frame, Custom Models and its editor, the Go allowance, Set defaults (hook M1), the validator fallback, the cache row (hook K1), testing on a real Droid | From B26's keep-file |
-| `reference/zgx-droid-missions.md` | B24: missions' rules, watch, bridge, pages, tabs, Mission mode, header, the hooks it added | From B24's keep-file |
+| `reference/zgx-droid-missions.md` | B24: missions' rules, watch, bridge, pages, tabs, Mission mode, header, the hooks it added; R41: the header's state, the reload from Droid on show, Mission never recalled on a new chat, reading the test zgx's docs | From B24's keep-file |
 | `reference/zgx-droid-roster.md` | B17a: the roster's rules, proxy, bridge and engine frames; what B17b to B17d call | From B17a's keep-file |
-| `reference/zgx-droid-workstreams.md` | B28b: the sidebar's Workstreams section (hook W1), its plugin, the app's side, the proxy's rows | From B28's keep-file |
+| `reference/zgx-droid-workstreams.md` | B28b: the sidebar's Workstreams section (hook W1), its plugin, the app's side, the proxy's rows; R41 A: when leads are listed, which are drawn, the palette's way in | From B28's keep-file |
 | `reference/zgx-droid-commands-and-wakes.md` | B18a: wake turns and `note_wake`, the Failed card's cause, the `/` list from engine to driver (`Offer::of`), how to run the headless R26 checks | From B18a's keep-file |
 | `reference/zgx-test-launch.md` | B8: the engine's keeper guard and the test zgx launch script | From B8's keep-file |
 | `reference/zgx-in-app-capture.md` | B19c: how a test zgx's popups are windows of their own on Windows, why captures missed them, the capture helpers' home | From B19c's keep-file |
