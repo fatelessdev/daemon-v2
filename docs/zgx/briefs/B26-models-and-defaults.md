@@ -10,8 +10,19 @@
 - **B26d done**, `a5eca5c5`: Settings › Missions (Mission Defaults, `mission_defaults.luau`) and Workstream Defaults (the budget as a draft with Discard/Save, `workstream_defaults.luau`), both on a shared frame `defaults_page.luau` that Session Defaults now uses too; rows from the same proxy (`session_defaults.rs` `missions`, `budget`). Rows 199 (Q4 validator; lock words), 200. Tests: property `the_mission_rows_show_what_droid_runs` (red with Factory's `?? zTe`), and the page test extended to both pages (red without them).
 - **B26e done**, `84250116`: Settings › Custom Models, list and Remove (`custom_models.luau`, proxy `custom_models.rs` + `_bridge.rs`, ops `cm_list`/`cm_remove`; `accounts_changed` after a removal). `custom_model_form.rs` carried whole from GPUI with its tests; zgx gains the `url` crate. Row 201. Test: page test `custom_models_lists_droids_and_removes_one_after_asking` (red with a Remove that doesn't ask). The picker's re-read after a removal is not checked (needs the app driven).
 - **B26f done**, `a923a90d`: the Custom Models editor as a sub page (Add Model, Edit): proxy-kept state `custom_model_editor.rs` (ops `cm_open`/`cm_edit`/`cm_save`/`cm_close`), drawn by `custom_model_editor.luau`; provider confirm, Form/JSON, suggestions, stored secrets, stale revision, Go key kept. Row 202. Tests: property `a_saved_form_opens_again_as_it_was` (red with a broken reopen rule), and the Custom Models page test extended to an Add and Save.
-- **Not checked E2E or in the app:** every save journey is skipped because the rig's Droid refuses every `daemon.update_session_defaults` (see the keep-file); the pages have not been driven in the app.
-- **Next:** B26g (OpenCode Go usage on hook A1, meters on Custom Models; row 109 rewritten per Q8), then B26h, B26i in 5.29's order. Rows still owed: Script mode (Q11), row 75 rewritten (Q5/Q6), cache-hit row (Q9).
+- **B26g done**, `0802055b`: the OpenCode Go allowance.
+  - Hook A1 in `ui/screens/chat/shared.luau` `model_accounts`: a model's accounts from `chat.model_accounts` when its agent reports none. There is no template copy of `shared.luau` to hook.
+  - `go_usage.rs` publishes `{OpenCode Go, Go}` with the three windows for each Droid model on Go, keyed by its picker value. The page's section follows GPUI's `render_go_usage`.
+  - `custom_models_bridge.rs` reads the allowance with every listing, save and removal, and polls every 5 minutes from the first `droid_expose`.
+  - The meters are drawn under the Custom Models list.
+  - Row 109 rewritten (the always-on poll is my choice).
+  - Tests: property test `the_go_allowance_is_the_account_of_the_go_models_alone`, red with a looser endpoint rule. The Custom Models page test is extended to the meters after a Go save, red with the section undrawn.
+- **Not checked E2E or in the app:**
+  - Every save journey is skipped: the rig's Droid refuses every `daemon.update_session_defaults` (see the keep-file).
+  - The pages have not been driven in the app.
+  - The chip ring through hook A1 has no test of its own.
+  - The brief's "85% in danger ink" draws in Zeron's warning ink: Zeron's ring turns danger from 95%.
+- **Next:** B26h ("Set defaults for {mode} Mode" on hook M1, row 75 rewritten per Q5/Q6), then B26i (cache-hit row on hook K1, its row per Q9). Script mode's row (Q11) is still owed.
 - How to lint: zgx's `zgx_script::lint::lint_app` over `apps/zgx/ui` and `plugins-builtin` together (a scratch test; linting one folder alone gives false unknown-token findings).
 - Keep-file: `briefs/b26-keep.md`.
 

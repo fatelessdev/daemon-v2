@@ -1,7 +1,7 @@
 ---
 title: Droid's model catalog and defaults on zgx (B26 builder's keep-file)
 kind: builder's notes (not a finding)
-checked: a923a90d
+checked: 0802055b
 sources:
   - crates/harness/src/droid/catalog.rs
   - crates/harness/src/droid/mod.rs
@@ -57,6 +57,13 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. For the planni
 - `custom_model_editor.rs` `Editor`: `open(row, revision)`, `edit(change)` (`{field, value}` with `apiKeyEnv` meaning `apiKey`, `{preset}`, `{confirm}`, `{auth}`, `{mode}`, `{json}`, `{format}`, `{headers}`, `{remove_secret}`, `{advanced}`, `{suggestion}`), `wants_suggestions`, `view()` (`items` in GPUI's order: `field` / `note` / `advanced` / `secret`), `save()` (params, or none with the problem shown), `failed(error)`; `go_key(params)`.
 - The bridge keeps one `Editor` in a `static Mutex` (no lock held across an await). The page test's `page_in` keeps a real `Editor` in an `Rc<RefCell>` the same way and records each save as `("upsert", params)`.
 - zgx has no `ui.dynamic`: a text that follows a value is `ui.text { function() … end }`, one that comes and goes `ui.show(fn, node)`. `TextField` and `Segmented` have no `on_change`: follow their state with `ui.effect`.
+
+## The OpenCode Go allowance (B26g)
+
+- `chat.model_accounts` is `{ [harness] = { [picker value] = { account } } }`. The picker value is `{harness}/{id}` (src/chat.rs `catalog_of`), so a Droid Go model is `acp.daemon-droid/custom:…`. Accounts are shaped like `agents.on_device`'s, with `windows = { {label, used} }` where `used` is a fraction.
+- The Rust side writes it with `self.host.shared(...)`. A shared value written from Rust needs no grant; only plugin Luau writes go through `grants.rs` `SHARED_WRITE`.
+- `@ds/progress` `ProgressBar` wants `value` as a state or a function, never a bare number (that is a runtime error at progress.luau:41).
+- Zeron's chip ring ink (`context_usage.usage_ink`): warning from 0.8, danger from 0.95.
 
 ## Testing on a real Droid
 
