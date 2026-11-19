@@ -736,6 +736,11 @@ return function(id: string): any
 		set = function(key: string, value: any): any
 			return ask("sd_set", { key = key, value = value })
 		end,
+		-- A model's compaction override set to `limit` (as typed) or
+		-- removed (nil).
+		override = function(model: string, limit: string?): any
+			return ask("sd_override", { model = model, limit = limit })
+		end,
 	}
 	function M.launches(): any
 		workstreams()

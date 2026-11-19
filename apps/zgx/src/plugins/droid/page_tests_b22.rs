@@ -52,6 +52,19 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     Ok(json!({ "workstreams": [{ "chat": "c-lead", "title": "Port billing", "fields": super::workstream_settings::fields(&config, &models) }] }))
                 }
                 Ok(super::Asked::WorkstreamSettings(_)) => Ok(Json::Null),
+                // Session Defaults (B26b, B26c): the proxy's rows from a
+                // Droid answer, the same after a save.
+                Ok(super::Asked::SessionDefaults(_)) => Ok(super::session_defaults::page(&json!({
+                    "modelId": "opus",
+                    "reasoningEffort": "high",
+                    "availableModels": [
+                        { "id": "opus", "displayName": "Opus", "supportedReasoningEfforts": ["low", "high"] },
+                        { "id": "haiku", "displayName": "Haiku", "supportedReasoningEfforts": ["low"] },
+                        { "id": "old", "displayName": "Old", "disabled": true },
+                    ],
+                    "compactionTokenLimitPerModel": { "haiku": 300000 },
+                    "management": { "interactionMode": { "disabled": true, "source": "project" } },
+                }))),
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
@@ -224,6 +237,33 @@ fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
     app.key(zgx::input::Key::Escape);
     app.frames(5);
     assert_eq!(asked(&told, "ws_rename"), vec![json!({ "op": "ws_rename", "chat": "c-lead", "title": "Port billing now" })], "{:?}", told.borrow());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// Settings › Session Defaults (B26b, B26c; Factory's `Fzu`): its four
+/// sections with Factory's words, a locked row naming who manages it, an
+/// unavailable model marked, an override listed, a tier inheriting, and a
+/// pick saved by Droid's request field.
+#[test]
+fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
+    let told = Told::default();
+    let mut app = page_in("droid_session_defaults_fixture.luau", told.clone());
+    assert!(app.wait_until(|a| a.tree().contains("Default model")), "{}", app.tree());
+    let tree = app.tree();
+    for text in [
+        "General", "Model and behavior defaults for new sessions.", "Default reasoning level", "Managed by project settings",
+        "Promote Anthropic conversation caches to 1hr", "Spec Mode", "Spec save directory", "Compaction", "Default compaction token limit",
+        "Haiku", "Add override", "Enable threshold compaction", "Subagent Task Models", "Light task model", "Inherit (Low)",
+    ] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.click("role:button \"Default model\"");
+    app.frames(5);
+    assert!(app.tree().contains("Old (unavailable)"), "{}", app.tree());
+    app.click("role:menuitem \"Haiku\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "sd_set"), vec![json!({ "op": "sd_set", "key": "modelId", "value": "haiku" })], "{:?}", told.borrow());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

@@ -15,7 +15,7 @@
 
 use serde_json::{Map, Value as Json, json};
 
-pub const OPS: &[&str] = &["sd_get", "sd_set"];
+pub const OPS: &[&str] = &["sd_get", "sd_set", "sd_override"];
 pub const GET: &str = "DroidDefaults";
 pub const SET: &str = "UpdateDroidDefaults";
 /// `failedToLoadOrSaveSession` (I:8318).
@@ -27,13 +27,27 @@ pub enum Op {
     /// A row picked: `key` is Droid's request field (dotted for a nested
     /// one), `value` as the row holds it ("" for a row's null choice).
     Set { key: String, value: Json },
+    /// A model's compaction override set (`limit`, as typed) or removed
+    /// (none): Factory's `Bzu` Add, `Tzu`'s select and Remove.
+    Override { model: String, limit: Option<String> },
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
     Some(match op {
         "sd_get" => Ok(Op::Get),
-        "sd_set" => match asked["key"].as_str().filter(|k| ROWS.contains(k)) {
+        "sd_set" => match asked["key"].as_str().filter(|k| ROWS.contains(k) || tier_key(k).is_some()) {
             Some(key) => Ok(Op::Set { key: key.to_owned(), value: asked["value"].clone() }),
+            None => Err(FAILED.into()),
+        },
+        "sd_override" => match asked["model"].as_str().filter(|m| !m.is_empty()) {
+            Some(model) => Ok(Op::Override {
+                model: model.to_owned(),
+                limit: match &asked["limit"] {
+                    Json::String(s) => Some(s.clone()),
+                    Json::Number(n) => Some(n.to_string()),
+                    _ => None,
+                },
+            }),
             None => Err(FAILED.into()),
         },
         _ => return None,
@@ -51,7 +65,70 @@ const ROWS: &[&str] = &[
     "specModeModelId",
     "specModeReasoningEffort",
     "specSaveDir",
+    "compactionTokenLimit",
+    "compactionModel",
+    "compactionThresholdCheckEnabled",
+    "subagentAutonomyLevel",
 ];
+
+/// The Task tool's tiers (`dfe`; GPUI's `subagent_defaults.rs` `Tier`), with
+/// the reasoning shown while a tier inherits (`Inherit (Low)`, …).
+const TIERS: [(&str, &str, &str); 3] = [("light", "Light task", "Low"), ("medium", "Medium task", "Medium"), ("heavy", "Heavy task", "High")];
+
+/// A tier's row key, `subagentModel.<tier>` or `subagentReasoning.<tier>`:
+/// (the tier, whether it is the model).
+fn tier_key(key: &str) -> Option<(&str, bool)> {
+    let (row, tier) = key.split_once('.')?;
+    let model = match row {
+        "subagentModel" => true,
+        "subagentReasoning" => false,
+        _ => return None,
+    };
+    TIERS.iter().any(|(t, _, _)| *t == tier).then_some((tier, model))
+}
+
+/// What saving row `key` sends (Factory's `Ae` calls in `Fzu`): the
+/// compaction limit as a number; Inherit for the subagents' autonomy as
+/// null; a tier's model as `subagentInheritTiers` for Inherit, else
+/// `subagentModelSettings.<tier>Model`, its reasoning as
+/// `<tier>ReasoningEffort`; any other row as [`patch_of`].
+pub fn patch_for(key: &str, value: Json) -> Json {
+    if let Some((tier, model)) = tier_key(key) {
+        return match (model, value.as_str()) {
+            (true, Some("") | None) => json!({ "subagentInheritTiers": [tier] }),
+            (true, Some(id)) => json!({ "subagentModelSettings": { format!("{tier}Model"): id } }),
+            (false, _) => json!({ "subagentModelSettings": { format!("{tier}ReasoningEffort"): value } }),
+        };
+    }
+    match key {
+        "compactionTokenLimit" => json!({ key: value.as_str().and_then(|v| v.parse::<u64>().ok()).map_or(value.clone(), Json::from) }),
+        "subagentAutonomyLevel" if value.as_str() == Some("inherit") => json!({ key: Json::Null }),
+        _ => patch_of(key, value),
+    }
+}
+
+/// The per-model compaction limits with `model`'s set to `limit` (a whole
+/// number above 0, as typed: Factory's `Number.isInteger(ki) && ki > 0`)
+/// or removed (none), the others as they were.
+pub fn with_override(current: &Json, model: &str, limit: Option<&str>) -> Result<Json, String> {
+    let mut map = current.as_object().cloned().unwrap_or_default();
+    match limit {
+        None => {
+            map.remove(model);
+        }
+        Some(limit) => match limit.trim().parse::<u64>() {
+            Ok(n) if n > 0 => {
+                map.insert(model.to_owned(), json!(n));
+            }
+            _ => return Err(OVERRIDE_INVALID.into()),
+        },
+    }
+    Ok(Json::Object(map))
+}
+
+/// A limit that isn't a whole number above 0 (Factory leaves Add doing
+/// nothing; Daemon's toast says why).
+pub const OVERRIDE_INVALID: &str = "The token limit must be a whole number above 0.";
 
 /// What saving `key` sends: a dotted key is a nested setting
 /// (`missionModelSettings.workerModel`, R:798353), carried from the GPUI
@@ -223,6 +300,93 @@ fn spec_dir(defaults: &Json) -> Json {
     json!({ "which": which, "path": saved, "project": project, "user": user, "dir": dir, "locked": locked(defaults, "specSaveDir") })
 }
 
+/// A token count as Factory shows it (`Out`): 250K, 1M.
+fn tokens_label(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{}M", n as f64 / 1e6)
+    } else {
+        format!("{}K", n as f64 / 1e3)
+    }
+}
+
+/// The compaction limits Factory offers (`_Re` R:655235).
+const LIMITS: [u64; 11] = [100_000, 200_000, 250_000, 300_000, 400_000, 500_000, 600_000, 700_000, 800_000, 900_000, 1_000_000];
+
+fn limit_row(defaults: &Json, key: &str, limit: u64) -> Json {
+    let value = limit.to_string();
+    let choices = LIMITS.iter().map(|l| choice(&l.to_string(), tokens_label(*l))).collect();
+    row(defaults, key, &value, keep(choices, &value, tokens_label(limit)))
+}
+
+/// Compaction (`Fzu`'s third section): the default limit (250K), each
+/// model's override (`Tzu`) and what may still get one (`Bzu`: models with
+/// none), the compaction model ("Current model" `lfe` and the models that
+/// aren't routers, `Gzu`), the threshold switch (on unless saved off).
+fn compaction(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
+    rows.insert("compactionTokenLimit".into(), limit_row(defaults, "compactionTokenLimit", defaults["compactionTokenLimit"].as_u64().unwrap_or(250_000)));
+    let per_model = defaults["compactionTokenLimitPerModel"].as_object().cloned().unwrap_or_default();
+    let name = |id: &str| models.iter().find(|m| m["value"] == id).and_then(|m| m["label"].as_str()).unwrap_or(id).to_owned();
+    let overrides: Vec<Json> = per_model
+        .iter()
+        .filter_map(|(id, limit)| {
+            let mut r = limit_row(defaults, "compactionTokenLimitPerModel", limit.as_u64()?);
+            r["model"] = json!(id);
+            r["label"] = json!(name(id));
+            Some(r)
+        })
+        .collect();
+    let addable: Vec<Json> = models.iter().filter(|m| m["disabled"] != true && !per_model.contains_key(m["value"].as_str().unwrap_or(""))).cloned().collect();
+    rows.insert(
+        "compactionTokenLimitPerModel".into(),
+        json!({ "overrides": overrides, "addable": addable, "locked": locked(defaults, "compactionTokenLimitPerModel") }),
+    );
+    let routers: Vec<&str> = defaults["availableModels"].as_array().into_iter().flatten().filter(|m| m["kind"] == "router").filter_map(|m| m["id"].as_str()).collect();
+    let current = defaults["compactionModel"].as_str().unwrap_or("current-model");
+    let mut choices = vec![choice("current-model", "Current model")];
+    choices.extend(keep(models.iter().filter(|m| !routers.contains(&m["value"].as_str().unwrap_or(""))).cloned().collect(), current, current).into_iter().filter(|c| c["value"] != "current-model"));
+    rows.insert("compactionModel".into(), row(defaults, "compactionModel", current, choices));
+    rows.insert(
+        "compactionThresholdCheckEnabled".into(),
+        json!({ "on": defaults["compactionThresholdCheckEnabled"] != false, "locked": locked(defaults, "compactionThresholdCheckEnabled") }),
+    );
+}
+
+/// Subagent Task Models (`Fzu`'s fourth section, GPUI's
+/// `subagent_defaults.rs`): the subagents' autonomy (Inherit, then the
+/// allowed levels, a saved one not offered last, `He` R:1018213), and per
+/// tier its model ("Inherit (parent session)" first) and its reasoning,
+/// which while the tier inherits is disabled and says "Inherit (Low)" and
+/// so on; else the saved effort, the model's default, the session's, or
+/// medium.
+fn subagents(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
+    let (_, levels) = autonomy(defaults);
+    let saved = defaults["subagentAutonomyLevel"].as_str().unwrap_or("inherit");
+    let mut choices = vec![choice("inherit", "Inherit (parent session)")];
+    choices.extend(levels);
+    if !saved.is_empty() && !choices.iter().any(|c| c["value"] == saved) {
+        let label = saved[..1].to_uppercase() + &saved[1..];
+        choices.push(choice(saved, label));
+    }
+    rows.insert("subagentAutonomyLevel".into(), row(defaults, "subagentAutonomyLevel", saved, choices));
+    let settings = &defaults["subagentModelSettings"];
+    for (tier, tab, inherited) in TIERS {
+        let model = settings[format!("{tier}Model")].as_str().unwrap_or("");
+        let mut choices = vec![choice("", "Inherit (parent session)")];
+        choices.extend(keep(models.to_vec(), model, model));
+        let mut model_row = row(defaults, "subagentModelSettings", model, choices);
+        model_row["tab"] = json!(tab);
+        rows.insert(format!("subagentModel.{tier}"), model_row);
+        let reasoning = if model.is_empty() {
+            json!({ "value": "", "choices": [choice("", format!("Inherit ({inherited})"))], "locked": Json::Null, "inherits": true })
+        } else {
+            let model_default = defaults["availableModels"].as_array().into_iter().flatten().find(|m| m["id"] == model).and_then(|m| m["defaultReasoningEffort"].as_str());
+            let effort = settings[format!("{tier}ReasoningEffort")].as_str().or(model_default).or(defaults["reasoningEffort"].as_str()).unwrap_or("medium");
+            row(defaults, "subagentModelSettings", effort, efforts(defaults, model, effort))
+        };
+        rows.insert(format!("subagentReasoning.{tier}"), reasoning);
+    }
+}
+
 /// The page's rows from Droid's answer, keyed by the request field each
 /// saves. A model the list lacks is kept, by its id (`Sx`).
 pub fn page(defaults: &Json) -> Json {
@@ -256,13 +420,15 @@ pub fn page(defaults: &Json) -> Json {
         json!({ "on": defaults["enableOneHourAnthropicCaching"] == true, "locked": locked(defaults, "enableOneHourAnthropicCaching") }),
     );
     let mut spec_models = vec![choice("", "Same as main")];
-    spec_models.extend(keep(models, spec_model, spec_model));
+    spec_models.extend(keep(models.clone(), spec_model, spec_model));
     rows.insert("specModeModelId".into(), row(defaults, "specModeModelId", spec_model, spec_models));
     rows.insert(
         "specModeReasoningEffort".into(),
         row(defaults, "specModeReasoningEffort", spec_effort, efforts(defaults, spec_effort_model, spec_effort)),
     );
     rows.insert("specSaveDir".into(), spec_dir(defaults));
+    compaction(defaults, &models, &mut rows);
+    subagents(defaults, &models, &mut rows);
     json!({ "rows": rows, "empty": defaults["availableModels"].as_array().is_none_or(|l| l.is_empty()) })
 }
 
@@ -285,6 +451,38 @@ mod tests {
     }
 
     proptest! {
+        /// A model's compaction override, added or removed: an added one is
+        /// saved only as a whole number above 0, for that model alone; a
+        /// removed one is gone; every other model's limit is as it was
+        /// (Factory's `Bzu` Add and `Tzu` Remove, R:1017284-1017414).
+        #[test]
+        fn an_override_changes_only_its_model(
+            current in prop::collection::btree_map("[a-d]", 1u64..2_000_000, 0..4),
+            model in "[a-e]",
+            typed in prop::option::of(prop_oneof!["[0-9]{1,7}", "-?[0-9]{1,3}[.][0-9]", " ?[0-9]{1,6} ?", "[a-z]{1,3}", Just(String::new())]),
+        ) {
+            let before = json!(current);
+            match with_override(&before, &model, typed.as_deref()) {
+                Ok(after) => {
+                    match typed.as_deref() {
+                        None => prop_assert!(after.get(&model).is_none()),
+                        Some(t) => {
+                            let n: u64 = t.trim().parse().unwrap();
+                            prop_assert!(n > 0);
+                            prop_assert_eq!(&after[&model], &json!(n));
+                        }
+                    }
+                    for (k, v) in &current {
+                        if *k != model {
+                            prop_assert_eq!(&after[k], &json!(v), "{} changed", k);
+                        }
+                    }
+                    prop_assert_eq!(after.as_object().unwrap().keys().filter(|k| **k != model).count(), current.keys().filter(|k| **k != model).count());
+                }
+                Err(_) => prop_assert!(typed.as_deref().is_some_and(|t| !t.trim().parse::<u64>().is_ok_and(|n| n > 0))),
+            }
+        }
+
         /// A save leaves Droid's defaults, as the page knows them, holding
         /// the picked value at its key and nothing else changed: the patch
         /// of any key, dotted or not, laid over any defaults reads back as

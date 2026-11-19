@@ -8,12 +8,18 @@
 -- lock is disabled and says who manages it on its second line (Factory's
 -- tooltip `O9o` R:833008). A failed save is a toast and the row shows what
 -- is saved again, as Zeron's settings say it (settings/projects.luau 296).
--- Compaction and Subagent Task Models come with B26c.
+-- Then Compaction (B26c: the default limit, each model's override with
+-- Add and Remove, the compaction model, the threshold switch) and Subagent
+-- Task Models (the subagents' autonomy, and per tier, picked with Zeron's
+-- segmented control for Factory's tabs, its model and reasoning).
 
 local SettingsUI = require("@ds/settings")
 local Select = require("@ds/select")
 local Switch = require("@ds/switch")
 local Button = require("@ds/button")
+local IconButton = require("@ds/icon_button").IconButton
+local TextField = require("@ds/text_field")
+local Segmented = require("@ds/segmented")
 local EmptyState = require("@ds/empty_state")
 local skeleton = require("@ds/skeleton")
 
@@ -71,8 +77,9 @@ return function(zeron, droid, parts)
 			end
 
 			-- One of Zeron's Select rows over a row of Droid's defaults.
-			local SelectRow = ui.component(function(props: { key: string, description: any? }): Node
+			local SelectRow = ui.component(function(props: { key: string, description: any?, label: any? }): Node
 				local key, description = props.key, props.description
+				local label = props.label or zeron.t(`sd.{key}`)
 				local value = ui.use_state((row(key) or {}).value :: string?)
 				ui.effect(function()
 					local now = row(key)
@@ -81,7 +88,7 @@ return function(zeron, droid, parts)
 					end
 				end)
 				return SettingsUI.Row {
-					label = zeron.t(`sd.{key}`),
+					label = label,
 					description = description,
 					detail = function(): string?
 						local now = row(key)
@@ -89,12 +96,12 @@ return function(zeron, droid, parts)
 					end,
 					disabled = function(): boolean
 						local now = row(key)
-						return now ~= nil and now.locked ~= nil
+						return now ~= nil and (now.locked ~= nil or now.inherits == true)
 					end,
 					control = Select {
 						id = `droid-sd-{key}`,
 						value = value,
-						name = zeron.t(`sd.{key}`),
+						name = label,
 						w = SELECT_W,
 						options = function(): { any }
 							local out = {}
@@ -118,8 +125,8 @@ return function(zeron, droid, parts)
 
 			-- "Promote Anthropic conversation caches to 1hr" (shown always,
 			-- deviation 197).
-			local caching_row = ui.component(function(): Node
-				local key = "enableOneHourAnthropicCaching"
+			local SwitchRow = ui.component(function(props: { key: string, label: any, description: any }): Node
+				local key = props.key
 				local on = ui.use_state((row(key) or {}).on == true)
 				ui.effect(function()
 					local now = row(key)
@@ -128,8 +135,8 @@ return function(zeron, droid, parts)
 					end
 				end)
 				return SettingsUI.Row {
-					label = zeron.t("sd.caching"),
-					description = zeron.t("sd.caching_description"),
+					label = props.label,
+					description = props.description,
 					detail = function(): string?
 						local now = row(key)
 						return if now and now.locked then now.locked else nil
@@ -140,7 +147,7 @@ return function(zeron, droid, parts)
 					end,
 					control = Switch {
 						value = on,
-						label = zeron.s("sd.caching"),
+						label = props.label,
 						on_change = function(v: boolean)
 							save(key, v, function()
 								on:set(not v)
@@ -233,12 +240,174 @@ return function(zeron, droid, parts)
 				}
 			end)
 
+			local function overrides(): any
+				return row("compactionTokenLimitPerModel") or {}
+			end
+			local function locked_overrides(): boolean
+				return overrides().locked ~= nil
+			end
+			-- A model's override set (a limit) or removed (nil), from the
+			-- limits as Droid has them now.
+			local function set_override(model: string, limit: string?, back: () -> ())
+				droid.session_defaults.override(model, limit):after(shown, function(err: any)
+					back()
+					parts.fail(err)
+				end)
+			end
+			-- A model's override (`Tzu`): its limit, and Remove.
+			local OverrideRow = ui.component(function(props: { model: string, label: string }): Node
+				local function now(): any
+					for _, o in (overrides().overrides or {}) :: { any } do
+						if o.model == props.model then
+							return o
+						end
+					end
+					return {}
+				end
+				local value = ui.use_state(now().value :: string?)
+				ui.effect(function()
+					local v = now().value
+					if v ~= nil and v ~= value:peek() then
+						value:set(v)
+					end
+				end)
+				return SettingsUI.Row {
+					label = props.label,
+					truncate = true,
+					disabled = locked_overrides,
+					control = ui.row {
+						gap = "$space.2",
+						items = "center",
+						Select {
+							id = `droid-sd-override-{props.model}`,
+							value = value,
+							name = zeron.s("sd.override_limit", { model = props.label }),
+							w = 120,
+							options = function(): { any }
+								return now().choices or {}
+							end,
+							on_change = function(v: any)
+								local before = now().value
+								set_override(props.model, v, function()
+									value:set(before)
+								end)
+							end,
+						},
+						IconButton {
+							icon = "trash-bin-minimalistic",
+							label = zeron.s("sd.override_remove", { model = props.label }),
+							size = "sm",
+							on_click = function()
+								set_override(props.model, nil, function() end)
+							end,
+						},
+					},
+				}
+			end)
+			-- "Add override" (`Bzu`): a model with no override yet and its
+			-- limit, 250000 to start with.
+			local AddOverride = ui.component(function(): Node
+				local model = ui.use_state(nil :: string?)
+				local limit = ui.use_state("250000")
+				local function add()
+					local m = model:peek()
+					if m == nil or m == "" then
+						return
+					end
+					set_override(m, limit:peek(), function() end)
+					model:set(nil)
+					limit:set("250000")
+				end
+				return SettingsUI.Row {
+					label = zeron.t("sd.add_override"),
+					stacked = true,
+					disabled = locked_overrides,
+					control = ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						Select {
+							id = "droid-sd-override-model",
+							value = model,
+							name = zeron.t("sd.override_model"),
+							w = SELECT_W,
+							options = function(): { any }
+								return overrides().addable or {}
+							end,
+						},
+						TextField {
+							id = "droid-sd-override-limit",
+							value = limit,
+							label = zeron.s("sd.override_limit_new"),
+							inputmode = "numeric",
+							w = 120,
+							on_commit = function()
+								add()
+							end,
+						},
+						Button {
+							zeron.s("sd.add"),
+							tone = "secondary",
+							size = "sm",
+							on_click = add,
+						},
+					},
+				}
+			end)
+			local function compaction(): { Node }
+				local out: { Node } = { select_row("compactionTokenLimit") }
+				for _, o in (overrides().overrides or {}) :: { any } do
+					table.insert(out, OverrideRow { model = o.model, label = o.label })
+				end
+				table.insert(out, AddOverride {})
+				table.insert(out, select_row("compactionModel"))
+				table.insert(out, SwitchRow {
+					key = "compactionThresholdCheckEnabled",
+					label = zeron.t("sd.threshold"),
+					description = zeron.t("sd.threshold_description"),
+				})
+				return out
+			end
+			-- The tiers (Factory's tabs Light / Medium / Heavy task, as
+			-- Zeron's segmented control), each with its model and reasoning.
+			local Tiers = ui.component(function(): Node
+				local tier = ui.use_state("light")
+				return ui.column {
+					w_full = true,
+					SettingsUI.Row {
+						label = zeron.t("sd.tier"),
+						control = Segmented {
+							value = tier,
+							label = zeron.t("sd.tier"),
+							options = {
+								{ value = "light", label = zeron.t("sd.tier_light") },
+								{ value = "medium", label = zeron.t("sd.tier_medium") },
+								{ value = "heavy", label = zeron.t("sd.tier_heavy") },
+							},
+						},
+					},
+					ui.presence(function(): string
+						return tier:get()
+					end, function(t: string): Node
+						return ui.column {
+							w_full = true,
+							SelectRow { key = `subagentModel.{t}`, label = zeron.t(`sd.tier_{t}_model`) },
+							SelectRow { key = `subagentReasoning.{t}`, label = zeron.t("sd.reasoning") },
+						}
+					end, { w_full = true }),
+				}
+			end)
+
 			return ui.presence(function(): string
 				local now = rows:get()
 				if now == nil then
 					return if failed:get() then "failed" else "loading"
 				end
-				return if now.imageGenerationModel then "ready\nimage" else "ready"
+				local key = { if now.imageGenerationModel then "ready\nimage" else "ready" }
+				for _, o in ((now.compactionTokenLimitPerModel or {}).overrides or {}) :: { any } do
+					table.insert(key, `{o.model}\0{o.label}`)
+				end
+				return table.concat(key, "\n")
 			end, function(state: string): Node
 				if state == "loading" or state == "failed" then
 					return centred(SettingsUI.Page {
@@ -256,10 +425,10 @@ return function(zeron, droid, parts)
 					select_row("interactionMode"),
 					select_row("autonomyLevel"),
 				}
-				if state == "ready\nimage" then
+				if string.sub(state, 1, 11) == "ready\nimage" then
 					table.insert(general, select_row("imageGenerationModel", zeron.t("sd.imageGenerationModel_description")))
 				end
-				table.insert(general, caching_row {})
+				table.insert(general, SwitchRow { key = "enableOneHourAnthropicCaching", label = zeron.t("sd.caching"), description = zeron.t("sd.caching_description") })
 				return centred(SettingsUI.Page {
 					title = zeron.t("sd.title"),
 					SettingsUI.Section {
@@ -274,6 +443,19 @@ return function(zeron, droid, parts)
 							select_row("specModeModelId"),
 							select_row("specModeReasoningEffort"),
 							spec_dir_row {},
+						},
+					},
+					SettingsUI.Section {
+						title = zeron.t("sd.compaction"),
+						description = zeron.t("sd.compaction_description"),
+						SettingsUI.Group(compaction() :: any),
+					},
+					SettingsUI.Section {
+						title = zeron.t("sd.subagents"),
+						description = zeron.t("sd.subagents_description"),
+						SettingsUI.Group {
+							select_row("subagentAutonomyLevel"),
+							Tiers {},
 						},
 					},
 				})
