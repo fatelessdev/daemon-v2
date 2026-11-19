@@ -5,16 +5,22 @@
 //! `daemon.delete_custom_model { rawIndex, expectedModel, expectedRevision }`
 //! (`FDo` R:792279), through the engine's `DroidDaemonCall`. This file is the
 //! rules: the rows the page draws and what Remove sends. The editor (Add
-//! Model, Edit) comes with B26f.
+//! Model, Edit; B26f) is custom_model_editor.rs, saved with
+//! `daemon.upsert_custom_model`.
 
 use serde_json::{Value as Json, json};
 
 use super::custom_model_form::{Summary, provider_label};
 
-pub const OPS: &[&str] = &["cm_list", "cm_remove"];
+pub const OPS: &[&str] = &["cm_list", "cm_remove", "cm_open", "cm_edit", "cm_save", "cm_close"];
 pub const DAEMON_CALL: &str = "DroidDaemonCall";
 pub const LIST: &str = "daemon.list_custom_models";
 pub const DELETE: &str = "daemon.delete_custom_model";
+pub const UPSERT: &str = "daemon.upsert_custom_model";
+/// The models an OpenCode endpoint lists, for the editor's suggestions.
+pub const SUGGEST: &str = "ListProviderModels";
+/// Daemon keeps the OpenCode Go key for the allowance (row 109).
+pub const GO_KEY: &str = "SetOpenCodeGoKey";
 /// `failedToLoadCustomModels`, shown when Droid gives no words of its own
 /// (`Nxt`).
 pub const LOAD_FAILED: &str = "Failed to load custom models from the local Droid service.";
@@ -26,6 +32,12 @@ pub enum Op {
     List,
     /// The row the dialog named, as the list the page holds had it.
     Remove { index: u64, model: String, revision: String },
+    /// The editor opened on a row (`index`) or on a new model.
+    Open { index: Option<u64> },
+    /// One change in the open editor (custom_model_editor.rs `edit`).
+    Edit { change: Json },
+    Save,
+    Close,
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
@@ -35,6 +47,10 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             (Some(index), Some(model), Some(revision)) => Ok(Op::Remove { index, model: model.to_owned(), revision: revision.to_owned() }),
             _ => Err(REMOVE_FAILED.into()),
         },
+        "cm_open" => Ok(Op::Open { index: asked["index"].as_u64() }),
+        "cm_edit" => Ok(Op::Edit { change: asked["change"].clone() }),
+        "cm_save" => Ok(Op::Save),
+        "cm_close" => Ok(Op::Close),
         _ => return None,
     })
 }

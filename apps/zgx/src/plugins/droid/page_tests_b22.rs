@@ -34,6 +34,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
             host.action(name, move |v: Value| heard.borrow_mut().push((key.clone(), value_json(&v))));
         }
         let heard = told.clone();
+        // The Custom Models editor, kept as the bridge keeps it.
+        let editor: std::rc::Rc<std::cell::RefCell<Option<super::custom_model_editor::Editor>>> = Default::default();
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
@@ -73,16 +75,47 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         "mission": { "validationWorkerModel": { "disabled": false, "source": null } },
                     },
                 }))),
-                // Custom Models (B26e): the proxy's rows from Droid's list of
-                // two, one invalid; a removal answers with the first alone.
+                // Custom Models (B26e, B26f): the proxy's rows from Droid's
+                // list of two, one invalid; a removal answers with the first
+                // alone; the editor is the proxy's own, a save adding its
+                // model to the list.
                 Ok(super::Asked::CustomModels(op)) => {
-                    let first = json!({ "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true, "editableConfig": {} });
+                    use super::custom_model_editor::Editor;
+                    use super::custom_models::Op as Cm;
+                    let first = json!({ "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true,
+                        "editableConfig": { "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1" }, "redactedSecrets": [["apiKey"]] });
                     let second = json!({ "rawIndex": 1, "model": "glm-5", "provider": "anthropic", "isValid": false });
-                    let models = match op {
-                        super::custom_models::Op::List => json!([first, second]),
-                        super::custom_models::Op::Remove { .. } => json!([first]),
-                    };
-                    Ok(super::custom_models::page(&json!({ "models": models, "revision": "r1" })))
+                    let list = |models: Json| super::custom_models::page(&json!({ "models": models, "revision": "r1" }));
+                    let view = |e: &Option<Editor>| e.as_ref().map_or(Json::Null, |e| json!({ "editor": e.view() }));
+                    let mut open = editor.borrow_mut();
+                    match op {
+                        Cm::List => Ok(list(json!([first, second]))),
+                        Cm::Remove { .. } => Ok(list(json!([first]))),
+                        Cm::Open { index } => {
+                            let row = index.and_then(|i| super::custom_model_form::Summary::from_value(&[&first, &second][i as usize]));
+                            *open = Editor::open(row.as_ref(), "r1");
+                            Ok(view(&open))
+                        }
+                        Cm::Edit { change } => {
+                            if let Some(e) = open.as_mut() {
+                                e.edit(&change);
+                            }
+                            Ok(view(&open))
+                        }
+                        Cm::Save => match open.as_mut().and_then(Editor::save) {
+                            Some(params) => {
+                                *open = None;
+                                heard.borrow_mut().push(("upsert".into(), params.clone()));
+                                let added = json!({ "rawIndex": 2, "model": params["model"], "provider": params["provider"], "displayName": params["configuration"]["displayName"], "isValid": true, "editableConfig": {} });
+                                Ok(json!({ "list": list(json!([first, second, added])) }))
+                            }
+                            None => Ok(view(&open)),
+                        },
+                        Cm::Close => {
+                            *open = None;
+                            Ok(Json::Null)
+                        }
+                    }
                 }
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
@@ -311,7 +344,9 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
 /// its `model · baseUrl · key` line, "Invalid"); Remove asks first in a
 /// dialog naming the model, and only its confirm sends the removal by the
 /// row's index and model and the list's revision; the list is then drawn
-/// from Droid's answer.
+/// from Droid's answer. Add Model (B26f) opens the editor as a sub page:
+/// OpenCode Go picked, a model and key typed, Save sends the proxy's
+/// configuration and lands back on the list.
 #[test]
 fn custom_models_lists_droids_and_removes_one_after_asking() {
     let told = Told::default();
@@ -330,6 +365,25 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     assert_eq!(asked(&told, "cm_remove"), vec![json!({ "op": "cm_remove", "index": 1, "model": "glm-5", "revision": "r1" })], "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.tree().contains("Custom Models · 1")), "{}", app.tree());
     assert!(!app.tree().contains("button \"Remove glm-5\""), "{}", app.tree());
+
+    app.click("#droid-cm-add");
+    assert!(app.wait_until(|a| a.tree().contains("Add Custom Model")), "{}", app.tree());
+    assert!(app.tree().contains("Configure a provider and model on this computer."), "{}", app.tree());
+    app.click("role:button \"Provider\"");
+    app.frames(5);
+    app.click("role:menuitem \"OpenCode Go\"");
+    assert!(app.wait_until(|a| a.tree().contains("Endpoint: https://opencode.ai/inference/go/openai/v1")), "{}", app.tree());
+    app.type_text("role:textbox \"Model\"", "deepseek-v4.1-flash");
+    app.frames(5);
+    app.type_text("role:textbox \"API key\"", "oc_sk_test");
+    app.frames(10);
+    app.click("#droid-cm-save");
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 3")), "{}", app.tree());
+    let upsert: Vec<Json> = told.borrow().iter().filter(|(k, _)| k == "upsert").map(|(_, v)| v.clone()).collect();
+    assert_eq!(upsert.len(), 1, "{:?}", told.borrow());
+    let config = &upsert[0]["configuration"];
+    assert_eq!((config["model"].as_str(), config["apiKey"].as_str(), config["baseUrl"].as_str()), (Some("deepseek-v4.1-flash"), Some("oc_sk_test"), Some("https://opencode.ai/inference/go/openai/v1")), "{upsert:?}");
+    assert_eq!(upsert[0]["expectedRevision"], "r1");
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

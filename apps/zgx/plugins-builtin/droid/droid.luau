@@ -752,6 +752,22 @@ return function(id: string): any
 		remove = function(index: number, model: string, revision: string): any
 			return ask("cm_remove", { index = index, model = model, revision = revision })
 		end,
+		-- The editor (custom_model_editor.rs), kept by the proxy: opened on a
+		-- row's index or a new model, a change, Save (`{list}` once saved,
+		-- else `{editor}` with what to show), Cancel. Each answers
+		-- `{editor = view}` while it is open.
+		open = function(index: number?): any
+			return ask("cm_open", { index = index })
+		end,
+		edit = function(change: any): any
+			return ask("cm_edit", { change = change })
+		end,
+		save = function(): any
+			return ask("cm_save", {})
+		end,
+		close = function(): any
+			return ask("cm_close", {})
+		end,
 	}
 	function M.launches(): any
 		workstreams()

@@ -9,7 +9,10 @@
 -- "Update and restart Droid…" for a Droid with no revision, "No custom
 -- models yet…". A failed removal is a toast (`n(Nxt(…))`) and the dialog
 -- closes either way. Rows come from apps/zgx/src/plugins/droid/
--- custom_models.rs; Add Model and Edit come with the editor (B26f).
+-- custom_models.rs. Add Model and a row's Edit open the editor (B26f,
+-- custom_model_editor.luau) as a sub page, as Providers leads to a
+-- provider's (screens/settings/add_agent.luau `back`); a save lands back on
+-- the list as Droid answers it.
 
 local SettingsUI = require("@ds/settings")
 local Button = require("@ds/button")
@@ -17,10 +20,12 @@ local Dialog = require("@ds/dialog").Dialog
 local EmptyState = require("@ds/empty_state")
 local skeleton = require("@ds/skeleton")
 local Badge = require("@ds/badge").Badge
+local Icon = require("@ds/icon")
 
 local PAGE = "custom_models"
 
 return function(zeron, droid, parts)
+	local E = require("./custom_model_editor")(zeron, droid, parts)
 	local function centred(...: Node): Node
 		-- (On the page area's middle, as workstream_settings.luau `centred`.)
 		return ui.column {
@@ -76,6 +81,70 @@ return function(zeron, droid, parts)
 				end)
 			end
 
+			-- The editor (`ZFo`'s `f`): its view while open.
+			local editor = ui.use_state(nil :: any)
+			local saving = ui.use_state(false)
+			local function opened(answer: any)
+				if answer and answer.editor then
+					editor:set(answer.editor)
+				end
+			end
+			local function open_editor(index: number?)
+				droid.custom_models.open(index):after(opened, function(err: any)
+					parts.fail(err)
+				end)
+			end
+			local function ask(change: any)
+				droid.custom_models.edit(change):after(opened, function(err: any)
+					parts.fail(err)
+				end)
+			end
+			local function close()
+				droid.custom_models.close()
+				editor:set(nil)
+			end
+			local function save()
+				if saving:peek() then
+					return
+				end
+				saving:set(true)
+				droid.custom_models.save():after(function(answer: any)
+					saving:set(false)
+					if answer and answer.list then
+						editor:set(nil)
+						list:set(answer.list)
+					else
+						opened(answer)
+					end
+				end, function(err: any)
+					saving:set(false)
+					parts.fail(err)
+				end)
+			end
+			-- Back to the list, over the editor's title (add_agent.luau 31-66).
+			local function back(): Node
+				local label = zeron.t("cm.title")
+				return ui.row {
+					id = "droid-cm-back",
+					self = "start",
+					gap = "$space.1",
+					items = "center",
+					cursor = "pointer",
+					role = "button",
+					focusable = true,
+					label = label,
+					color = "$text.tertiary",
+					hover = { color = "$text.primary" },
+					on_click = close,
+					Icon { name = "alt-arrow-left", size = 14 },
+					ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
+				}
+			end
+			local function editable(): boolean
+				local now = list:get()
+				return now ~= nil and now.revision ~= nil and not removing:get()
+			end
+
 			local function model_row(row: any): Node
 				return SettingsUI.Row {
 					label = row.name,
@@ -88,21 +157,40 @@ return function(zeron, droid, parts)
 					},
 					description = row.meta,
 					detail = if row.invalid then zeron.t("cm.invalid_tooltip") else nil,
-					control = Button {
-						zeron.s("cm.remove"),
-						tone = "secondary",
-						size = "sm",
-						label = zeron.s("cm.remove_label", { name = row.name }),
-						disabled = removing,
-						on_click = function()
-							pending:set(row)
-							open:set(true)
-						end,
+					control = ui.row {
+						gap = "$space.2",
+						items = "center",
+						Button {
+							zeron.s("cm.edit"),
+							tone = "secondary",
+							size = "sm",
+							label = zeron.s("cm.edit_label", { name = row.name }),
+							disabled = function(): boolean
+								return not (row.editable and editable())
+							end,
+							on_click = function()
+								open_editor(row.index)
+							end,
+						},
+						Button {
+							zeron.s("cm.remove"),
+							tone = "secondary",
+							size = "sm",
+							label = zeron.s("cm.remove_label", { name = row.name }),
+							disabled = removing,
+							on_click = function()
+								pending:set(row)
+								open:set(true)
+							end,
+						},
 					},
 				}
 			end
 
 			local page = ui.presence(function(): string
+				if editor:get() ~= nil then
+					return "editor"
+				end
 				local now = list:get()
 				if now == nil then
 					return if failed:get() then "failed" else "loading"
@@ -113,6 +201,15 @@ return function(zeron, droid, parts)
 				end
 				return table.concat(key, "\n")
 			end, function(state: string): Node
+				if state == "editor" then
+					return centred(
+						back(),
+						SettingsUI.Page {
+							title = (editor:peek() or {}).title or zeron.t("cm.title"),
+							E.Editor { view = editor, ask = ask, save = save, close = close, saving = saving },
+						}
+					)
+				end
 				local now = list:peek()
 				local body: { Node } = {}
 				if state == "failed" then
@@ -138,6 +235,18 @@ return function(zeron, droid, parts)
 					SettingsUI.Section {
 						title = zeron.s("cm.title_count", { total = if now then #(now.models or {}) else 0 }),
 						description = zeron.t("cm.description"),
+						trail = Button {
+							zeron.s("cm.add_model"),
+							Icon { name = "plus", size = 14 },
+							id = "droid-cm-add",
+							size = "sm",
+							disabled = function(): boolean
+								return not editable()
+							end,
+							on_click = function()
+								open_editor(nil)
+							end,
+						},
 						table.unpack(body),
 					},
 				})

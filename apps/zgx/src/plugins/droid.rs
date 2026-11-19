@@ -102,6 +102,7 @@ mod workstream_settings;
 mod workstream_settings_bridge;
 mod session_defaults;
 mod session_defaults_bridge;
+mod custom_model_editor;
 mod custom_model_form;
 mod custom_models;
 mod custom_models_bridge;
