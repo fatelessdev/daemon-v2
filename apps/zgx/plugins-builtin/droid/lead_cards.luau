@@ -107,6 +107,11 @@ return function(zeron: any, droid: any, Agents: any)
 				if fresh and not first then
 					seen.pending = true
 				end
+				-- (A suppressed activation is dropped, as before: it doesn't
+				-- open the tab later, once the suppression lifts.)
+				if seen.suppressed then
+					seen.pending = false
+				end
 				-- (Opened once the frame is done, and marked then: a timer
 				-- made here goes with this effect's next run, which no
 				-- longer sees the activation as fresh, so it stays pending
