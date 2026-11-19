@@ -85,7 +85,7 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Merged from B2
 
 - `DEFAULT_GENERAL_SETTINGS.missionModelSettings` (`droid/packages/common/src/settings/constants.ts`) names no validator; `SettingsService.getMissionValidationWorkerModel` falls back to `getMissionOrchestratorModel()` (unsaved, or saved but not found); daemon-core's `resolveMissionModelSettings(configured, orchestratorModel)` the same. zgx's `session_defaults.rs` `missions()` shows Droid's answer as it is.
 - Test `droid/src/services/missionValidatorModel.test.ts` (`bun test`, fast-check). Droid's reconstructed sources import each other in a cycle through `@factory/daemon-core/legacy-model-upgrades`: `mock.module` it, then import the modules dynamically. Run `bun install --frozen-lockfile --prefer-offline` in `droid/` first (node_modules is ignored). `tsc` reports about 8,900 errors across the reconstructed tree; judge only the lines touched.
-- Not changed: the worker's built-in default (Opus 5.5) has the same problem for a user with only their own keys.
+- The worker the same since `7fbe2616` (the user, session 39): no built-in worker model; `getMissionWorkerModel` and `resolveMissionModelSettings` fall back to the orchestrator's, and zgx's worker row shows Droid's answer.
 
 ## The cache-hit row (B26i, hook K1)
 
