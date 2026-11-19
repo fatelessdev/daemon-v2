@@ -1,7 +1,7 @@
 ---
-title: Worktrees and branches on zgx (B27a-e)
+title: Worktrees and branches on zgx (B27a-f)
 kind: builder's reference (B27's keep-file)
-checked: df78ecd1
+checked: afd92939
 sources:
   - apps/zgx/src/plugins/droid/branch_choice.rs
   - apps/zgx/src/plugins/droid/branch_switch.rs
@@ -17,9 +17,9 @@ sources:
   - crates/harness/src/droid/workstream_launch.rs
 ---
 
-# Worktrees and branches on zgx (B27a-e)
+# Worktrees and branches on zgx (B27a-f)
 
-Map for B27f and whoever touches these next. Factory lines: R = `references/re/factory-re/extracted/pretty/renderer-index.js`, I = `i18n-en.js` (main checkout). The decodes are also a row of `references/re/factory-map.md` ("New Workstream's branch field and worktree").
+Map for whoever touches these next. Factory lines: R = `references/re/factory-re/extracted/pretty/renderer-index.js`, I = `i18n-en.js` (main checkout). The decodes are also a row of `references/re/factory-map.md` ("New Workstream's branch field and worktree").
 
 ## Where the rules live
 
@@ -56,13 +56,14 @@ Map for B27f and whoever touches these next. Factory lines: R = `references/re/f
 ## B27e: managed worktrees and the delete dialog (df78ecd1)
 
 - Ops `wt_managed` (`managed_repos(list, chats)`: per root, ephemeral/persistent, sessions with Daemon's chat id), `wt_inspect` (`inspection`, `fef`'s fallbacks), `wt_delete` (`cleanup_params`; then `worktrees::after_cleanup` = the toast key and the `Mutate setChatArchived` calls for chats bound to `archivedSessionIds`).
-- `worktree_delete.luau`: one dialog for the window. `M.open { path, reason = "delete" | "archive", sessions?, branch? }`, `M.Dialog()` (mount once), `M.deleting` (paths, `T4e`: a path being deleted opens nothing), `M.done` (moves when a deletion ends; lists re-read on it). Its states are `ui.state` keys `droid.wt_delete.*`, so every `require` shares them. B27e mounts it in the page; B27f should mount it window-wide instead (the archive comes from anywhere) and remove the page's mount.
+- `worktree_delete.luau`: one dialog for the window. `M.open { path, reason = "delete" | "archive", sessions?, branch? }`, `M.Dialog()` (mount once), `M.deleting` (paths, `T4e`: a path being deleted opens nothing), `M.done` (moves when a deletion ends; lists re-read on it). Its states are `ui.state` keys `droid.wt_delete.*`, so every `require` shares them. Mounted once, window-wide, by `archive_guard.luau` at `#titlebar-actions` (title_bar.luau builds it on every route, Settings included); a fixture that opens it needs a `#titlebar-actions` row.
 - A closed ds Dialog stays in the test tree (hidden): assert on the list, not on a path that the dialog also shows. Long texts are cut at ~60 characters in `app.tree()`.
 
-## B27f: the archive guard (not built)
+## B27f: the archive guard (`afd92939`)
 
-- 5.30 section 3: hook A1 in `ui/screens/shell/sidebar.luau` `M.archive` (`if droid_archive.claim(id) then return end`), a Daemon file `ui/screens/shell/droid_archive.luau`, `chat.droid_worktree_chats` published by the bridge (beside `chat.droid_spaces` in `bridge.rs` `droid_publish`) and `chat.droid_archive` added to `grants.rs` `SHARED_READ`; the plugin reacts with `archive_check {chat}` (fresh `list_managed_worktrees`, `ZLo` R:874361 + `TOo` R:845237: the last live non-worker session of a managed worktree) and opens `worktree_delete` with reason Archive, else archives (`Mutate setChatArchived`).
-- Mount: `zeron.place { at = "#titlebar-actions", after = … }` (title_bar.luau:75 builds the row on every route; check Settings).
+- Hook A1: `ui/screens/shell/sidebar.luau` `M.archive` asks `droid_archive.claim(id)` first (every archive goes through `M.archive`). `ui/screens/shell/droid_archive.luau` claims a chat whose harness is `acp.daemon-droid` with a `harness_session`, while the `plugins` shared lists `droid` as on, and sets `chat.droid_archive = { n, chat }` (in `grants.rs` `SHARED_READ`); once the chat leaves the list it leaves the page, as `M.archive` would.
+- Plugin: `archive_guard.luau` reacts (inside its `#titlebar-actions` placement) with op `wt_archive_check {chat}`: the bridge finds the chat's session, reads `list_managed_worktrees` afresh, `worktree_rules::archive_guard` (held when that worktree lists no other session), and `worktrees::archive_answer` (`{held: {path, branch, sessions}}`, or `Mutate setChatArchived` and `{archived}`). Held opens the delete dialog with reason Archive.
+- Departs from 5.30's plan: no bridge-published `chat.droid_worktree_chats`; the Zeron side reads Zeron's own chat records, and the proxy's fresh read decides (row 215).
 
 ## Known test state
 

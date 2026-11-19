@@ -1,14 +1,15 @@
 # B27: Worktrees and branches on zgx (session 35; B27a done session 39)
 
-## Where it stands (session 40, 2026-11-19; builder stopped after B27e)
+## Where it stands (session 40, 2026-11-19; B27 done)
 
 - **B27a done:** `437990ce` (branch rules, launch's worktree, origin fields in engine/harness). Map: `briefs/b27-keep.md`.
 - **B27b done:** `59473c01` (the WIP squashed): `branch_field.luau`, `menu_row.luau`, op `ws_branches`, zh-Hans words, rows 205-207. zgx Droid set 242 passed.
 - **B27c done:** `47fb355b`: `branch_switch.rs` (op `ws_checkout`), the two switch dialogs, origin-sync button, "Go there" (hook T1: plugin toast with a button; SDK copied to every plugin), `busy_chats` in sessions.rs, `DroidDaemonCall { answered: true }` (harness `daemon_call_answered`, `Failure.data`), engine exe rebuilt. Rows 103 closed, 208-210. Page test red then green; zgx `plugins::` 517 + fixes passed.
 - **B27d done:** `351f82f3`: `worktrees_page.luau` (Settings › Daemon › Worktrees), ops `wt_*` (`worktrees.rs`, `worktree_rules.rs`, `worktrees_bridge.rs`), engine keeps Droid's `worktreeDirectory` on Zeron's folder (`follow_worktree_folder`, managed engine only; Q8 C), rows 211-213, factory-map row. Page test red then green; zgx `plugins:: i18n locale settings` 504 passed; engine exe rebuilt.
 - **B27e done:** `df78ecd1`: "Managed worktrees" on the page, `worktree_delete.luau` (Factory's `okc`, checkboxes per Q9, both off), ops `wt_managed` / `wt_inspect` / `wt_delete`, chats for Droid's archived sessions archived (`worktrees::after_cleanup`), row 92 rewritten, row 214, factory-map row. Page test red with the archive step stubbed, green with it; zgx `plugins:: i18n locale settings` 505 passed.
-- **Next: B27f** (archive guard, Q10), not started: stopped at 73% of the 5-hour window, as B27e alone took about 16%. Plan in `b27-keep.md` "B27f". The delete dialog is mounted in the Worktrees page for now; B27f mounts it window-wide.
-- **Known:** 6 of the harness's 9 `workstream_launch` tests fail on HEAD too (mock daemon doesn't answer `daemon.check_folder_trust`); 7 `split_tests` fail since before B24. Harness tests not run after B27c's `Failure.data`.
+- **B27f done:** `afd92939`: hook A1 (`sidebar.luau` `M.archive` → `screens/shell/droid_archive.luau`, `chat.droid_archive` in `SHARED_READ`), plugin `archive_guard.luau` (op `wt_archive_check`, `worktree_rules::archive_guard`), the delete dialog mounted window-wide at `#titlebar-actions` (the page's mount dropped), row 215, factory-map row. Page test red without A1, green with it; zgx `plugins:: i18n locale settings agent_split` 508 passed.
+- **Next:** B27 is complete; the planning session reviews B27c-f.
+- **Known:** 6 of the harness's 9 `workstream_launch` tests fail on HEAD too (mock daemon doesn't answer `daemon.check_folder_trust`); 7 `split_tests` fail since before B24. `cargo test -p zeron-harness --lib droid::` after B27f: 138 passed, 6 failed (exactly those known `workstream_launch` ones), so B27c's `Failure.data` broke nothing.
 
 Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. Follow `briefs/README.md`, "Every brief". The user's go-ahead: "Okay i like them build them all" (2026-11-18).
 
