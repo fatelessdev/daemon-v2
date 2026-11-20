@@ -184,7 +184,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-20, session 45: no builder runs.** The leftovers were done in the main session; nothing is uncommitted but the git-ignored rig.
+**As of 2026-11-20, session 45 (later):** two subagents run, started on the user's "do these": the R45 in-app check (Haiku 5.5 high, `briefs/R45-in-app-check.md`; it writes only that file's Result) and research 5.33, packaging zgx as Daemon and signing in to a Zeron account (Opus 5.5 high, `briefs/5.33-packaging-and-sign-in-research.md`; it writes `findings/5.33-…` and `briefs/B29-packaging.md`). After both: review them, then build B29. If this session ended before they reported, read their files and evidence before re-running either.
 
 ## How the user wants the work done
 
