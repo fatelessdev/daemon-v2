@@ -68,6 +68,7 @@ mod previews;
 mod projects;
 mod quit_prompt;
 mod relaunch;
+mod reopen;
 mod session_home;
 mod sessions;
 // Daemon (H3): the selection with its ends, lent to the Droid plugin.
@@ -383,12 +384,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(feature = "beta") {
         application = application
             .application_id(APPLICATION_ID)?
-            .on_application_event(|event, _| {
-                if let zgx_desktop::ApplicationEvent::OpenUrls(urls) = event {
+            .on_application_event(|event, _| match event {
+                zgx_desktop::ApplicationEvent::OpenUrls(urls) => {
                     for url in urls {
                         links::open(&url);
                     }
                 }
+                // A second launch: the open window forward (src/reopen.rs).
+                zgx_desktop::ApplicationEvent::Reopen => reopen::bring_forward(),
             });
     }
     // A clicked banner: Zeron forward on its chat (src/links.rs).
@@ -599,6 +602,7 @@ fn open_main(cx: &mut WindowContext, inspect: bool) {
     zgx::profile::mark("templates laid");
     let host = script_host_at(cx, live, "app.luau");
     host.shared("window", "main");
+    reopen::remember(&cx.window);
     // Plugins and your templates (src/plugins): the main window's alone.
     plugins::install(cx, &host);
     // The host's own toasts over it (a template in preview, a switch you

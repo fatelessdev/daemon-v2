@@ -65,4 +65,5 @@ Nothing to build (5.33 B5). After B29f the user signs in by hand: Sign in in Dae
 ## Where it stands (the B29 builder, kept current)
 
 - **B29a** done: `daemon` feature, `apps/zgx/src/daemon_identity.rs`, hooks in `main.rs` and `about.rs`; test `a_daemon_build_manages_daemon_s_own_engine` (manager.rs) red with `defaults` stubbed, then green; `cargo check --locked --features daemon` clean.
-- **B29b to B29e:** next. Found: **Inno Setup 6 (ISCC.exe) isn't installed on this laptop**; installing it is the user's call (a download), so B29d's compile check waits on it.
+- **B29b** done: `apps/zgx/src/reopen.rs` (Factory's `mo()`), hooks in `main.rs` (`on_application_event` takes `Reopen`, `open_main` remembers its window); deviation row 219 (no tray). Compiles with and without `daemon`; its check (second launch, one process, window in front) is in B29e's script and runs only after the install (B29f).
+- **B29c to B29e:** next. Found: **Inno Setup 6 (ISCC.exe) isn't installed on this laptop**; installing it is the user's call (a download), so B29d's compile check waits on it.
