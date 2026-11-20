@@ -1,31 +1,31 @@
-; Daemon for Windows: per-user installer (Inno Setup 6) for Daemon (Zeron's app
-; with Droid's harness mode), with Droid and the OpenCode Go models set up.
+; Daemon for Windows: per-user installer (Inno Setup 6) for Daemon, the zgx
+; interface (apps/zgx, its `daemon` feature) with Droid, as dist/windows/
+; zeron.iss installs Zeron's zgx release (/DZgx=1).
 ;
 ; Built by scripts/package-daemon-windows.ps1, which stages the package and
 ; passes it here:
-;   ISCC.exe /DAppVersion=0.2.138 /DArch=x86_64 /DPackageDir=<stage> /DOutputDir=<out> daemon.iss
+;   ISCC.exe /DAppVersion=0.3.9 /DFileVersion=0.3.9 /DArch=x86_64 /DPackageDir=<stage> /DOutputDir=<out> daemon.iss
 ;
-; What lands where on the other computer:
-;   {app} (%LOCALAPPDATA%\Programs\Daemon)  zeron.exe, DirectML.dll, droid.exe,
-;                                             the VC++ runtime DLLs
-;   ~\.factory\settings.json                  Droid's OpenCode Go custom models
-;   ~\.factory\feature-flags-snapshot.json    account flags Droid reads under airgap
-;   %LOCALAPPDATA%\Zeron\opencode-go.json     where Daemon reads the Go key from
-;   %LOCALAPPDATA%\Zeron\ui-settings.json     opens in harness mode
-;   HKCU\Environment                          DROID_EXECUTABLE, the flag snapshot
-;                                             path, OPENCODE_API_KEY, TINYFISH_API_KEY
-; Config files are written only where none exists, so an existing setup on
-; that computer is kept. No zeron-update.json: Zeron's in-app updater would
-; replace Daemon with Zeron's own release.
-;
-; The stage carries secrets.iss (the API keys, generated at pack time): this
-; installer holds them in plain text, so keep the setup .exe private.
+; What lands where:
+;   {app} (%LOCALAPPDATA%\Programs\Daemon)  Daemon.exe, the VC++ runtime DLLs, licences,
+;                                             beta\<v>\ (ui, plugins-builtin, engine\zeron.exe,
+;                                             bin\droid.exe)
+;   ~\bin\droid.exe                           the same Droid, so a session's own `droid`
+;                                             calls run the build Daemon runs (5.33 Q2 a)
+;   %LOCALAPPDATA%\Daemon\opencode-go.json    copied from %LOCALAPPDATA%\Zeron on the
+;                                             first install, where Daemon reads the Go key from
+; No zeron-update.json: nothing updates Daemon from Zeron's feed. Nothing in
+; HKCU\Environment: Daemon gives itself its data folder, port and Droid
+; (apps/zgx/src/daemon_identity.rs). User data is never removed.
 
 #ifndef AppVersion
   #error AppVersion must be defined (/DAppVersion=x.y.z)
 #endif
+#ifndef FileVersion
+  #define FileVersion AppVersion
+#endif
 #ifndef Arch
-  #error Arch must be defined (/DArch=x86_64 or /DArch=aarch64)
+  #error Arch must be defined (/DArch=x86_64)
 #endif
 #ifndef PackageDir
   #error PackageDir must be defined (/DPackageDir=<staged package directory>)
@@ -33,8 +33,6 @@
 #ifndef OutputDir
   #define OutputDir "."
 #endif
-
-#include AddBackslash(PackageDir) + "secrets.iss"
 
 #if Arch == "aarch64"
   #define ArchAllowed "arm64"
@@ -50,7 +48,7 @@ AppName=Daemon
 AppVersion={#AppVersion}
 AppVerName=Daemon {#AppVersion}
 AppPublisher=Daemon
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Daemon
 DisableProgramGroupPage=yes
@@ -62,83 +60,77 @@ MinVersion=10.0
 OutputDir={#OutputDir}
 OutputBaseFilename=daemon-{#AppVersion}-windows-{#Arch}-setup
 SetupIconFile=zeron.ico
-UninstallDisplayIcon={app}\zeron.exe
+UninstallDisplayIcon={app}\Daemon.exe
 UninstallDisplayName=Daemon
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-ChangesEnvironment=yes
-; A running Daemon (window, engine, Droid's daemon) is closed through the
-; Restart Manager before its files are replaced.
+; A running Daemon (window, engine) is closed through the Restart Manager
+; before its files are replaced.
 CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; The GPUI Daemon's files (retired upstream at fee8cfa1).
+Type: files; Name: "{app}\zeron.exe"
+Type: files; Name: "{app}\zeron.exe.old"
+Type: files; Name: "{app}\DirectML.dll"
+
 [Files]
-Source: "{#PackageDir}\zeron.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PackageDir}\DirectML.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PackageDir}\droid.exe"; DestDir: "{app}"; Flags: ignoreversion
-; The VC++ runtime zeron.exe links, app-local, for computers without the redistributable.
+Source: "{#PackageDir}\Daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+; The VC++ runtime the interface and the engine link, app-local.
 Source: "{#PackageDir}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#PackageDir}\factory\settings.json"; DestDir: "{%USERPROFILE}\.factory"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#PackageDir}\factory\feature-flags-snapshot.json"; DestDir: "{%USERPROFILE}\.factory"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#PackageDir}\zeron\opencode-go.json"; DestDir: "{localappdata}\Zeron"; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#PackageDir}\zeron\ui-settings.json"; DestDir: "{localappdata}\Zeron"; Flags: onlyifdoesntexist uninsneveruninstall
+; The interface's scripts, plugins, engine and Droid, by version (zeron.iss).
+Source: "{#PackageDir}\beta\*"; DestDir: "{app}\beta"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The same Droid over ~\bin\droid.exe, the one there set aside first when
+; Windows holds it (a running Droid: MEMORY.md install-new-builds).
+Source: "{#PackageDir}\beta\{#AppVersion}\bin\droid.exe"; DestDir: "{%USERPROFILE}\bin"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: SetAsideDroid
+; The Go allowance's key source (crates/engine/src/opencode_go.rs), carried
+; from the GPUI Daemon's data folder once.
+Source: "{localappdata}\Zeron\opencode-go.json"; DestDir: "{localappdata}\Daemon"; Flags: external skipifsourcedoesntexist onlyifdoesntexist uninsneveruninstall
 
 [Icons]
-Name: "{autoprograms}\Daemon"; Filename: "{app}\zeron.exe"
-Name: "{autodesktop}\Daemon"; Filename: "{app}\zeron.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Daemon"; Filename: "{app}\Daemon.exe"
+Name: "{autodesktop}\Daemon"; Filename: "{app}\Daemon.exe"; Tasks: desktopicon
 
 [Registry]
-; Daemon finds Droid through DROID_EXECUTABLE (crates/harness/src/droid/mod.rs).
-Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "DROID_EXECUTABLE"; ValueData: "{app}\droid.exe"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "FACTORY_FEATURE_FLAGS_SNAPSHOT_PATH"; ValueData: "{%USERPROFILE}\.factory\feature-flags-snapshot.json"; Flags: uninsdeletevalue
-#ifdef OpenCodeApiKey
-Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "OPENCODE_API_KEY"; ValueData: "{#OpenCodeApiKey}"; Flags: uninsdeletevalue
-#endif
-#ifdef TinyFishApiKey
-Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "TINYFISH_API_KEY"; ValueData: "{#TinyFishApiKey}"; Flags: uninsdeletevalue
-#endif
-; zeron:// conversation links, as Zeron's installer registers them.
+; zeron:// conversation links, opened by Daemon (5.33 A3).
 Root: HKCU; Subkey: "Software\Classes\zeron"; ValueType: string; ValueName: ""; ValueData: "URL:Daemon"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\zeron"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\zeron\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\zeron.exe"",0"
-Root: HKCU; Subkey: "Software\Classes\zeron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\zeron.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\zeron\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\Daemon.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\zeron\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Daemon.exe"" ""%1"""
 
 [Run]
-Filename: "{app}\zeron.exe"; Description: "{cm:LaunchProgram,Daemon}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Daemon.exe"; Description: "{cm:LaunchProgram,Daemon}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: files; Name: "{app}\zeron.exe.old"
+; The interface's folder, whichever versions were installed (zeron.iss).
+Type: filesandordirs; Name: "{app}\beta"
 
 [Code]
-function SetEnvironmentVariable(lpName: String; lpValue: String): BOOL;
-  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
-
-{ The finish page's "Launch Daemon" starts zeron.exe from this process, which
-  still has the environment it started with. Copy the values just written to
-  HKCU\Environment into it, so that first launch finds Droid and the keys. }
-procedure CopyUserEnv(Name: String);
+{ ~\bin\droid.exe is replaced, not kept: deleted when it can be, else (a
+  running Droid holds it) renamed aside to droid.exe.old, which the next
+  install deletes once nothing holds it. }
+procedure SetAsideDroid;
 var
-  Value: String;
+  Droid, Aside: String;
 begin
-  if RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', Name, Value) then
-    SetEnvironmentVariable(Name, Value);
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
+  Droid := ExpandConstant('{%USERPROFILE}\bin\droid.exe');
+  Aside := Droid + '.old';
+  if FileExists(Aside) then
+    DeleteFile(Aside);
+  if FileExists(Droid) and not DeleteFile(Droid) then
   begin
-    CopyUserEnv('DROID_EXECUTABLE');
-    CopyUserEnv('FACTORY_FEATURE_FLAGS_SNAPSHOT_PATH');
-    CopyUserEnv('OPENCODE_API_KEY');
-    CopyUserEnv('TINYFISH_API_KEY');
+    if FileExists(Aside) then
+      Aside := Droid + '.old-' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+    if not RenameFile(Droid, Aside) then
+      RaiseException('Could not replace ' + Droid + ': it is in use and could not be renamed aside');
   end;
 end;
