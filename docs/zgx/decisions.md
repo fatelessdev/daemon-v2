@@ -213,3 +213,9 @@ The user set the rule for these: "fuck the factory 1:1 rule fuck the terminal ru
 - **Retire GPUI with upstream (the user).** Upstream Zeron deleted the GPUI desktop app (`fee8cfa1`, "Retire the GPUI desktop app (v2)": `crates/ui`, about 267,000 lines, its CI and scripts). Asked with three options (merge only up to before it; retire with upstream; keep `crates/ui` as Daemon-only), the user chose "Retire GPUI with upstream". So the merge takes the deletion, and Daemon's frozen GPUI harness mode (`crates/ui/src/harness/`) goes with it; git history keeps it as the behaviour reference. No more GPUI Daemon builds; the installed GPUI Daemon stays as it is until zgx is packaged as Daemon.
 - **R41's smaller items, decided from the code:** the palette keeping its query between opens is Zeron's own (`ui/ds/command_palette.luau`, no Daemon change), and the design-lint line `screens/shell/updates.luau:861` is in Zeron's own file; both left to Zeron, as the lint banner was in session 36.
 - **Workstreams section rows (the user):** "Keep only held leads". The section lists only leads a chat in Daemon holds, not every lead Droid lists as Factory's sidebar does (R:1058103-1058116). Row 218.
+
+## 2026-11-20, session 45
+
+- **Sign in to a Zeron account: yes** (the user: "yes let sign in to zeron account"). Settles Q11. Q12's conditions (the phone shows Droid chats, the stock phone apps cope, it's free, and what the engine sends) go to research 5.33 before a signed-in Daemon is the daily app; the user signs in by hand.
+- **Package zgx as Daemon** (the user: "do these"): research 5.33, then B29.
+- **Delete the empty Design-canvas artifact:** the user said delete it; it isn't visible from this account ("no Artifact"), so it is deleted from the other account or is already gone.
