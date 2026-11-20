@@ -61,3 +61,8 @@ New `scripts/check-daemon-install.ps1`, read-only, one line per check into an ev
 ## Signing in (no build)
 
 Nothing to build (5.33 B5). After B29f the user signs in by hand: Sign in in Daemon (production's page, loopback 27641), picks the organization, signs the phone app in to the same account. Then, on the user's answer to 5.33 Q5, the test rig is signed out (rename the rig's `session.json` aside while no test zgx runs; the user's word first, since it changes their account's devices).
+
+## Where it stands (the B29 builder, kept current)
+
+- **B29a** done: `daemon` feature, `apps/zgx/src/daemon_identity.rs`, hooks in `main.rs` and `about.rs`; test `a_daemon_build_manages_daemon_s_own_engine` (manager.rs) red with `defaults` stubbed, then green; `cargo check --locked --features daemon` clean.
+- **B29b to B29e:** next. Found: **Inno Setup 6 (ISCC.exe) isn't installed on this laptop**; installing it is the user's call (a download), so B29d's compile check waits on it.

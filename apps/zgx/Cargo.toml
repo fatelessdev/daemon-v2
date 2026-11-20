@@ -26,6 +26,10 @@ path = "src/main.rs"
 # ~/.zeron, port 27654), managed as Zeron.app manages it. Without it, the app
 # stays on staging (src/auth.rs, src/engine/manager.rs).
 beta = []
+# Daemon (scripts/package-daemon-windows.ps1): the beta packaged as Daemon,
+# with its own name, application id, data folder and engine port, the
+# packaged Droid, and no updates from Zeron's feed (src/daemon_identity.rs).
+daemon = ["beta"]
 # The layout benchmarks that read a probed zgx (docs/zgx-layout-probe.patch;
 # `live_reflow_traced` in src/split_tests.rs says how). Off in every build.
 layout_probe = []

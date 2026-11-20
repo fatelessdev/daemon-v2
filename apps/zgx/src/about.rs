@@ -347,6 +347,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 desktop.status_heard(status);
                 return Ok(Value::record([("latest", Value::from(latest.as_str())), ("available", Value::Bool(available))]));
             }
+            // Daemon updates by its own installer, never from Zeron's feed
+            // (src/daemon_identity.rs): its own version, nothing to offer.
+            if cfg!(feature = "daemon") {
+                return Ok(Value::record([("latest", Value::from(APP_VERSION)), ("available", Value::Bool(false))]));
+            }
             // A development build: the public stable feed, beside the
             // engine's own report.
             let manifest = on_tokio(async { zeron_update::fetch_latest_on(zeron_cli::DEFAULT_EDGE_URL, Channel::Stable).await })
@@ -512,6 +517,9 @@ impl About {
     /// The newest version known: the app's own checker's (an app install),
     /// else the engine's or this window's check, whichever is newer.
     fn latest(&self) -> Option<String> {
+        if cfg!(feature = "daemon") {
+            return Some(APP_VERSION.into());
+        }
         if let Some(desktop) = self.desktop.borrow().as_ref() {
             return desktop.status.borrow().as_ref().and_then(|s| s.latest_version.clone());
         }
@@ -524,6 +532,10 @@ impl About {
     }
 
     fn available(&self) -> bool {
+        // (Daemon: no update offered, whatever the engine's feed says.)
+        if cfg!(feature = "daemon") {
+            return false;
+        }
         if let Some(desktop) = self.desktop.borrow().as_ref() {
             return desktop.available().is_some();
         }

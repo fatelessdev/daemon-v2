@@ -38,6 +38,8 @@ mod cache_row;
 mod carried_settings;
 mod chat;
 mod cloud;
+#[cfg(feature = "daemon")]
+mod daemon_identity;
 mod dev;
 mod dictation;
 mod droid_agent_group;
@@ -168,8 +170,23 @@ use zgx_desktop::{
 use zgx_script::{ScriptHost, Shared, Value};
 
 /// Where `ui.persist` keeps its files: the Zeron app's (the beta), apart from
-/// development builds', which are staging's.
+/// development builds', which are staging's; Daemon's its own.
+#[cfg(feature = "daemon")]
+const APP_ID: &str = daemon_identity::SCRIPT_STATE_ID;
+#[cfg(not(feature = "daemon"))]
 const APP_ID: &str = if cfg!(feature = "beta") { "zeron" } else { "zeron-zgx" };
+
+/// The windows' title: the app's name.
+#[cfg(feature = "daemon")]
+const APP_NAME: &str = daemon_identity::NAME;
+#[cfg(not(feature = "daemon"))]
+const APP_NAME: &str = "Zeron";
+
+/// Windows' application id and single-instance pipe (the beta's).
+#[cfg(feature = "daemon")]
+const APPLICATION_ID: &str = daemon_identity::APPLICATION_ID;
+#[cfg(not(feature = "daemon"))]
+const APPLICATION_ID: &str = "sh.zeron.app";
 
 /// Setup's window, in points: room for a step and its footer, no more.
 const ONBOARDING_SIZE: (f64, f64) = (680., 500.);
@@ -218,6 +235,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // anything below sets a variable; started by one, the launch it
     // replaces waited out first.
     relaunch::remember();
+    // Daemon's engine data, port and Droid, where unset (src/daemon_identity.rs).
+    #[cfg(feature = "daemon")]
+    daemon_identity::apply();
     // No type check after each reload unless asked (`ZGX_CHECK=1`): a debug
     // zgx host runs `luau-lsp analyze` over the whole app on every reload,
     // on a thread of its own that a newer reload doesn't stop. With several
@@ -253,7 +273,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     zeron_update::set_app_version(about::APP_VERSION);
     // The Zeron app's updater follows the channel on record on every
     // platform, a stable build's too (crates/update `follows_channels`).
-    #[cfg(feature = "beta")]
+    // (Not Daemon's: it never updates from Zeron's feed, src/daemon_identity.rs.)
+    #[cfg(all(feature = "beta", not(feature = "daemon")))]
     zeron_update::set_app_follows_channels();
     // On Windows this app's engine is a whole Zeron `zeron.exe`, in this
     // version's folder (scripts/package-windows.ps1), which an older updater
@@ -361,7 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // delivered to the app as Zeron.app's are (src/links.rs).
     if cfg!(feature = "beta") {
         application = application
-            .application_id("sh.zeron.app")?
+            .application_id(APPLICATION_ID)?
             .on_application_event(|event, _| {
                 if let zgx_desktop::ApplicationEvent::OpenUrls(urls) = event {
                     for url in urls {
@@ -1267,7 +1288,7 @@ fn run_menu_command(host: &ScriptHost, id: &str) {
 
 fn intro_window() -> WindowOptions {
     WindowOptions {
-        title: "Zeron".into(),
+        title: APP_NAME.into(),
         transparent: true,
         decorations: false,
         resizable: false,
@@ -1295,7 +1316,7 @@ fn zeron_glass() -> Glass {
 /// blur, which the theme's `background` tints (the shipping app's glass).
 fn zeron_window(width: f64, height: f64) -> WindowOptions {
     WindowOptions {
-        title: "Zeron".into(),
+        title: APP_NAME.into(),
         width,
         height,
         decorations: cfg!(target_os = "macos"),

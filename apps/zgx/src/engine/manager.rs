@@ -521,6 +521,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Daemon (src/daemon_identity.rs) manages an engine of its own, not the
+    /// Zeron app's: its defaults move the managed engine to Daemon's port
+    /// and data folder, on production's edge and sign-in, and the engine is
+    /// given the Droid packaged beside this version. What the user sets wins.
+    #[cfg(all(windows, feature = "daemon"))]
+    #[test]
+    fn a_daemon_build_manages_daemon_s_own_engine() {
+        use std::ffi::OsString;
+        let dir = std::env::temp_dir().join(format!("zgx-daemon-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = zeron_update::windows::version_files(&dir, crate::about::APP_VERSION).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("droid.exe"), "").unwrap();
+        let exe = dir.join("Daemon.exe");
+        let local = r"C:\Users\someone\AppData\Local";
+        let home = Path::new(r"C:\Users\someone");
+        let prod = crate::auth::production();
+        let with_defaults = |env: &[(&str, &str)]| -> Vec<(String, String)> {
+            let lookup = |key: &str| env.iter().find(|(k, _)| *k == key).map(|(_, v)| OsString::from(v));
+            let mut vars: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            for (k, v) in crate::daemon_identity::defaults(lookup, Some(&exe)) {
+                vars.push((k.to_string(), v.to_string_lossy().into_owned()));
+            }
+            vars
+        };
+        let config_with = |vars: &[(String, String)]| {
+            let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            config_of(&vars, home, Some(&exe), &prod.edge).unwrap()
+        };
+        let vars = with_defaults(&[("LOCALAPPDATA", local)]);
+        let daemon = config_with(&vars);
+        assert_eq!((daemon.port, daemon.data_dir.clone()), (27690, PathBuf::from(local).join("Daemon")));
+        assert_eq!((daemon.edge.as_str(), daemon.client.as_str(), daemon.callback_port), (prod.edge.as_str(), prod.client.as_str(), 27641));
+        assert!(daemon.managed);
+        let droid = vars.iter().find(|(k, _)| k == "DROID_EXECUTABLE").map(|(_, v)| PathBuf::from(v));
+        assert_eq!(droid, Some(bin.join("droid.exe")));
+        // The user's own still win; no packaged Droid, none given.
+        std::fs::remove_file(bin.join("droid.exe")).unwrap();
+        let own = with_defaults(&[("LOCALAPPDATA", local), ("ZERON_DATA_DIR", r"D:\d"), ("ZERON_IPC_PORT", "27700")]);
+        let moved = config_with(&own);
+        assert_eq!((moved.port, moved.data_dir), (27700, PathBuf::from(r"D:\d")));
+        assert!(!own.iter().any(|(k, _)| k == "DROID_EXECUTABLE"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An engine holding the data dir is on its way in or out: no second one
     /// is started beside it (it would only queue for the lock), and one is
     /// started as soon as it lets go.
