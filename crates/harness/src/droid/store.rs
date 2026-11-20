@@ -544,7 +544,7 @@ impl Store {
             ),
             "assistant_message_retracted" => self.thread.retract(string(n, "messageId")),
             "tool_call" => self.thread.tool_call(&n["toolUse"]),
-            "tool_result" => self.thread.result(n),
+            "tool_result" => self.thread.tool_result(n),
             "session_compacted" => self.thread.set_cutoff(optional(n, "visibleBoundaryMessageId")),
             "agent_turn_completed" => self.thread.turn_completed(string(n, "reason")),
             _ => return,
@@ -2222,5 +2222,82 @@ mod tests {
         assert_eq!(take_app_command(port, session, seq + 1), None, "another number");
         assert_eq!(take_app_command(port, session, seq), Some(done));
         assert_eq!(take_app_command(port, session, seq), None, "taken once");
+    }
+
+    /// A turn of Droid's replies, as its notifications come (the order the
+    /// verify-droid-harness `agent-loop` wire shows): each reply's thinking
+    /// and text streamed or not, its calls (each told once with its input
+    /// empty, once whole), the saved reply, then each call's result under a
+    /// tool message of its own; a turn may end on a reply of words alone
+    /// (Droid's loop goes on only after a call's result, so only its last
+    /// reply has none). However they fall, the conversation holds each call
+    /// once (a call held twice is a turn's row listing it twice,
+    /// zgx's "duplicate virtual list child key").
+    #[derive(Debug, Clone)]
+    struct Reply {
+        thinks: bool,
+        says: bool,
+        calls: usize,
+        told_twice: bool,
+    }
+
+    fn reply() -> impl proptest::strategy::Strategy<Value = Reply> {
+        use proptest::prelude::*;
+        (any::<bool>(), any::<bool>(), 1..3usize, any::<bool>())
+            .prop_map(|(thinks, says, calls, told_twice)| Reply { thinks, says, calls, told_twice })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_streamed_turn_holds_each_call_once(turns in proptest::collection::vec((proptest::collection::vec(reply(), 1..5), proptest::bool::ANY), 1..4)) {
+            let mut store = store();
+            let mut calls = 0;
+            for (t, (replies, ends_in_words)) in turns.iter().enumerate() {
+                store.notification(&json!({"type": "create_message", "message": {"id": format!("u{t}"), "role": "user", "content": [{"type": "text", "text": "go"}]}}));
+                for (r, reply) in replies.iter().enumerate() {
+                    let id = format!("a{t}-{r}");
+                    let mut content = Vec::new();
+                    if reply.thinks {
+                        store.notification(&json!({"type": "thinking_text_delta", "messageId": id, "blockIndex": 0, "textDelta": "weighing"}));
+                        content.push(json!({"type": "thinking", "thinking": "weighing"}));
+                    }
+                    if reply.says {
+                        store.notification(&json!({"type": "assistant_text_delta", "messageId": id, "blockIndex": 1, "textDelta": "doing it"}));
+                        content.push(json!({"type": "text", "text": "doing it"}));
+                    }
+                    let mine: Vec<String> = (0..reply.calls).map(|_| { calls += 1; format!("call{calls}") }).collect();
+                    for call in &mine {
+                        let input = json!({"command": format!("echo {call}")});
+                        if reply.told_twice {
+                            store.notification(&json!({"type": "tool_call", "toolUse": {"type": "tool_use", "id": call, "name": "Execute", "input": {}}}));
+                        }
+                        store.notification(&json!({"type": "tool_call", "toolUse": {"type": "tool_use", "id": call, "name": "Execute", "input": input}}));
+                        content.push(json!({"type": "tool_use", "id": call, "name": "Execute", "input": input}));
+                    }
+                    if !content.is_empty() {
+                        store.notification(&json!({"type": "create_message", "message": {"id": id, "role": "assistant", "content": content}}));
+                    }
+                    for call in &mine {
+                        store.notification(&json!({"type": "tool_result", "toolUseId": call, "messageId": format!("result-{call}"), "content": "ok"}));
+                    }
+                }
+                if *ends_in_words {
+                    let id = format!("a{t}-end");
+                    store.notification(&json!({"type": "assistant_text_delta", "messageId": id, "blockIndex": 0, "textDelta": "done"}));
+                    store.notification(&json!({"type": "create_message", "message": {"id": id, "role": "assistant", "content": [{"type": "text", "text": "done"}]}}));
+                }
+            }
+            let mut held: HashMap<String, Vec<String>> = HashMap::new();
+            for piece in store.view().pieces {
+                for part in &piece.parts {
+                    if let zeron_doc::MessagePart::Tool { id, .. } = part {
+                        held.entry(id.clone()).or_default().push(piece.id.clone());
+                    }
+                }
+            }
+            let twice: Vec<_> = held.iter().filter(|(_, pieces)| pieces.len() > 1).collect();
+            proptest::prop_assert!(twice.is_empty(), "calls held twice: {twice:?}");
+            proptest::prop_assert_eq!(held.len(), calls, "every call shows");
+        }
     }
 }

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4d63ce8b3484ae8f489dc75f98cea16d034f6578841ab97c704b8b89e1c9db15 # shrinks to turns = [[Reply { thinks: false, says: false, calls: 1, told_twice: false }, Reply { thinks: false, says: false, calls: 1, told_twice: false }]]
+cc 4a5dcadc8fd868fabc2bf6a13b2837ceddd48fcf09dcc6d4f1ae2ab2223d3a54 # shrinks to turns = [[Reply { thinks: false, says: true, calls: 0, told_twice: false }, Reply { thinks: false, says: false, calls: 1, told_twice: false }]]

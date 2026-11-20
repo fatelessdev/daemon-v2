@@ -422,6 +422,27 @@ impl Thread {
             .cloned()
     }
 
+    /// `tool_result` (`handleToolResultNotification`): onto its call's card,
+    /// and, once a reply holds the call, its tool message (`messageId`) is
+    /// the conversation's last, as the desktop app adds it to its store. A
+    /// call streamed after it then opens a stand-in that the saved reply
+    /// replaces; joined to the reply before, the call showed twice once that
+    /// reply was saved holding it too. (A result for a call no reply holds
+    /// yet is the app's orphan, kept out of the order: `orphanedToolMessages`.)
+    pub fn tool_result(&mut self, n: &Value) {
+        self.result(n);
+        let (message, call) = (string(n, "messageId"), string(n, "toolUseId"));
+        if message.is_empty() || self.messages.contains_key(message) {
+            return;
+        }
+        let held = self.messages.values().any(|m| {
+            m.role == Role::Assistant && m.parts.iter().any(|p| matches!(p, MessagePart::Tool { id, .. } if id == call))
+        });
+        if held {
+            self.message_mut(message, Role::Tool);
+        }
+    }
+
     /// A tool's result (a `tool_result` notification, or a saved `tool`
     /// message's block): onto its call's card.
     pub fn result(&mut self, block: &Value) {
