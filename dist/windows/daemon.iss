@@ -65,8 +65,11 @@ UninstallDisplayName=Daemon
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
-; A running Daemon (window, engine) is closed through the Restart Manager
-; before its files are replaced.
+; A running Daemon's window is closed through the Restart Manager before its
+; files are replaced. Its engine, the Droid daemon it keeps on 37643, Droid's
+; exec sessions and their mcp-proxies have no window, so the Restart Manager
+; can't shut them and Setup rolls back (exit 5, seen 2026-11-20): [Code]'s
+; StopDaemon stops them first.
 CloseApplications=yes
 RestartApplications=no
 
@@ -115,6 +118,38 @@ Filename: "{app}\Daemon.exe"; Description: "{cm:LaunchProgram,Daemon}"; Flags: n
 Type: filesandordirs; Name: "{app}\beta"
 
 [Code]
+{ Every process run from the install folder stopped (Daemon.exe, its
+  engine, the bundled Droid and what they started), by path, so another
+  install's zeron.exe or droid.exe is left alone. Before Setup looks for
+  files in use, and before an uninstall. }
+procedure StopDaemon(Dir: String);
+var
+  Script: String;
+  Code: Integer;
+begin
+  if not DirExists(Dir) then
+    exit;
+  Script := '$d = ''' + AddBackslash(Dir) + '''; ' +
+    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log('StopDaemon: stopped what ran from ' + Dir + ' (exit ' + IntToStr(Code) + ')');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopDaemon(ExpandConstant('{app}'));
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopDaemon(ExpandConstant('{app}'));
+  Result := True;
+end;
+
 { ~\bin\droid.exe is replaced, not kept: deleted when it can be, else (a
   running Droid holds it) renamed aside to droid.exe.old, which the next
   install deletes once nothing holds it. }
