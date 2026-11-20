@@ -22,13 +22,13 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >   - `lib.ts`: the rig's Droid daemon gets `FACTORY_SHELL_ENV_FROM_PARENT=1` and the built Droid first on PATH. Droid's daemon otherwise reloads the login shell's environment for its sessions (`loadDaemonShellEnvironment`, `src/entrypoints/daemon/handler.ts`), so sessions ran the installed `droid`. The `shared-folder` journey now passes whole (it was 2 failures).
 >   - `wider/zgx-workstreams.ts` rewritten for the sidebar's Workstreams section: a lead started on Droid, opened from the palette's "In Sessions", its row under "Workstreams", "Working" in its corner, then idle. 5 of 5 passed on a test zgx (evidence `2026-11-20T04-31-02-303Z-zgx-workstreams`).
 >   - `features/zgx-app.md`: run the launch in the background (zgx inherits the shell's handles); name what a check creates with the run's time and pick projects by path; a "Stop it" section (the test zgx, `serve.ts`'s tree with Droid's `zeron-engine.exe mcp-proxy` children, then a listing).
-> - **Test data:** the old chats (the 20-odd "Release train", the R43/R44 "Bench lead"s) moved out of the test zgx's store to `%USERPROFILE%\.daemon-zgx-test\old-chats-2026-11-20` (delete it when nothing misses it). The test zgx launched fine on the empty store.
+> - **Test data:** the old chats (the 20-odd "Release train", the R43/R44 "Bench lead"s) moved out of the test zgx's store to `%USERPROFILE%\.daemon-zgx-test\old-chats-2026-11-20` (delete it when nothing misses it). **That didn't hold:** the test rig is signed in to the user's real Zeron account (5.33), so the old chats synced back (R45 shot 06). Clearing them means deleting them from the account; the user keeps the rig signed in.
 
 > **Repository and rig right now:**
 >
 > - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, nothing pushed. No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
 > - Both binaries are built after the last Rust edit (session 45 changed only Luau and a test). `droid/dist/droid.exe` was rebuilt from HEAD in session 45.
-> - Port 37643 is the user's own Droid (pid 25012 since session 45's install); never touch it.
+> - Port 37643 is the user's own Droid (pid 17932, restarted by session 45 after the 10:49 Windows restart; nothing restarts it after a reboot until Daemon opens); never touch it.
 > - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. Give each background build its own log file: two runs writing one log hide each other's results. The wide run: `cargo test --locked --bin zeron-zgx -- plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette zeron_v2 droid_autonomy` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
 > - Upstream builds a reply's compact layout only while compact shows (`COMPACT_SHOWN`); a test of it builds through `crate::chat::built_compact`.
 > - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R44-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe.
@@ -184,7 +184,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-20, session 45 (later):** two subagents run, started on the user's "do these": the R45 in-app check (Haiku 5.5 high, `briefs/R45-in-app-check.md`; it writes only that file's Result) and research 5.33, packaging zgx as Daemon and signing in to a Zeron account (Opus 5.5 high, `briefs/5.33-packaging-and-sign-in-research.md`; it writes `findings/5.33-…` and `briefs/B29-packaging.md`). After both: review them, then build B29. If this session ended before they reported, read their files and evidence before re-running either.
+**As of 2026-11-20, session 45 (after the 10:49 Windows restart):** R45 and research 5.33 are done (R45's Result in its brief: all PASS but item 2 compact-on, the spawn fold hidden inside Zeron's folded work group; check Factory's fold rule before changing it). The B29 builder (Opus 5.5 high) builds B29a-e from `briefs/B29-packaging.md` with the user's answers (`decisions.md`, session 45); it keeps that brief's "Where it stands" current. B29f, the install, waits on the user's word. If this session ended before it reported, read that section and `git log` before re-running anything.
 
 ## How the user wants the work done
 
