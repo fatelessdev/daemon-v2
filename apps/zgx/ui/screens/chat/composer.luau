@@ -211,7 +211,7 @@ local function Composer(): Node
 	AccessLevels.follow(access, access_levels, new_chat)
 	-- Daemon: a plugin's mode asked of a new chat (Droid's Mission), and
 	-- Mission and Plan one at a time (screens/chat/chat_modes).
-	ChatModes.follow(options, plan, model, new_chat, effort, access, route.new_again)
+	ChatModes.follow(options, plan, model, new_chat, effort, access)
 
 	-- In: what the session says (or the defaults, arriving on a new chat).
 	-- `applied`: what the choices were set to from the session, so only a

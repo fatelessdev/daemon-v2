@@ -17,17 +17,21 @@
 --                                its model's agent (`mode_harness`), its
 --                                folder (`mode_folder`)
 --   chat_modes.with(provided, read)  `provided` with those added
---   chat_modes.follow(options, plan, model, new_chat, effort?, access?, again?)
+--   chat_modes.follow(options, plan, model, new_chat, effort?, access?)
 --                                a plugin's ask applied to a new chat
 --                                (Set defaults' Confirm, Q6, also asks
 --                                `effort`, `access` and several `options`);
 --                                Mission and Plan kept apart; and Mission
---                                off as a new chat is asked on the new-chat
---                                page already shown (`again`, route's
---                                `new_again`: New chat, ⌘N), as Factory's
+--                                off as a new chat is asked, as Factory's
 --                                new session never recalls it (`czd`,
---                                R:846018-846021). New Mission asks Mission
---                                before its move home, so it stays
+--                                R:846018-846021): on the new-chat page
+--                                already shown (route's `new_again`: New
+--                                chat, ⌘N), or over a plugin's page with the
+--                                new chat under it (route's `new_over_page`)
+--                                unless Mission was asked while that page
+--                                showed: New Mission asks it over the
+--                                Missions page before its move home, so it
+--                                stays
 --   chat_modes.recalled(field, value)
 --                                what the new-chat page puts back of a
 --                                choice it kept: all of it but Mission, as
@@ -45,6 +49,8 @@
 --                                as the composer's mode (R:833026)
 
 local M = {}
+
+local route = require("@app/screens/shell/route")
 
 local asked = ui.shared("chat.mode_asked", nil :: any)
 local defaults_asked = ui.shared("chat.mode_defaults_asked", nil :: any)
@@ -98,22 +104,46 @@ function M.recalled(field: string, value: any): any
 	return out
 end
 
-function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean, effort: State<string?>?, access: State<string?>?, again: State<number>?)
-	if again then
-		local heard = again:peek()
-		ui.effect(function()
-			local n = again:get()
-			if n == heard then
-				return
-			end
-			heard = n
-			local now = options:peek()
-			local next = M.recalled("options", now)
-			if new_chat() and next ~= now then
-				options:set(next)
-			end
-		end)
+function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, model: State<string?>, new_chat: () -> boolean, effort: State<string?>?, access: State<string?>?)
+	local function mission_off()
+		local now = options:peek()
+		local next = M.recalled("options", now)
+		if new_chat() and next ~= now then
+			options:set(next)
+		end
 	end
+	-- Mission asked while a plugin's page showed (New Mission's order), since
+	-- that page came up.
+	local asked_over_page = false
+	local on_page = route.current:peek().name == "plugin"
+	ui.effect(function()
+		local now = route.current:get().name == "plugin"
+		if now and not on_page then
+			asked_over_page = false
+		end
+		on_page = now
+	end)
+	local heard = route.new_again:peek()
+	ui.effect(function()
+		local n = route.new_again:get()
+		if n == heard then
+			return
+		end
+		heard = n
+		mission_off()
+	end)
+	local heard_over = route.new_over_page:peek()
+	ui.effect(function()
+		local n = route.new_over_page:get()
+		if n == heard_over then
+			return
+		end
+		heard_over = n
+		if not asked_over_page then
+			mission_off()
+		end
+		asked_over_page = false
+	end)
 	local seen = (asked:peek() or {}).seq
 	ui.effect(function()
 		local a = asked:get()
@@ -146,6 +176,7 @@ function M.follow(options: State<{ [string]: string }>, plan: State<boolean>, mo
 			options:set(now)
 			if a.option == "missionMode" and now.missionMode == "on" then
 				plan:set(false)
+				asked_over_page = route.current:peek().name == "plugin"
 			end
 		end)
 	end)

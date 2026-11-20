@@ -305,6 +305,17 @@ fn a_new_chat_never_starts_in_mission_mode_after_one_did() {
     app.host.run_command("go_new");
     app.frames(30);
     assert_eq!(options(&app), json!({ "lead": "sol" }), "New chat on a Mission new-chat page");
+    // Mission switched on on the new-chat page, then a plugin's page, then
+    // New chat: the composer under the page kept it, but a new session never
+    // recalls Mission (`czd`); only New Mission's ask over the page brings it.
+    app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r45:1" })));
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol", "missionMode": "on" }), "Mission switched on");
+    app.host.run_command("go_plugin");
+    app.frames(30);
+    app.host.run_command("go_new");
+    app.frames(30);
+    assert_eq!(options(&app), json!({ "lead": "sol" }), "New chat from a plugin's page over a Mission new chat");
     // Mission asked again, then a relaunch.
     app.host.shared("chat.mode_asked", Value::Nil).set(json_value(&json!({ "option": "missionMode", "value": "on", "seq": "r41b:2" })));
     app.frames(30);

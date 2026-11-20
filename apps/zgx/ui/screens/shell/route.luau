@@ -37,6 +37,8 @@
 --                           picked on the new-chat page
 --   route.new_again:get()   (Daemon) a count of new chats asked on the
 --                           new-chat page already shown (screens/chat/chat_modes)
+--   route.new_over_page:get() (Daemon) a count of new chats asked over a
+--                           plugin's page, the new chat's composer under it
 --   route.settings(page?)   to settings (a page's id; else the one shown
 --                           last, General at first)
 --   route.leave_settings()  back where the chats were
@@ -555,6 +557,7 @@ end)
 M.device_pick = ui.state("shell_device_pick", nil :: { device: string }?)
 M.project_pick = ui.state("shell_project_pick", nil :: { project: string? }?)
 M.new_again = ui.state("shell_new_again", 0)
+M.new_over_page = ui.state("shell_new_over_page", 0)
 function M.take_project(): { project: string? }?
 	local pick = M.project_pick:peek()
 	if pick then
@@ -679,6 +682,9 @@ function M.new_chat(project: string?, device: string?)
 			M.device_pick:set({ device = on })
 		end
 		if at().name ~= "home" then
+			if at().name == "plugin" then
+				M.new_over_page:set(M.new_over_page:peek() + 1)
+			end
 			go("home")
 		else
 			M.new_again:set(M.new_again:peek() + 1)
