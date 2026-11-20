@@ -2767,6 +2767,19 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				if t < f.h.at + f.h.delay + f.h.dur then
 					local kept: { Item } = {}
 					local run, inside, rest, rest_chain = 0, false, 0, nil :: { Fold }?
+					-- One row for each run of the place's rows past the view: a
+					-- session in a state (`peeks`) shows as the place folds,
+					-- so it can split them into more than one run, each its
+					-- own row (its own key, its own height).
+					local runs = 0
+					local function stand_in(place: string)
+						runs += 1
+						local h = rest
+						table.insert(kept, { kind = "rest", key = if runs == 1 then `rest:{f.key}` else `rest:{f.key}:{runs}`, place = place, chain = rest_chain :: { Fold }, base = function(): number
+							return h
+						end })
+						rest, rest_chain, inside = 0, nil, false
+					end
 					for _, it in items do
 						local holds = table.find(it.chain, f) ~= nil
 						if holds and run >= view then
@@ -2784,10 +2797,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 							inside = true
 						else
 							if inside and not holds then
-								table.insert(kept, { kind = "rest", key = `rest:{f.key}`, place = it.place, chain = rest_chain :: { Fold }, base = function(): number
-									return rest
-								end })
-								inside = false
+								stand_in(it.place)
 							end
 							if holds then
 								run += it.base()
@@ -2796,9 +2806,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						end
 					end
 					if inside then
-						table.insert(kept, { kind = "rest", key = `rest:{f.key}`, place = "regular", chain = rest_chain :: { Fold }, base = function(): number
-							return rest
-						end })
+						stand_in("regular")
 					end
 					items = kept
 				end
