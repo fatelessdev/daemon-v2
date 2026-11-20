@@ -22,7 +22,7 @@ Rules for this file (the user, 2026-11-10):
 - [no-rotator](#no-rotator): Never use the antigravity-rotator provider in pi; use antigravity/ directly
 - [droid-harness](#droid-harness): Factory Droid 1.0.0 rebuilt from recovered source lives in daemon-v2/droid on daemon/droid; branches, worktrees, parity check
 - [droid-missions-port](#droid-missions-port): User's decisions (2026-10-31) for bringing Droid missions + Mission Control into Daemon; what to mirror and where it deviates
-- [install-new-builds](#install-new-builds): Before each Daemon release build merge Zeron upstream; then replace the user's installed Daemon with it (no backup kept); on hold until zgx is packaged as Daemon (GPUI retired 2026-11-20)
+- [install-new-builds](#install-new-builds): Before each Daemon release build merge Zeron upstream; then replace the user's installed Daemon with it (no backup kept); zgx-Daemon installed by setup since 2026-11-20 (the routine is in the entry)
 - [cliproxy-quota](#cliproxy-quota): CLIProxyAPI was removed from this computer and from Daemon's code on 2026-11-06, at the user's request; older notes mentioning it are history
 - [droid-airgap-local-web](#droid-airgap-local-web): User's 2026-11-02 decisions for Droid's airgap leftovers, local FetchUrl/WebSearch (TinyFish), cache-% row, Droid titles
 - [cache-hit-forensics](#cache-hit-forensics): Where per-call cache numbers live for a Daemon/Droid session, and what the 2026-11-01 Gemini investigation found
@@ -288,9 +288,11 @@ State 2026-11-01: committed aaa65d7f (Droid exec additions) + 041e29a3 (Daemon: 
 
 *feedback*
 
-**On hold since 2026-11-20 (session 44):** the upstream merge retired Zeron's GPUI app, so there is no GPUI Daemon build to install any more. The installed `%LOCALAPPDATA%\Programs\Daemon\zeron.exe` (the last GPUI build) stays as it is until zgx is packaged as Daemon; then this entry applies to the zgx build. The steps below are for that day.
+Always install each new Daemon release build for the user (said 2026-11-01). Since 2026-11-20 (session 45, B29f) the installed Daemon is the zgx build: `%LOCALAPPDATA%\Programs\Daemon\Daemon.exe` with `beta\<version>\` beside it (engine, Luau UI, plugins, bundled `bin\droid.exe`); data in `%LOCALAPPDATA%\Daemon`, engine port 27690; Start menu "Daemon" and `zeron://` point at `Daemon.exe`.
 
-Always install each new Daemon release build for the user (said 2026-11-01). Installed app: `%LOCALAPPDATA%\Programs\Daemon\zeron.exe` (Start menu "Daemon" points there).
+**The routine:** merge upstream; `pwsh -File scripts/package-daemon-windows.ps1` (release builds, about 26 min; then Inno Setup 6 builds `target\package\daemon-<v>-windows-x86_64-setup.exe`); quit Daemon; run the setup with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=<file>`; open Daemon from the Start menu; `pwsh -File scripts/check-daemon-install.ps1` must show no FAIL. The setup replaces `~/bin/droid.exe` with the bundled one and Windows' Restart Manager closes the Droid that holds it (the one on 37643); Daemon's engine starts it again on open, sometimes replacing it once more in its first seconds, so run the check after it settles. `-SecondLaunch` minimizes the window and launches again: the restore is checkable, but a script can't give the window the foreground (Windows' focus rule), so that line FAILs from a script; the user's Start-menu click is the real check.
+
+The steps below were for the GPUI build and are kept for their reasons (no `.bak` copies; merge upstream first).
 
 2026-11-02 additions from the user:
 - **Merge Zeron upstream (`upstream/main`) into the branch before every final release build**, judging each new commit by its diff as usual ([[daemon-philosophy]]).
