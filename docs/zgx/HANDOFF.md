@@ -6,9 +6,9 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-20, session 45: R43's and R44's small leftovers are done but one, which waits on the user: installing a new `droid.exe` (below). Next is "Do next" below.**
+> **State as of 2026-11-20, session 45: R43's and R44's small leftovers are done, and the new `droid.exe` is installed. Next is "Do next" below.**
 >
-> **Waiting on the user (asked in session 45):** the installed `C:\Users\dashi\bin\droid.exe` (the user's Droid on 37643, built 2026-11-19 in a second checkout) predates `e3b37bd8` reaching `daemon/droid`: no local shared folders (`packages/daemon-core/src/context-store`), and `missions_v2`, `listeners` and `mission_ledger` not pinned on under airgap. So a real session's `droid space` says "unknown command 'space'". `droid/dist/droid.exe` was rebuilt from HEAD in session 45 and has them. Installing it restarts the user's Droid: only on the user's word.
+> **Installed in session 45 (the user's "Yes, install it"):** the old `~/bin/droid.exe` (built 2026-11-19 in a second checkout) predated `e3b37bd8` reaching `daemon/droid`: no local shared folders (`packages/daemon-core/src/context-store`), and `missions_v2`, `listeners` and `mission_ledger` not pinned on under airgap, so a real session's `droid space` said "unknown command 'space'". `droid/dist/droid.exe`, rebuilt from HEAD, is installed there now (the old one kept as `droid.exe.2026-11-19.bak`); the user's Droid was restarted on 37643 as before (`daemon --port 37643 --droid-path <it>`, detached), `/health` answers and `droid space` works.
 >
 > **Next, in this order:**
 >
@@ -28,7 +28,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, nothing pushed. No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
 > - Both binaries are built after the last Rust edit (session 45 changed only Luau and a test). `droid/dist/droid.exe` was rebuilt from HEAD in session 45.
-> - Port 37643 is the user's own Droid (pid 26896); never touch it.
+> - Port 37643 is the user's own Droid (pid 25012 since session 45's install); never touch it.
 > - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. Give each background build its own log file: two runs writing one log hide each other's results. The wide run: `cargo test --locked --bin zeron-zgx -- plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette zeron_v2 droid_autonomy` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
 > - Upstream builds a reply's compact layout only while compact shows (`COMPACT_SHOWN`); a test of it builds through `crate::chat::built_compact`.
 > - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R44-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe.
