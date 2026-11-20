@@ -874,6 +874,7 @@ mod tests {
             multi_select: false,
             prefill: None,
             multiline: false,
+            note: None,
         };
         let card = |id: &str, text: &str, resolved: bool| MessagePart::Input {
             id: id.into(),

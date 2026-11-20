@@ -22,6 +22,9 @@ local INSTEAD = ui.shared("chat.turn_word", {} :: { [string]: Word })
 -- nothing ticks otherwise.
 local TICK = ui.state("chat_turn_tick", 0)
 local due: { [number]: boolean } = {}
+-- Each prompt's machine step while it's on its way (`TurnState.keep_step`),
+-- by message.
+local stepped: { [string]: TurnState.State } = {}
 
 local function judge_again_at(at: number)
 	local key = math.ceil(at)
@@ -86,7 +89,7 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			end
 		end
 		local word = INSTEAD:get()[s.id]
-		return TurnState.of {
+		local turn: TurnState.Turn = {
 			streaming = true,
 			sending = sending,
 			live = s.running == true or (word ~= nil and word.live == true),
@@ -100,6 +103,16 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			host = host,
 			instead = if word and word.text then word :: any else nil,
 		}
+		local said = TurnState.of(turn)
+		if type(m.id) == "string" then
+			if sending then
+				said = TurnState.keep_step(stepped[m.id], said, turn)
+				stepped[m.id] = if said and said.step then said else nil
+			else
+				stepped[m.id] = nil
+			end
+		end
+		return said
 	end
 end
 

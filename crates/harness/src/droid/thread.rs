@@ -599,6 +599,7 @@ fn ask_part(id: &str, result: &AgentEvent) -> Option<MessagePart> {
             multi_select: false,
             prefill: None,
             multiline: false,
+            note: None,
         })
         .collect();
     let answers = pairs
@@ -1080,6 +1081,7 @@ mod tests {
                     multi_select: false,
                     prefill: None,
                     multiline: false,
+                    note: None,
                 },
                 UserInputQuestion {
                     id: "2".into(),
@@ -1089,6 +1091,7 @@ mod tests {
                     multi_select: false,
                     prefill: None,
                     multiline: false,
+                    note: None,
                 },
             ],
             resolved: true,

@@ -1487,6 +1487,7 @@ mod tests {
                 multi_select: false,
                 prefill: None,
                 multiline: false,
+                note: None,
             }],
             resolved: true,
             answers: Some(vec![UserInputAnswer { question_id: "1".into(), labels: vec!["sqlite".into()] }]),

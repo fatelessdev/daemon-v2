@@ -397,6 +397,7 @@ pub(super) fn ask_user_questions(params: &Value) -> Vec<UserInputQuestion> {
             multi_select: q["multiSelect"] == true,
             prefill: None,
             multiline: false,
+            note: None,
         })
         .collect()
 }
@@ -459,6 +460,7 @@ pub(super) fn pick_question(params: &Value) -> (UserInputQuestion, Vec<(String, 
         multi_select: params["multi"] == true,
         prefill: None,
         multiline: false,
+        note: None,
     };
     (question, rows)
 }
