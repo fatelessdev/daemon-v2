@@ -6,41 +6,34 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-20, session 44: the upstream Zeron merge is done (`0ffdd38d`, 169 commits to `e393c4a8`), GPUI retired, and R44 passed it in the app (`20261119T191641Z-r44-in-app`). R43's small leftovers are next.**
+> **State as of 2026-11-20, session 45: R43's and R44's small leftovers are done but one, which waits on the user: installing a new `droid.exe` (below). Next is "Do next" below.**
+>
+> **Waiting on the user (asked in session 45):** the installed `C:\Users\dashi\bin\droid.exe` (the user's Droid on 37643, built 2026-11-19 in a second checkout) predates `e3b37bd8` reaching `daemon/droid`: no local shared folders (`packages/daemon-core/src/context-store`), and `missions_v2`, `listeners` and `mission_ledger` not pinned on under airgap. So a real session's `droid space` says "unknown command 'space'". `droid/dist/droid.exe` was rebuilt from HEAD in session 45 and has them. Installing it restarts the user's Droid: only on the user's word.
 >
 > **Next, in this order:**
 >
-> 1. **Small leftovers** (R43's and R44's Results):
->    - The attention card named a fresh agent "Agent <id>" in R43 and "Asker" in R44: the name follows the spawn's title once it lands. Check against Factory's card name source only if it shows again.
->    - R44's rig notes: tell two same-named leads apart (the test data keeps old ones), run `zgx-test.ps1`'s launch in the background, and name serve.ts's `mcp-proxy` children in the teardown.
->    - Mission on a new-chat page, then a plugin page, then New chat keeps Mission (`e95ffc0e`'s note).
->    - `wider/zgx-workstreams.ts` still checks the retired Workstreams page.
->    - The test data holds 20-odd "Release train" chats from old runs.
->    - The journeys' shared-folder check runs `droid space write` with the `droid` on PATH (`C:\Users\dashi\bin\droid`), which has no `space`: 2 checks fail. Point the rig's sessions at the built Droid.
-> 2. Then "Do next" below: the never-ticked items, the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
+> 1. "Do next" below: the never-ticked research rows (`findings/5.32-unticked-rows.md`), the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
+> 2. Still open from R43/R44, only if it shows again: the attention card named a fresh agent "Agent <id>" (R43) and "Asker" (R44); the name follows the spawn's title once it lands.
 >
-> **Done in session 44 (the merge, `0ffdd38d`):**
+> **Done in session 45:**
 >
-> - Upstream fetched again (one new commit, `e393c4a8`, adds a 16th conflict in `ds/dropdown.luau`). `crates/ui` gone whole: its 35 modify/delete taken as deletions, Daemon's 125 relocated additions dropped.
-> - Conflicts kept both sides (the commit message lists each). The overlaps, judged:
->   - upstream's Auto reviewer and Daemon's Droid card both put `review` on a tool row: Daemon's is now `droid_review`;
->   - `AccessMode::Auto`: Droid never lists it; carried over it maps to Medium; the access chip lists Droid's levels on a Droid chat, Zeron's modes (with Auto where offered) elsewhere; the send button's hold (hook C1) and Auto-unavailable both use upstream's overlay tooltip;
->   - idle stop and warm starts are per-driver opt-ins Droid doesn't take: a Droid run keeps its 30-minute window and starts nothing early (warming Droid would be new behaviour, not built);
->   - the background band lists Zeron's `run_command` commands beside Droid's own (B9).
-> - AGENTS.md's GPUI paragraph rewritten (GPUI code read with `git show b81032c7:crates/ui/...`); `briefs/README.md` "Every brief" rule 4 says the same; MEMORY.md `install-new-builds` on hold until zgx is packaged; the skill's GPUI-only `features/app-drive.md` deleted and its pointers moved to `zgx-app.md`. `scripts/package-daemon-windows.ps1` still packs the GPUI `zeron.exe`: rewrite it when zgx is packaged (its Droid and keys parts carry over).
-> - R44 in the app (Haiku, shots 05, 08, 14 checked): a lead and its card, the autonomy chip (Droid's four levels, no Auto; Zeron's modes with Auto on a Claude model), a mission after a relaunch (PLANNING, Mission details by itself), the loops pill, Mission Control, no droid-plugin lint.
-> - Tests: zgx wide run 427 passed, the 2 known failures; engine droid/titles 56; proto droid 6; harness droid 141 passed, the 6 known `workstream_launch`; journeys 160 passed, 2 failed (the rig's `droid space`, above).
->
+> - **Mission over a plugin's page** (`ce6d16f5`): Mission on in a new chat, a plugin's page, then New chat no longer keeps Mission (Factory's `czd`). `route.new_over_page` (hook in `route.luau`) counts a new chat asked over a plugin's page; `chat_modes.luau` turns Mission off on it unless Mission was asked while the page showed (New Mission). `chat_modes` reads the route itself; the composer's line is back to before `e95ffc0e`; v2 re-blessed. Test red then green; wide run 426 passed plus the 2 known.
+> - **The rig** (all git-ignored under `.claude/`, so on disk only, not committed):
+>   - `lib.ts`: the rig's Droid daemon gets `FACTORY_SHELL_ENV_FROM_PARENT=1` and the built Droid first on PATH. Droid's daemon otherwise reloads the login shell's environment for its sessions (`loadDaemonShellEnvironment`, `src/entrypoints/daemon/handler.ts`), so sessions ran the installed `droid`. The `shared-folder` journey now passes whole (it was 2 failures).
+>   - `wider/zgx-workstreams.ts` rewritten for the sidebar's Workstreams section: a lead started on Droid, opened from the palette's "In Sessions", its row under "Workstreams", "Working" in its corner, then idle. 5 of 5 passed on a test zgx (evidence `2026-11-20T04-31-02-303Z-zgx-workstreams`).
+>   - `features/zgx-app.md`: run the launch in the background (zgx inherits the shell's handles); name what a check creates with the run's time and pick projects by path; a "Stop it" section (the test zgx, `serve.ts`'s tree with Droid's `zeron-engine.exe mcp-proxy` children, then a listing).
+> - **Test data:** the old chats (the 20-odd "Release train", the R43/R44 "Bench lead"s) moved out of the test zgx's store to `%USERPROFILE%\.daemon-zgx-test\old-chats-2026-11-20` (delete it when nothing misses it). The test zgx launched fine on the empty store.
+
 > **Repository and rig right now:**
 >
 > - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, nothing pushed. No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
-> - Both binaries are rebuilt after the merge's last edit.
+> - Both binaries are built after the last Rust edit (session 45 changed only Luau and a test). `droid/dist/droid.exe` was rebuilt from HEAD in session 45.
 > - Port 37643 is the user's own Droid (pid 26896); never touch it.
 > - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. Give each background build its own log file: two runs writing one log hide each other's results. The wide run: `cargo test --locked --bin zeron-zgx -- plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette zeron_v2 droid_autonomy` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
 > - Upstream builds a reply's compact layout only while compact shows (`COMPACT_SHOWN`); a test of it builds through `crate::chat::built_compact`.
 > - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R44-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe.
 > - These notes are CRLF: edit by normalising to LF and writing back CRLF; stage with `git -c core.autocrlf=false add`.
-> - **Budget seen in session 44** (Pro, one 5-hour window): the merge itself, done in the main session, about 20%.
+> - **Budget seen in session 45** (Pro, one 5-hour window): the leftovers, done in the main session, about 20%.
 
 ## Session 43 (2026-11-19; Opus planning session) (history)
 
@@ -191,7 +184,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-20, session 44: no builder runs.** The merge was done in the main session; nothing is uncommitted.
+**As of 2026-11-20, session 45: no builder runs.** The leftovers were done in the main session; nothing is uncommitted but the git-ignored rig.
 
 ## How the user wants the work done
 
