@@ -943,6 +943,20 @@ fn a_workstreams_lead_is_listed_in_its_section_and_its_plus_opens_new_workstream
     // (Its own state idle, its agent at work: `sGe` gives the row its team's.)
     assert!(tree[at("Port billing")..at("Shop")].contains("\"Working\""), "its team at work, its corner says so: {tree}");
 
+    // Zeron's Activity view (on by default) draws no sections, but Factory's
+    // sidebar always has its Workstreams (`ksn` R:503820): the section stays,
+    // after Pinned, and its lead leaves the one list.
+    app.click("role:button \"Sidebar view options\"");
+    assert!(app.wait_until(|a| a.find("role:checkbox \"Activity\"").is_some()), "{}", app.tree());
+    app.click("role:checkbox \"Activity\"");
+    app.key(zgx::input::Key::Escape);
+    assert!(app.wait_until(|a| a.find("role:button \"Activity\"").is_some()), "the Activity view: {}", app.tree());
+    app.frames(10);
+    let tree = app.tree();
+    let at = |text: &str| tree.find(&format!("\"{text}\"")).unwrap_or_else(|| panic!("{text}: {tree}"));
+    assert!(at("Workstreams") < at("Port billing") && at("Port billing") < at("Activity") && at("Activity") < at("Fix the login"), "{tree}");
+    assert_eq!(tree.matches("\"Port billing\"").count(), tree[..at("Activity")].matches("\"Port billing\"").count(), "the lead is not in the list too: {tree}");
+
     app.hover("\"Workstreams\"");
     assert!(app.wait_until(|a| a.find("role:button \"New Workstream\"").is_some()), "{}", app.tree());
     app.click("role:button \"New Workstream\"");

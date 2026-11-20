@@ -2846,14 +2846,41 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				room(zoned({ f }, for_drag), "pinned", "pinned")
 			end
 		end
+		-- Daemon (hook W1): the app's own sections, after Pinned (Factory's
+		-- order: Pinned, Workstreams, the rest, `ksn` R:503820), in every view:
+		-- Factory's sidebar always has its Workstreams. Nothing is dropped into
+		-- one: a drop over it goes back to its group. (Narrowed by a filter, one
+		-- left with none of its sessions folds away, as your sections do.)
+		local function made_sections(narrow: boolean)
+			for _, m in made_now() do
+				local own = there(sessions_of(m.sessions), m.id)
+				if narrow and #own == 0 then
+					continue
+				end
+				local f = section_fold(m.id)
+				add({ kind = "made", key = `made:{m.id}`, place = "regular", chain = {}, made = m, n = #own, base = title_h })
+				sessions_rows(m.id, own, "none", { f }, "regular", nil, folding({}, f))
+				if f.present then
+					if #own == 0 and m.add ~= nil then
+						add({ kind = "made_empty", key = `made_empty:{m.id}`, place = "regular", chain = { f }, made = m, base = function(): number
+							return SLOT + gap_after
+						end })
+					end
+					room({ f }, "regular", `made:{m.id}`)
+				end
+			end
+		end
 		-- The Activity view: one list (every session not pinned, the one back
 		-- last first), then its shelves at the list's foot, each folded until
-		-- opened: Working, Asleep, Archived. No sections, no groups.
+		-- opened: Working, Asleep, Archived. No sections, no groups, but the
+		-- app's own (Daemon, W1: its Workstreams, whose leads leave the list).
 		if act then
+			made_sections(props.narrowed ~= nil and props.narrowed())
+			local made_ids = made_in()
 			local list: { Session } = {}
 			local shelved: { [string]: { Session } } = { working = {}, asleep = {} }
 			for _, s in index:get().everything do
-				if placed[s.id] == "pinned" then
+				if placed[s.id] == "pinned" or made_ids[s.id] then
 					continue
 				end
 				local on = if s.shelf then shelved[s.shelf] else nil
@@ -2917,26 +2944,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return finish()
 		end
 		local narrow = props.narrowed ~= nil and props.narrowed()
-		-- Daemon (hook W1): the app's own sections, after Pinned (Factory's
-		-- order: Pinned, Workstreams, the rest, `ksn` R:503820). Nothing is
-		-- dropped into one: a drop over it goes back to its group.
-		for _, m in made_now() do
-			local own = there(sessions_of(m.sessions), m.id)
-			if narrow and #own == 0 then
-				continue
-			end
-			local f = section_fold(m.id)
-			add({ kind = "made", key = `made:{m.id}`, place = "regular", chain = {}, made = m, n = #own, base = title_h })
-			sessions_rows(m.id, own, "none", { f }, "regular", nil, folding({}, f))
-			if f.present then
-				if #own == 0 and m.add ~= nil then
-					add({ kind = "made_empty", key = `made_empty:{m.id}`, place = "regular", chain = { f }, made = m, base = function(): number
-						return SLOT + gap_after
-					end })
-				end
-				room({ f }, "regular", `made:{m.id}`)
-			end
-		end
+		made_sections(narrow)
 		-- Your sections.
 		for _, sec in p.sections do
 			local own = there(sessions_of(sec.sessions), sec.id)
