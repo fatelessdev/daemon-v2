@@ -247,8 +247,22 @@ return function(zeron: any, droid: any)
 					grow = 1,
 					min_w = 0,
 					gap = "$zeron.space.hair",
-					Text { zeron.t("mission.mode.title"), style = "label" },
-					Text { zeron.t("mission.mode.hint"), style = "caption", tone = "tertiary", wrap = true },
+					-- (Plan mode's row's words, as ds/composer.luau `plan_row`
+					-- sets them: the two rows sit together in one panel.)
+					ui.text {
+						zeron.t("mission.mode.title"),
+						text_size = "$font.size.md",
+						line_height = "$font.line.md",
+						weight = "$font.weight.medium",
+						color = "$text.primary",
+					},
+					ui.text {
+						zeron.t("mission.mode.hint"),
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = "$text.tertiary",
+						wrap = true,
+					},
 				},
 				ui.div { self = "center", Switch { value = shown, label = zeron.t("mission.mode.title"), on_change = switched } },
 			}

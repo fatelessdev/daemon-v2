@@ -385,6 +385,15 @@ fn mission_mode_asks_a_folder_with_a_gate_once_and_proceeding_acknowledges_it_an
     assert!(row_at.y >= plan_at.y + plan_at.height, "under Plan: {row_at:?} {plan_at:?}");
     assert!(row_at.x >= panel.x && row_at.x + row_at.width <= panel.x + panel.width + 0.5, "inside the panel: {row_at:?} {panel:?}");
     assert!(row_at.y + row_at.height <= panel.y + panel.height + 0.5, "inside the panel: {row_at:?} {panel:?}");
+    // Its words as big as Plan's, the row above it: title and hint.
+    let (mission, plan_title) = (app.bounds("role:text \"Mission\""), app.bounds("role:text \"Plan mode\""));
+    let (hint, plan_hint) =
+        (app.bounds("role:text \"Autonomous Multi-Agent Execution\""), app.bounds("role:text ~\"Explore and propose a plan\""));
+    assert_eq!(mission.height, plan_title.height, "the titles' line: {mission:?} {plan_title:?}");
+    // (Plan's hint wraps to more lines than Mission's one: the same line, a
+    // whole number of times.)
+    let lines = plan_hint.height / hint.height;
+    assert!(hint.height > 0. && (lines - lines.round()).abs() < 0.01, "the hints' line: {hint:?} {plan_hint:?}");
 
     // On: the gate asked, the onboarding shows its warning; Mission not yet.
     app.click("droid-mission-mode");
