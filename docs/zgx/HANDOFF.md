@@ -6,35 +6,43 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 
 > You are continuing Daemon's move to zgx. Read `AGENTS.md`, the index of `MEMORY.md`, then `docs/zgx/HANDOFF.md` whole. Then read only the files its "Do next" step names.
 >
-> **State as of 2026-11-20, session 45: Daemon is packaged from zgx and installed (B29, all parts), replacing the GPUI app. Left for the user: open it from the Start menu and sign in. Then "Do next" below.**
->
-> **Installed in session 45 (the user's "Yes, install it"):** the old `~/bin/droid.exe` (built 2026-11-19 in a second checkout) predated `e3b37bd8` reaching `daemon/droid`: no local shared folders (`packages/daemon-core/src/context-store`), and `missions_v2`, `listeners` and `mission_ledger` not pinned on under airgap, so a real session's `droid space` said "unknown command 'space'". `droid/dist/droid.exe`, rebuilt from HEAD, is installed there now (the old one kept as `droid.exe.2026-11-19.bak`); the user's Droid was restarted on 37643 as before (`daemon --port 37643 --droid-path <it>`, detached), `/health` answers and `droid space` works.
+> **State as of 2026-11-20, end of session 45: Daemon is packaged from zgx and installed on the user's laptop in place of the GPUI app (B29, all parts, `briefs/B29-packaging.md` "Where it stands"). The user is using it. Three faults they found in it are fixed and reinstalled; nothing from this session waits on a build.**
 >
 > **Next, in this order:**
 >
-> 1. "Do next" below: the never-ticked research rows (`findings/5.32-unticked-rows.md`), the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
-> 2. Still open from R43/R44, only if it shows again: the attention card named a fresh agent "Agent <id>" (R43) and "Asker" (R44); the name follows the spawn's title once it lands.
+> 1. **Hear what the user finds in the installed Daemon** and fix it there first: a fault they see beats everything below. Not yet seen by them after the last reinstall: Workstreams in the Activity view (`47787852`), the Mission row's size (`37723b76`), the harness tabs in a new chat (after the rig's device was removed). A second Start-menu launch while Daemon is open should bring its window to the front (B29b; a script can't prove it, Windows' focus rule). After any fix: commit, `scripts/package-daemon-windows.ps1` (`-SkipBuild` when only Luau changed), run the setup silently, reopen Daemon from the Start menu, `scripts/check-daemon-install.ps1` (MEMORY `install-new-builds`). The setup closes the user's open Daemon: ask before each reinstall.
+> 2. **R45's one FAIL:** with compact transcript on, the "Started 1 agent" fold hides inside Zeron's folded work group (`briefs/R45-in-app-check.md`, shots 16, 17). Read Factory's fold rule in the desktop renderer first (where a spawn fold sits relative to its group), then change the hook or record a deviation.
+> 3. **Small rig fix:** `serve.ts` answers `PROPOSE_MISSION` before `RUN_COMMAND` in one prompt, so a check that wants a "Ran …" fold around a proposal must send `RUN_COMMAND` first (R45 item 3); make serve.ts run the command first, or say so in the next brief.
+> 4. "Do next" below: the never-ticked research rows (`findings/5.32-unticked-rows.md`), the held PRs tab (only on the user's word), the paused test cleanup and the backlogs.
+>
+> **Open, low priority:** the Haiku read-only in-app check of the installed app (B29f step 4) was not run: the installed release has no inspector, so it would need a way in first. Setup's `InitializeUninstall` step (stop Daemon before uninstalling) is untested. The v2 template's sidebar has no Workstreams hook (W1) at all; only matters if the user switches to v2. Two old chats written by the GPUI Daemon carry Droid's old slug `droid` (today's: `acp.daemon-droid`); the engine shows them without their config. Still open from R43/R44, only if it shows again: the attention card named a fresh agent "Agent <id>" (R43) and "Asker" (R44).
 >
 > **Done in session 45:**
 >
-> - **Mission over a plugin's page** (`ce6d16f5`): Mission on in a new chat, a plugin's page, then New chat no longer keeps Mission (Factory's `czd`). `route.new_over_page` (hook in `route.luau`) counts a new chat asked over a plugin's page; `chat_modes.luau` turns Mission off on it unless Mission was asked while the page showed (New Mission). `chat_modes` reads the route itself; the composer's line is back to before `e95ffc0e`; v2 re-blessed. Test red then green; wide run 426 passed plus the 2 known.
-> - **The rig** (all git-ignored under `.claude/`, so on disk only, not committed):
->   - `lib.ts`: the rig's Droid daemon gets `FACTORY_SHELL_ENV_FROM_PARENT=1` and the built Droid first on PATH. Droid's daemon otherwise reloads the login shell's environment for its sessions (`loadDaemonShellEnvironment`, `src/entrypoints/daemon/handler.ts`), so sessions ran the installed `droid`. The `shared-folder` journey now passes whole (it was 2 failures).
->   - `wider/zgx-workstreams.ts` rewritten for the sidebar's Workstreams section: a lead started on Droid, opened from the palette's "In Sessions", its row under "Workstreams", "Working" in its corner, then idle. 5 of 5 passed on a test zgx (evidence `2026-11-20T04-31-02-303Z-zgx-workstreams`).
->   - `features/zgx-app.md`: run the launch in the background (zgx inherits the shell's handles); name what a check creates with the run's time and pick projects by path; a "Stop it" section (the test zgx, `serve.ts`'s tree with Droid's `zeron-engine.exe mcp-proxy` children, then a listing).
-> - **Test data:** the old chats (the 20-odd "Release train", the R43/R44 "Bench lead"s) moved out of the test zgx's store to `%USERPROFILE%\.daemon-zgx-test\old-chats-2026-11-20` (delete it when nothing misses it). **That didn't hold:** the test rig is signed in to the user's real Zeron account (5.33), so the old chats synced back (R45 shot 06). Clearing them means deleting them from the account. **Since session 45 the rig is signed out** (the user's "do it", after the installed Daemon's new chat ran on the rig's offline device, also named FATELESS, and listed no harnesses): its `session.json` is renamed `session.json.signed-out-2026-11-20` and its device `8856f600` removed from the account (`Mutate removeDevice` through the installed Daemon's engine); the account's one device is the installed Daemon's `424a11fc`. A signed-in test copy registers a second device with the same name; keep the rig signed out.
+> - **Mission over a plugin's page** (`ce6d16f5`): Mission on, a plugin's page, then New chat no longer keeps Mission (Factory's `czd`). R45 confirmed it in the app.
+> - **R45** (Haiku in-app check): all PASS but the fold above. **Research 5.33** (packaging and sign-in, `findings/5.33-packaging-and-sign-in.md`) and the user's answers (`decisions.md`): "Daemon" on the app frame only, Droid bundled with Daemon, no tray yet, sign in to the user's Zeron account.
+> - **B29, Daemon packaged and installed:** B29a `daemon` feature, Daemon's own identity, data folder `%LOCALAPPDATA%\Daemon`, engine port 27690, updates off (`ffe370c1`); B29b a second launch restores the open window (`151dcd5e`, deviation 219: no tray); B29c the package script (`cda8a552`); B29e the install checker (`fb412bbf`); B29d the installer (`1936d1d5`, Inno Setup 6.7.3 installed with winget on the user's word); B29f installed over the GPUI app. The installed `~/bin/droid.exe` is the bundled Droid.
+> - **Faults the user found in the installed Daemon, fixed:**
+>   - **No harnesses in the model picker:** the signed-in test rig was a second device named FATELESS, and the new chat ran on it while it was offline. The rig is signed out (`session.json` renamed `session.json.signed-out-2026-11-20`) and its device `8856f600` removed from the account (`daf20789`); the account's one device is the installed Daemon's `424a11fc`. Keep the rig signed out.
+>   - **No Workstreams in the sidebar:** Zeron's Activity view (on by default, `shell_sidebar_activity`) draws no sections; the app's own sections (W1) now show in every view, after Pinned, as Factory's `ksn` orders them (`47787852`; test red then green).
+>   - **Mission row smaller than Plan mode's:** same sizes as `plan_row` now (`37723b76`; test red then green).
+>   - **A reinstall over a running Daemon rolled back** (exit 5): Windows' Restart Manager can't shut the windowless engine and Droid. `daemon.iss` now stops everything run from the install folder first (`0a653d23`); proved over a running Daemon.
+> - **The rig** (git-ignored, on disk only): `lib.ts` gives the rig's Droid `FACTORY_SHELL_ENV_FROM_PARENT=1` and the built Droid first on PATH (`shared-folder` passes whole); `wider/zgx-workstreams.ts` rewritten for the sidebar section (5 of 5); `features/zgx-app.md` has the background launch, run-time names and a "Stop it" section.
+> - **Test data:** the old test chats moved to `%USERPROFILE%\.daemon-zgx-test\old-chats-2026-11-20` synced back while the rig was signed in; with the rig signed out they stay in the account (delete them there if wanted) and the folder can go when nothing misses it.
 
 > **Repository and rig right now:**
 >
 > - Everything is on `daemon/droid` in the main checkout `C:\Users\dashi\Documents\daemon-v2`, nothing pushed. No worktrees. An empty folder `.claude\worktrees\zgx-upstream-merge-349f10` is still held open by some process: delete it when it lets go.
-> - Both binaries are built after the last Rust edit (session 45 changed only Luau and a test). `droid/dist/droid.exe` was rebuilt from HEAD in session 45.
+> - The debug binaries (`target\debug\zeron-engine.exe`, `apps\zgx\target\debug\zeron-zgx.exe`) and the release ones the package uses (`target\release\zeron-engine.exe`, `apps\zgx\target\release\zeron-zgx.exe`, built 2026-11-20 11:46-11:58) are after the last Rust edit; session 45's later changes are Luau, tests and the installer. `droid/dist/droid.exe` was rebuilt from HEAD in session 45. The package and its setup: `target\package\`.
+> - **Packaging tools:** Inno Setup 6.7.3 (winget `JRSoftware.InnoSetup`); a full `package-daemon-windows.ps1` run takes about 26 minutes (engine 13, zgx 12), `-SkipBuild` about a minute.
 > - **The installed Daemon is the zgx build since session 45 (B29f):** `%LOCALAPPDATA%\Programs\Daemon\Daemon.exe`, data `%LOCALAPPDATA%\Daemon`, engine port 27690; its engine keeps Daemon's bundled Droid on 37643 (`beta\0.3.9\bin\droid.exe`, the same file as `~/bin/droid.exe`). Install routine: MEMORY `install-new-builds`; details `briefs/B29-packaging.md` "Where it stands".
 > - Port 37643 is the user's own Droid, kept by the installed Daemon's engine; never touch it.
 > - Building: engine `cargo build --locked -p zeron --bin zeron-engine` from the root; zgx `cargo build --locked --bin zeron-zgx` from `apps/zgx`. PowerShell with vcvars64 loaded (`C:\Program\VC\Auxiliary\Build\vcvars64.bat`) and `RUST_MIN_STACK=8388608`. Give each background build its own log file: two runs writing one log hide each other's results. The wide run: `cargo test --locked --bin zeron-zgx -- plugins::droid i18n chat:: plugins::grants agent_split shell sidebar sessions palette zeron_v2 droid_autonomy` (known failures `a_tab_carried_near_an_end_of_its_strip_scrolls_it`, `a_dragged_sidebar_edge_builds_no_list`).
 > - Upstream builds a reply's compact layout only while compact shows (`COMPACT_SHOWN`); a test of it builds through `crate::chat::built_compact`.
 > - In-app checks: a Haiku 5.5 subagent at high effort, briefed like `briefs/R44-in-app-check.md`, launched only through `.claude/skills/verify-droid-harness/scripts/zgx-test.ps1`. It refuses binaries older than their Rust sources; if only test files changed and cargo builds nothing, touch the exe.
 > - These notes are CRLF: edit by normalising to LF and writing back CRLF; stage with `git -c core.autocrlf=false add`.
-> - **Budget seen in session 45** (Pro, one 5-hour window): the leftovers, done in the main session, about 20%.
+> - **The installed Daemon's engine** answers on `ws://127.0.0.1:27690` with `Authorization: Bearer <%LOCALAPPDATA%\Daemon\ipc-token>`, frames `{"id","method","params"}` (`crates/engine/src/lib.rs` `serve_ipc`); session 45 used it for `WatchDevices`, `ListMissionsV2` and `Mutate removeDevice`. Read-only calls are fine; anything that changes the user's account or data needs their word.
+> - **Budget seen in session 45** (Pro, one 5-hour window): the leftovers about 20%; the whole session (research, B29's builder, the install and three fixes) ran past one window.
 
 ## Session 43 (2026-11-19; Opus planning session) (history)
 
@@ -165,7 +173,7 @@ The handoff prompt's "Next" comes first. After it:
 
 1. **The research rows never ticked** (the running-app checks 5.2/5.6/5.7/5.8, R13; 5.16's loops pill is built). For each, in this order (the user, session 36): does it need implementation at all; if so, was it researched and just not ticked; research it only if it wasn't; then build it, or adjust what's built to the research. `findings/5.32-unticked-rows.md` triaged most of them in session 41.
 2. **The workstream PRs tab** only when the user says so; then the paused test cleanup and the other backlogs (`references/backlog.md`).
-3. **Known, unrelated test failures:** `plugins::templates::tests::plugins_templates_bad_and_taken_ids_are_refused` fails on this laptop while `%TEMP%\x\serve.js` exists; `images::tests::only_absolute_paths_are_files_here` fails on Windows; 6 `zeron-harness` `workstream_launch` tests (their mock daemon doesn't answer `daemon.check_folder_trust`). Shortfall 2 (no way to reopen a closed window) waits for packaging. Low priority: the OpenCode Go ring (5.10).
+3. **Known, unrelated test failures:** `plugins::templates::tests::plugins_templates_bad_and_taken_ids_are_refused` fails on this laptop while `%TEMP%\x\serve.js` exists; `images::tests::only_absolute_paths_are_files_here` fails on Windows; 6 `zeron-harness` `workstream_launch` tests (their mock daemon doesn't answer `daemon.check_folder_trust`). Shortfall 2 (no way to reopen a closed window): a second launch reopens it since B29b; a tray icon is its own later research row (deviation 219). Low priority: the OpenCode Go ring (5.10).
 
 Older "Do next" entries (sessions 33-41) are in git history and `status-log.md`.
 
@@ -181,11 +189,11 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
   - Create-with-Droid's default model (B26a).
   - Row 158 (how Droid's session hits read in ⌘K).
   - Other calls the code can answer, the same way.
-- An empty Design-canvas artifact (https://claude.ai/artifact/6x7TUKw73y1NpbcENSR19u) is still there. Delete it only on the user's word.
+- An empty Design-canvas artifact (https://claude.ai/artifact/6x7TUKw73y1NpbcENSR19u): the user said to delete it (session 45), but it isn't on this account, so it can't be deleted from here; the user deletes it on the account that has it.
 
 ## The builder (rewritten each time it reports)
 
-**As of 2026-11-20, session 45 (after the 10:49 Windows restart):** R45 and research 5.33 are done (R45's Result in its brief: all PASS but item 2 compact-on, the spawn fold hidden inside Zeron's folded work group; check Factory's fold rule before changing it). The B29 builder (Opus 5.5 high) builds B29a-e from `briefs/B29-packaging.md` with the user's answers (`decisions.md`, session 45); it keeps that brief's "Where it stands" current. B29f, the install, waits on the user's word. If this session ended before it reported, read that section and `git log` before re-running anything.
+**As of 2026-11-20, end of session 45:** no builder running. The last one built B29a-e (Opus 5.5 high, about 42 minutes, 250k tokens); the main session did B29d's compile, B29f and the three fixes after it. Nothing waits on a builder.
 
 ## How the user wants the work done
 
