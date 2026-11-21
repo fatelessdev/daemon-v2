@@ -900,6 +900,7 @@ pub fn open_calls(spec: &AutomationRunSpec, host: &str, chat: &str, message: &st
         attachments: Vec::new(),
         worktree: None,
         env: Default::default(),
+        code_mode: false,
     };
     let config_json = serde_json::to_value(&config).unwrap_or(Json::Null);
     let request = serde_json::to_value(&request).unwrap_or(Json::Null);

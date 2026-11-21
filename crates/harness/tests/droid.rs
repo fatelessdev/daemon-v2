@@ -286,6 +286,7 @@ impl Setup {
 
     fn request(&self, prompt: &str, access: AccessMode) -> RunRequest {
         RunRequest {
+            code_mode: false,
             prompt: prompt.into(),
             harness: Some(HarnessId::Droid),
             model: Some(

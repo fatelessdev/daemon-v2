@@ -1945,6 +1945,7 @@ mod background_tests {
 
     fn request(resume: Option<&str>) -> RunRequest {
         RunRequest {
+            code_mode: false,
             mcp: None,
             prompt: "hi".into(),
             harness: None,
@@ -2306,6 +2307,7 @@ mod mode_tests {
     /// A plan chat at Autonomy off.
     fn planning() -> RunRequest {
         RunRequest {
+            code_mode: false,
             mcp: None,
             prompt: "hi".into(),
             harness: None,

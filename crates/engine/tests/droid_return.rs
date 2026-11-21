@@ -72,6 +72,7 @@ const CODEX: HarnessId = HarnessId::Codex;
 
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
+        code_mode: false,
         mcp: None,
         prompt: prompt.into(),
         harness: None,
