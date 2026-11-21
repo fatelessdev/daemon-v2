@@ -41,6 +41,7 @@ pub mod session_markdown;
 mod stale_prompts;
 pub mod store;
 mod subagent;
+mod usage;
 pub mod system_blocks;
 pub mod thread;
 mod working_states;

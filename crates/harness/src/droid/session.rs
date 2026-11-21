@@ -48,7 +48,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use zeron_proto::{
-    AgentEvent, BackgroundTask, CacheUsage, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
+    AgentEvent, BackgroundTask, DoneStatus, HarnessId, RunRequest, UserInputAnswer,
     UserInputQuestion,
     droid_session::Autonomy,
     mission::{AgentAttention, MissionCommand, MissionUpdate},
@@ -472,6 +472,9 @@ impl Runner {
                     // What it already runs in the background, before the
                     // first change frame, as the session store reads it.
                     self.report_processes(&loaded["backgroundProcesses"]);
+                    // Its usage so far: a load sends no usage notification,
+                    // so its answer is where it's read (R:103077-103081).
+                    self.usage(&loaded).await?;
                     // What the session already waits on: Droid doesn't send
                     // it again on a connection it asked, so the load is
                     // where it's read, as the desktop app replays it
@@ -630,6 +633,7 @@ impl Runner {
             .to_owned();
         self.started().await?;
         self.list_commands()?;
+        self.ask_window();
         self.report_model(&settings).await?;
         if mission_v2::is_lead(&self.tags) {
             self.list_agents(None)?;
@@ -1274,14 +1278,7 @@ impl Runner {
                 self.emit(AgentEvent::Error { message }).await?;
                 self.steer_lost().await?;
             }
-            (Pending::Context, Ok(stats)) => {
-                let tokens = |key: &str| stats[key].as_f64().map(|n| n.max(0.0).round() as u64);
-                self.emit(AgentEvent::ContextUsage {
-                    tokens: tokens("usedTokens"),
-                    window: tokens("contextBudget"),
-                })
-                .await?;
-            }
+            (Pending::Context, Ok(stats)) => self.usage(&stats).await?,
             (Pending::Context, Err(_)) => {}
             (Pending::Commands, Ok(listed)) => {
                 self.commands = listed;
@@ -1546,28 +1543,15 @@ impl Runner {
                     .await?;
                 }
             }
-            "session_token_usage_changed" => {
-                let last = &n["lastCallTokenUsage"];
-                if let Some(input) = last["inputTokens"].as_u64() {
-                    self.emit(AgentEvent::ContextUsage {
-                        tokens: Some(input + last["cacheReadTokens"].as_u64().unwrap_or(0)),
-                        window: None,
-                    })
-                    .await?;
-                }
-                // Droid keeps cached input apart from the rest, for the
-                // session (restored on resume) and the latest call.
-                let session = cache_usage(&n["tokenUsage"]);
-                let last_call = cache_usage(last);
-                if session.is_some() || last_call.is_some() {
-                    self.emit(AgentEvent::CacheUsage { session, last_call })
-                        .await?;
-                }
-            }
+            "session_token_usage_changed" => self.usage(n).await?,
             "settings_updated" => {
                 let settings = &n["settings"];
                 if let Some(model) = settings["modelId"].as_str() {
-                    self.model = model.to_owned();
+                    // Another model, another window.
+                    if model != self.model {
+                        self.model = model.to_owned();
+                        self.ask_window();
+                    }
                 }
                 self.report_model(settings).await?;
                 if settings["tags"].is_array() {
@@ -1586,6 +1570,25 @@ impl Runner {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The ring's and the cache row's figures in one of Droid's usage
+    /// frames ([`super::usage`]).
+    async fn usage(&self, frame: &Value) -> Result<(), HarnessError> {
+        for event in super::usage::read(frame) {
+            self.emit(event).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks Droid for the context breakdown, whose answer gives the ring its
+    /// window (the model's compaction limit) and the latest call's count:
+    /// at the start of a run, as the model changes, and after each turn, so
+    /// the window is known from the first message and follows the model.
+    fn ask_window(&mut self) {
+        if let Ok(id) = self.client.request("daemon.get_context_breakdown", json!({})) {
+            self.pending.insert(id, Pending::Context);
+        }
     }
 
     async fn completed(&mut self, n: &Value) -> Result<(), HarnessError> {
@@ -1625,9 +1628,7 @@ impl Runner {
         })
         .await?;
         self.norm.reset();
-        if let Ok(id) = self.client.request("daemon.get_context_breakdown", json!({})) {
-            self.pending.insert(id, Pending::Context);
-        }
+        self.ask_window();
         Ok(())
     }
 
@@ -1924,18 +1925,6 @@ fn same_dir(a: &str, b: &str) -> bool {
 
 /// A Droid `TokenUsage` as the cache split; `None` when it carries no input
 /// count (the last call is absent until the first model call).
-fn cache_usage(usage: &Value) -> Option<CacheUsage> {
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    usage["inputTokens"]
-        .as_u64()
-        .map(|input_tokens| CacheUsage {
-            input_tokens,
-            cache_read_tokens: count("cacheReadTokens"),
-            cache_write_tokens: count("cacheCreationTokens"),
-            output_tokens: count("outputTokens"),
-        })
-}
-
 #[cfg(test)]
 mod background_tests {
     use super::*;
@@ -2018,6 +2007,69 @@ mod background_tests {
         runner.notification(&empty).await.unwrap();
         assert!(runner.turn.watch_background_processes().borrow().is_empty());
         assert!(runner.turn.background_output("tool-2").is_none());
+    }
+
+    /// Droid's usage reaches the ring and the cache row from each of its
+    /// three frames (a reopened session's load, a usage notification, the
+    /// breakdown's answer; what each says is [`super::usage`]'s), and the
+    /// window is asked for again as the model changes, not on the same one.
+    #[tokio::test]
+    async fn droids_usage_reaches_the_ring_from_each_frame_and_the_window_follows_the_model() {
+        let usage = json!({
+            "tokenUsage": {"inputTokens": 80, "cacheReadTokens": 900, "cacheCreationTokens": 0, "outputTokens": 9},
+            "lastCallTokenUsage": {"inputTokens": 225_216, "outputTokens": 619, "cacheReadTokens": 1_000},
+        });
+        let mut loaded = usage.clone();
+        loaded["settings"] = json!({});
+        let (calls_tx, mut calls) = mpsc::unbounded_channel::<String>();
+        let port = fake_daemon(move |frame| {
+            let method = frame["method"].as_str().unwrap().to_owned();
+            calls_tx.send(method.clone()).unwrap();
+            match method.as_str() {
+                "daemon.load_session" => vec![json!({"type": "response", "id": frame["id"], "result": loaded})],
+                "daemon.update_session_settings" => vec![json!({"type": "response", "id": frame["id"], "result": {}})],
+                _ => vec![],
+            }
+        })
+        .await;
+        let (mut runner, mut events) = runner(port, Some("s-1")).await;
+        async fn rings(events: &mut mpsc::Receiver<Result<AgentEvent, HarnessError>>) -> (Vec<(Option<u64>, Option<u64>)>, usize) {
+            let (mut rings, mut caches) = (Vec::new(), 0);
+            while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                match event {
+                    Ok(AgentEvent::ContextUsage { tokens, window }) => rings.push((tokens, window)),
+                    Ok(AgentEvent::CacheUsage { .. }) => caches += 1,
+                    _ => {}
+                }
+            }
+            (rings, caches)
+        }
+        async fn asked(calls: &mut mpsc::UnboundedReceiver<String>) -> usize {
+            let mut n = 0;
+            while let Ok(Some(method)) = tokio::time::timeout(Duration::from_millis(200), calls.recv()).await {
+                n += usize::from(method == "daemon.get_context_breakdown");
+            }
+            n
+        }
+
+        runner.open(&mut Vec::new()).await.unwrap();
+        assert_eq!(rings(&mut events).await, (vec![(Some(226_835), None)], 1), "from the load");
+
+        let mut call = usage.clone();
+        call["type"] = json!("session_token_usage_changed");
+        runner.notification(&call).await.unwrap();
+        assert_eq!(rings(&mut events).await, (vec![(Some(226_835), None)], 1), "from a call");
+
+        runner.pending.insert("ctx".into(), Pending::Context);
+        runner.response("ctx", Ok(json!({"usedTokens": 456_421, "contextBudget": 250_000}))).await.unwrap();
+        assert_eq!(rings(&mut events).await, (vec![(None, Some(250_000))], 0), "from the breakdown");
+
+        asked(&mut calls).await;
+        let switched = |model: &str| json!({"type": "settings_updated", "settings": {"modelId": model}});
+        runner.notification(&switched("glm")).await.unwrap();
+        assert_eq!(asked(&mut calls).await, 1, "another model, another window");
+        runner.notification(&switched("glm")).await.unwrap();
+        assert_eq!(asked(&mut calls).await, 0, "the same model: nothing to ask");
     }
 
     #[tokio::test]
