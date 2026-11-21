@@ -12,12 +12,92 @@
 --   its tooltip "As of the last check of the agent list." unless one of
 --   them is followed live (`VWd`).
 --
--- Drawn in Zeron's notice (ds/banner) first in `#chat-composer`, after its
--- head hook (`chat.composer.head`), so it reads the chat the composer provides.
+-- Drawn at the composer's head hook (`chat.composer.head`, its top over the
+-- frame, so the floating pills stand over it and the transcript makes room),
+-- so it reads the chat the composer provides. The card is Zeron's notice
+-- (ds/banner), as Factory's is a card (`Xjl`). The line is a pill in the
+-- look of the composer's own floating pills (the trays', "Jump to latest":
+-- ds/composer_dock's capsule, menu glass): Factory's is a bare row of 12 pt
+-- text, its indicator and a text button (`OFl` R:508824), no card; a
+-- full-width notice was heavier than either.
 --
 --   require("./lead_cards")(zeron, droid, Agents)   placed once, at load
 
 local Banner = require("@ds/banner")
+local AgentLoader = require("@ds/agent_loader")
+local Icon = require("@ds/icon")
+local control = require("@ds/control")
+local glass = require("@ds/glass")
+
+-- ds/composer_dock's floating pill: its height and its capsules' inset.
+local PILL_H, PILL_PAD = 30, 3
+local INNER = PILL_H - PILL_PAD * 2
+
+-- The activity line as a pill: the indicator (Factory's working ring while
+-- one is followed live, else its still mark), "{count} agents working"
+-- (its tooltip while none is), and View agents, a capsule in it.
+local function ActivityPill(props: { count: () -> number, live: () -> boolean, view: () -> (), view_label: string, working: (n: number) -> string, stale: string }): Node
+	local p = glass.style({
+		id = "droid-activity-pill",
+		h = PILL_H,
+		p = ui.raw(PILL_PAD - 1, "the capsules' inset in the pill, less its border"),
+		gap = "$zeron.space.hair",
+		items = "center",
+		shrink = 0,
+		rounded = ui.raw(PILL_H / 2, "a capsule, as the composer's floating pills"),
+		-- (Its tooltip only while none of them is followed live: the
+		-- status drawn again as that changes.)
+		ui.presence(function(): string
+			return if props.live() then "live" else "still"
+		end, function(key: string): Node
+			return ui.row {
+				pl = "$space.2",
+				pr = "$space.1",
+				gap = "$zeron.space.tight",
+				items = "center",
+				shrink = 0,
+				role = "status",
+				tooltip = if key == "live" then nil else props.stale,
+				ui.div {
+					w = 16,
+					h = 16,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					if key == "live" then AgentLoader { glyph = "subagent", size = 14 } else Icon { name = "bot", size = 14, color = "$text.tertiary" },
+				},
+				ui.text {
+					function(): string
+						return props.working(props.count())
+					end,
+					shrink = 0,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
+				},
+			}
+		end),
+		ui.button {
+			id = "droid-view-agents",
+			h = INNER,
+			px = "$space.2",
+			items = "center",
+			shrink = 0,
+			rounded = ui.raw(INNER / 2, "concentric with the pill: its corner less the inset"),
+			bg = "#00000000",
+			color = "$text.secondary",
+			cursor = "pointer",
+			hover = { bg = "$hover", color = "$text.primary" },
+			active = { bg = "$pressed", color = "$text.primary" },
+			focus = control.ring,
+			label = props.view_label,
+			on_click = props.view,
+			ui.text { props.view_label, text_size = "$font.size.sm", weight = "$font.weight.medium" },
+		},
+	}, "menu")
+	p.shadow = "$shadow.md"
+	return ui.row(p)
+end
 
 return function(zeron: any, droid: any, Agents: any)
 	-- Each lead's activations as last counted (Q6's auto-open), kept while
@@ -63,14 +143,21 @@ return function(zeron: any, droid: any, Agents: any)
 				end
 			end
 			local function working_line(): Node
-				return Banner.Banner {
-					tone = "neutral",
-					icon = "bot",
-					title = function(): string
+				return ActivityPill {
+					count = function(): number
 						local l = line()
-						return zeron.s("lead_cards.working", { count = if l then l.working or 0 else 0 })
+						return if l then l.working or 0 else 0
 					end,
-					action = { label = zeron.s("lead_cards.view_agents"), on_click = agents_tab },
+					live = function(): boolean
+						local l = line()
+						return l ~= nil and l.live == true
+					end,
+					view = agents_tab,
+					view_label = zeron.s("lead_cards.view_agents"),
+					working = function(n: number): string
+						return zeron.s("lead_cards.working", { count = n })
+					end,
+					stale = zeron.s("lead_cards.as_of_last_check"),
 				}
 			end
 			-- Q6's auto-open (R:904112-904145, R:907478-907500): each new
@@ -130,7 +217,11 @@ return function(zeron: any, droid: any, Agents: any)
 				id = "droid-lead-cards",
 				w_full = true,
 				gap = "$space.1",
-				pb = "$space.1",
+				-- (Its step under it only while it shows something: it is
+				-- the composer's head, and an empty one takes no room.)
+				pb = function(): any
+					return if card() ~= nil or line() ~= nil then "$space.2" else 0
+				end,
 				ui.show(function(): boolean
 					return card() ~= nil
 				end, ui.div {
@@ -165,20 +256,17 @@ return function(zeron: any, droid: any, Agents: any)
 							},
 						},
 					}),
-				-- (Its tooltip only while none of them is followed live.)
-				ui.show(function(): boolean
-					local l = line()
-					return l ~= nil and not l.live
-				end, ui.div {
-					id = "droid-activity-line",
+				-- (Its tooltip, in the pill, only while none of them is
+				-- followed live.)
+				ui.presence(function(): string?
+					return if line() ~= nil then "line" else nil
+				end, function(): Node
+					return ui.row { id = "droid-activity-line", w_full = true, justify = "center", working_line() }
+				end, {
 					w_full = true,
-					tooltip = zeron.s("lead_cards.as_of_last_check"),
-					working_line(),
+					enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
+					exit = { opacity = 0, y = 8, duration = 120 },
 				}),
-				ui.show(function(): boolean
-					local l = line()
-					return l ~= nil and l.live == true
-				end, ui.div { id = "droid-activity-line-live", w_full = true, working_line() }),
 			}
 		end,
 	}

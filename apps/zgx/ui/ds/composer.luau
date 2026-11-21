@@ -277,6 +277,11 @@ export type Props = {
 	-- The trays' pill's width while it shows (for "Scroll to end" to make
 	-- room in turn).
 	on_pill_width: ((w: number?) -> ())?,
+	-- Daemon: what stands on the composer's top, over its frame (a Droid
+	-- lead's agents, its loops): part of the composer's height, so the
+	-- pills floating over it (the trays', "Scroll to end") clear it and the
+	-- transcript's foot makes room for it.
+	head: Node?,
 
 	-- What the agent asks: a question (its chosen options kept by the
 	-- caller), or an approval.
@@ -2614,7 +2619,7 @@ return ui.component(function(props: Props): Node
 
 	-- The pill (the mentions' popover anchored on it: its panel opens at
 	-- the caret inside), its trays behind, the footer under.
-	local footer_size, deck_size, outer_size = ui.ref(), ui.ref(), ui.ref()
+	local footer_size, deck_size, outer_size, head_size = ui.ref(), ui.ref(), ui.ref(), ui.ref()
 	local body = ui.column {
 		w_full = true,
 		relative = true,
@@ -2697,21 +2702,6 @@ return ui.component(function(props: Props): Node
 			ui.popover(m.popover(surface)),
 		},
 		ui.column { ref = footer_size, w_full = true, shrink = 0, footer },
-		-- Folded, what waits on the agent: a pill floating just over the
-		-- composer's middle, out of the layout (the conversation shows under
-		-- it, as under "Scroll to end", which it moves aside for).
-		if tray_pill
-			then ui.row {
-				absolute = true,
-				left = 0,
-				right = 0,
-				justify = "center",
-				top = ui.raw(-(dock.PILL_H + dock.PILL_GAP), "the pill's height and its gap over the composer"),
-				h = dock.PILL_H,
-				pointer_events = "none",
-				tray_pill,
-			}
-			else nil,
 	}
 
 	if props.on_sizes then
@@ -2741,7 +2731,9 @@ return ui.component(function(props: Props): Node
 			if footer_h == nil or deck_h == nil or not actual or actual <= 0 then
 				return
 			end
-			local sizes: Sizes = { rest = rest:get() + footer_h + deck_h, target = target_h:get() + footer_h + deck_h,
+			-- (Daemon: its head, over the frame, is part of it.)
+			local head_h = if props.head then head_size.height or 0 else 0
+			local sizes: Sizes = { rest = rest:get() + footer_h + deck_h + head_h, target = target_h:get() + footer_h + deck_h + head_h,
 				presented = actual, active = transition.active:get(), ready = ready:get(),
 				settling = transition.settling:get(), context = context }
 			local was = last
@@ -2759,6 +2751,25 @@ return ui.component(function(props: Props): Node
 		ref = outer_size,
 		w_full = true,
 		gap = 0,
+		relative = true,
+		-- Daemon: its head, over the frame (`head`).
+		if props.head then ui.column { ref = head_size, w_full = true, shrink = 0, props.head } else nil,
 		body,
+		-- Folded, what waits on the agent: a pill floating just over the
+		-- composer's middle (over its head, Daemon's), out of the layout
+		-- (the conversation shows under it, as under "Scroll to end", which
+		-- it moves aside for).
+		if tray_pill
+			then ui.row {
+				absolute = true,
+				left = 0,
+				right = 0,
+				justify = "center",
+				top = ui.raw(-(dock.PILL_H + dock.PILL_GAP), "the pill's height and its gap over the composer"),
+				h = dock.PILL_H,
+				pointer_events = "none",
+				tray_pill,
+			}
+			else nil,
 	}
 end)

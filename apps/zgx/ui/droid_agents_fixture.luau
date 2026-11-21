@@ -64,19 +64,28 @@ return ui.column {
 			ui.column { id = "slot", class = "plugin-tab plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } },
 		},
 	},
-	-- (The lead's message box as screens/chat/composer.luau:1678-1722 nests
-	-- it: the dock outside, its session-providing `#chat-composer` inside it,
-	-- the head hook first in it, the pill after.)
+	-- (The lead's message box as screens/chat/composer.luau nests it: the
+	-- dock outside, its session-providing `#chat-composer` inside it, the
+	-- design system's composer in that with the head hook as its `head`,
+	-- and something running, so its trays' pill floats over it.)
 	ui.column {
 		id = "chat-composer-dock",
 		w = 420,
+		pt = "$space.7",
 		ui.column {
 			id = "chat-composer",
 			hook = "chat.composer",
 			provide = { session = "c-lead" },
 			w_full = true,
-			ui.div { hook = "chat.composer.head", w_full = true },
-			ui.div { id = "fixture-pill", w_full = true, h = 40 },
+			ds.Composer {
+				value = ui.state("fixture_draft", ""),
+				harnesses = { { id = "droid", label = "Droid", mark = "droid" } },
+				models = { { value = "glm", label = "GLM", harness = "droid" } },
+				model = ui.state("fixture_model", "glm" :: string?),
+				effort = ui.state("fixture_effort", "medium" :: string?),
+				tasks = ui.state("fixture_tasks", { { id = "p1", kind = "process", name = "cargo test" } } :: { any }),
+				head = ui.div { hook = "chat.composer.head", w_full = true },
+			},
 		},
 	},
 }

@@ -1369,6 +1369,10 @@ local function Composer(): Node
 				return shared.pill_width_of("jump", shared.at_foot:get()):get()
 			end,
 			on_pill_width = shared.pill_teller("waiting", "window"),
+			-- Daemon: the place a plugin draws over the message box, in the
+			-- composer's top and under its session (a Droid lead's agents,
+			-- its loops), the floating pills standing over it.
+			head = ui.div { hook = "chat.composer.head", w_full = true },
 			value = shared.text,
 			-- (Daemon: a Droid lead's or agent's words, H4.)
 			placeholder = ui.computed(function(): string
@@ -1890,9 +1894,6 @@ local function Composer(): Node
 				-- its place, as Zeron's first launch does. Hidden here, inside
 				-- the pill's own box: a `hidden` on the row above, which spans
 				-- the pane, left a box over the transcript taking its wheel.)
-				-- Daemon: the place a plugin draws over the message box, in its
-				-- column and under its session (a Droid lead's cards).
-				ui.div { hook = "chat.composer.head", w_full = true },
 				-- (And not over a plugin's page: the chat's page is kept unseen
 				-- under it, and so is this.)
 				ui.show(function(): boolean

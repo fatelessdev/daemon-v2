@@ -198,6 +198,10 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     // activity line (none works).
     assert!(app.find("#droid-attention-card >> role:button \"View Agent\"").is_some(), "the card: {}", app.tree());
     assert!(app.find("#droid-activity-line").is_none(), "no line: {}", app.tree());
+    // The card is the composer's head: the trays' pill floats over it, never
+    // on it (it stood on the card when the card sat outside the composer).
+    let (card, pill) = (app.bounds("#droid-attention-card"), app.bounds("role:toolbar \"What's waiting\""));
+    assert!(pill.y + pill.height <= card.y, "the pill over the card: {pill:?} {card:?}");
     ok(&app, &told, "listed");
 
     // The search: by name, case-blind; none matching says so.
