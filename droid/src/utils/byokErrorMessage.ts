@@ -12,6 +12,10 @@ import {
   LeasedCredentialFailureReason,
 } from '@factory/droid-core/llms/provider/connected-accounts';
 import {
+  ClaudePlanErrorCode,
+  getClaudePlanErrorCode,
+} from '@factory/droid-core/llms/provider/anthropic/claude-plan';
+import {
   ChatGptPlanApiErrorCode,
   getChatGptPlanApiErrorCode,
 } from '@factory/droid-core/llms/provider/openai/chatgpt-plan';
@@ -60,6 +64,8 @@ function getLeasedCredentialErrorKey(
       }
     }
   }
+  const claudePlanKey = getClaudePlanErrorKey(error);
+  if (claudePlanKey) return { key: claudePlanKey };
   const code = getChatGptPlanApiErrorCode(error);
   switch (code) {
     case undefined:
@@ -79,6 +85,32 @@ function getLeasedCredentialErrorKey(
     case ChatGptPlanApiErrorCode.UnsupportedCapability:
     case ChatGptPlanApiErrorCode.RouteNotSupported:
       return { key: 'errors:agent.chatGptPlanRequestRejected' };
+    default: {
+      const unreachable: never = code;
+      return unreachable;
+    }
+  }
+}
+
+/**
+ * The Claude plan relay's refusals. Daemon addition (deviation row 222),
+ * worded like the ChatGPT plan's copy above.
+ */
+function getClaudePlanErrorKey(error: unknown): string | undefined {
+  const code = getClaudePlanErrorCode(error);
+  switch (code) {
+    case undefined:
+      return undefined;
+    case ClaudePlanErrorCode.CliMissing:
+      return 'errors:agent.claudePlanCliMissing';
+    case ClaudePlanErrorCode.CliFailed:
+      return 'errors:agent.claudePlanCliFailed';
+    case ClaudePlanErrorCode.NotSignedIn:
+      return 'errors:agent.claudePlanNotSignedIn';
+    case ClaudePlanErrorCode.UsageCredits:
+      return 'errors:agent.claudePlanUsageCredits';
+    case ClaudePlanErrorCode.UsageLimit:
+      return 'errors:agent.claudePlanUsageLimitExceeded';
     default: {
       const unreachable: never = code;
       return unreachable;

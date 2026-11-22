@@ -44,6 +44,11 @@ export enum CustomModelCredentialSource {
   ChatGptPlan = 'chatgpt-plan',
   /** The OpenRouter account the user connected to their Factory account. */
   OpenRouterAccount = 'openrouter-account',
+  /**
+   * The Claude plan the user's local `claude` is logged in to, reached
+   * through Daemon's loopback relay. Daemon addition (deviation row 220).
+   */
+  ClaudePlan = 'claude-plan',
 }
 
 /** Explicit Bedrock credential source; absence preserves historical precedence. */

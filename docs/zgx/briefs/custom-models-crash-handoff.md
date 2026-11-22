@@ -4,10 +4,10 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. The user's rep
 
 | Item | State | Where |
 |---|---|---|
-| A. Custom Models breaks the window | **Fixed, installed, user-confirmed** ("works") | uncommitted on `daemon/droid` |
+| A. Custom Models breaks the window | **Fixed, installed, user-confirmed** ("works") | `c9c2f20a` on `daemon/droid` |
 | B. Missions "Failed to load or save mission defaults." | **Not a bug of its own**: a symptom of A | none |
 | C. The window's reload exceeds its script time budget | **Open**, cause unknown | below |
-| D. `gentle-summit` worktree still has the old page | **Open**, left to that session (the user's call) | below |
+| D. `gentle-summit` worktree still has the old page | **Done**: its Claude plan work brought into `daemon/droid` with A applied | below |
 
 ## How to see what the window does
 
@@ -61,8 +61,9 @@ The engine's own log (`%LOCALAPPDATA%\Daemon\logs\zeron-engine.log`) shows only 
 - **Don't** launch a test zgx or engine against the user's Droid on 37643 (MEMORY `test-zgx-apart-from-installed-daemon`). The stderr recipe above works on the installed app.
 - Not started. This handoff replaces the session card the 2026-11-22 session first offered for it.
 
-## D. `gentle-summit` still has the old page: left to that session
+## D. `gentle-summit`'s Claude plan work: brought in
 
-- `C:\Users\dashi\.zeron\worktrees\daemon-v2\gentle-summit` (Claude session `ae597fbe-0f3b-42d0-b92c-221b099f5a8a`) holds uncommitted Claude plan work (deviation 223) in the same `custom_models.luau`, plus `claude_plan.rs`, `custom_models_bridge.rs`, `daemon.iss` and droid changes. The previously installed build came from there.
-- The installed app is now the build from main, so it **lacks the Claude plan section** until that work lands. The user chose this (option 2) over waiting.
-- When that session resumes, it must carry A's `as_is` change into its copy of `custom_models.luau`. Its new `claude_section` also draws strings from data (`c.plan` in `cm.claude_connected_plan`, the login kind), which need the same treatment. Then rebuild and reinstall from the merged tree.
+- On 2026-11-22 the user had its uncommitted work (deviations 220-223: the relay in droid-core, `claude_plan.rs`, the Claude row on Custom Models, `daemon.iss`) brought into `daemon/droid` as it stood, billing-code fallback included (the user: "dont change the fallback").
+- A's `as_is` now also wraps the Claude row's description (`cm.claude_connected_plan` carries Claude Code's plan name). The two TEMP real-data repro hooks in `page_tests_b22.rs` were removed.
+- Checked: `cargo test --bin zeron-zgx -- plugins::droid` 233 passed; `bun test src/utils/claudePlanRelay.test.ts` passed; `bun scripts/check-claude-plan.ts --offline` all passed. `tsc` is no check here: Droid's recovered source has ~9k lines of type errors of its own.
+- The `gentle-summit` worktree still holds the same changes uncommitted; it can be removed once the build from main is installed (MEMORY `one-branch`).

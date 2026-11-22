@@ -940,7 +940,11 @@ async function resolveToolDescriptors(
 async function resolveTurnTools(
   deps: SendMessageDeps,
   sessionId?: string | null,
-  outputFormat?: SendMessageParams['outputFormat']
+  outputFormat?: SendMessageParams['outputFormat'],
+  // Daemon addition (deviation row 221): the turn's model serves Anthropic's
+  // own API through a leased credential (the Claude plan), so the host builds
+  // the deferred-tool catalog for it whatever the global flag says.
+  nativeToolChanges = false
 ): Promise<ResolvedTurnTools> {
   // `getTools` hosts (one-shot completions, headless eval/prompt-tuning deps)
   // bypass turn tool resolution entirely. Running the platform hook here would
@@ -957,6 +961,7 @@ async function resolveTurnTools(
     tools: descriptors,
     sessionId,
     outputFormat,
+    nativeToolChanges,
   });
 
   if (resolved) {
@@ -2589,13 +2594,20 @@ export function createSendMessageClient(
     callbacks.onRequestHistoryPrepared?.(requestHistory);
     const anthropicMessages =
       deps.platform.convertDroidMessagesToAnthropic(requestHistory);
+    // Daemon addition (deviation row 221): a custom model whose leased
+    // credential serves Anthropic's own API (the Claude plan) gets the
+    // managed-model plans below, judged against that API.
+    const nativeApiProvider = customModel
+      ? getLeasedCredentialProvider(customModel)?.nativeApiProvider
+      : undefined;
+    const usesNativePlans = !customModel || nativeApiProvider !== undefined;
     // Mid-conversation tool changes: when the host supplies a deferred-tool
     // catalog and the model supports the beta, start with a placeholder, then
     // replace it with loaded schemas while replacing ToolSearch load text with
     // schema references. Actual usage is decided per attempt because
     // retries can rotate to a provider without the beta.
     const midConversationPlan =
-      !customModel &&
+      usesNativePlans &&
       forcedToolName === undefined &&
       midConversationToolChanges &&
       config?.supportsMidConversationToolChanges
@@ -2607,7 +2619,7 @@ export function createSendMessageClient(
           })
         : undefined;
     const midConversationEffortPlan =
-      !customModel &&
+      usesNativePlans &&
       forcedToolName === undefined &&
       config?.supportsMidConversationEffortChanges
         ? buildMidConversationEffortPlan({
@@ -2717,13 +2729,14 @@ export function createSendMessageClient(
       // `currentAnthropicProvider` to a provider without the beta, in which
       // case the attempt falls back to the legacy exposed tool subset (a
       // rotation already lands on that provider's separate cache).
+      const planApiProvider = currentAnthropicProvider ?? nativeApiProvider;
       const midConversationToolChangesActive =
         midConversationPlan !== undefined &&
-        supportsMidConversationToolChanges(currentAnthropicProvider, config);
+        supportsMidConversationToolChanges(planApiProvider, config);
       const midConversationEffortChangesActive =
         midConversationEffortPlan !== undefined &&
         config?.supportsMidConversationEffortChanges === true &&
-        currentAnthropicProvider === ApiProvider.ANTHROPIC;
+        planApiProvider === ApiProvider.ANTHROPIC;
       const attemptTools = midConversationToolChangesActive
         ? midConversationPlan.tools
         : tools;
@@ -2735,16 +2748,16 @@ export function createSendMessageClient(
       // Recompute per attempt because retries can rotate providers.
       // Custom models retain ownership of their streaming opt-ins.
       const eagerInputStreamingEligible =
-        !customModel && attemptTools.length > 0;
+        usesNativePlans && attemptTools.length > 0;
       const eagerInputStreamingToolFieldEnabled =
         eagerInputStreamingEligible &&
-        supportsEagerInputStreaming(currentAnthropicProvider, {
+        supportsEagerInputStreaming(planApiProvider, {
           model,
           capability: EagerInputStreamingCapability.ToolField,
         });
       const eagerInputStreamingBetaEnabled =
         eagerInputStreamingEligible &&
-        supportsEagerInputStreaming(currentAnthropicProvider, {
+        supportsEagerInputStreaming(planApiProvider, {
           model,
           capability: EagerInputStreamingCapability.BetaHeader,
         });
@@ -2754,7 +2767,7 @@ export function createSendMessageClient(
       const attemptModelParams: Anthropic.MessageCreateParams = {
         ...preparedModelParams,
         max_tokens: retryMaxTokens,
-        ...(!customModel
+        ...(usesNativePlans
           ? {
               tools: eagerInputStreamingToolFieldEnabled
                 ? applyEagerInputStreaming(attemptTools)
@@ -5767,7 +5780,14 @@ export function createSendMessageClient(
 
       // Keep logging, metrics and provider dispatch on one request-scoped
       // catalog. A later send resolves again, including newly loaded tools.
-      const turnTools = await resolveTurnTools(deps, sessionId, outputFormat);
+      const turnTools = await resolveTurnTools(
+        deps,
+        sessionId,
+        outputFormat,
+        modelCtx.customModel !== null &&
+          getLeasedCredentialProvider(modelCtx.customModel)
+            ?.nativeApiProvider !== undefined
+      );
       const effectiveMaxTokensOverride = resolveMaxTokensWithReasoningHeadroom({
         maxTokensOverride,
         expectsText,

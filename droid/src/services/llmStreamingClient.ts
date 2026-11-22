@@ -300,7 +300,7 @@ export function createLLMStreamingCore(
 ) {
   const resolveTurnTools: NonNullable<
     SendMessagePlatform['resolveTurnTools']
-  > = ({ tools, sessionId }) => {
+  > = ({ tools, sessionId, nativeToolChanges }) => {
     const deferredSessionId =
       sessionId ?? getSessionService().getCurrentSessionId();
     setDeferredToolsForSearch(deferredSessionId, tools);
@@ -313,9 +313,11 @@ export function createLLMStreamingCore(
       allTools: tools,
       loaded,
       toolExecutionMode: getEffectiveToolExecutionMode(),
-      midConversationToolChangesEnabled: getFlag(
-        FactoryFeatureFlags.MidConversationToolChanges
-      ),
+      // Daemon addition (deviation row 221): Claude-plan models always get the
+      // catalog; the flag still decides for every other model.
+      midConversationToolChangesEnabled:
+        nativeToolChanges === true ||
+        getFlag(FactoryFeatureFlags.MidConversationToolChanges),
     });
     const effectiveMidConversationToolChanges = midConversationToolChanges
       ? {

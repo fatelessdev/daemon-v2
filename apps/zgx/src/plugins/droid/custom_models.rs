@@ -10,9 +10,10 @@
 
 use serde_json::{Value as Json, json};
 
+use super::claude_plan;
 use super::custom_model_form::{Summary, provider_label};
 
-pub const OPS: &[&str] = &["cm_list", "cm_remove", "cm_open", "cm_edit", "cm_save", "cm_close"];
+pub const OPS: &[&str] = &["cm_list", "cm_remove", "cm_open", "cm_edit", "cm_save", "cm_close", "cm_claude_connect", "cm_claude_disconnect"];
 pub const DAEMON_CALL: &str = "DroidDaemonCall";
 pub const LIST: &str = "daemon.list_custom_models";
 pub const DELETE: &str = "daemon.delete_custom_model";
@@ -26,6 +27,10 @@ pub const GO_KEY: &str = "SetOpenCodeGoKey";
 pub const LOAD_FAILED: &str = "Failed to load custom models from the local Droid service.";
 /// `failedToRemoveCustomModel`, the same way.
 pub const REMOVE_FAILED: &str = "Failed to remove custom model";
+/// Daemon's words when the Claude plan's models could not all be added or
+/// taken out (Factory's connect has none for a local write).
+pub const CLAUDE_FAILED: &str = "Could not update the Claude plan's models. Try again.";
+pub const CLAUDE_SIGNED_OUT: &str = "Sign in to Claude Code with a Claude plan first.";
 
 #[derive(Debug, PartialEq)]
 pub enum Op {
@@ -38,6 +43,9 @@ pub enum Op {
     Edit { change: Json },
     Save,
     Close,
+    /// The Claude plan's models added to Droid's (`true`) or taken out
+    /// (claude_plan.rs).
+    ClaudePlan(bool),
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
@@ -51,6 +59,8 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
         "cm_edit" => Ok(Op::Edit { change: asked["change"].clone() }),
         "cm_save" => Ok(Op::Save),
         "cm_close" => Ok(Op::Close),
+        "cm_claude_connect" => Ok(Op::ClaudePlan(true)),
+        "cm_claude_disconnect" => Ok(Op::ClaudePlan(false)),
         _ => return None,
     })
 }
@@ -69,12 +79,15 @@ pub fn words(error: &str, fallback: &str) -> String {
 /// model`), its provider, "Invalid" when Droid says so, and its second line
 /// `model · baseUrl · apiKeyMask`; the revision a removal or an edit must
 /// name. Without one, Droid is too old to edit (`updateAndRestartDroidToEdit`).
+/// The Claude plan's rows are its account's, not the list's, as Factory's
+/// connected providers' never join the custom models (claude_plan.rs).
 pub fn page(listing: &Json) -> Json {
     let rows: Vec<Json> = listing["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Summary::from_value)
+        .filter(|row| !claude_plan::is_plan_row(row))
         .map(|row| {
             let mut meta = vec![row.model.clone()];
             meta.extend(row.base_url.clone());

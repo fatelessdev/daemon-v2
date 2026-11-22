@@ -109,6 +109,7 @@ mod worktrees_bridge;
 mod workstream_settings_bridge;
 mod session_defaults;
 mod session_defaults_bridge;
+mod claude_plan;
 mod custom_model_editor;
 mod custom_model_form;
 mod custom_models;

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 64fa493a25286e5754c64b5372690be8136d03dd4423f39e01e925b2a58e4d35 # shrinks to start = [Object {"baseModelId": String("claude-fable-5.1"), "baseUrl": String("https://api.anthropic.com"), "credentialSource": String("claude-plan"), "displayName": String("Fable 5.1 · Claude"), "id": String("custom:claude-plan-fable-5.1"), "maxContextLimit": Number(200000), "model": String("claude-fable-5.1"), "noImageSupport": Bool(false), "provider": String("anthropic")}]

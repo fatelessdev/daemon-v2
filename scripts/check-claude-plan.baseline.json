@@ -1,0 +1,19 @@
+{
+  "claudeVersion": "2.1.329",
+  "request": "POST /v1/messages?beta=true",
+  "systemBlocks": 3,
+  "billingFields": "x-anthropic-billing-header: cc_version=<version>.<code>; cc_entrypoint=daemon;",
+  "identity": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "betas": [
+    "claude-code-20250219",
+    "context-management-2025-06-27",
+    "effort-2025-11-24",
+    "extended-cache-ttl-2025-04-11",
+    "interleaved-thinking-2025-05-14",
+    "mid-conversation-tool-changes-2026-07-01",
+    "oauth-2025-04-20",
+    "per-turn-control-2026-07-01",
+    "thinking-display-updates-2026-08-18",
+    "thinking-token-count-2026-05-13"
+  ]
+}

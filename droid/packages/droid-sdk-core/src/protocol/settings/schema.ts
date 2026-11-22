@@ -39,6 +39,7 @@ export const CUSTOM_MODEL_CREDENTIAL_SOURCE_PROVIDERS: Readonly<
   [CustomModelCredentialSource.OpenRouterAccount]: [
     ModelProvider.GENERIC_CHAT_COMPLETION_API,
   ],
+  [CustomModelCredentialSource.ClaudePlan]: [ModelProvider.ANTHROPIC],
 };
 
 export const CustomModelBedrockAuthMethodSchema = z.nativeEnum(

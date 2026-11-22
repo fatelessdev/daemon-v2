@@ -4,9 +4,10 @@
 //! daemon. The open editor is kept here, one at a time as Factory's modal.
 //! After a removal or a save the engine lists Droid's catalog again (row
 //! 195) and the composer's own copy is read again, so the picker follows.
-//! Each listing also reads the OpenCode Go allowance (go_usage.rs): the
-//! page's meters, and the window's `chat.model_accounts` for the chip's ring,
-//! read every `go_usage::POLL` as well.
+//! Each listing also reads the OpenCode Go allowance (go_usage.rs) and the
+//! Claude plan's account (claude_plan.rs): the page's sections, and the
+//! window's `chat.model_accounts` for the chip's ring, read every
+//! `go_usage::POLL` as well.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -16,6 +17,7 @@ use serde_json::{Value as Json, json};
 use zgx_script::Shared;
 
 use super::super::{Bridge, call, json_value};
+use super::claude_plan::{self, Change, Login};
 use super::go_usage;
 use super::custom_model_editor::{self as editor, Editor};
 use super::custom_model_form::Summary;
@@ -28,19 +30,76 @@ thread_local! {
     static ACCOUNTS: RefCell<Option<Shared>> = const { RefCell::new(None) };
 }
 
-/// The allowance read for a listing: the window's accounts set from it, and
-/// the page's section.
-async fn go_read(listing: &Json) -> Json {
-    let usage = call(go_usage::USAGE, json!({})).await;
-    if let Ok(usage) = &usage {
-        let accounts = json_value(&go_usage::accounts(listing, usage));
-        ACCOUNTS.with(|a| {
-            if let Some(shared) = a.borrow().as_ref() {
-                shared.set(accounts);
+/// Zeron's Claude Code login, as the Claude plan's account.
+async fn claude_login() -> Option<Login> {
+    let harnesses = call(claude_plan::HARNESSES, json!({})).await.ok()?;
+    let accounts = call(claude_plan::ACCOUNTS, json!({ "forceUsage": false })).await.unwrap_or(Json::Null);
+    Some(claude_plan::login(&harnesses, &accounts))
+}
+
+/// One `{harness: {model: accounts}}` from two.
+fn merged(mut a: Json, b: Json) -> Json {
+    if let (Some(a), Json::Object(b)) = (a.as_object_mut(), b) {
+        for (harness, models) in b {
+            match (a.get_mut(&harness).and_then(Json::as_object_mut), models) {
+                (Some(into), Json::Object(models)) => into.extend(models),
+                (_, models) => {
+                    a.insert(harness, models);
+                }
             }
-        });
+        }
     }
-    go_usage::section(listing, &usage)
+    a
+}
+
+/// The accounts read for a listing (OpenCode Go's allowance, the Claude
+/// plan's login): the window's accounts set from them, and the page's two
+/// sections.
+async fn extras(listing: &Json) -> (Json, Json) {
+    let usage = call(go_usage::USAGE, json!({})).await;
+    let login = claude_login().await;
+    let go = usage.as_ref().map(|u| go_usage::accounts(listing, u)).unwrap_or_else(|_| json!({}));
+    let claude = login.as_ref().map(|l| claude_plan::accounts(listing, l)).unwrap_or_else(|| json!({}));
+    let accounts = json_value(&merged(go, claude));
+    ACCOUNTS.with(|a| {
+        if let Some(shared) = a.borrow().as_ref() {
+            shared.set(accounts);
+        }
+    });
+    let claude = login.map_or(Json::Null, |l| claude_plan::section(listing, &l));
+    (go_usage::section(listing, &usage), claude)
+}
+
+/// Droid's Claude plan rows brought to all of `claude_plan::MODELS`
+/// (`want`) or none, one change at a time against the list Droid answered
+/// the last one with. The list as it ends.
+async fn settle(mut listing: Json, want: bool) -> Result<Json, String> {
+    let most = listing["models"].as_array().map_or(0, Vec::len) + claude_plan::MODELS.len();
+    for _ in 0..=most {
+        let Some(change) = claude_plan::next_change(&listing, want) else { return Ok(listing) };
+        let revision = listing["revision"].as_str().ok_or(cm::CLAUDE_FAILED)?.to_owned();
+        listing = match change {
+            Change::Add(config) => daemon(cm::UPSERT, claude_plan::upsert_params(&config, &revision)).await,
+            Change::Remove { index, model } => daemon(cm::DELETE, cm::delete_params(index, &model, &revision)).await,
+        }
+        .map_err(|e| cm::words(&e, cm::CLAUDE_FAILED))?;
+    }
+    Err(cm::CLAUDE_FAILED.into())
+}
+
+/// While connected, the plan's rows kept to this Daemon's models (Factory's
+/// connected providers follow the registry on every read).
+async fn kept(listing: Json) -> Json {
+    if !claude_plan::connected(&listing) || claude_plan::next_change(&listing, true).is_none() {
+        return listing;
+    }
+    match settle(listing.clone(), true).await {
+        Ok(after) => {
+            crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
+            after
+        }
+        Err(_) => listing,
+    }
 }
 
 async fn daemon(method: &str, params: Json) -> Result<Json, String> {
@@ -60,10 +119,13 @@ async fn suggest() {
     }
 }
 
-/// A listing as the page draws it, with the allowance's section.
+/// A listing as the page draws it, with the allowance's and the Claude
+/// plan's sections.
 async fn shown(listing: &Json) -> Json {
     let mut page = cm::page(listing);
-    page["go"] = go_read(listing).await;
+    let (go, claude) = extras(listing).await;
+    page["go"] = go;
+    page["claude"] = claude;
     page
 }
 
@@ -77,9 +139,15 @@ impl Bridge {
         let shared = self.host.shared(go_usage::ACCOUNTS, json_value(&json!({})));
         ACCOUNTS.with(|a| *a.borrow_mut() = Some(shared));
         self.tasks.spawn(async move {
+            let mut first = true;
             loop {
-                if let Ok(listing) = daemon(cm::LIST, json!({})).await {
-                    go_read(&listing).await;
+                if let Ok(mut listing) = daemon(cm::LIST, json!({})).await {
+                    // (A Daemon that came with other Claude models brings
+                    // the plan's rows to them once, as it starts.)
+                    if std::mem::take(&mut first) {
+                        listing = kept(listing).await;
+                    }
+                    extras(&listing).await;
                 }
                 zgx::timer::sleep(go_usage::POLL).await;
             }
@@ -90,7 +158,20 @@ impl Bridge {
         match op {
             Op::List => {
                 let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
-                Ok(shown(&listing).await)
+                Ok(shown(&kept(listing).await).await)
+            }
+            // Connect (`j5.Connect`, "Continue with Claude") and Disconnect:
+            // the plan's rows written or taken out, and the picker told.
+            Op::ClaudePlan(want) => {
+                // (Connect is offered only on a plan login, `VIu`'s None
+                // otherwise; asked anyway, refused.)
+                if want && !matches!(claude_login().await, Some(Login::Plan { .. })) {
+                    return Err(cm::CLAUDE_SIGNED_OUT.into());
+                }
+                let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
+                let after = settle(listing, want).await;
+                crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
+                Ok(shown(&after?).await)
             }
             Op::Remove { index, model, revision } => {
                 let after = daemon(cm::DELETE, cm::delete_params(index, &model, &revision)).await.map_err(|e| cm::words(&e, cm::REMOVE_FAILED))?;

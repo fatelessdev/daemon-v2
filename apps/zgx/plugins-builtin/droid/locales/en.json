@@ -818,7 +818,21 @@
     "go_title": "OpenCode Go usage",
     "go_window_resets": "{window}: {words}",
     "go_none": "This key's OpenCode workspace has no Go subscription.",
-    "go_unconfigured": "Save an OpenCode Go model with its key to see its limits here."
+    "go_unconfigured": "Save an OpenCode Go model with its key to see its limits here.",
+    "providers_title": "Model Provider Accounts",
+    "providers_description": "Use models from your own provider accounts in your Droid sessions. Only you can use these connections.",
+    "claude_name": "Claude",
+    "claude_description": "Use your Claude plan models in your Droid sessions.",
+    "claude_connected": "Connected",
+    "claude_connected_plan": "Connected · {plan} plan",
+    "claude_not_installed": "Install Claude Code to use your Claude plan here.",
+    "claude_signed_out": "Sign in to Claude Code with a Claude plan to use its models here.",
+    "claude_api_key": "Claude Code is signed in with an API key. Sign in with a Claude plan to use its models here.",
+    "claude_reconnect": "Your Claude sign-in expired. Sign in to Claude Code again to keep using its models.",
+    "claude_connect": "Continue with Claude",
+    "claude_disconnect": "Disconnect",
+    "claude_disconnect_title": "Disconnect Claude?",
+    "claude_disconnect_body": "This will remove your personal connection to Claude."
   },
   "ws_settings": {
     "title": "Workstream settings",

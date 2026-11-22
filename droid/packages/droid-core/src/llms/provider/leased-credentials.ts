@@ -1,5 +1,6 @@
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
+import { claudePlanCredentialProvider } from './anthropic/claude-plan/provider';
 import { ConnectedAccountCredentialProvider } from './connected-accounts/provider';
 import { chatGptPlanCredentialProvider } from './openai/chatgpt-plan/provider';
 
@@ -14,6 +15,8 @@ const LEASED_CREDENTIAL_PROVIDERS_BY_SOURCE: Readonly<
     new ConnectedAccountCredentialProvider({
       credentialSource: CustomModelCredentialSource.OpenRouterAccount,
     }),
+  // Daemon addition (deviation row 220).
+  [CustomModelCredentialSource.ClaudePlan]: claudePlanCredentialProvider,
 };
 
 const LEASED_CREDENTIAL_PROVIDERS = Object.values(

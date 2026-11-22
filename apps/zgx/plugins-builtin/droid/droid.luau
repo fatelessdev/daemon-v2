@@ -858,6 +858,14 @@ return function(id: string): any
 		close = function(): any
 			return ask("cm_close", {})
 		end,
+		-- Daemon (deviation 223, claude_plan.rs): the Claude plan's models
+		-- added to Droid's, or taken out; each answers with the list again.
+		claude_connect = function(): any
+			return ask("cm_claude_connect", {})
+		end,
+		claude_disconnect = function(): any
+			return ask("cm_claude_disconnect", {})
+		end,
 	}
 	function M.launches(): any
 		workstreams()

@@ -8,7 +8,7 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > **State as of 2026-11-20, end of session 45: Daemon is packaged from zgx and installed on the user's laptop in place of the GPUI app (B29, all parts, `briefs/B29-packaging.md` "Where it stands"). The user is using it. Three faults they found in it are fixed and reinstalled; nothing from this session waits on a build.**
 >
-> **2026-11-22:** Custom Models broke the window (a `${OPENCODE_API_KEY}` key mask read as a zgx state template). Fixed, installed from main and confirmed by the user, but not yet committed. Still open: the window's reload exceeding its script time budget, and the `gentle-summit` worktree's copy of the page. All in `briefs/custom-models-crash-handoff.md`.
+> **2026-11-22:** Custom Models broke the window (a `${OPENCODE_API_KEY}` key mask read as a zgx state template). Fixed, committed and confirmed by the user; `gentle-summit`'s Claude plan work is now on `daemon/droid` too. Still open: the window's reload exceeding its script time budget. All in `briefs/custom-models-crash-handoff.md`.
 >
 > **Next, in this order:**
 >

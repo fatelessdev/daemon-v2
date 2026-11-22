@@ -70,6 +70,11 @@ export const CREDENTIAL_SOURCE_BASE_URLS: Readonly<
     PROVIDER_PUBLIC_BASE_URLS[ApiProvider.OPENAI][ModelProvider.OPENAI],
   [CustomModelCredentialSource.OpenRouterAccount]:
     CUSTOM_MODEL_OPENROUTER_BASE_URL,
+  // Daemon addition (deviation row 220). The relay, not the row, picks the
+  // loopback address each process listens on; the row names where the
+  // request finally goes.
+  [CustomModelCredentialSource.ClaudePlan]:
+    PROVIDER_PUBLIC_BASE_URLS[ApiProvider.ANTHROPIC][ModelProvider.ANTHROPIC],
 };
 
 /**

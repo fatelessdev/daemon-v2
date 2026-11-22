@@ -146,7 +146,21 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         ] }) } else { Json::Null } });
                         let mut page = super::custom_models::page(&listing);
                         page["go"] = super::go_usage::section(&listing, &Ok(usage));
+                        // (Claude Code signed in with a Max plan: deviation 223.)
+                        let login = super::claude_plan::Login::Plan { plan: "Max".into(), windows: vec![] };
+                        page["claude"] = super::claude_plan::section(&listing, &login);
                         page
+                    };
+                    // The Claude plan's rows, as a connect leaves Droid's list.
+                    let plan_rows = || -> Vec<Json> {
+                        super::claude_plan::MODELS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (m, n, c))| {
+                                let config = super::claude_plan::configuration(m, n, *c);
+                                json!({ "rawIndex": 2 + i, "model": m, "provider": "anthropic", "displayName": config["displayName"], "baseUrl": config["baseUrl"], "isValid": true, "editableConfig": config })
+                            })
+                            .collect()
                     };
                     let view = |e: &Option<Editor>| e.as_ref().map_or(Json::Null, |e| json!({ "editor": e.view() }));
                     let mut open = editor.borrow_mut();
@@ -176,6 +190,14 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         Cm::Close => {
                             *open = None;
                             Ok(Json::Null)
+                        }
+                        Cm::ClaudePlan(want) => {
+                            heard.borrow_mut().push(("claude_plan".into(), json!(want)));
+                            let mut models = vec![first.clone(), second.clone()];
+                            if want {
+                                models.extend(plan_rows());
+                            }
+                            Ok(list(Json::Array(models)))
                         }
                     }
                 }
@@ -631,6 +653,25 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     for text in ["Kimi", "OpenAI-compatible", "kimi-k3 · https://api.example.com/v1 · ••••abcd", "glm-5 · ${OPENCODE_API_KEY}", "Anthropic", "Invalid", "Use models with your own API keys (BYOK)."] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
+    // The Claude plan (deviation 223) as Factory's Model Provider Accounts
+    // offer a plan: Continue with Claude adds its models, which the list
+    // leaves to the account; Disconnect asks first, with Factory's words.
+    for text in ["Model Provider Accounts", "Use your Claude plan models in your Droid sessions."] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    app.click("#droid-cm-claude-connect");
+    assert!(app.wait_until(|a| a.tree().contains("Connected · Max plan")), "{}", app.tree());
+    assert_eq!(asked(&told, "cm_claude_connect").len(), 1, "{:?}", told.borrow());
+    assert!(app.tree().contains("Custom Models · 2") && !app.tree().contains("Opus 5.5 · Claude"), "{}", app.tree());
+    app.click("#droid-cm-claude-disconnect");
+    app.frames(10);
+    assert!(app.tree().contains("This will remove your personal connection to Claude."), "{}", app.tree());
+    assert!(asked(&told, "cm_claude_disconnect").is_empty(), "asked first: {:?}", told.borrow());
+    app.click("role:dialog \"Disconnect Claude?\" >> role:button \"Disconnect\"");
+    assert!(app.wait_until(|a| a.shown("#droid-cm-claude-connect")), "{}", app.tree());
+    assert_eq!(asked(&told, "cm_claude_disconnect").len(), 1, "{:?}", told.borrow());
+    // (Its dialog's closing motion over before the next click.)
+    app.frames(30);
     app.click("role:button \"Remove glm-5\"");
     app.frames(10);
     assert!(app.tree().contains("Remove glm-5 from this computer?"), "{}", app.tree());

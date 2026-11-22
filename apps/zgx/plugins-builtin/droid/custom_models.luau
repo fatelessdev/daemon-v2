@@ -216,6 +216,78 @@ return function(zeron, droid, parts)
 				}
 			end
 
+			-- Daemon (deviation 223): the Claude plan as Factory's "Model Provider
+			-- Accounts" offers a ChatGPT plan (`qIu` R:978596): its row says what
+			-- it does or that it is connected, and its action is `VIu`'s:
+			-- Connect ("Continue with Claude") on a plan login not yet
+			-- connected, none on another login, Disconnect once connected,
+			-- asked first with Factory's dialog (`LUu`). From claude_plan.rs
+			-- `section`.
+			local claude_busy = ui.use_state(false)
+			local claude_asking = ui.use_state(false)
+			local function claude(want: boolean)
+				if claude_busy:peek() then
+					return
+				end
+				claude_busy:set(true)
+				local call = if want then droid.custom_models.claude_connect else droid.custom_models.claude_disconnect
+				call():after(function(answer: any)
+					claude_busy:set(false)
+					claude_asking:set(false)
+					list:set(answer)
+				end, function(err: any)
+					claude_busy:set(false)
+					claude_asking:set(false)
+					parts.fail(err)
+				end)
+			end
+			local function claude_section(c: any): Node?
+				if not c then
+					return nil
+				end
+				local signed_in = c.login == "plan"
+				local description = if c.connected and signed_in
+					then (if c.plan then zeron.s("cm.claude_connected_plan", { plan = c.plan }) else zeron.s("cm.claude_connected"))
+					elseif c.connected then zeron.s("cm.claude_reconnect")
+					elseif signed_in then zeron.s("cm.claude_description")
+					else zeron.s(`cm.claude_{c.login}`)
+				local control: Node? = nil
+				if c.connected then
+					control = Button {
+						zeron.s("cm.claude_disconnect"),
+						id = "droid-cm-claude-disconnect",
+						tone = "secondary",
+						size = "sm",
+						disabled = claude_busy,
+						on_click = function()
+							claude_asking:set(true)
+						end,
+					}
+				elseif signed_in then
+					control = Button {
+						zeron.s("cm.claude_connect"),
+						id = "droid-cm-claude-connect",
+						size = "sm",
+						busy = claude_busy,
+						on_click = function()
+							claude(true)
+						end,
+					}
+				end
+				return SettingsUI.Section {
+					title = zeron.t("cm.providers_title"),
+					description = zeron.t("cm.providers_description"),
+					SettingsUI.Group {
+						SettingsUI.Row {
+							label = zeron.s("cm.claude_name"),
+							-- (The plan's name is Claude Code's words: as_is.)
+							description = as_is(description),
+							control = control,
+						},
+					},
+				}
+			end
+
 			local function model_row(row: any): Node
 				return SettingsUI.Row {
 					label = as_is(row.name),
@@ -270,6 +342,10 @@ return function(zeron, droid, parts)
 				for _, m in (now.models or {}) :: { any } do
 					table.insert(key, `{m.index}\0{m.name}\0{m.meta}`)
 				end
+				local c = now.claude
+				if c then
+					table.insert(key, `claude\0{c.connected}\0{c.login}\0{c.plan or ""}`)
+				end
 				return table.concat(key, "\n")
 			end, function(state: string): Node
 				if state == "editor" then
@@ -320,6 +396,7 @@ return function(zeron, droid, parts)
 						},
 						table.unpack(body),
 					},
+					if now then claude_section(now.claude) else nil,
 					if now then go_section(now.go) else nil,
 				})
 			end, { w_full = true, items = "center" })
@@ -343,6 +420,23 @@ return function(zeron, droid, parts)
 							return removing:get()
 						end,
 						on_click = remove,
+					},
+				},
+				Dialog {
+					open = claude_asking,
+					title = zeron.t("cm.claude_disconnect_title"),
+					body = zeron.t("cm.claude_disconnect_body"),
+					tone = "danger",
+					cancel = zeron.t("cm.cancel"),
+					confirm = {
+						label = zeron.t("cm.claude_disconnect"),
+						keep_open = true,
+						busy = function(): boolean
+							return claude_busy:get()
+						end,
+						on_click = function()
+							claude(false)
+						end,
 					},
 				},
 			}

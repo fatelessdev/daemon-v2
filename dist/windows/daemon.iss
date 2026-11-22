@@ -72,6 +72,15 @@ SolidCompression=yes
 ; StopDaemon stops them first.
 CloseApplications=yes
 RestartApplications=no
+; Inno Setup 6.7 turns on Windows' RedirectionGuard for Setup by default. A
+; non-elevated Setup passes it on to what it starts, [Run]'s postinstall
+; included, so the Daemon launched at the end of the install, and every
+; session, bun and cargo under it, could not follow a symlink or junction
+; (error 448 "untrusted mount point" on bun's node_modules and mbx's target
+; links, seen 2026-11-22). The guard stops an elevated installer from being
+; redirected by a user's junction; this one runs as that same user in their
+; own %LOCALAPPDATA%, so it protects nothing here.
+RedirectionGuard=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -83,18 +92,20 @@ Type: files; Name: "{app}\zeron.exe.old"
 Type: files; Name: "{app}\DirectML.dll"
 
 [Files]
-Source: "{#PackageDir}\Daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+; FreeTarget ([Code]) clears each file Setup replaces first, so nothing
+; started again during the install makes Setup roll back.
+Source: "{#PackageDir}\Daemon.exe"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: FreeTarget
 ; The VC++ runtime the interface and the engine link, app-local.
-Source: "{#PackageDir}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PackageDir}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageDir}\msvcp140*.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: FreeTarget
+Source: "{#PackageDir}\vcruntime140*.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: FreeTarget
 Source: "{#PackageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; The interface's scripts, plugins, engine and Droid, by version (zeron.iss).
-Source: "{#PackageDir}\beta\*"; DestDir: "{app}\beta"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PackageDir}\beta\*"; DestDir: "{app}\beta"; Flags: ignoreversion recursesubdirs createallsubdirs; BeforeInstall: FreeTarget
 ; The same Droid over ~\bin\droid.exe, the one there set aside first when
 ; Windows holds it (a running Droid: MEMORY.md install-new-builds).
-Source: "{#PackageDir}\beta\{#AppVersion}\bin\droid.exe"; DestDir: "{%USERPROFILE}\bin"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: SetAsideDroid
+Source: "{#PackageDir}\beta\{#AppVersion}\bin\droid.exe"; DestDir: "{%USERPROFILE}\bin"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: FreeTarget
 ; The Go allowance's key source (crates/engine/src/opencode_go.rs), carried
 ; from the GPUI Daemon's data folder once.
 Source: "{localappdata}\Zeron\opencode-go.json"; DestDir: "{localappdata}\Daemon"; Flags: external skipifsourcedoesntexist onlyifdoesntexist uninsneveruninstall
@@ -118,10 +129,19 @@ Filename: "{app}\Daemon.exe"; Description: "{cm:LaunchProgram,Daemon}"; Flags: n
 Type: filesandordirs; Name: "{app}\beta"
 
 [Code]
+var
+  { A file was renamed aside because something still ran it: what runs from
+    the install folder is stopped once more after the copy, so the next start
+    runs the new files. }
+  SetAsideAny: Boolean;
+
 { Every process run from the install folder stopped (Daemon.exe, its
   engine, the bundled Droid and what they started), by path, so another
-  install's zeron.exe or droid.exe is left alone. Before Setup looks for
-  files in use, and before an uninstall. }
+  install's zeron.exe or droid.exe is left alone. Repeated until none is
+  left for a moment, because one can start another as it goes (an engine
+  relaunched while Setup ran made it roll back: 2026-11-22, code 5 on
+  beta\<v>\engine\zeron.exe). Before Setup looks for files in use, before
+  an uninstall, and again whenever a file to replace is still held. }
 procedure StopDaemon(Dir: String);
 var
   Script: String;
@@ -130,8 +150,11 @@ begin
   if not DirExists(Dir) then
     exit;
   Script := '$d = ''' + AddBackslash(Dir) + '''; ' +
-    'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) } | ' +
-    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500';
+    'for ($i = 0; $i -lt 20; $i++) { ' +
+    '$p = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }); ' +
+    'if ($p.Count -eq 0) { break }; ' +
+    '$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    'Start-Sleep -Milliseconds 500 }';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',
     '', SW_HIDE, ewWaitUntilTerminated, Code);
@@ -150,22 +173,38 @@ begin
   Result := True;
 end;
 
-{ ~\bin\droid.exe is replaced, not kept: deleted when it can be, else (a
-  running Droid holds it) renamed aside to droid.exe.old, which the next
-  install deletes once nothing holds it. }
-procedure SetAsideDroid;
+{ Before each file is copied, the file it replaces is removed. One still
+  held (something started again from the install folder, or a running Droid
+  over ~\bin\droid.exe) is freed by stopping the install folder once more,
+  else renamed aside to <name>.old (Windows lets a running program be
+  renamed), which the next install deletes once nothing holds it. }
+procedure FreeTarget;
 var
-  Droid, Aside: String;
+  Target, Aside: String;
 begin
-  Droid := ExpandConstant('{%USERPROFILE}\bin\droid.exe');
-  Aside := Droid + '.old';
+  Target := ExpandConstant(CurrentFileName);
+  Aside := Target + '.old';
   if FileExists(Aside) then
     DeleteFile(Aside);
-  if FileExists(Droid) and not DeleteFile(Droid) then
+  if not FileExists(Target) or DeleteFile(Target) then
+    exit;
+  if Pos(Lowercase(AddBackslash(ExpandConstant('{app}'))), Lowercase(Target)) = 1 then
   begin
-    if FileExists(Aside) then
-      Aside := Droid + '.old-' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
-    if not RenameFile(Droid, Aside) then
-      RaiseException('Could not replace ' + Droid + ': it is in use and could not be renamed aside');
+    Log('FreeTarget: ' + Target + ' is in use; stopping the install folder again');
+    StopDaemon(ExpandConstant('{app}'));
+    if DeleteFile(Target) then
+      exit;
   end;
+  if FileExists(Aside) then
+    Aside := Target + '.old-' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+  if not RenameFile(Target, Aside) then
+    RaiseException('Could not replace ' + Target + ': it is in use and could not be renamed aside');
+  Log('FreeTarget: ' + Target + ' renamed aside to ' + Aside);
+  SetAsideAny := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and SetAsideAny then
+    StopDaemon(ExpandConstant('{app}'));
 end;
