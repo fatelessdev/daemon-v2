@@ -9,9 +9,10 @@
 //! every read (`deriveProviderConfigurations`, runtime/settings
 //! ModelProviders.ts), but only behind the `byok_providers` flag. Daemon
 //! writes the same rows into the custom models instead
-//! (`daemon.upsert_custom_model`), one per registry model Anthropic's API
-//! serves, and keeps them equal to [`MODELS`] while connected, so they follow
-//! Daemon's Droid as Factory's follow the registry.
+//! (`daemon.upsert_custom_model`), one per model the signed-in `claude`
+//! takes ([`models`]: Zeron's Claude Code catalog on Droid's registry), and
+//! keeps them equal to those while connected, as Factory's follow the
+//! registry.
 //!
 //! The account is Zeron's own Claude Code login (`ListAgentAccounts`): the
 //! engine keeps `~/.claude`'s login, which the relay's `claude` runs on. Only
@@ -37,8 +38,8 @@ const CLAUDE_CODE: &str = "claude-code";
 /// id, name, and the context ceiling at the default effort
 /// (`contextLimits(reasoningEffort.default).maxInputTokens`). None of them
 /// refuses images. The `claude-plan` journey checks this list against
-/// Droid's registry.
-pub const MODELS: [(&str, &str, u64); 14] = [
+/// Droid's registry. Which of them the plan offers is [`models`]' call.
+pub const REGISTRY: [(&str, &str, u64); 14] = [
     ("claude-fable-5.1", "Fable 5.1", 867_000),
     ("claude-fable-5", "Fable 5", 867_000),
     ("claude-opus-5-5", "Opus 5.5", 872_000),
@@ -55,6 +56,74 @@ pub const MODELS: [(&str, &str, u64); 14] = [
     ("claude-haiku-4-5-20251001", "Haiku 4.5", 180_000),
 ];
 
+/// Zeron's model catalog (`ListModels`), asked for Claude Code's.
+pub const LIST_MODELS: &str = "ListModels";
+
+/// One model the plan offers: what Droid asks Anthropic for (`model`), and
+/// the registry model whose prompt additions, tools, thinking, efforts and
+/// limits Droid gives it (`base`, the row's `baseModelId`: Droid resolves a
+/// custom model's registry config from it, `resolveCustomModelCapabilityId`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanModel {
+    pub model: String,
+    pub base: &'static str,
+    pub name: String,
+    pub context: u64,
+}
+
+/// A Claude model id's family and version: `claude-fable-5-2[1m]` is
+/// ("fable", [5, 2]), `claude-haiku-4-5-20251001` ("haiku", [4, 5]),
+/// `claude-fable-5.1` ("fable", [5, 1]). None for an alias or anything else.
+fn family_version(id: &str) -> Option<(&str, Vec<u32>)> {
+    let rest = id.strip_prefix("claude-")?;
+    let rest = rest.strip_suffix("[1m]").unwrap_or(rest);
+    let (family, version) = rest.split_once('-')?;
+    let version: Vec<u32> = version
+        .split(['-', '.'])
+        .take_while(|part| part.len() < 8)
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (!family.is_empty() && !version.is_empty()).then_some((family, version))
+}
+
+/// The plan's models: the ones Zeron's Claude Code catalog lists
+/// (`ListModels` for `claude-code`: the models this `claude` takes, as
+/// Zeron's adapter curates them and drops what the CLI is too old for,
+/// crates/harness/src/claude/catalog.rs), in its order. Each runs on Droid's
+/// registry model of the same family and version (a dated snapshot, or
+/// `5.1` for `5-1`, is the same); a model the registry doesn't have yet
+/// (Fable 5.2) runs on the registry's newest of its family at or below its
+/// version (Fable 5.1), under its own id and name. A model with no such
+/// registry model is left out. (The user, 2026-11-22: Zeron's adapter
+/// "shows older models too thats perfect but doesnt show anything that wont
+/// work with claude cli".)
+pub fn models(claude_code: &[Json]) -> Vec<PlanModel> {
+    let mut out: Vec<PlanModel> = Vec::new();
+    for entry in claude_code {
+        let Some(id) = entry["id"].as_str() else { continue };
+        let Some((family, version)) = family_version(id) else { continue };
+        let same = REGISTRY.iter().find(|(m, _, _)| family_version(m).as_ref() == Some(&(family, version.clone())));
+        let model = match same {
+            Some((m, name, context)) => PlanModel { model: (*m).into(), base: m, name: (*name).into(), context: *context },
+            None => {
+                let below = REGISTRY
+                    .iter()
+                    .filter_map(|r| family_version(r.0).filter(|(f, v)| *f == family && *v <= version).map(|(_, v)| (v, r)))
+                    .max_by(|a, b| a.0.cmp(&b.0));
+                let Some((_, (base, _, context))) = below else { continue };
+                let id = id.strip_suffix("[1m]").unwrap_or(id);
+                let label = entry["label"].as_str().map(str::trim).filter(|l| !l.is_empty() && *l != id);
+                PlanModel { model: id.into(), base, name: label.unwrap_or(id).into(), context: *context }
+            }
+        };
+        if !out.iter().any(|o| o.model == model.model) {
+            out.push(model);
+        }
+    }
+    out
+}
+
 /// The picker id of a plan model: `custom:claude-plan-opus-5-5`.
 pub fn row_id(model: &str) -> String {
     format!("custom:{SOURCE}-{}", model.strip_prefix("claude-").unwrap_or(model))
@@ -63,17 +132,17 @@ pub fn row_id(model: &str) -> String {
 /// The row Droid keeps for a plan model, the fields Factory derives for a
 /// connected provider's (`deriveProviderConfigurations`) with the plan's
 /// credential in place of a key.
-pub fn configuration(model: &str, name: &str, context: u64) -> Json {
+pub fn configuration(m: &PlanModel) -> Json {
     json!({
-        "id": row_id(model),
-        "model": model,
-        "displayName": format!("{name} · {LABEL}"),
+        "id": row_id(&m.model),
+        "model": m.model,
+        "displayName": format!("{} · {LABEL}", m.name),
         "provider": "anthropic",
         "baseUrl": BASE_URL,
         "credentialSource": SOURCE,
-        "baseModelId": model,
+        "baseModelId": m.base,
         "noImageSupport": false,
-        "maxContextLimit": context,
+        "maxContextLimit": m.context,
     })
 }
 
@@ -101,25 +170,23 @@ fn holds(stored: &serde_json::Map<String, Json>, config: &Json) -> bool {
     config.as_object().is_some_and(|c| c.iter().all(|(k, v)| stored.get(k) == Some(v)))
 }
 
-/// One change that brings Droid's plan rows to [`MODELS`].
+/// One change that brings Droid's plan rows to the plan's models.
 #[derive(Debug, PartialEq)]
 pub enum Change {
     Add(Json),
     Remove { index: u64, model: String },
 }
 
-/// The next change toward `want` plan rows (all of [`MODELS`] connected,
+/// The next change toward `want` plan rows (all of `models` connected,
 /// none disconnected): a stray or repeated plan row removed first, then a
 /// missing model added. None once Droid's rows are as wanted. Each change is
 /// sent against the listing Droid answered the last one with.
-pub fn next_change(listing: &Json, want: bool) -> Option<Change> {
+pub fn next_change(listing: &Json, want: bool, models: &[PlanModel]) -> Option<Change> {
     let rows = rows(listing);
     let mut seen: Vec<&str> = Vec::new();
     for row in rows.iter().filter(|r| is_plan_row(r)) {
         let wanted = want
-            && MODELS.iter().any(|(m, name, context)| {
-                row.model == *m && row.editable.as_ref().is_some_and(|c| holds(c, &configuration(m, name, *context)))
-            })
+            && models.iter().any(|m| row.model == m.model && row.editable.as_ref().is_some_and(|c| holds(c, &configuration(m))))
             && !seen.contains(&row.model.as_str());
         if !wanted {
             return Some(Change::Remove { index: row.raw_index, model: row.model.clone() });
@@ -129,10 +196,7 @@ pub fn next_change(listing: &Json, want: bool) -> Option<Change> {
     if !want {
         return None;
     }
-    MODELS
-        .iter()
-        .find(|(m, _, _)| !seen.contains(m))
-        .map(|(m, name, context)| Change::Add(configuration(m, name, *context)))
+    models.iter().find(|m| !seen.contains(&m.model.as_str())).map(|m| Change::Add(configuration(m)))
 }
 
 pub fn connected(listing: &Json) -> bool {
@@ -246,13 +310,19 @@ mod tests {
     /// Any row Droid could hold: a plan row (current, stale or repeated),
     /// or someone's own model.
     fn any_row() -> impl Strategy<Value = Json> {
-        let model = (0..MODELS.len()).prop_map(|i| MODELS[i]);
+        let model = (0..plan().len()).prop_map(|i| plan()[i].clone());
         prop_oneof![
-            model.clone().prop_map(|(m, n, c)| configuration(m, n, c)),
-            model.prop_map(|(m, n, _)| configuration(m, n, 200_000)),
-            Just(configuration("claude-opus-3", "Opus 3", 200_000)),
+            model.clone().prop_map(|m| configuration(&m)),
+            model.prop_map(|m| configuration(&PlanModel { context: 200_000, ..m })),
+            Just(configuration(&PlanModel { model: "claude-opus-3".into(), base: "claude-opus-3", name: "Opus 3".into(), context: 200_000 })),
             "[a-z]{1,6}".prop_map(|m| json!({ "model": m, "provider": "openai", "baseUrl": "https://api.example.com/v1" })),
         ]
+    }
+
+    /// The plan's models from a catalog as Zeron's adapter lists Claude Code's.
+    fn plan() -> Vec<PlanModel> {
+        let ids = ["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"];
+        models(&ids.map(|id| json!({ "id": id, "label": id })))
     }
 
     /// Droid's answer to a change: the list as it now is.
@@ -266,7 +336,49 @@ mod tests {
         }
     }
 
+    /// Any id Claude Code's catalog could list: a registry model as Zeron
+    /// writes it (undated, `5-1` for `5.1`) or dated, a version the registry
+    /// doesn't have, an alias, or something else.
+    fn any_catalog_id() -> impl Strategy<Value = String> {
+        let registry = (0..REGISTRY.len()).prop_map(|i| REGISTRY[i].0.to_owned());
+        prop_oneof![
+            registry.clone(),
+            registry.prop_map(|m| {
+                let (family, version) = family_version(&m).unwrap();
+                format!("claude-{family}-{}", version.iter().map(u32::to_string).collect::<Vec<_>>().join("-"))
+            }),
+            (prop::sample::select(vec!["fable", "opus", "sonnet", "haiku", "mythos"]), 3u32..7, 0u32..9, any::<bool>())
+                .prop_map(|(f, major, minor, wide)| format!("claude-{f}-{major}-{minor}{}", if wide { "[1m]" } else { "" })),
+            prop::sample::select(vec!["opus", "default", "sonnet[1m]", "gpt-6"]).prop_map(str::to_owned),
+        ]
+    }
+
     proptest! {
+        /// Every model the plan offers is one the catalog listed, once,
+        /// running on a registry model of its own family at or below its
+        /// version, and a registry model the catalog lists runs on itself.
+        #[test]
+        fn plan_models_are_the_catalogs_on_the_registry(ids in proptest::collection::vec(any_catalog_id(), 0..12)) {
+            let catalog: Vec<Json> = ids.iter().map(|id| json!({ "id": id, "label": id })).collect();
+            let plan = models(&catalog);
+            let listed: Vec<_> = ids.iter().filter_map(|id| family_version(id)).collect();
+            for (i, m) in plan.iter().enumerate() {
+                prop_assert!(!plan[..i].iter().any(|o| o.model == m.model), "{} twice", m.model);
+                let mine = family_version(&m.model).unwrap();
+                prop_assert!(listed.contains(&mine), "{} not listed", m.model);
+                let base = family_version(m.base).unwrap();
+                prop_assert!(REGISTRY.iter().any(|r| r.0 == m.base));
+                prop_assert!(base.0 == mine.0 && base.1 <= mine.1, "{} on {}", m.model, m.base);
+                if REGISTRY.iter().any(|r| family_version(r.0) == Some(mine.clone())) {
+                    prop_assert_eq!(m.model.as_str(), m.base);
+                }
+            }
+            for (f, v) in &listed {
+                let below = REGISTRY.iter().any(|r| family_version(r.0).is_some_and(|(rf, rv)| rf == *f && rv <= *v));
+                prop_assert_eq!(below, plan.iter().any(|m| family_version(&m.model).as_ref() == Some(&(*f, v.clone()))));
+            }
+        }
+
         /// Connecting from any list ends with exactly one current row per
         /// plan model and the user's own models untouched, connecting
         /// again changes nothing, and disconnecting leaves only the user's
@@ -277,18 +389,18 @@ mod tests {
             for want in [true, false] {
                 let mut configs = start.clone();
                 let mut steps = 0;
-                while let Some(change) = next_change(&listing(&configs), want) {
+                while let Some(change) = next_change(&listing(&configs), want, &plan()) {
                     apply(&mut configs, change);
                     steps += 1;
-                    prop_assert!(steps <= start.len() + MODELS.len(), "no end");
+                    prop_assert!(steps <= start.len() + plan().len(), "no end");
                 }
                 let kept: Vec<Json> = configs.iter().filter(|c| c["credentialSource"] != json!(SOURCE)).cloned().collect();
                 prop_assert_eq!(&kept, &own);
                 let plan: Vec<&Json> = configs.iter().filter(|c| c["credentialSource"] == json!(SOURCE)).collect();
                 if want {
-                    prop_assert_eq!(plan.len(), MODELS.len());
-                    for (m, n, c) in MODELS {
-                        prop_assert!(plan.contains(&&configuration(m, n, c)), "{} missing", m);
+                    prop_assert_eq!(plan.len(), self::plan().len());
+                    for m in self::plan() {
+                        prop_assert!(plan.contains(&&configuration(&m)), "{} missing", m.model);
                     }
                 } else {
                     prop_assert!(plan.is_empty());

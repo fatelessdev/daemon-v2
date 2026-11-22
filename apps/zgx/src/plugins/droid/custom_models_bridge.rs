@@ -17,7 +17,7 @@ use serde_json::{Value as Json, json};
 use zgx_script::Shared;
 
 use super::super::{Bridge, call, json_value};
-use super::claude_plan::{self, Change, Login};
+use super::claude_plan::{self, Change, Login, PlanModel};
 use super::go_usage;
 use super::custom_model_editor::{self as editor, Editor};
 use super::custom_model_form::Summary;
@@ -35,6 +35,13 @@ async fn claude_login() -> Option<Login> {
     let harnesses = call(claude_plan::HARNESSES, json!({})).await.ok()?;
     let accounts = call(claude_plan::ACCOUNTS, json!({ "forceUsage": false })).await.unwrap_or(Json::Null);
     Some(claude_plan::login(&harnesses, &accounts))
+}
+
+/// The models the plan offers: Zeron's Claude Code catalog on Droid's
+/// registry (`claude_plan::models`). Empty when the catalog can't be read.
+async fn plan_models() -> Vec<PlanModel> {
+    let catalog = call(claude_plan::LIST_MODELS, json!({ "harness": zeron_proto::HarnessId::ClaudeCode })).await.unwrap_or(Json::Null);
+    claude_plan::models(catalog.as_array().map_or(&[], Vec::as_slice))
 }
 
 /// One `{harness: {model: accounts}}` from two.
@@ -70,13 +77,17 @@ async fn extras(listing: &Json) -> (Json, Json) {
     (go_usage::section(listing, &usage), claude)
 }
 
-/// Droid's Claude plan rows brought to all of `claude_plan::MODELS`
-/// (`want`) or none, one change at a time against the list Droid answered
-/// the last one with. The list as it ends.
-async fn settle(mut listing: Json, want: bool) -> Result<Json, String> {
-    let most = listing["models"].as_array().map_or(0, Vec::len) + claude_plan::MODELS.len();
+/// Droid's Claude plan rows brought to all of `models` (`want`) or none,
+/// one change at a time against the list Droid answered the last one with.
+/// The list as it ends. (Connecting with no models read is refused: it
+/// would take out every row.)
+async fn settle(mut listing: Json, want: bool, models: &[PlanModel]) -> Result<Json, String> {
+    if want && models.is_empty() {
+        return Err(cm::CLAUDE_FAILED.into());
+    }
+    let most = listing["models"].as_array().map_or(0, Vec::len) + models.len();
     for _ in 0..=most {
-        let Some(change) = claude_plan::next_change(&listing, want) else { return Ok(listing) };
+        let Some(change) = claude_plan::next_change(&listing, want, models) else { return Ok(listing) };
         let revision = listing["revision"].as_str().ok_or(cm::CLAUDE_FAILED)?.to_owned();
         listing = match change {
             Change::Add(config) => daemon(cm::UPSERT, claude_plan::upsert_params(&config, &revision)).await,
@@ -87,13 +98,18 @@ async fn settle(mut listing: Json, want: bool) -> Result<Json, String> {
     Err(cm::CLAUDE_FAILED.into())
 }
 
-/// While connected, the plan's rows kept to this Daemon's models (Factory's
-/// connected providers follow the registry on every read).
+/// While connected, the plan's rows kept to the models `claude` takes
+/// (Factory's connected providers follow the registry on every read); left
+/// as they are while Claude Code's catalog can't be read.
 async fn kept(listing: Json) -> Json {
-    if !claude_plan::connected(&listing) || claude_plan::next_change(&listing, true).is_none() {
+    if !claude_plan::connected(&listing) {
         return listing;
     }
-    match settle(listing.clone(), true).await {
+    let models = plan_models().await;
+    if models.is_empty() || claude_plan::next_change(&listing, true, &models).is_none() {
+        return listing;
+    }
+    match settle(listing.clone(), true, &models).await {
         Ok(after) => {
             crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
             after
@@ -169,7 +185,8 @@ impl Bridge {
                     return Err(cm::CLAUDE_SIGNED_OUT.into());
                 }
                 let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
-                let after = settle(listing, want).await;
+                let models = if want { plan_models().await } else { Vec::new() };
+                let after = settle(listing, want, &models).await;
                 crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
                 Ok(shown(&after?).await)
             }

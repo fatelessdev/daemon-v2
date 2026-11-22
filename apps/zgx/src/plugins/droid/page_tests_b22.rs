@@ -153,12 +153,13 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     };
                     // The Claude plan's rows, as a connect leaves Droid's list.
                     let plan_rows = || -> Vec<Json> {
-                        super::claude_plan::MODELS
+                        let catalog = super::claude_plan::REGISTRY.map(|(m, n, _)| json!({ "id": m, "label": n }));
+                        super::claude_plan::models(&catalog)
                             .iter()
                             .enumerate()
-                            .map(|(i, (m, n, c))| {
-                                let config = super::claude_plan::configuration(m, n, *c);
-                                json!({ "rawIndex": 2 + i, "model": m, "provider": "anthropic", "displayName": config["displayName"], "baseUrl": config["baseUrl"], "isValid": true, "editableConfig": config })
+                            .map(|(i, m)| {
+                                let config = super::claude_plan::configuration(m);
+                                json!({ "rawIndex": 2 + i, "model": m.model, "provider": "anthropic", "displayName": config["displayName"], "baseUrl": config["baseUrl"], "isValid": true, "editableConfig": config })
                             })
                             .collect()
                     };
