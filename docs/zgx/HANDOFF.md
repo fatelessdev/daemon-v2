@@ -8,6 +8,8 @@ This folder is the shared notes of the move from GPUI to zgx, Zeron's Luau inter
 >
 > **State as of 2026-11-20, end of session 45: Daemon is packaged from zgx and installed on the user's laptop in place of the GPUI app (B29, all parts, `briefs/B29-packaging.md` "Where it stands"). The user is using it. Three faults they found in it are fixed and reinstalled; nothing from this session waits on a build.**
 >
+> **2026-11-22:** Custom Models broke the window (a `${OPENCODE_API_KEY}` key mask read as a zgx state template). Fixed, installed from main and confirmed by the user, but not yet committed. Still open: the window's reload exceeding its script time budget, and the `gentle-summit` worktree's copy of the page. All in `briefs/custom-models-crash-handoff.md`.
+>
 > **Next, in this order:**
 >
 > 1. **Hear what the user finds in the installed Daemon** and fix it there first: a fault they see beats everything below. Not yet seen by them after the last reinstall: Workstreams in the Activity view (`47787852`), the Mission row's size (`37723b76`), the harness tabs in a new chat (after the rig's device was removed). A second Start-menu launch while Daemon is open should bring its window to the front (B29b; a script can't prove it, Windows' focus rule). After any fix: commit, `scripts/package-daemon-windows.ps1` (`-SkipBuild` when only Luau changed), run the setup silently, reopen Daemon from the Start menu, `scripts/check-daemon-install.ps1` (MEMORY `install-new-builds`). The setup closes the user's open Daemon: ask before each reinstall.

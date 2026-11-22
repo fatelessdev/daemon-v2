@@ -26,6 +26,17 @@ local provider_card = require("@ds/provider_card")
 
 local PAGE = "custom_models"
 
+-- Droid's own words (a model's name, its provider, its `model · baseUrl ·
+-- key` line, Droid's and Go's errors) shown as they are: zgx reads
+-- `{name}` in a string as state (zgx-script node.rs `template`), so a key
+-- kept as `${OPENCODE_API_KEY}` threw and withdrew the plugin; a
+-- function's text is never read so.
+local function as_is(text: string?): () -> string
+	return function(): string
+		return text or ""
+	end
+end
+
 return function(zeron, droid, parts)
 	local E = require("./custom_model_editor")(zeron, droid, parts)
 	local function centred(...: Node): Node
@@ -156,7 +167,7 @@ return function(zeron, droid, parts)
 				return ui.row {
 					gap = "$space.2",
 					items = "center",
-					ui.text { w.label, w = 64, shrink = 0, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+					ui.text { as_is(w.label), w = 64, shrink = 0, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
 					ui.div {
 						w = 160,
 						shrink = 0,
@@ -182,7 +193,7 @@ return function(zeron, droid, parts)
 				end
 				local body: { Node } = {}
 				local function note(text: string)
-					table.insert(body, ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
+					table.insert(body, ui.text { as_is(text), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
 				end
 				if go.state == "ok" then
 					local resets: { string } = {}
@@ -207,15 +218,15 @@ return function(zeron, droid, parts)
 
 			local function model_row(row: any): Node
 				return SettingsUI.Row {
-					label = row.name,
+					label = as_is(row.name),
 					truncate = true,
 					badge = ui.row {
 						gap = "$space.1",
 						items = "center",
-						Badge { row.provider, size = "sm" },
+						Badge { as_is(row.provider) :: any, size = "sm" },
 						if row.invalid then Badge { zeron.s("cm.invalid"), tone = "danger", size = "sm" } else nil,
 					},
-					description = row.meta,
+					description = as_is(row.meta),
 					detail = if row.invalid then zeron.t("cm.invalid_tooltip") else nil,
 					control = ui.row {
 						gap = "$space.2",
@@ -273,7 +284,7 @@ return function(zeron, droid, parts)
 				local now = list:peek()
 				local body: { Node } = {}
 				if state == "failed" then
-					table.insert(body, EmptyState { icon = "danger-triangle", size = "sm", title = failed:peek() or zeron.s("cm.failed") })
+					table.insert(body, EmptyState { icon = "danger-triangle", size = "sm", title = as_is(failed:peek() or zeron.s("cm.failed")) })
 				elseif state == "loading" then
 					table.insert(body, SettingsUI.Group { skeleton.Row { title = 140 }, skeleton.Row { title = 110 } })
 				else

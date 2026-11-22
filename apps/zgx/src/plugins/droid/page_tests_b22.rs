@@ -132,7 +132,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     use super::custom_models::Op as Cm;
                     let first = json!({ "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true,
                         "editableConfig": { "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1" }, "redactedSecrets": [["apiKey"]] });
-                    let second = json!({ "rawIndex": 1, "model": "glm-5", "provider": "anthropic", "isValid": false });
+                    // (Its key an environment reference, as Droid shows one.)
+                    let second = json!({ "rawIndex": 1, "model": "glm-5", "provider": "anthropic", "apiKeyMask": "${OPENCODE_API_KEY}", "isValid": false });
                     // (With the OpenCode Go allowance as the engine answers it,
                     // the week 85% used once a Go key is kept: B26g.)
                     let list = |models: Json| {
@@ -619,14 +620,15 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
 /// row's index and model and the list's revision; the list is then drawn
 /// from Droid's answer. Add Model (B26f) opens the editor as a sub page:
 /// OpenCode Go picked, a model and key typed, Save sends the proxy's
-/// configuration and lands back on the list.
+/// configuration and lands back on the list. Droid's words are shown as
+/// they are: a key kept as `${OPENCODE_API_KEY}` is not a template.
 #[test]
 fn custom_models_lists_droids_and_removes_one_after_asking() {
     let told = Told::default();
     let mut app = page_in("droid_custom_models_fixture.luau", told.clone());
     assert!(app.wait_until(|a| a.tree().contains("Custom Models · 2")), "{}", app.tree());
     let tree = app.tree();
-    for text in ["Kimi", "OpenAI-compatible", "kimi-k3 · https://api.example.com/v1 · ••••abcd", "glm-5", "Anthropic", "Invalid", "Use models with your own API keys (BYOK)."] {
+    for text in ["Kimi", "OpenAI-compatible", "kimi-k3 · https://api.example.com/v1 · ••••abcd", "glm-5 · ${OPENCODE_API_KEY}", "Anthropic", "Invalid", "Use models with your own API keys (BYOK)."] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
     app.click("role:button \"Remove glm-5\"");

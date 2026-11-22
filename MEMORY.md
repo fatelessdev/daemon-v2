@@ -60,6 +60,7 @@ Rules for this file (the user, 2026-11-10):
 - [one-branch](#one-branch): Since 2026-11-19 everything lives on `daemon/droid` in the main checkout; worktrees only while two builders run, merged back and removed
 - [one-subagent-when-low](#one-subagent-when-low): Once more than half the 5-hour window is used, run one subagent at a time, not two
 - [small-tasks-in-main-session](#small-tasks-in-main-session): Small to medium tasks the planning session already has context for are done in the main session, not a subagent
+- [zgx-window-errors](#zgx-window-errors): The installed zgx Daemon logs nothing; launch Daemon.exe with stderr redirected to see Luau and plugin errors. Text from data containing `{name}` throws
 
 ## pwsh7-audit-gate
 
@@ -742,3 +743,14 @@ On 2026-11-18 (session 36), the user was annoyed at being asked where Create-wit
 
 **Why:** a subagent starts cold and reads every file again, spending the 5-hour window on work the main session has already done.
 **How to apply:** before delegating, ask: is it big, and does the main session lack this context? If neither, do it here. This supersedes the older rule in `docs/zgx/HANDOFF.md` that the planning session never writes code beyond a three-line fix. Big builds, research and the Haiku in-app checks still go to subagents. Related: [[one-subagent-when-low]], [[follow-ups-to-the-builder]].
+
+## zgx-window-errors
+
+*reference*
+
+2026-11-22: the installed Daemon (`%LOCALAPPDATA%\Programs\Daemon\Daemon.exe`, the zgx window) is a GUI-subsystem build: its Luau errors, plugin withdrawals and panics go to stderr only. `zeron-headed.log` stays empty and Windows records no crash. To see them, start it from PowerShell with `Start-Process Daemon.exe -PassThru -RedirectStandardError <file>` and reproduce. That is how the Custom Models "crash" was found: `text ... names unknown state OPENCODE_API_KEY`.
+
+zgx reads `{name}` in any string shown as text as a state binding (zgx-script `node.rs` `template`; `{{`/`}}` are literal braces). An unknown name throws. A thrown error in a plugin withdraws the whole plugin, and the window may then fail to reload, so its pages stay on screen with nothing behind them and every call fails ("Failed to load…"). Text that comes from data (Droid's model names, key masks like `${OPENCODE_API_KEY}`, URLs, errors) must be passed as a function (`function() return s end`, which is never templated) or with `literal = true` on `ui.text`.
+
+**Why:** a whole session went into finding where the window's errors go, and a single `${…}` key mask took down every Daemon settings page.
+**How to apply:** when the window "crashes" or a Daemon page says it failed, capture stderr first. When drawing Droid's or any user's strings, never hand them to `ui.text` or a ds component as a plain string. Related: [[test-zgx-apart-from-installed-daemon]], [[install-new-builds]].
