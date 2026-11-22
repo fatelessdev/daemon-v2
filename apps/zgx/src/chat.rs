@@ -87,6 +87,11 @@ struct Chats {
     models: RefCell<HashMap<String, Vec<Json>>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
+    /// Daemon: agents whose models changed before the catalog listed them
+    /// (`accounts_changed` while not yet picking from them); their first
+    /// listing is asked fresh, not from the engine's cache. (The Droid
+    /// plugin rewrites the Claude plan's rows as the window starts.)
+    changed_early: RefCell<std::collections::HashSet<String>>,
     views: RefCell<Vec<Weak<View>>>,
     /// The engine's live session and chat lists, heard as changes.
     listening: RefCell<Vec<engine::lists::Listening>>,
@@ -1798,9 +1803,10 @@ impl Chats {
         }
         for id in ids {
             let (me, left) = (self.clone(), left.clone());
+            let force = self.changed_early.borrow_mut().remove(&id) || again;
             engine::get().spawn(async move {
                 match engine::get()
-                    .call("ListModels", json!({ "harness": id, "force": again }))
+                    .call("ListModels", json!({ "harness": id, "force": force }))
                     .await
                 {
                     Ok(list) => {
@@ -1874,6 +1880,7 @@ impl Chats {
         let here = self.here.borrow().clone();
         if device.is_empty() || here.as_deref() == Some(device) {
             if !self.picks_from(harness) {
+                self.changed_early.borrow_mut().insert(harness.to_owned());
                 return;
             }
             let (me, id) = (self.clone(), harness.to_owned());
