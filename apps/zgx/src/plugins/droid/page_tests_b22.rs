@@ -147,7 +147,7 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         let mut page = super::custom_models::page(&listing);
                         page["go"] = super::go_usage::section(&listing, &Ok(usage));
                         // (Claude Code signed in with a Max plan: deviation 223.)
-                        let login = super::claude_plan::Login::Plan { plan: "Max".into(), windows: vec![] };
+                        let login = super::claude_plan::Login::Plan { plan: "Max".into() };
                         page["claude"] = super::claude_plan::section(&listing, &login);
                         page
                     };

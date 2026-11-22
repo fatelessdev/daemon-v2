@@ -210,7 +210,7 @@ pub enum Login {
     NotInstalled,
     SignedOut,
     ApiKey,
-    Plan { plan: String, windows: Vec<Json> },
+    Plan { plan: String },
 }
 
 /// From `ListHarnesses` and `ListAgentAccounts`.
@@ -231,24 +231,7 @@ pub fn login(harnesses: &Json, accounts: &Json) -> Login {
     match active {
         None => Login::SignedOut,
         Some(a) if a["authKind"].as_str() == Some("api-key") => Login::ApiKey,
-        Some(a) => Login::Plan {
-            plan: a["planLabel"].as_str().unwrap_or_default().to_owned(),
-            windows: a["usageWindows"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|w| {
-                    let mut out = json!({
-                        "label": w["label"].as_str()?,
-                        "used": w["usedFraction"].as_f64()?.clamp(0.0, 1.0),
-                    });
-                    if let Some(at) = w["resetsAt"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) {
-                        out["resets"] = json!(at.timestamp());
-                    }
-                    Some(out)
-                })
-                .collect(),
-        },
+        Some(a) => Login::Plan { plan: a["planLabel"].as_str().unwrap_or_default().to_owned() },
     }
 }
 
@@ -264,29 +247,23 @@ pub fn section(listing: &Json, login: &Login) -> Json {
     json!({ "connected": connected(listing), "login": state, "plan": plan })
 }
 
-/// `chat.model_accounts` for the plan models: the Claude plan, its windows
-/// as Claude Code's account reports them, so the model chip's ring shows
-/// what the plan has left. Switched from Claude Code's own picker, not here.
+/// `chat.model_accounts` for the plan models: Claude Code's accounts
+/// (`of`, Daemon's hook A2 in screens/chat/shared.luau), so a plan model's
+/// Account row lists every saved Claude login with its usage, the chip's
+/// ring shows the live one's, and picking another switches Claude Code's
+/// live login, which the relay's `claude` runs on (deviation 225; Zeron's
+/// own switch, `agent_accounts.rs` `activate`).
 pub fn accounts(listing: &Json, login: &Login) -> Json {
-    let Login::Plan { plan, windows } = login else { return json!({}) };
-    if windows.is_empty() {
+    if !matches!(login, Login::Plan { .. }) {
         return json!({});
     }
     let rows = rows(listing);
     let ids = picker_ids(&rows);
-    let account = json!({
-        "id": SOURCE,
-        "email": LABEL,
-        "plan": plan,
-        "active": true,
-        "can_switch": false,
-        "windows": windows,
-    });
     let models: serde_json::Map<String, Json> = rows
         .iter()
         .zip(ids)
         .filter(|(row, _)| is_plan_row(row))
-        .map(|(_, id)| (format!("{DROID_SLUG}/{id}"), json!([account.clone()])))
+        .map(|(_, id)| (format!("{DROID_SLUG}/{id}"), json!([{ "of": CLAUDE_CODE }])))
         .collect();
     if models.is_empty() { json!({}) } else { json!({ DROID_SLUG: models }) }
 }

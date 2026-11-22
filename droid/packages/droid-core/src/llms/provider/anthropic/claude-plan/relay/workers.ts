@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 import { killTree, spawnClaude } from './cli';
 
@@ -12,6 +15,21 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
  */
 
 const IDLE_MS = 10 * 60 * 1000;
+
+/**
+ * When Claude Code's login last changed: the time of its credentials file,
+ * never its contents. Daemon's Account switch (Zeron's `activate`) rewrites
+ * it, and so does a token refresh. A process started before that holds the
+ * old login, so it isn't handed a turn (deviation 225).
+ */
+function loginStamp(): number {
+  const dir = process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
+  try {
+    return statSync(join(dir, '.credentials.json')).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
 const MAX_WARM = 3;
 const TAIL = 2000;
 
@@ -100,6 +118,8 @@ export class Worker {
 interface Warm {
   worker: Worker;
   idle: ReturnType<typeof setTimeout>;
+  /** `loginStamp()` as it started. */
+  login: number;
 }
 
 export class WorkerPool {
@@ -119,11 +139,14 @@ export class WorkerPool {
     const warm = this.warm.get(model);
     this.warm.delete(model);
     let worker: Worker;
-    if (warm && warm.worker.alive) {
+    if (warm && warm.worker.alive && warm.login === loginStamp()) {
       clearTimeout(warm.idle);
       worker = warm.worker;
     } else {
-      if (warm) clearTimeout(warm.idle);
+      if (warm) {
+        clearTimeout(warm.idle);
+        warm.worker.kill();
+      }
       worker = this.start(model);
     }
     this.running.add(worker);
@@ -146,10 +169,11 @@ export class WorkerPool {
       const [oldest] = this.warm.keys();
       this.discard(oldest!);
     }
+    const login = loginStamp();
     const worker = this.start(model);
     const idle = setTimeout(() => this.discard(model), IDLE_MS);
     idle.unref?.();
-    this.warm.set(model, { worker, idle });
+    this.warm.set(model, { worker, idle, login });
     // A warm process that dies (a crash, an update replacing the binary) is
     // dropped; the next turn starts a fresh one.
     void worker.exited.then(() => {

@@ -1252,6 +1252,16 @@ function M.model_accounts(device: () -> string?): any
 	return {
 		accounts = function(harness: string, model: string, provider: string?): { any }?
 			local more = (more_accounts:get()[harness] or {})[model]
+			-- Daemon (hook A2, deviation 225): a plugin's row naming another
+			-- agent (`of`) means that agent's accounts, read live (the Claude
+			-- plan's Droid models run on Claude Code's login).
+			local of = more and more[1] and more[1].of
+			if of then
+				more = listed(of)
+				if not more then
+					return nil
+				end
+			end
 			local all = more or listed(harness)
 			if not all then
 				return nil
@@ -1323,7 +1333,17 @@ function M.model_accounts(device: () -> string?): any
 			return { name = name }
 		end,
 		on_account = function(harness: string, id: string)
-			agents.switch_on(account_key(device()), harness, id):after(function() end, function()
+			-- Daemon (hook A2): another agent's account, switched on that agent.
+			local on = harness
+			for _, rows in more_accounts:peek()[harness] or {} do
+				local of = rows[1] and rows[1].of
+				for _, a in (of and listed(of)) or {} do
+					if a.id == id then
+						on = of
+					end
+				end
+			end
+			agents.switch_on(account_key(device()), on, id):after(function() end, function()
 				toast.show { title = locale.s("chat.composer.account_not_switched"), tone = "warning" }
 			end)
 		end,
