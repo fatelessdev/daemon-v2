@@ -177,16 +177,30 @@ pub enum Change {
     Remove { index: u64, model: String },
 }
 
+/// How far a sync goes. `Prune` (Connect): the rows become exactly the
+/// plan's models. `Keep` (the background sync): a row whose model the
+/// catalog doesn't list now is left, because the engine answers with
+/// Claude Code's built-in fallback list while its live one can't be read
+/// (model_catalogs.rs, a login that just changed), and that list lacks
+/// models `claude` takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sync {
+    Prune,
+    Keep,
+}
+
 /// The next change toward `want` plan rows (all of `models` connected,
-/// none disconnected): a stray or repeated plan row removed first, then a
-/// missing model added. None once Droid's rows are as wanted. Each change is
-/// sent against the listing Droid answered the last one with.
-pub fn next_change(listing: &Json, want: bool, models: &[PlanModel]) -> Option<Change> {
+/// none disconnected): a stray, stale or repeated plan row removed first,
+/// then a missing model added. None once Droid's rows are as wanted. Each
+/// change is sent against the listing Droid answered the last one with.
+pub fn next_change(listing: &Json, want: bool, models: &[PlanModel], sync: Sync) -> Option<Change> {
     let rows = rows(listing);
     let mut seen: Vec<&str> = Vec::new();
     for row in rows.iter().filter(|r| is_plan_row(r)) {
+        let offered = models.iter().find(|m| row.model == m.model);
+        let unlisted_kept = want && sync == Sync::Keep && offered.is_none();
         let wanted = want
-            && models.iter().any(|m| row.model == m.model && row.editable.as_ref().is_some_and(|c| holds(c, &configuration(m))))
+            && (unlisted_kept || offered.is_some_and(|m| row.editable.as_ref().is_some_and(|c| holds(c, &configuration(m)))))
             && !seen.contains(&row.model.as_str());
         if !wanted {
             return Some(Change::Remove { index: row.raw_index, model: row.model.clone() });
@@ -356,6 +370,29 @@ mod tests {
             }
         }
 
+        /// The background sync from any list ends with every plan model's
+        /// current row once, never takes out a plan row for a model the
+        /// catalog doesn't list, and leaves the user's own models alone.
+        #[test]
+        fn the_background_sync_adds_and_keeps(start in proptest::collection::vec(any_row(), 0..8)) {
+            let mut configs = start.clone();
+            let mut steps = 0;
+            while let Some(change) = next_change(&listing(&configs), true, &plan(), Sync::Keep) {
+                apply(&mut configs, change);
+                steps += 1;
+                prop_assert!(steps <= start.len() + plan().len(), "no end");
+            }
+            for m in plan() {
+                prop_assert_eq!(configs.iter().filter(|c| **c == configuration(&m)).count(), 1, "{}", m.model);
+            }
+            for c in &start {
+                let unlisted = c["credentialSource"] == json!(SOURCE) && !plan().iter().any(|m| c["model"] == json!(m.model));
+                if c["credentialSource"] != json!(SOURCE) || unlisted {
+                    prop_assert!(configs.iter().any(|k| k["model"] == c["model"]), "{} taken out", c["model"]);
+                }
+            }
+        }
+
         /// Connecting from any list ends with exactly one current row per
         /// plan model and the user's own models untouched, connecting
         /// again changes nothing, and disconnecting leaves only the user's
@@ -366,7 +403,7 @@ mod tests {
             for want in [true, false] {
                 let mut configs = start.clone();
                 let mut steps = 0;
-                while let Some(change) = next_change(&listing(&configs), want, &plan()) {
+                while let Some(change) = next_change(&listing(&configs), want, &plan(), Sync::Prune) {
                     apply(&mut configs, change);
                     steps += 1;
                     prop_assert!(steps <= start.len() + plan().len(), "no end");

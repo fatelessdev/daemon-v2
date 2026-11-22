@@ -17,7 +17,7 @@ use serde_json::{Value as Json, json};
 use zgx_script::Shared;
 
 use super::super::{Bridge, call, json_value};
-use super::claude_plan::{self, Change, Login, PlanModel};
+use super::claude_plan::{self, Change, Login, PlanModel, Sync};
 use super::go_usage;
 use super::custom_model_editor::{self as editor, Editor};
 use super::custom_model_form::Summary;
@@ -81,13 +81,13 @@ async fn extras(listing: &Json) -> (Json, Json) {
 /// one change at a time against the list Droid answered the last one with.
 /// The list as it ends. (Connecting with no models read is refused: it
 /// would take out every row.)
-async fn settle(mut listing: Json, want: bool, models: &[PlanModel]) -> Result<Json, String> {
+async fn settle(mut listing: Json, want: bool, models: &[PlanModel], sync: Sync) -> Result<Json, String> {
     if want && models.is_empty() {
         return Err(cm::CLAUDE_FAILED.into());
     }
     let most = listing["models"].as_array().map_or(0, Vec::len) + models.len();
     for _ in 0..=most {
-        let Some(change) = claude_plan::next_change(&listing, want, models) else { return Ok(listing) };
+        let Some(change) = claude_plan::next_change(&listing, want, models, sync) else { return Ok(listing) };
         let revision = listing["revision"].as_str().ok_or(cm::CLAUDE_FAILED)?.to_owned();
         listing = match change {
             Change::Add(config) => daemon(cm::UPSERT, claude_plan::upsert_params(&config, &revision)).await,
@@ -106,10 +106,10 @@ async fn kept(listing: Json) -> Json {
         return listing;
     }
     let models = plan_models().await;
-    if models.is_empty() || claude_plan::next_change(&listing, true, &models).is_none() {
+    if models.is_empty() || claude_plan::next_change(&listing, true, &models, Sync::Keep).is_none() {
         return listing;
     }
-    match settle(listing.clone(), true, &models).await {
+    match settle(listing.clone(), true, &models, Sync::Keep).await {
         Ok(after) => {
             crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
             after
@@ -155,14 +155,12 @@ impl Bridge {
         let shared = self.host.shared(go_usage::ACCOUNTS, json_value(&json!({})));
         ACCOUNTS.with(|a| *a.borrow_mut() = Some(shared));
         self.tasks.spawn(async move {
-            let mut first = true;
             loop {
                 if let Ok(mut listing) = daemon(cm::LIST, json!({})).await {
-                    // (A Daemon that came with other Claude models brings
-                    // the plan's rows to them once, as it starts.)
-                    if std::mem::take(&mut first) {
-                        listing = kept(listing).await;
-                    }
+                    // (The plan's rows follow the models `claude` takes:
+                    // as the window starts, and on every poll after, since
+                    // Claude Code's catalog may not be read yet at start.)
+                    listing = kept(listing).await;
                     extras(&listing).await;
                 }
                 zgx::timer::sleep(go_usage::POLL).await;
@@ -186,7 +184,7 @@ impl Bridge {
                 }
                 let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
                 let models = if want { plan_models().await } else { Vec::new() };
-                let after = settle(listing, want, &models).await;
+                let after = settle(listing, want, &models, Sync::Prune).await;
                 crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());
                 Ok(shown(&after?).await)
             }
