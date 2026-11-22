@@ -66,4 +66,4 @@ The engine's own log (`%LOCALAPPDATA%\Daemon\logs\zeron-engine.log`) shows only 
 - On 2026-11-22 the user had its uncommitted work (deviations 220-223: the relay in droid-core, `claude_plan.rs`, the Claude row on Custom Models, `daemon.iss`) brought into `daemon/droid` as it stood, billing-code fallback included (the user: "dont change the fallback").
 - A's `as_is` now also wraps the Claude row's description (`cm.claude_connected_plan` carries Claude Code's plan name). The two TEMP real-data repro hooks in `page_tests_b22.rs` were removed.
 - Checked: `cargo test --bin zeron-zgx -- plugins::droid` 233 passed; `bun test src/utils/claudePlanRelay.test.ts` passed; `bun scripts/check-claude-plan.ts --offline` all passed. `tsc` is no check here: Droid's recovered source has ~9k lines of type errors of its own.
-- The `gentle-summit` worktree still holds the same changes uncommitted; it can be removed once the build from main is installed (MEMORY `one-branch`).
+- Installed from main the same day (setup and `check-daemon-install.ps1` all PASS). The `gentle-summit` worktree and its branch `zeron/acp-vs-sdk-integration` were then removed (MEMORY `one-branch`).
