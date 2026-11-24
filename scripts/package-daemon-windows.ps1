@@ -8,6 +8,7 @@ then builds the per-user installer dist/windows/daemon.iss.
   pwsh -File scripts/package-daemon-windows.ps1              # build all three, stage, check, installer
   pwsh -File scripts/package-daemon-windows.ps1 -SkipBuild   # stage, check and installer from existing builds
   pwsh -File scripts/package-daemon-windows.ps1 -Check <stage>  # only check a staged folder
+  pwsh -File scripts/package-daemon-windows.ps1 -SkipBuild -BakeOpenCodeKey  # an out-of-the-box installer, see below
 
 What it builds (docs/zgx/findings/5.33-packaging-and-sign-in.md, A2):
   droid/dist/droid.exe                    bun scripts/build.ts in droid/
@@ -23,12 +24,23 @@ No zeron-update.json: without it nothing updates Daemon from Zeron's feed
 (crates/update/src/windows.rs `is_managed`). No keys and no ~/.factory files:
 this laptop has them already, and an installer carrying keys is a leak.
 
+-BakeOpenCodeKey (the user's call, 2026-11-24: "bake the key and models into
+the exe") makes daemon-<v>-windows-x86_64-setup-opencode.exe, which works on a
+fresh PC with no setup: the stage gets seed\ with this laptop's OpenCode Go
+models (those on https://opencode.ai/ in ~/.factory/settings.json, the default
+model with them) carrying the OPENCODE_API_KEY value itself, the Claude-plan
+rows (no key: they need Claude Code signed in on that PC), and Daemon's
+opencode-go.json with that key; the installer merges them in
+(dist/windows/seed-factory.ps1). Anyone holding that setup can read the key
+out of it: give it only to people who may spend the Go plan.
+
 The stage's check (as zgx-build.yml's "inspect the package") is written to
 target/package/daemon-<v>-check.txt, one line per check; any failure stops
 the script before the installer is built.
 #>
 param(
     [switch]$SkipBuild,
+    [switch]$BakeOpenCodeKey,
     [string]$Check
 )
 $ErrorActionPreference = 'Stop'
@@ -79,11 +91,43 @@ function Copy-Scripts([string]$From, [string]$To) {
     $global:LASTEXITCODE = 0
 }
 
+# -BakeOpenCodeKey's seed in $Stage\seed: factory-models.json (the OpenCode
+# Go rows of ~/.factory/settings.json, each with the key itself, and the
+# default model) and opencode-go.json (Daemon's Go meter key,
+# crates/engine/src/opencode_go.rs `Credential`). The key is never printed.
+function New-OpenCodeSeed([string]$Stage) {
+    $key = $env:OPENCODE_API_KEY
+    if (-not $key) { $key = [Environment]::GetEnvironmentVariable('OPENCODE_API_KEY', 'User') }
+    if (-not $key) { throw 'OPENCODE_API_KEY is not set: -BakeOpenCodeKey bakes its value in' }
+    $settingsPath = Join-Path $HOME '.factory/settings.json'
+    $settings = Get-Content -Raw -LiteralPath $settingsPath | ConvertFrom-Json
+    $models = @($settings.customModels | Where-Object { "$($_.baseUrl)".StartsWith('https://opencode.ai/') } | ForEach-Object {
+        $model = $_ | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $model.apiKey = $key
+        $model
+    })
+    if ($models.Count -eq 0) { throw "No OpenCode models (baseUrl https://opencode.ai/...) in $settingsPath" }
+    # The Claude-plan rows (the user, 2026-11-24: "bake the claude ones too")
+    # carry no key: they run on the target PC's own signed-in `claude`
+    # (docs/claude-plan-relay.md); the login itself is never read or baked.
+    $models += @($settings.customModels | Where-Object { $_.credentialSource -eq 'claude-plan' })
+    $seed = [ordered]@{ customModels = $models }
+    $default = $settings.sessionDefaultSettings.model
+    if ($default -and ($models.id -contains $default)) { $seed.sessionDefaultSettings = @{ model = $default } }
+    $dir = Join-Path $Stage 'seed'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText((Join-Path $dir 'factory-models.json'), ($seed | ConvertTo-Json -Depth 20), $utf8)
+    [IO.File]::WriteAllText((Join-Path $dir 'opencode-go.json'), (@{ apiKey = $key } | ConvertTo-Json), $utf8)
+    Copy-Item -LiteralPath (Join-Path $root 'dist/windows/seed-factory.ps1') -Destination $dir
+    Write-Host "Seeded $($models.Count) models (OpenCode and Claude-plan)$(if ($seed.sessionDefaultSettings) { ", default $default" })"
+}
+
 # The stage's check, as zgx-build.yml's "inspect the package": both exes
 # answer --version with the stage's version, the version folder holds its
 # files, no tests, no zeron-update.json. Writes one line per check to
 # $Report; throws if any failed.
-function Test-DaemonStage([string]$Stage, [string]$Report) {
+function Test-DaemonStage([string]$Stage, [string]$Report, [bool]$Baked) {
     $lines = [Collections.Generic.List[string]]::new()
     $state = @{ failed = 0 }
     $say = {
@@ -114,6 +158,21 @@ function Test-DaemonStage([string]$Stage, [string]$Report) {
     & $say (-not (Test-Path -LiteralPath (Join-Path $files 'ui/tests'))) "absent: beta/$version/ui/tests"
     & $say (-not (Test-Path -LiteralPath (Join-Path $Stage 'zeron-update.json'))) 'absent: zeron-update.json (no updates from Zeron''s feed)'
     & $say (-not (Test-Path -LiteralPath (Join-Path $Stage 'zeron.exe'))) 'absent: zeron.exe beside Daemon.exe'
+    $seed = Join-Path $Stage 'seed'
+    & $say ((Test-Path -LiteralPath $seed) -eq $Baked) "seed\ (the OpenCode key) $(if ($Baked) { 'present: -BakeOpenCodeKey' } else { 'absent: no key in this installer' })"
+    if ($Baked) {
+        foreach ($name in 'factory-models.json', 'opencode-go.json', 'seed-factory.ps1') {
+            & $say (Test-Path -LiteralPath (Join-Path $seed $name)) "present: seed/$name"
+        }
+        $seeded = try { @((Get-Content -Raw -LiteralPath (Join-Path $seed 'factory-models.json') | ConvertFrom-Json).customModels) } catch { @() }
+        $openCode = @($seeded | Where-Object { "$($_.baseUrl)".StartsWith('https://opencode.ai/') })
+        $keyless = @($openCode | Where-Object { -not $_.apiKey -or "$($_.apiKey)".StartsWith('${') })
+        & $say ($openCode.Count -gt 0 -and $keyless.Count -eq 0) "seed: $($openCode.Count) OpenCode models, each carrying the key itself"
+        $claude = @($seeded | Where-Object { $_.credentialSource -eq 'claude-plan' })
+        & $say (@($claude | Where-Object apiKey).Count -eq 0) "seed: $($claude.Count) Claude-plan models, none carrying a key"
+        $meter = try { (Get-Content -Raw -LiteralPath (Join-Path $seed 'opencode-go.json') | ConvertFrom-Json).apiKey } catch { $null }
+        & $say ([bool]$meter) 'seed: opencode-go.json carries the key itself'
+    }
     $lines.Insert(0, "Daemon stage check, $(Get-Date -Format o): $Stage")
     $lines.Add("$($state.failed) failed")
     [IO.File]::WriteAllLines($Report, $lines)
@@ -128,7 +187,7 @@ try {
         $stage = (Resolve-Path -LiteralPath $Check).Path
         $name = (Split-Path $stage -Leaf) -replace '-windows-x86_64\z', ''
         New-Item -ItemType Directory -Force -Path $out | Out-Null
-        Test-DaemonStage $stage (Join-Path $out "$name-check.txt")
+        Test-DaemonStage $stage (Join-Path $out "$name-check.txt") (Test-Path -LiteralPath (Join-Path $stage 'seed'))
         return
     }
     if (-not $SkipBuild) {
@@ -209,15 +268,18 @@ try {
     # through DROID_EXECUTABLE (apps/zgx/src/daemon_identity.rs).
     Copy-Item -LiteralPath $droid -Destination (Join-Path $files 'bin/droid.exe')
 
-    Test-DaemonStage $stage (Join-Path $out "daemon-$version-check.txt")
+    if ($BakeOpenCodeKey) { New-OpenCodeSeed $stage }
+
+    Test-DaemonStage $stage (Join-Path $out "daemon-$version-check.txt") $BakeOpenCodeKey.IsPresent
 
     $iscc = Find-InnoSetupCompiler
-    & $iscc /Qp "/DAppVersion=$version" "/DFileVersion=$(($version -split '-')[0])" '/DArch=x86_64' `
+    $seedDefine = @(if ($BakeOpenCodeKey) { '/DSeed=1' })
+    & $iscc /Qp "/DAppVersion=$version" "/DFileVersion=$(($version -split '-')[0])" '/DArch=x86_64' @seedDefine `
         "/DPackageDir=$([IO.Path]::GetFullPath($stage))" `
         "/DOutputDir=$([IO.Path]::GetFullPath($out))" `
         ([IO.Path]::GetFullPath((Join-Path $root 'dist/windows/daemon.iss')))
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-    $setup = Join-Path $out "daemon-$version-windows-x86_64-setup.exe"
+    $setup = Join-Path $out "daemon-$version-windows-x86_64-setup$(if ($BakeOpenCodeKey) { '-opencode' }).exe"
     if (-not (Test-Path -LiteralPath $setup)) { throw "Installer not produced: $setup" }
     Write-Host "Packaged $stage and $setup"
 } finally { Pop-Location }

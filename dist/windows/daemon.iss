@@ -14,6 +14,8 @@
 ;                                             calls run the build Daemon runs (5.33 Q2 a)
 ;   %LOCALAPPDATA%\Daemon\opencode-go.json    copied from %LOCALAPPDATA%\Zeron on the
 ;                                             first install, where Daemon reads the Go key from
+;   with /DSeed=1 (-BakeOpenCodeKey): ~\.factory\settings.json gains the OpenCode Go
+;   models with the key itself, and opencode-go.json holds the key (when absent)
 ; No zeron-update.json: nothing updates Daemon from Zeron's feed. Nothing in
 ; HKCU\Environment: Daemon gives itself its data folder, port and Droid
 ; (apps/zgx/src/daemon_identity.rs). User data is never removed.
@@ -58,7 +60,11 @@ ArchitecturesAllowed={#ArchAllowed}
 ArchitecturesInstallIn64BitMode={#ArchAllowed}
 MinVersion=10.0
 OutputDir={#OutputDir}
+#ifdef Seed
+OutputBaseFilename=daemon-{#AppVersion}-windows-{#Arch}-setup-opencode
+#else
 OutputBaseFilename=daemon-{#AppVersion}-windows-{#Arch}-setup
+#endif
 SetupIconFile=zeron.ico
 UninstallDisplayIcon={app}\Daemon.exe
 UninstallDisplayName=Daemon
@@ -106,6 +112,15 @@ Source: "{#PackageDir}\beta\*"; DestDir: "{app}\beta"; Flags: ignoreversion recu
 ; The same Droid over ~\bin\droid.exe, the one there set aside first when
 ; Windows holds it (a running Droid: MEMORY.md install-new-builds).
 Source: "{#PackageDir}\beta\{#AppVersion}\bin\droid.exe"; DestDir: "{%USERPROFILE}\bin"; Flags: ignoreversion uninsneveruninstall; BeforeInstall: FreeTarget
+#ifdef Seed
+; /DSeed=1 (package-daemon-windows.ps1 -BakeOpenCodeKey): the OpenCode Go
+; models and their key, so a fresh PC works on first open. The models are
+; merged into Droid's settings after the copy ([Code] SeedFactory); Daemon's
+; Go meter key lands once, an existing one kept.
+Source: "{#PackageDir}\seed\factory-models.json"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "{#PackageDir}\seed\seed-factory.ps1"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "{#PackageDir}\seed\opencode-go.json"; DestDir: "{localappdata}\Daemon"; Flags: onlyifdoesntexist uninsneveruninstall
+#endif
 ; The Go allowance's key source (crates/engine/src/opencode_go.rs), carried
 ; from the GPUI Daemon's data folder once.
 Source: "{localappdata}\Zeron\opencode-go.json"; DestDir: "{localappdata}\Daemon"; Flags: external skipifsourcedoesntexist onlyifdoesntexist uninsneveruninstall
@@ -203,8 +218,32 @@ begin
   SetAsideAny := True;
 end;
 
+#ifdef Seed
+{ The carried OpenCode Go models into ~\.factory\settings.json: rows it
+  already has are kept, the file is left alone when it can't be read. }
+procedure SeedFactory;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\seed-factory.ps1') +
+    '" -Seed "' + ExpandConstant('{tmp}\factory-models.json') +
+    '" -Settings "' + ExpandConstant('{%USERPROFILE}\.factory\settings.json') + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Log('SeedFactory: exit ' + IntToStr(Code));
+  if Code <> 0 then
+    SuppressibleMsgBox('Daemon was installed, but its OpenCode models could not be added to ' +
+      ExpandConstant('{%USERPROFILE}\.factory\settings.json') + ' (is it valid JSON?).',
+      mbError, MB_OK, IDOK);
+end;
+#endif
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and SetAsideAny then
     StopDaemon(ExpandConstant('{app}'));
+#ifdef Seed
+  if CurStep = ssPostInstall then
+    SeedFactory;
+#endif
 end;
