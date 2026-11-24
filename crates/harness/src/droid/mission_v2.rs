@@ -54,6 +54,20 @@ pub(super) fn with_symbol(tags: &Value, symbol: &str) -> Value {
     tags
 }
 
+/// Daemon (Hackbot HQ): a lead's tags with its workstream profile mirrored
+/// (`metadata.workstreamProfile`), for listing; Droid's session settings
+/// hold the authority. Factory has no profile.
+pub(super) fn with_profile(tags: &Value, profile: &str) -> Value {
+    let mut tags = tags.clone();
+    let lead = tags.as_array_mut().and_then(|list| {
+        list.iter_mut().find(|tag| tag["name"] == TAG && tag["metadata"]["kind"] == "orchestrator")
+    });
+    if let Some(lead) = lead {
+        lead["metadata"]["workstreamProfile"] = Value::String(profile.to_owned());
+    }
+    tags
+}
+
 /// The session's tags without its Missions 2.0 role.
 pub(super) fn without_tag(tags: &Value) -> Value {
     Value::Array(
@@ -373,6 +387,7 @@ fn listings_from_daemon(sessions: &[Value]) -> Vec<MissionV2Listing> {
                     space_id: space_id(session),
                     ledger: ledger(session),
                     symbol: tag_text(session, "symbol"),
+                    workstream_profile: tag_text(session, "workstreamProfile"),
                     archived: !session["archivedAt"].is_null(),
                 },
             ))
@@ -442,6 +457,10 @@ mod tests {
         );
         assert_eq!(lead.agents[3].pending_questions, 1);
         assert_eq!(lead.updated_at, epoch(&serde_json::json!(140)), "the opened session's fresher time");
+        assert_eq!(lead.workstream_profile, None, "no profile on its tag");
+        // Daemon (Hackbot HQ): the profile mirrored on the lead's tag.
+        let hq = serde_json::json!({"sessionId": "hq", "tags": [{"name": "mission-v2", "metadata": {"kind": "orchestrator", "missionId": "hq", "workstreamProfile": "hackbot-hq"}}]});
+        assert_eq!(listings_from_daemon(&[hq])[0].workstream_profile.as_deref(), Some("hackbot-hq"));
     }
 
     #[test]

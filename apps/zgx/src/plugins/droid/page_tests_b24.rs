@@ -75,7 +75,7 @@ fn heard(told: &Told, name: &str) -> Vec<Json> {
 }
 
 fn chat(id: &str, session: &str, archived: bool) -> Chat {
-    Chat { id: id.into(), device: "d".into(), title: None, archived, session: Some(session.into()), lead: false, at: None, parent: None, worker: false, mission: false }
+    Chat { id: id.into(), device: "d".into(), title: None, archived, session: Some(session.into()), lead: false, at: None, parent: None, worker: false, mission: false, cwd: None, branch: None }
 }
 
 /// The Missions page (B24b), Factory's Mission Control page (`Sjo`): this
@@ -636,6 +636,76 @@ fn the_mission_header_pauses_a_running_mission_and_resumes_a_paused_one_resuming
     publish(&mut app, heard_now(&missions));
     let tree = app.tree();
     assert!(app.find("#chat-c-orch >> #droid-mission-resuming").is_none() && app.find("#chat-c-orch >> #droid-mission-pause").is_some() && tree.contains("\"RUNNING\""), "{tree}");
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+}
+
+/// Daemon (Hackbot HQ, deviation 237): a team's chats as the proxy
+/// publishes them (`hackbot_chats`): the lead's sidebar row alone gets the
+/// "H" tile; the lead's composer says "Hackbot HQ · bwrap" and opens the
+/// Hackbot HQ page, an agent's says "AskUser: disabled · bwrap"; the lead's
+/// panel offers Profile (letter P), whose tab shows the profile, its folder
+/// and branch, and the gateway as the daemon's host reports it. Any other
+/// chat gets none of it.
+#[test]
+fn a_hackbot_hq_team_is_marked_in_its_rows_composers_and_leads_panel() {
+    let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(super::Asked::NewWorkstream(super::new_workstream::Op::Host)) => Ok(super::new_workstream::host(&json!({ "platform": "linux", "hackbotGateway": true }))),
+        Ok(_) => Ok(json!({})),
+        Err(e) => Err(e),
+    });
+    let models: Answer = Rc::new(|_: &Json| Ok(json!({})));
+    let team = |lead: &str, agent: &str| json!({ "workstreams": [], "hackbot_chats": { lead: { "role": "lead", "cwd": "/srv/arc", "branch": "audit/arc" }, agent: { "role": "agent" } } });
+
+    // The sidebar's rows and the chats' composers.
+    let told = Told::default();
+    let mut app = page_in("droid_mission_header_fixture.luau", told.clone(), answer.clone(), models.clone());
+    publish(&mut app, team("c-orch", "c-work"));
+    assert!(app.wait_until(|a| a.find("#chat-c-orch >> #droid-hackbot-status").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    let tiled = |a: &mut TestApp, row: &str| a.find(&format!("#row-{row} >> .droid-hackbot-tile")).is_some();
+    assert!(tiled(&mut app, "c-orch") && !tiled(&mut app, "c-work") && !tiled(&mut app, "c-other"), "the lead's row alone: {tree}");
+    assert!(app.find("#chat-c-work >> #droid-hackbot-status").is_none() && app.find("#chat-c-work >> #droid-hackbot-agent-status").is_some(), "{tree}");
+    assert!(tree.contains("\"AskUser: disabled\"") && tree.contains("\"Hackbot HQ\""), "{tree}");
+    app.click("#chat-c-orch >> #droid-hackbot-status");
+    app.frames(5);
+    assert!(heard(&told, "zeron.open").contains(&json!({ "plugin": "hackbot-hq", "page": "hackbot-hq" })), "{:?}", told.borrow());
+    publish(&mut app, json!({ "workstreams": [], "hackbot_chats": {} }));
+    assert!(app.wait_until(|a| a.find("#droid-hackbot-status").is_none()), "{}", app.tree());
+    assert!(app.find(".droid-hackbot-tile").is_none() && app.find("#droid-hackbot-agent-status").is_none(), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
+
+    // The lead's panel: Profile offered, by click and by its letter.
+    let told = Told::default();
+    let mut app = page_in("droid_migration_fixture.luau", told.clone(), answer, models);
+    publish(&mut app, team("c-lead", "c-agent"));
+    app.host.set_state("droid_migration_fixture.mode", Value::from("empty")).unwrap();
+    assert!(app.wait_until(|a| a.find("#droid-open-hackbot-profile").is_some()), "{}", app.tree());
+    app.click("#droid-open-hackbot-profile");
+    assert!(app.wait_until(|_| !heard(&told, "open_tab").is_empty()), "{:?}", told.borrow());
+    let tab = heard(&told, "open_tab").pop().unwrap();
+    assert_eq!((tab["kind"].as_str(), tab["title"].as_str(), tab["data"]["chat"].as_str()), (Some("droid-hackbot-profile"), Some("Profile"), Some("c-lead")), "{tab}");
+    assert!(super::super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "p", "n": 1 }))).unwrap();
+    assert!(app.wait_until(|_| heard(&told, "open_tab").len() == 2), "{:?}", told.borrow());
+
+    // Its tab.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("profile")).unwrap();
+    assert!(app.wait_until(|a| a.find("#droid-hackbot-profile").is_some() && a.tree().contains("\"Bound\"")), "{}", app.tree());
+    let tree = app.tree();
+    for text in ["workstreamProfile: \"hackbot-hq\"", "/srv/arc", "audit/arc", "bb-*", "disableBuiltinSkills: true"] {
+        assert!(tree.contains(&format!("\"{}\"", text.replace('"', "\\\""))), "{text}: {tree}");
+    }
+
+    // Not a team's lead: no Profile, and P opens nothing.
+    publish(&mut app, team("c-other", "c-lead"));
+    app.host.set_state("droid_migration_fixture.mode", Value::from("empty")).unwrap();
+    app.frames(10);
+    assert!(app.find("#droid-open-hackbot-profile").is_none(), "{}", app.tree());
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "P", "n": 2 }))).unwrap();
+    app.frames(10);
+    assert_eq!(heard(&told, "open_tab").len(), 2, "not offered: {:?}", told.borrow());
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }

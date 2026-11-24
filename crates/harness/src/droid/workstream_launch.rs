@@ -77,6 +77,10 @@ pub struct RunSettings {
     pub sandbox_profile: Option<String>,
     pub restrict_tool_ids: Option<Vec<String>>,
     pub mcp_servers: Option<Value>,
+    /// Daemon (Hackbot HQ): `hackbot-hq` runs the workstream as an
+    /// autonomous security-audit team (`workstreamProfile`, held in Droid's
+    /// session settings and mirrored on the lead's tag).
+    pub workstream_profile: Option<String>,
     /// More `initialize_session` fields, as a chat's
     /// [`zeron_proto::mission::DROID_SESSION_OPTION`] carries them; the typed
     /// fields above win over the same keys here.
@@ -84,6 +88,7 @@ pub struct RunSettings {
 }
 
 pub const HACKBOT_AIRGAP: &str = "hackbot-airgap";
+pub const HACKBOT_HQ: &str = "hackbot-hq";
 
 impl RunSettings {
     /// Put these settings on `initialize_session`'s params: the chat's
@@ -117,6 +122,9 @@ impl RunSettings {
         }
         if let Some(servers) = &self.mcp_servers {
             params["mcpServers"] = servers.clone();
+        }
+        if let Some(profile) = &self.workstream_profile {
+            params["workstreamProfile"] = json!(profile);
         }
         if params["sandboxProfile"] == HACKBOT_AIRGAP {
             params["mcpServers"] = json!([]);
@@ -174,6 +182,9 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     let mut tags = mission_v2::lead_tags(&json!([]), &session_id, &agents);
     if let Some(symbol) = &launch.symbol {
         tags = mission_v2::with_symbol(&tags, symbol);
+    }
+    if let Some(profile) = &launch.run.workstream_profile {
+        tags = mission_v2::with_profile(&tags, profile);
     }
     // The run's settings go first, so none of them can unmake the lead.
     let mut params = json!({});
@@ -502,6 +513,7 @@ mod tests {
             sandbox_profile: Some(HACKBOT_AIRGAP.into()),
             restrict_tool_ids: Some(vec!["read-cli".into()]),
             mcp_servers: Some(json!([{"name": "x", "command": "x"}])),
+            workstream_profile: Some(HACKBOT_HQ.into()),
             session: serde_json::Map::from_iter([("hbCapToken".to_owned(), json!("run"))]),
         };
         let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Arc".into(), config, worktree: None, symbol: None, pull_from_origin: false, run };
@@ -520,6 +532,8 @@ mod tests {
         assert_eq!(sent["hbCapToken"], "run", "the run's session wins over the chat's");
         assert_eq!(sent["interactionMode"], "mission", "still a lead");
         assert_eq!(sent["tags"][0]["metadata"]["kind"], "orchestrator");
+        assert_eq!(sent["workstreamProfile"], "hackbot-hq");
+        assert_eq!(sent["tags"][0]["metadata"]["workstreamProfile"], "hackbot-hq", "mirrored for the listing");
         let methods: Vec<String> = calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
         assert!(!methods.iter().any(|m| m == "daemon.get_default_settings"), "its own autonomy: {methods:?}");
     }

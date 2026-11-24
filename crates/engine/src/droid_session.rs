@@ -39,11 +39,26 @@ pub(crate) async fn working_states() -> Result<BoxStream<'static, serde_json::Va
 
 /// `DroidDefaults` (`patch` none) and `UpdateDroidDefaults`.
 pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_json::Value, RpcError> {
-    match patch {
-        None => zeron_harness::droid::session_defaults().await,
-        Some(patch) => zeron_harness::droid::update_session_defaults(patch).await,
-    }
-    .map_err(|e| RpcError::Failed(e.to_string()))
+    let Some(patch) = patch else {
+        let mut read = zeron_harness::droid::session_defaults()
+            .await
+            .map_err(|e| RpcError::Failed(e.to_string()))?;
+        // Daemon (Hackbot HQ): the host this engine and its Droid daemon run
+        // on, so New Workstream can refuse Hackbot HQ off Linux (bubblewrap
+        // airgap) even when the workstream starts on a remote device. Read
+        // only: no caller sends the whole reply back as a patch.
+        if let Some(read) = read.as_object_mut() {
+            read.insert("platform".into(), serde_json::json!(std::env::consts::OS));
+            read.insert(
+                "hackbotGateway".into(),
+                serde_json::json!(std::path::Path::new("/run/hackbot/hb.sock").exists()),
+            );
+        }
+        return Ok(read);
+    };
+    zeron_harness::droid::update_session_defaults(patch)
+        .await
+        .map_err(|e| RpcError::Failed(e.to_string()))
 }
 
 /// Whether this engine keeps Droid's worktree folder in step with Zeron's:
@@ -304,6 +319,8 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         mcp_servers: Option<serde_json::Value>,
         #[serde(default)]
         droid_session: Option<serde_json::Map<String, serde_json::Value>>,
+        #[serde(default)]
+        workstream_profile: Option<String>,
     }
     let p: Params = zeron_rpc::parse_params(params)?;
     let autonomy = p
@@ -325,6 +342,11 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
     {
         return Err(RpcError::BadParams(format!("unknown sandboxProfile {profile:?}")));
     }
+    if let Some(profile) = p.workstream_profile.as_deref()
+        && profile != zeron_harness::droid::HACKBOT_HQ
+    {
+        return Err(RpcError::BadParams(format!("unknown workstreamProfile {profile:?}")));
+    }
     let run = zeron_harness::droid::RunSettings {
         autonomy,
         model_id: p.model_id.filter(|m| !m.is_empty()),
@@ -334,6 +356,7 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         sandbox_profile: p.sandbox_profile,
         restrict_tool_ids: p.restrict_tool_ids,
         mcp_servers: p.mcp_servers,
+        workstream_profile: p.workstream_profile,
         session: p.droid_session.unwrap_or_default(),
     };
     let launch = zeron_harness::droid::WorkstreamLaunch {

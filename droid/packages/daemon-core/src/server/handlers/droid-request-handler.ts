@@ -490,6 +490,7 @@ import {
 } from '@factory/utils/git';
 import { parseReasoningEffort } from '@factory/utils/llm';
 import { doesMcpServerFailureRequireAuthentication } from '@factory/utils/mcp';
+import { removeCleanClone } from '@factory/utils/mission/cleanClones';
 import { escapeSystemTags } from '@factory/utils/messages';
 import { tryExtractSessionId } from '@factory/utils/protocol';
 import { projectPullRequestStatus } from '@factory/utils/pull-requests';
@@ -10278,6 +10279,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
           errorName: getErrorName(error),
         })
       );
+    // Daemon (factory-deviations row 235): a workstream agent's clean clone
+    // goes with its session.
+    void removeCleanClone(sessionId).catch((error: unknown) =>
+      logWarn('[Daemon] Clean clone cleanup failed', {
+        sessionId,
+        errorName: getErrorName(error),
+      })
+    );
 
     logInfo('[Daemon] Session archived', { sessionId, timestamp: archivedAt });
 

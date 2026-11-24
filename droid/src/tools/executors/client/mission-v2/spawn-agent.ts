@@ -1,6 +1,5 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
-import { tmpdir } from 'os';
 import path from 'path';
 import { promisify } from 'util';
 
@@ -19,6 +18,7 @@ import { getFlag } from '@factory/runtime/feature-flags';
 import { clampAutonomyLevelToMax } from '@factory/utils/autonomy';
 import { getComputerStartFolder } from '@factory/utils/computers';
 import { buildWorktreePromptSlug } from '@factory/utils/git';
+import { getCleanClonePath } from '@factory/utils/mission/cleanClones';
 import { taskCliTool } from '@factory/droid-core/tools/definitions/cli/taskCli';
 import {
   getMissionV2SessionTagMetadata,
@@ -33,6 +33,7 @@ import {
 import { DelegationCore } from '@/services/delegation/DelegationCore';
 import { recordMissionAgentTitle } from '@/services/mission-v2/agentTitles';
 import { MissionAgentSpawnPhase } from '@/services/mission-v2/enums';
+import { getHackbotChildInheritance } from '@/services/mission-v2/profile';
 import {
   findListener,
   requireMissionSpaceId,
@@ -148,7 +149,7 @@ async function createCleanClone(
   sessionId: string
 ): Promise<string> {
   const repoRoot = await requireGitRepoRoot(cwd, 'clean-clone');
-  const clonePath = path.join(tmpdir(), 'droid-clean-clones', sessionId);
+  const clonePath = getCleanClonePath(sessionId);
   await fs.promises.mkdir(path.dirname(clonePath), { recursive: true });
   try {
     await execFileAsync('git', [
@@ -231,7 +232,9 @@ async function startMissionAgentSession({
   const autoRejectPermissionRequests =
     context?.autoRejectPermissionRequests ??
     sessionService.autoRejectPermissionRequests();
+  const inherited = getHackbotChildInheritance('agent', sessionService);
   const disableBuiltinSkills =
+    inherited.disableBuiltinSkills ??
     context?.disableBuiltinSkills ??
     (sessionService.areBuiltinSkillsDisabled() ? true : undefined);
   const sessionSource = context
@@ -327,8 +330,12 @@ async function startMissionAgentSession({
   // switches it.
   const modelId = launch.model ?? agentModel;
   const reasoningEffort = launch.reasoningEffort ?? agentReasoningEffort;
-  const disabledToolIds =
-    launch.maxDelegationDepth === 0 ? [taskCliTool.id] : undefined;
+  const disabledToolIds = [
+    ...(launch.maxDelegationDepth === 0 ? [taskCliTool.id] : []),
+    ...(inherited.disabledToolIds ?? []),
+  ];
+  const droidShieldEnabled =
+    launch.droidShieldEnabled ?? inherited.droidShieldEnabled;
   const core = new DelegationCore(computer);
   if (dependencies.abortSignal?.aborted) throw new ToolAbortError();
   progress.enter(MissionAgentSpawnPhase.Connect);
@@ -384,20 +391,21 @@ async function startMissionAgentSession({
     ...(launch.allowedSkills !== undefined && {
       allowedSkills: launch.allowedSkills,
     }),
-    ...(launch.droidShieldEnabled !== undefined && {
-      droidShieldEnabled: launch.droidShieldEnabled,
-    }),
+    ...(droidShieldEnabled !== undefined && { droidShieldEnabled }),
     ...(launch.toolExecutionMode !== undefined && {
       toolExecutionMode: launch.toolExecutionMode,
     }),
     ...(launch.allowedTools !== undefined && {
       restrictToolIds: launch.allowedTools,
     }),
-    ...(disabledToolIds !== undefined && { disabledToolIds }),
+    ...(disabledToolIds.length > 0 && { disabledToolIds }),
     // An agent of an airgapped workstream is airgapped too.
     ...(isHackbotAirgapSession(sessionService) && {
       sandboxProfile: HACKBOT_AIRGAP_PROFILE,
       hbCapToken: sessionService.getHbCapToken(),
+    }),
+    ...(inherited.workstreamProfile !== undefined && {
+      workstreamProfile: inherited.workstreamProfile,
     }),
     sessionSource,
     sessionLocation,

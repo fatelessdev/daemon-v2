@@ -48,6 +48,7 @@ import {
 } from '@factory/runtime/git';
 import { isPathEqualOrDescendant } from '@factory/runtime/shell/path-comparison';
 import { assertNever } from '@factory/utils/errors';
+import { sweepCleanClones } from '@factory/utils/mission/cleanClones';
 
 import { getDaemonFolderTrust } from '../../../utils/folder-trust';
 import { getWorktreeDefaults } from '../../../utils/settings';
@@ -2467,6 +2468,21 @@ export class WorktreeLifecycleManager {
     now = Date.now()
   ): Promise<void> {
     const sessions = knownSessions ?? (await this.loadSessionsStrict());
+    // Daemon (factory-deviations row 235): clean clones left by archived or
+    // vanished agent sessions, swept once per daemon process like the crash
+    // orphans below.
+    const liveSessionIds = new Set(
+      [...sessions, ...this.deps.registry.getAllSessionsWithStates()]
+        .filter((session) => !session.archivedAt)
+        .map((session) => session.sessionId)
+    );
+    await sweepCleanClones((sessionId) => liveSessionIds.has(sessionId), {
+      now,
+    }).catch((error: unknown) =>
+      logWarn('[Daemon] Clean clone sweep failed', {
+        errorName: getErrorName(error),
+      })
+    );
     const worktreesRoot = await WorktreeLifecycleManager.resolveWorktreesRoot();
     const managedWorktrees = await listFactoryManagedWorktrees(worktreesRoot);
     const liveSessions = this.deps.registry.getAllSessionsWithStates();

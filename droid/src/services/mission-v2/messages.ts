@@ -23,6 +23,10 @@ import {
   resolveMissionAgentTarget,
 } from '@/services/mission-v2/agents';
 import { getMissionDelegationTarget } from '@/services/mission-v2/machines';
+import {
+  getHackbotFailedTurnTail,
+  type HackbotProfileSource,
+} from '@/services/mission-v2/profile';
 import { getSessionService } from '@/services/SessionService';
 import { isFailedTurnCompletionReason } from '@/utils/agentTurnCompletion';
 
@@ -324,9 +328,10 @@ const GENERIC_FAILED_TURN_CAUSE: FailedTurnCause = {
  */
 const failedTurnsInARow = new Map<string, number>();
 
-function getFailedTurnNotice(
+export function getFailedTurnNotice(
   reason: AgentTurnCompletionReason,
-  failedTurns: number
+  failedTurns: number,
+  profile: HackbotProfileSource = getSessionService()
 ): string {
   const { cause, retryable } =
     FAILED_TURN_CAUSES[reason] ?? GENERIC_FAILED_TURN_CAUSE;
@@ -338,7 +343,8 @@ function getFailedTurnNotice(
     "I'm idle until I get a message.",
     retryable
       ? 'This is often temporary: message me to retry.'
-      : "Retrying won't help until this is fixed, so tell the user.",
+      : (getHackbotFailedTurnTail(profile) ??
+        "Retrying won't help until this is fixed, so tell the user."),
   ].join(' ');
 }
 

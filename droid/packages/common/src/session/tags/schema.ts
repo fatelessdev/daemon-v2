@@ -191,6 +191,12 @@ export const MissionV2SessionTagMetadataSchema = z.discriminatedUnion('kind', [
      * Ledger workflow. Once on it stays on; nothing writes it back to off.
      */
     ledger: MissionV2LedgerFromTagSchema,
+    /**
+     * Daemon (Hackbot HQ): a mirror of the lead's `workstreamProfile`
+     * session setting, so listings can show it. The setting decides
+     * behaviour; an unknown value reads as absent.
+     */
+    workstreamProfile: z.literal('hackbot-hq').optional().catch(undefined),
   }).merge(MissionV2AgentModelSettingsSchema),
   MissionV2SessionTagMetadataBaseSchema.extend({
     kind: z.literal(MissionV2SessionKind.Agent),

@@ -14,9 +14,12 @@ import {
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
 import { ToolAbortError } from '@factory/logging/errors';
+import { hasConfiguredTokenSourceSync } from '@factory/runtime/auth';
 
 import { getFactoryApiConfig } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
+import { shouldSearchWebLocally } from '@/sandbox/hackbotAirgapPolicy';
 import { searchWebLocally } from '@/tools/executors/client/local-web';
 import {
   CliClientSpecificToolDependencies,
@@ -283,9 +286,13 @@ export class WebSearchExecutor implements ClientToolExecutor<
       throw new ToolAbortError();
     }
 
-    // Our build: airgap keeps Droid off Factory's servers, so the search runs
-    // from this machine (local-web).
-    if (getRuntimeAuthConfig().airgapEnabled) {
+    if (
+      shouldSearchWebLocally({
+        airgappedSession: isHackbotAirgapSession(),
+        airgapEnabled: getRuntimeAuthConfig().airgapEnabled === true,
+        hasFactoryAuth: hasConfiguredTokenSourceSync(getRuntimeAuthConfig()),
+      })
+    ) {
       yield await searchWebLocally(dependencies, parameters);
       return;
     }

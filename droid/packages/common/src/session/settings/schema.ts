@@ -260,6 +260,14 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   hbCapToken: z.string().optional(),
 
   /**
+   * Daemon (Hackbot HQ): the session's workstream profile, set once at
+   * creation and inherited by its workstream agents and Task subagents.
+   * `hackbot-hq` adapts the workstream's prompts, skills and notices
+   * (`src/services/mission-v2/profile.ts`); absent, everything is Factory's.
+   */
+  workstreamProfile: z.literal('hackbot-hq').optional(),
+
+  /**
    * Current direct-tool and Script exposure. Resolved from the active model
    * at creation and at each turn boundary after a model switch, so it may
    * change between turns. Resume keeps the saved value.

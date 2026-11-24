@@ -158,6 +158,10 @@ zeron.place {
 	end,
 }
 
+-- A Hackbot HQ team (hackbot_hq.luau, deviation 237): its lead's "H" tile
+-- in the sidebar, its composers' foot, and its lead's Profile tab.
+require("./hackbot_hq")(zeron, droid)
+
 -- A spec's or mission proposal's review in the chat panel's Plan tab
 -- (plan_pane.luau, plan_bar.luau): opened as the chat's review comes, and
 -- from its card in the chat (ui/ds/review_card.luau,

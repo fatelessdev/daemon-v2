@@ -295,7 +295,7 @@ ${JSON.stringify(
 \`\`\``;
 }
 
-function formatMissionBrief(missionTitle?: string): string {
+export function formatMissionBrief(missionTitle?: string): string {
   return `## Workstream brief
 
 Title: ${missionTitle ?? 'unavailable; use the workstream context in the opening message.'}`;
@@ -333,7 +333,7 @@ function formatMissionMachineLine(
  * A default label that no longer names a configured machine renders like a
  * mission without one, matching how SpawnAgent resolves it.
  */
-function formatMissionMachines(
+export function formatMissionMachines(
   configuredMachines: readonly MissionMachine[] | undefined,
   defaultMachineLabel?: string,
   templateRepositories?: TemplateRepositories

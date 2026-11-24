@@ -14,6 +14,11 @@ use super::new_workstream::{Form, Launches, Op, Step};
 
 type Told = Rc<RefCell<Vec<(String, Json)>>>;
 
+thread_local! {
+    /// The platform of the daemon's host, as `ws_host` answers it.
+    static HOST: RefCell<&'static str> = const { RefCell::new("windows") };
+}
+
 fn page(told: Told) -> TestApp {
     page_in("droid_new_workstream_fixture.luau", told)
 }
@@ -92,6 +97,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     Ok(json!({ "chat": "c-new" }))
                 }
                 Ok(super::Asked::NewWorkstream(Op::Discard { .. })) => Ok(json!({ "title": "Port billing", "symbol": "bug", "path": "C:/work/billing", "space": "sp1" })),
+                // Daemon (Hackbot HQ): the daemon's host as the test sets it.
+                Ok(super::Asked::NewWorkstream(Op::Host)) => Ok(super::new_workstream::host(&json!({ "platform": HOST.with(|h| *h.borrow()) }))),
                 // Workstream settings: the proxy's own rules over a lead's config.
                 Ok(super::Asked::WorkstreamSettings(super::workstream_settings::Op::List)) => {
                     let models: Vec<zeron_proto::Model> = serde_json::from_value(json!([
@@ -366,7 +373,7 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "session": "c-new" })), "{:?}", told.borrow());
 
     // The launch, as the proxy keeps it.
-    launches.begin("c-new", Form { title: "Port billing".into(), symbol: Some("flag".into()), path: "C:/work/billing".into(), space: Some("sp1".into()), choice: Default::default(), listing: Default::default() });
+    launches.begin("c-new", Form { title: "Port billing".into(), symbol: Some("flag".into()), path: "C:/work/billing".into(), space: Some("sp1".into()), choice: Default::default(), listing: Default::default(), hackbot: false });
     launches.step("c-new", Step::Start);
     publish(&mut app, &launches);
     let tree = app.tree();
@@ -393,6 +400,61 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     // the Workstreams page is retired, B28b.)
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!("home")), "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.tree().contains("\"Port billing\"")), "filled in again: {}", app.tree());
+    assert_eq!(app.error(), None);
+    assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
+}
+
+/// Daemon (Hackbot HQ, deviation 237): the switch under the folder picks
+/// the shield (until a symbol is chosen by hand) and shows the team's
+/// capabilities; with the daemon's host not Linux it says so and Start
+/// stays off; on Linux, Start asks for the team. Its launch's welcome
+/// describes the audit team, with no shared folder.
+#[test]
+fn hackbot_hq_starts_only_on_a_linux_daemon_host_and_welcomes_its_team() {
+    let told = Told::default();
+    let mut app = page(told.clone());
+    let mut launches = Launches::default();
+    publish(&mut app, &launches);
+    let caps = ["bwrap --unshare-all · /run/hackbot/hb.sock · bb-* skills only", "high autonomy · live WebSearch · optional steering"];
+    let open = |app: &mut TestApp| {
+        app.click("#droid-new-workstream-open");
+        assert!(app.wait_until(|a| a.texts().iter().any(|t| t.starts_with("The orchestrator starts in"))), "{}", app.tree());
+        app.type_text("role:textbox \"Workstream name\"", "Audit arc-node");
+        app.frames(3);
+        assert!(caps.iter().all(|c| !app.texts().iter().any(|t| t == c)), "off: no capabilities shown");
+        app.click("role:switch \"Hackbot HQ\"");
+        app.frames(5);
+    };
+
+    HOST.with(|h| *h.borrow_mut() = "windows");
+    open(&mut app);
+    let refused = |a: &mut TestApp| a.texts().iter().any(|t| t == super::new_workstream::HACKBOT_NEEDS_LINUX);
+    assert!(app.wait_until(refused), "{}", app.tree());
+    for c in caps {
+        assert!(app.texts().iter().any(|t| t == c), "{c}: {:?}", app.texts());
+    }
+    assert!(app.find("role:button \"Workstream symbol: Shield\"").is_some(), "the shield: {}", app.tree());
+    app.click("role:button \"Start\"");
+    app.frames(5);
+    assert!(asked(&told, "ws_start").is_empty(), "Start held off a Linux host: {:?}", told.borrow());
+    app.click("role:button \"Cancel\"");
+    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "closed: {}", app.tree());
+
+    HOST.with(|h| *h.borrow_mut() = "linux");
+    open(&mut app);
+    assert!(!refused(&mut app), "{}", app.tree());
+    app.click("role:button \"Start\"");
+    assert!(app.wait_until(|_| !asked(&told, "ws_start").is_empty()), "{:?}", told.borrow());
+    let start = &asked(&told, "ws_start")[0];
+    assert_eq!((&start["hackbot"], &start["symbol"]), (&json!(true), &json!("shield")), "{start}");
+
+    launches.begin("c-new", Form { title: "Audit arc-node".into(), symbol: Some("shield".into()), path: "C:/work/billing".into(), space: Some("sp1".into()), choice: Default::default(), listing: Default::default(), hackbot: true });
+    publish(&mut app, &launches);
+    let tree = app.tree();
+    for text in ["Agents audit bounded slices", "Findings go through the gateway", "Steer from the composer"] {
+        assert!(tree.contains(text), "{text}: {tree}");
+    }
+    assert!(!tree.contains("Shared notes and plans"), "no shared folder: {tree}");
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

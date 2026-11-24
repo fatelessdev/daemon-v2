@@ -3,7 +3,7 @@
 -- chat ("c-lead"), with the design system set up as the app sets it up: for
 -- the tab's tests (src/plugins/droid/page_tests.rs). The host plays the
 -- proxy's `plugin.droid.droid`; the test sets `droid_migration_fixture.mode`
--- ("tab" or "empty") and the home's letters (`.panel_key`).
+-- ("tab", "profile" or "empty") and the home's letters (`.panel_key`).
 
 local ds = require("@ds")
 ds.setup()
@@ -34,10 +34,14 @@ end, function(m: string): Node
 			},
 		}
 	else
+		-- ("profile": a Hackbot HQ lead's Profile tab, hackbot_hq.luau.)
+		local tab = if m == "profile"
+			then { kind = "droid-hackbot-profile", title = "Profile", data = { chat = "c-lead" } }
+			else { kind = "droid-migration", title = "Migration", data = { chat = "c-lead" } }
 		inner = ui.column {
 			w_full = true,
 			h_full = true,
-			provide = { tab = { kind = "droid-migration", title = "Migration", data = { chat = "c-lead" } } },
+			provide = { tab = tab },
 			ui.column { id = "slot", class = "plugin-tab plugin-droid", w_full = true, h_full = true, ui.text { "placeholder" } },
 		}
 	end

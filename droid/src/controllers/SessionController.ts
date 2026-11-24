@@ -264,6 +264,8 @@ export interface CreateSessionParams {
   sandboxProfile?: 'hackbot-airgap';
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
+  /** Daemon (Hackbot HQ): persisted per-session workstream profile. */
+  workstreamProfile?: 'hackbot-hq';
 }
 
 /**
@@ -811,7 +813,8 @@ export class SessionController {
     const serviceInitialSettings =
       params.allowedSkills !== undefined ||
       params.droidShieldEnabled !== undefined ||
-      params.sandboxProfile !== undefined
+      params.sandboxProfile !== undefined ||
+      params.workstreamProfile !== undefined
         ? {
             ...baseInitialSettings,
             ...(params.allowedSkills !== undefined && {
@@ -825,6 +828,9 @@ export class SessionController {
               ...(params.hbCapToken !== undefined && {
                 hbCapToken: params.hbCapToken,
               }),
+            }),
+            ...(params.workstreamProfile !== undefined && {
+              workstreamProfile: params.workstreamProfile,
             }),
           }
         : baseInitialSettings;

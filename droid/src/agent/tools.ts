@@ -138,7 +138,11 @@ import { getToolExecutionSurfacePolicy } from '@/repl/settings';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { handleAllowAlways } from '@/sandbox/allowAlwaysPersistence';
 import { SandboxPromptResult } from '@/sandbox/enums';
-import { checkHackbotAirgapViolations } from '@/sandbox/hackbotAirgap';
+import {
+  checkHackbotAirgapViolations,
+  isHackbotAirgapSession,
+} from '@/sandbox/hackbotAirgap';
+import { staysDeferred } from '@/sandbox/hackbotAirgapPolicy';
 import { requestSandboxPermission } from '@/sandbox/SandboxPermissionPrompt';
 import {
   checkSandboxViolationsForTool,
@@ -978,6 +982,7 @@ function buildToolCatalog(
   // Subagents keep UpgradeSessionModel (router-scoped), but root-focused
   // delegation guidance is dropped because Task children are leaves.
   const isSubagentSession = hasSubagentSessionTag(sessionTags);
+  const airgapped = isHackbotAirgapSession();
   const baseDescriptors = filteredTools.map((tool) => {
     // Build dynamic description for tools that need runtime values
     let { description } = tool;
@@ -1076,7 +1081,7 @@ function buildToolCatalog(
             : description,
         input_schema: override?.input_schema ?? inputSchema,
       },
-      ...(tool.deferred ? { deferred: true } : {}),
+      ...(staysDeferred(tool, airgapped) ? { deferred: true } : {}),
       sideEffects: tool.sideEffects,
     };
   });

@@ -739,6 +739,11 @@ return function(id: string): any
 		start = function(form: { [string]: any }): any
 			return ask("ws_start", form)
 		end,
+		-- Daemon (Hackbot HQ): the host the workstream's Droid daemon runs
+		-- on, `{ platform, gateway }`.
+		host = function(): any
+			return ask("ws_host", {})
+		end,
 		discard = function(chat: string): any
 			return ask("ws_discard", { chat = chat })
 		end,
@@ -870,6 +875,12 @@ return function(id: string): any
 	function M.launches(): any
 		workstreams()
 		return (heard:get() or {}).launches
+	end
+	-- Daemon (Hackbot HQ): the chats of Hackbot HQ teams, `{ [chat] = {
+	-- role ("lead" | "agent"), cwd?, branch? } }` (droid.rs `hackbot_chats`),
+	-- published while a node holds `M.workstreams()`.
+	function M.hackbot(chat: string): any
+		return ((heard:get() or {}).hackbot_chats or {})[chat]
 	end
 
 	function M.folder(title: string?): any

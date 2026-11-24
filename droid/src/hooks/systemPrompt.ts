@@ -13,7 +13,7 @@ const FILE_TOOL_GUIDANCE_SEARCH_IN_EXECUTE = `- Use the dedicated file tools for
 
 // Script mode drops the same-message batching bullet: the Script description
 // owns how independent nested calls start together.
-function buildToolGuidance(toolExecutionMode: ToolExecutionMode): string {
+export function buildToolGuidance(toolExecutionMode: ToolExecutionMode): string {
   const searchInExecute = areSearchToolsRolledIntoExecute();
   return [
     searchInExecute ? FILE_TOOL_GUIDANCE_SEARCH_IN_EXECUTE : FILE_TOOL_GUIDANCE,

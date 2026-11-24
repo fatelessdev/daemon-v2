@@ -51,7 +51,7 @@ pub use shared_folder::{
     FILES_TAB_CAP, SharedBinary, SharedContents, SharedDocument, SharedFolder, SharedFolderError, SharedListing, SharedRefusal, SharedReplace, zip_files,
 };
 mod workstream_launch;
-pub use workstream_launch::{FolderCheck, HACKBOT_AIRGAP, LaunchedLead, RunSettings, WorkstreamLaunch, WorktreeLaunch, check_folder, launch_workstream};
+pub use workstream_launch::{FolderCheck, HACKBOT_AIRGAP, HACKBOT_HQ, LaunchedLead, RunSettings, WorkstreamLaunch, WorktreeLaunch, check_folder, launch_workstream};
 
 pub use automations::AutomationAction;
 pub use daemon::keep_running as keep_daemon_running;

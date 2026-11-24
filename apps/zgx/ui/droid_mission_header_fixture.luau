@@ -1,7 +1,8 @@
 -- Daemon's Droid plugin's mission header (plugins-builtin/droid
 -- mission_header.luau) over two chats' transcripts, a mission's
 -- orchestrator ("c-orch") and one of its workers ("c-work"), and its mark
--- on the sidebar's rows, with the design system set up as the app sets it
+-- on the sidebar's rows (and a Hackbot HQ team's marks on its rows and
+-- composers), with the design system set up as the app sets it
 -- up: for the header's tests (src/plugins/droid/page_tests_b24.rs). The
 -- host plays the proxy's `plugin.droid.droid`.
 
@@ -25,6 +26,8 @@ local function chat(id: string): Node
 			ui.div { hook = "chat.transcript.head", w_full = true },
 			ui.column { w_full = true, grow = 1, min_h = 0 },
 		},
+		-- (The composer's foot's right group, as ds/composer.luau hooks it.)
+		ui.row { hook = "chat.composer.toolbar.end", pointer_events = "none", items = "center", shrink = 0 },
 	}
 end
 

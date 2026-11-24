@@ -354,6 +354,10 @@ pub struct Chat {
     /// A top-level chat in Mission mode (`missionMode` "on", `mission_mode`
     /// of its `modelOptions`): a mission's orchestrator, started or not.
     pub mission: bool,
+    /// Daemon (Hackbot HQ): where it runs and on what, for a Hackbot HQ
+    /// lead's Profile tab.
+    pub cwd: Option<String>,
+    pub branch: Option<String>,
 }
 
 /// The chats a workstream row can be: a lead, or one with a session on this
@@ -386,6 +390,8 @@ pub fn chats_of(chats: &Json, here: &str) -> Vec<Chat> {
                 parent: c["parentChatId"].as_str().map(str::to_string),
                 worker: c["childKind"].as_str() == Some("worker"),
                 mission,
+                cwd: c["cwd"].as_str().map(str::to_string),
+                branch: c["branch"].as_str().map(str::to_string),
             })
         })
         .collect()
@@ -643,7 +649,40 @@ impl<S, W, E> Proxy<S, W, E> {
             "missions": (!self.missions_page.watching.is_empty()).then(|| self.missions_page.published(&self.chats, self.here.as_deref())),
             "mission_chats": self.mission_chats(),
             "mission_workers": self.chats.iter().filter(|c| c.worker).filter_map(|c| Some((c.id.clone(), json!(c.session.clone()?)))).collect::<serde_json::Map<_, _>>(),
+            "hackbot_chats": self.hackbot_chats(),
         })
+    }
+
+    /// Daemon (Hackbot HQ): `hackbot_chats = { [chat] = { role, cwd?,
+    /// branch? } }`: each Hackbot HQ lead's chat (role "lead": its listing's
+    /// profile, or its launch's form while it starts; where it runs and on
+    /// what) and each of its agents' child chats (role "agent"), which the
+    /// composer's status and the Profile tab follow.
+    fn hackbot_chats(&self) -> serde_json::Map<String, Json> {
+        let listed: HashMap<&str, Option<&str>> = self
+            .listing
+            .as_ref()
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|w| w["workstreamProfile"] == "hackbot-hq")
+            .filter_map(|w| Some((w["sessionId"].as_str()?, w["cwd"].as_str())))
+            .collect();
+        let mut out = serde_json::Map::new();
+        for chat in self.launches.hackbot() {
+            out.insert(chat.to_string(), json!({ "role": "lead" }));
+        }
+        for c in self.chats.iter().filter(|c| c.lead) {
+            if let Some(cwd) = c.session.as_deref().and_then(|s| listed.get(s)) {
+                out.insert(c.id.clone(), json!({ "role": "lead", "cwd": cwd.or(c.cwd.as_deref()), "branch": c.branch }));
+            }
+        }
+        for c in &self.chats {
+            if c.parent.as_ref().is_some_and(|p| out.get(p).is_some_and(|e| e["role"] == "lead")) {
+                out.insert(c.id.clone(), json!({ "role": "agent" }));
+            }
+        }
+        out
     }
 
     /// `mission_chats = { [chat] = orchestrator chat }`: each mission's
@@ -917,6 +956,8 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "sessions": sessions,
             // (On the Ledger: its Migration tab is offered, `mi`, R:906816.)
             "ledger": w["ledger"].as_bool() == Some(true),
+            // Daemon (Hackbot HQ): the profile mirrored on the lead's tag.
+            "profile": w["workstreamProfile"].as_str(),
         });
         rows.push((w["updatedAt"].as_str().and_then(millis), chat.map(|c| c.id.as_str()), row));
     }
@@ -933,6 +974,7 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
             "symbol": null,
             "sessions": c.session.as_slice(),
             "ledger": false,
+            "profile": null,
         });
         rows.push((c.at, Some(c.id.as_str()), row));
     }
@@ -1047,7 +1089,7 @@ mod tests {
                 { "sessionId": "a2", "status": "working" },
                 { "sessionId": "a3", "status": "archived", "pendingQuestions": 2 },
             ] },
-            { "sessionId": "lead-b", "title": "  ", "updatedAt": "2026-11-04T00:00:00.500Z", "agents": [{ "sessionId": "b1", "status": "idle" }] },
+            { "sessionId": "lead-b", "title": "  ", "updatedAt": "2026-11-04T00:00:00.500Z", "agents": [{ "sessionId": "b1", "status": "idle" }], "workstreamProfile": "hackbot-hq" },
             { "sessionId": "lead-c", "title": "Old", "updatedAt": "2026-11-05T00:00:00Z", "agents": [], "archived": true },
         ])
     }
@@ -1082,9 +1124,10 @@ mod tests {
         let rows = rows(&listing(), &none);
         assert_eq!(ids(&rows), ["lead-b", "lead-a"], "most recently active first; lead-c archived in Droid");
         // An archived agent isn't counted, and its question doesn't count.
-        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "team": "working", "symbol": null, "sessions": ["lead-a", "a1", "a2", "a3"], "ledger": false }));
+        assert_eq!(rows[1], json!({ "id": "lead-a", "chat": null, "title": "Ship the parser", "agents": 2, "team": "working", "symbol": null, "sessions": ["lead-a", "a1", "a2", "a3"], "ledger": false, "profile": null }));
         // A blank title is no name: the page says it's untitled.
         assert_eq!(rows[0]["title"], Json::Null);
+        assert_eq!(rows[0]["profile"], "hackbot-hq", "Hackbot HQ, from the lead's tag");
         // Its chat archived here: gone too. Matched by session on this device only.
         let chats = json!([
             chat("c-a", "d", Some("lead-a"), json!({ "archived": true })),
@@ -1117,7 +1160,7 @@ mod tests {
         ]);
         let rows = rows(&listing(), &chats);
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
-        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false }));
+        assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false, "profile": null }));
         assert_eq!(rows[2]["chat"], "c-a");
         // Nothing listed (the read failed): the chats alone.
         // (c-a by its session, which it has.)
@@ -1159,7 +1202,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "listeners": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {}, "hackbot_chats": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.
@@ -1169,6 +1212,19 @@ mod tests {
         // This device not known yet: no chat matched.
         assert!(proxy.chats_read(None, &chats));
         assert_eq!(ids(&proxy.published()["workstreams"]), ["lead-b", "lead-a"]);
+        // Daemon (Hackbot HQ): a Hackbot HQ lead's chat (the listing's
+        // profile) and its agents' child chats; no other team's.
+        let team = json!([
+            chat("c-b", "d", Some("lead-b"), json!({ "config": v2(), "cwd": "/srv/arc", "branch": "main" })),
+            chat("c-b1", "d", Some("b1"), json!({ "parentChatId": "c-b" })),
+            chat("c-a", "d", Some("lead-a"), json!({ "config": v2() })),
+            chat("c-a1", "d", Some("a1"), json!({ "parentChatId": "c-a" })),
+        ]);
+        assert!(proxy.chats_read(Some("d"), &team));
+        assert_eq!(
+            proxy.published()["hackbot_chats"],
+            json!({ "c-b": { "role": "lead", "cwd": "/srv/arc", "branch": "main" }, "c-b1": { "role": "agent" } })
+        );
     }
 
     #[test]

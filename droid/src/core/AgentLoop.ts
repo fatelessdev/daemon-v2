@@ -336,6 +336,10 @@ import {
 import type { ArtifactLayoutMarker } from '@/services/mission/types';
 import { readMissionAgentRenameReminder } from '@/services/mission-v2/agentTitles';
 import {
+  omitsWorkstreamExtras,
+  readHackbotLeadRosterReminder,
+} from '@/services/mission-v2/profile';
+import {
   abortActiveModelInit,
   prewarmModelConnection,
 } from '@/services/modelInit';
@@ -1960,6 +1964,18 @@ export class AgentLoop {
         }
       );
     }
+    const agentsReminder = await readHackbotLeadRosterReminder();
+    if (agentsReminder) {
+      const persistedAgents = await persistLlmOnlyReminder(
+        this.params.updateAction,
+        agentsReminder,
+        {
+          compactionSummaryId,
+          messageId: `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}workstream-agents__${compactionSummaryId}`,
+        }
+      );
+      persisted = persisted || persistedAgents;
+    }
     // Peek rather than construct: a session that never ran a Script must not
     // start the coordinator just to learn that nothing is running.
     const runningScripts =
@@ -2026,6 +2042,7 @@ export class AgentLoop {
    * submitted messages so the transcript keeps the order the model saw.
    */
   private async persistSharedFolderNotice(sessionId: string): Promise<void> {
+    if (omitsWorkstreamExtras()) return;
     const history = this.params.getConversationHistory();
     const notice = getSpaceSyncService().planSharedFolderNotice(
       sessionId,

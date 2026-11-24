@@ -10,14 +10,20 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import fc from 'fast-check';
 
 import { MissionV2SessionKind } from '@factory/common/session';
+import { fetchUrlTool } from '@factory/droid-core/tools/definitions/web/fetchUrlTool';
+import { webSearchTool } from '@factory/droid-core/tools/definitions/web/webSearchTool';
 
+import { partitionDeferredTools } from '@/agent/deferredTools';
 import {
   AIRGAP_AGENT_TOOL_IDS,
   AIRGAP_BASE_TOOL_IDS,
   AIRGAP_LEAD_TOOL_IDS,
   AIRGAP_SUBAGENT_TOOL_IDS,
   airgapPathDenial,
+  buildAirgapBwrapArgv,
   resolveAirgapRestrictToolIds,
+  shouldSearchWebLocally,
+  staysDeferred,
 } from '@/sandbox/hackbotAirgapPolicy';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hb-airgap-')));
@@ -86,6 +92,7 @@ describe('hackbot-airgap', () => {
       ...AIRGAP_LEAD_TOOL_IDS,
       'fetch_url',
       'web_search',
+      'create-listener',
       'ask-user',
       'propose-workstream',
       'search_sessions_cli',
@@ -113,6 +120,13 @@ describe('hackbot-airgap', () => {
           ]);
           const allowed = resolveAirgapRestrictToolIds(requested, kind);
           expect(allowed.length).toBeGreaterThan(0);
+          // No page body and no listener (it needs the shared folder) ever
+          // reaches an airgapped run; WebSearch does unless narrowed away.
+          expect(allowed).not.toContain('fetch_url');
+          expect(allowed).not.toContain('create-listener');
+          if (requested.length === 0 || requested.includes('web_search')) {
+            expect(allowed).toContain('web_search');
+          }
           for (const id of allowed) expect(ceiling.has(id)).toBe(true);
           for (const id of allowed) {
             if (requested.some((r) => ceiling.has(r))) {
@@ -123,5 +137,79 @@ describe('hackbot-airgap', () => {
       ),
       { numRuns: 500 }
     );
+  });
+
+  test('WebSearch reaches the model with its schema from the first turn, only when airgapped', () => {
+    const descriptors = (airgapped: boolean) =>
+      [webSearchTool, fetchUrlTool].map((tool) => ({
+        spec: {
+          name: tool.llmId ?? tool.id,
+          description: tool.description,
+          input_schema: tool.inputSchema,
+        },
+        ...(staysDeferred(tool, airgapped) ? { deferred: true } : {}),
+      }));
+    const webSearchName = webSearchTool.llmId ?? webSearchTool.id;
+    expect(webSearchTool.id).toBe('web_search');
+    expect(webSearchTool.deferred).toBe(true);
+    const airgapped = partitionDeferredTools(descriptors(true), new Set());
+    expect(airgapped.exposed.map((spec) => spec.name)).toContain(webSearchName);
+    // Factory's own sessions keep it behind ToolSearch.
+    const standard = partitionDeferredTools(descriptors(false), new Set());
+    expect(standard.exposed.map((spec) => spec.name)).not.toContain(
+      webSearchName
+    );
+    expect(standard.hidden.map((tool) => tool.spec.name)).toContain(
+      webSearchName
+    );
+  });
+
+  test('an airgapped run never sends WebSearch to Factory, and a signed-in standard session still does', () => {
+    fc.assert(
+      fc.property(fc.boolean(), fc.boolean(), (airgapEnabled, hasFactoryAuth) => {
+        expect(
+          shouldSearchWebLocally({
+            airgappedSession: true,
+            airgapEnabled,
+            hasFactoryAuth,
+          })
+        ).toBe(true);
+        // A daemon with no Factory sign-in has no route to Factory either.
+        expect(
+          shouldSearchWebLocally({
+            airgappedSession: false,
+            airgapEnabled,
+            hasFactoryAuth: false,
+          })
+        ).toBe(true);
+      })
+    );
+    expect(
+      shouldSearchWebLocally({
+        airgappedSession: false,
+        airgapEnabled: false,
+        hasFactoryAuth: true,
+      })
+    ).toBe(false);
+  });
+
+  test('Go tools installed with go install run inside the sandbox', () => {
+    const argv = buildAirgapBwrapArgv({
+      cwd: '/work/run',
+      command: ['true'],
+      capToken: undefined,
+      home: '/home/auditor',
+    });
+    const bind = argv.findIndex(
+      (arg, i) =>
+        arg === '--ro-bind-try' &&
+        argv[i + 1] === '/home/auditor/go/bin' &&
+        argv[i + 2] === '/opt/hb-cache/gobin'
+    );
+    expect(bind).toBeGreaterThan(-1);
+    const pathIndex = argv.findIndex(
+      (arg, i) => arg === '--setenv' && argv[i + 1] === 'PATH'
+    );
+    expect(argv[pathIndex + 2].split(':')).toContain('/opt/hb-cache/gobin');
   });
 });

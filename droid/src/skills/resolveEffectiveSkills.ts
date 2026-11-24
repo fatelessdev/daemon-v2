@@ -48,6 +48,11 @@ function withEffectiveEnabled(skill: Skill, enabled: boolean): Skill {
  */
 export interface ResolveEffectiveSkillsAllowlist {
   allowedSkills?: ReadonlySet<string>;
+  /**
+   * Daemon (Hackbot HQ, factory-deviations row 233): only skills whose
+   * sanitized names start with this exist, on top of `allowedSkills`.
+   */
+  skillNamePrefix?: string;
 }
 
 export function resolveEffectiveSkills(
@@ -78,6 +83,12 @@ export function resolveEffectiveSkills(
       // Outside the session's allowlist a skill does not exist here (an
       // unnamed skill can never be allowed).
       if (allowedNames && !allowedNames.has(name)) continue;
+      if (
+        params.skillNamePrefix !== undefined &&
+        !name.startsWith(params.skillNamePrefix)
+      ) {
+        continue;
+      }
       // Effectively-unnamed skills (name sanitizes to '') have no join
       // identity: they never dedupe, collide, win, or shadow — each one
       // surfaces individually as Invalid in step 3.

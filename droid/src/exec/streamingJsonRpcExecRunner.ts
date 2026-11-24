@@ -308,6 +308,10 @@ import {
   upsertMissionSessionTag,
 } from '@/services/mission/sessionTags';
 import { readMissionAgentModelSettings } from '@/services/mission-v2/agents';
+import {
+  getHackbotHeadlessBasePrompt,
+  isHackbotSession,
+} from '@/services/mission-v2/profile';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { processTracker } from '@/services/ProcessTracker';
 import {
@@ -3726,6 +3730,7 @@ export class JsonRpcStreamingExecRunner {
         droidShieldEnabled,
         sandboxProfile,
         hbCapToken,
+        workstreamProfile,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
       } = request.params;
@@ -3805,6 +3810,7 @@ export class JsonRpcStreamingExecRunner {
             sandboxProfile,
             ...(hbCapToken !== undefined && { hbCapToken }),
           }),
+          ...(workstreamProfile !== undefined && { workstreamProfile }),
           initialSettings: {
             ...(!hasDecoupledAutonomyFields &&
               autonomyMode !== undefined && { autonomyMode }),
@@ -7630,6 +7636,9 @@ export class JsonRpcStreamingExecRunner {
    */
   private getSystemPromptOverride(): string | undefined {
     const sessionService = getSessionService();
+    if (isHackbotSession(sessionService)) {
+      return resolveSessionSystemPrompt(getHackbotHeadlessBasePrompt());
+    }
     const sessionTags = sessionService.getCurrentSessionTags();
     const decompSessionType = getDecompSessionTypeFromTags(sessionTags);
     const missionId =

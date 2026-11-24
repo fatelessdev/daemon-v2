@@ -303,6 +303,11 @@ export const InitializeSessionRequestParamsSchema = z
      * `HB_CAP_TOKEN` inside `hackbot-airgap` commands only.
      */
     hbCapToken: z.string().min(1).optional(),
+    /**
+     * Daemon (Hackbot HQ): this session's workstream profile, persisted in
+     * its settings and inherited by its workstream agents and Task subagents.
+     */
+    workstreamProfile: z.literal('hackbot-hq').optional(),
     // OAuth callback URI for MCP auth relay (set by frontend based on web vs desktop client)
     mcpOAuthCallbackUri: z.string().optional(),
     /**

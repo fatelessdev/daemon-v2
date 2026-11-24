@@ -64,6 +64,7 @@ impl Bridge {
                 b.droid_publish();
                 Ok(form.map(|f| f.json()).unwrap_or(Json::Null))
             }
+            Op::Host => call(nw::DROID_DEFAULTS, json!({})).await.map(|defaults| nw::host(&defaults)),
         }
     }
 
@@ -80,7 +81,10 @@ impl Bridge {
                 }
             };
             let ran: Result<(), String> = async {
-                call(nw::DROID_DEFAULTS, json!({})).await?;
+                let defaults = call(nw::DROID_DEFAULTS, json!({})).await?;
+                if let Some(why) = nw::host_refusal(&form, &defaults) {
+                    return Err(why.to_string());
+                }
                 stepped(Step::Start);
                 let lead = call(nw::LAUNCH_DROID_WORKSTREAM, nw::launch_params(&form)).await?;
                 for (method, params) in nw::started_calls(&chat, &form, &lead) {

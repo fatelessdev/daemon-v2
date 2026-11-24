@@ -1278,6 +1278,9 @@ function flattenMissionV2SessionTagMetadata(
           ? { agentReasoningEffort: metadata.agentReasoningEffort }
           : {}),
         ...(metadata.ledger ? { ledger: 'true' } : {}),
+        ...(metadata.workstreamProfile
+          ? { workstreamProfile: metadata.workstreamProfile }
+          : {}),
       };
     case MissionV2SessionKind.Agent:
       return {

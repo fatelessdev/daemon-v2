@@ -40,6 +40,7 @@ import {
   getDecompSessionTypeFromTags,
   isMissionV1Session,
 } from '@/services/mission/sessionTags';
+import { getHackbotSkillLock } from '@/services/mission-v2/profile';
 import { getSessionService } from '@/services/SessionService';
 import { AGENT_BROWSER_BASE_PROMPT } from '@/skills/builtin/agent-browser/prompt';
 import { getBuiltinSkillDefinitions } from '@/skills/builtin/builtinSkillDefinitions';
@@ -711,7 +712,12 @@ export async function getEffectiveSkillsResolution(
       }))
   );
 
-  return resolveEffectiveSkills({ buckets, disabledSkills, allowedSkills });
+  return resolveEffectiveSkills({
+    buckets,
+    disabledSkills,
+    allowedSkills,
+    ...getHackbotSkillLock(sessionService),
+  });
 }
 
 /**

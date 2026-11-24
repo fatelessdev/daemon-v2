@@ -739,6 +739,11 @@ pub struct MissionV2Listing {
     /// desktop app's `V7r`), when one was chosen; Factory's name for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    /// Daemon (Hackbot HQ): the workstream's profile, mirrored on the lead's
+    /// tag (`metadata.workstreamProfile`, only `hackbot-hq`); Droid's session
+    /// settings hold the authority. Factory has no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_profile: Option<String>,
     /// The lead's session is archived in Droid (`archivedAt`); the sidebar
     /// leaves such a workstream out, as the desktop app's does (`utf`,
     /// R:1058106).

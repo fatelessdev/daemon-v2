@@ -56,6 +56,11 @@ import {
 } from '@/services/migration/store';
 import { getMissionV2RoleGuidance } from '@/services/mission/prompts';
 import { getCachedMissionTemplateRepositories } from '@/services/mission-v2/machines';
+import {
+  getHackbotIdentityBlock,
+  getHackbotRoleGuidance,
+  omitsWorkstreamExtras,
+} from '@/services/mission-v2/profile';
 import { getSessionService } from '@/services/SessionService';
 import { MISSION_SHARED_FOLDER_GUIDANCE } from '@/services/space-sync/constants';
 import { getBuiltinSkillDefinitions } from '@/skills/builtin/builtinSkillDefinitions';
@@ -158,7 +163,8 @@ export function buildSystemMessageBlocks({
       type: MessageContentBlockType.Text,
       // Must stay the first block with this exact prefix: the LLM proxy 403s
       // any request whose extracted system prompt does not start with it.
-      text: YOU_ARE_DROID_SYSTEM_PROMPT,
+      // Only a custom model, which bypasses the proxy, may replace it.
+      text: getHackbotIdentityBlock(modelId) ?? YOU_ARE_DROID_SYSTEM_PROMPT,
     },
     {
       type: MessageContentBlockType.Text,
@@ -202,22 +208,28 @@ export function buildSystemMessageBlocks({
             )
           )
         : undefined;
+    const roleGuidanceOptions = {
+      missionTitle: missionTitle ?? undefined,
+      sessionId: sessionId ?? undefined,
+      templateRepositories,
+    };
     pushBlock(
-      getMissionV2RoleGuidance(missionIdentity, {
-        missionTitle: missionTitle ?? undefined,
-        sessionId: sessionId ?? undefined,
-        templateRepositories,
-        sharedSessionDelivery: getFlag(
-          FactoryFeatureFlags.AutomationSharedSessionDelivery
-        ),
-        listeners: getFlag(FactoryFeatureFlags.Listeners),
-      })
+      getHackbotRoleGuidance(missionIdentity, roleGuidanceOptions) ??
+        getMissionV2RoleGuidance(missionIdentity, {
+          ...roleGuidanceOptions,
+          sharedSessionDelivery: getFlag(
+            FactoryFeatureFlags.AutomationSharedSessionDelivery
+          ),
+          listeners: getFlag(FactoryFeatureFlags.Listeners),
+        })
     );
-    if (isMissionV2LedgerOn(missionIdentity)) {
+    const omitExtras = omitsWorkstreamExtras();
+    if (isMissionV2LedgerOn(missionIdentity) && !omitExtras) {
       pushBlock(getBuiltinSkillDefinitions().missionLedger.systemPrompt);
     }
     // Daemon (Hackbot ADR-0003): a detached agent has no shared folder.
     if (
+      !omitExtras &&
       !(
         missionIdentity.kind === MissionV2SessionKind.Agent &&
         missionIdentity.detachedSpace

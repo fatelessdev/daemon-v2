@@ -33,6 +33,7 @@ local Callout = require("@ds/banner").Callout
 local Icon = require("@ds/icon")
 local StatusIcon = require("@ds/status").StatusIcon
 local FadeText = require("@ds/fade_text")
+local Switch = require("@ds/switch")
 local field = require("@ds/field")
 local control = require("@ds/control")
 local motion = require("@ds/motion")
@@ -193,7 +194,7 @@ return function(zeron, droid, parts)
 	local Form = ui.component(function(props: { fill: any, open: State<boolean> }): Node
 		local fill = props.fill or {}
 		local name = ui.use_state(fill.title or "")
-		local symbol = ui.use_state(fill.symbol or "flag" :: string?)
+		local symbol = ui.use_state(fill.symbol or (if fill.hackbot == true then "shield" else "flag") :: string?)
 		local folders = ui.use_state({} :: { any })
 		local path = ui.use_state(fill.path :: string?)
 		local checking = ui.use_state(false)
@@ -204,6 +205,33 @@ return function(zeron, droid, parts)
 		-- the branch field's choice with the branches it was made on.
 		local git = ui.use_state(false)
 		local branch = ui.use_state(nil :: any)
+		-- Daemon (Hackbot HQ, deviation 237): the team's profile, the symbol
+		-- it picks until one is chosen by hand, and the host the
+		-- workstream's Droid daemon runs on (`ws_host`, asked as it's turned
+		-- on: `{ platform, gateway }`, `false` when the ask failed).
+		local hackbot = ui.use_state(fill.hackbot == true)
+		local picked = ui.use_state(fill.symbol ~= nil and fill.symbol ~= (if fill.hackbot == true then "shield" else "flag"))
+		local host = ui.use_state(nil :: any)
+		local asked_host = false
+		local function ask_host()
+			if asked_host then
+				return
+			end
+			asked_host = true
+			droid.new_workstream.host():after(function(h: any)
+				host:set(if type(h) == "table" then h else false)
+			end, function()
+				host:set(false)
+			end)
+		end
+		if hackbot:peek() then
+			ask_host()
+		end
+		-- (The bridge refuses the same host: new_workstream.rs `host_refusal`.)
+		local function host_refused(): boolean
+			local h = host:get()
+			return hackbot:get() and h ~= nil and not (type(h) == "table" and h.platform == "linux")
+		end
 
 		-- The folder checked as it is picked; an answer for a folder since
 		-- left (its check slower than the next pick's) says nothing.
@@ -247,7 +275,8 @@ return function(zeron, droid, parts)
 			return string.match(name:get(), "^%s*(.-)%s*$") or ""
 		end
 		local function can_start(): boolean
-			return trimmed() ~= "" and path:get() ~= nil and not checking:get() and folder_error:get() == nil and not busy:get()
+			local host_ok = not hackbot:get() or (host:get() ~= nil and not host_refused())
+			return trimmed() ~= "" and path:get() ~= nil and not checking:get() and folder_error:get() == nil and not busy:get() and host_ok
 		end
 		local function space_of(p: string?): string?
 			for _, f in folders:peek() do
@@ -272,6 +301,9 @@ return function(zeron, droid, parts)
 				-- (Start while the folder switches branch: refused with
 				-- Factory's line, `Vef` prepareSubmit.)
 				form.switching = b.switching == true
+			end
+			if hackbot:peek() then
+				form.hackbot = true
 			end
 			droid.new_workstream.start(form):after(function(answer: any)
 				busy:set(false)
@@ -360,6 +392,9 @@ return function(zeron, droid, parts)
 							items = symbol_items,
 							search = false,
 							label = symbol_label,
+							on_choose = function()
+								picked:set(true)
+							end,
 							trigger = function(menu: any): Node
 								return field_button {
 									button_id = "droid-new-workstream-symbol",
@@ -493,6 +528,63 @@ return function(zeron, droid, parts)
 					button = field_button,
 					width = FIELD_W,
 				}),
+				-- Daemon (Hackbot HQ, deviation 237): the team's profile, one
+				-- switch row as branch_field's "Run in a worktree", its
+				-- capabilities under it once on, and the host refused when
+				-- the workstream's Droid daemon isn't on Linux.
+				ui.column {
+					id = "droid-new-workstream-hackbot",
+					w_full = true,
+					gap = "$zeron.space.tight",
+					ui.row {
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						ui.div { shrink = 0, color = "$text.secondary", Icon { name = "shield-check", size = control.ICON.md } },
+						ui.column {
+							grow = 1,
+							min_w = 0,
+							Text { zeron.t("new_workstream.hackbot"), style = "body" },
+							ui.row {
+								gap = "$space.1",
+								items = "center",
+								Text { zeron.t("new_workstream.hackbot_profile"), style = "caption", tone = "tertiary" },
+								Text { "hackbot-hq", literal = true, style = "mono", tone = "tertiary" },
+							},
+						},
+						Switch {
+							value = hackbot,
+							label = zeron.s("new_workstream.hackbot"),
+							on_change = function(on: boolean)
+								if not picked:peek() then
+									symbol:set(if on then "shield" else "flag")
+								end
+								if on then
+									ask_host()
+								end
+							end,
+						},
+					},
+					ui.show(function(): boolean
+						return hackbot:get()
+					end, ui.column {
+						class = "droid-new-workstream-capabilities",
+						w_full = true,
+						pl = "$space.6",
+						Text { zeron.t("new_workstream.hackbot_caps_sandbox"), style = "mono", tone = "secondary", wrap = true },
+						Text { zeron.t("new_workstream.hackbot_caps_team"), style = "mono", tone = "secondary", wrap = true },
+					}),
+					ui.show(host_refused, ui.row {
+						class = "droid-new-workstream-host",
+						role = "alert",
+						w_full = true,
+						gap = "$space.2",
+						items = "center",
+						color = "$danger",
+						Icon { name = "danger-triangle", size = 14 },
+						Text { zeron.t("new_workstream.hackbot_needs_linux"), style = "caption", tone = "danger", wrap = true, grow = 1 },
+					}),
+				},
 				-- Start refused: Edit project's alert row (project_editor.luau
 				-- 739-758).
 				ui.show(function(): boolean
@@ -594,11 +686,18 @@ return function(zeron, droid, parts)
 					})
 				end
 				table.insert(blocks, Text { zeron.t("launch.title"), style = "title", heading = 2 })
+				-- Daemon (Hackbot HQ, deviation 237): its team audits bounded
+				-- slices, reports through the gateway and is steered from the
+				-- composer; it has no shared folder and never asks.
+				local hackbot = l.hackbot == true
 				if not failed then
-					table.insert(blocks, Text { zeron.t("launch.setting_up"), style = "body", tone = "secondary" })
+					table.insert(blocks, Text { zeron.t(if hackbot then "launch.hackbot_setting_up" else "launch.setting_up"), style = "body", tone = "secondary" })
 				end
 				table.insert(blocks, Text { zeron.t("launch.how"), style = "label" })
-				for _, card in { { "users-group-rounded", "agents" }, { "folder-with-files", "files" } } do
+				local cards = if hackbot
+					then { { "users-group-rounded", "hackbot_agents" }, { "shield-check", "hackbot_gateway" }, { "chat-round-line", "hackbot_steer" } }
+					else { { "users-group-rounded", "agents" }, { "folder-with-files", "files" } }
+				for _, card in cards do
 					table.insert(blocks, ui.row {
 						gap = "$space.2",
 						items = "start",

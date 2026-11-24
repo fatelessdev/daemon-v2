@@ -27,7 +27,46 @@ export const AIRGAP_BASE_TOOL_IDS: readonly string[] = [
   'wait-for-script-cli',
   'skill',
   'todo_write',
+  // Searched from the daemon host, never from inside bubblewrap; FetchUrl
+  // stays out, so no page body reaches an airgapped run.
+  'web_search',
 ];
+
+/**
+ * Deferred tools an airgapped session gets with full schema from the first
+ * turn. Its allowlist may leave ToolSearch out, and a headless run should not
+ * spend a turn loading the one tool that reaches the outside.
+ */
+const AIRGAP_UNDEFERRED_TOOL_IDS: ReadonlySet<string> = new Set(['web_search']);
+
+/** Whether `tool` stays behind ToolSearch in this session's catalog. */
+export function staysDeferred(
+  tool: { id: string; deferred?: boolean },
+  airgapped: boolean
+): boolean {
+  return (
+    tool.deferred === true &&
+    !(airgapped && AIRGAP_UNDEFERRED_TOOL_IDS.has(tool.id))
+  );
+}
+
+/**
+ * Our build: whether WebSearch runs from this machine (local-web) instead of
+ * Factory's `/api/tools/web-search`. Airgap keeps Droid off Factory's
+ * servers; a `hackbot-airgap` session (factory-deviations row 232) and a
+ * daemon with no Factory sign-in (custom models only) have no route there.
+ */
+export function shouldSearchWebLocally({
+  airgappedSession,
+  airgapEnabled,
+  hasFactoryAuth,
+}: {
+  airgappedSession: boolean;
+  airgapEnabled: boolean;
+  hasFactoryAuth: boolean;
+}): boolean {
+  return airgappedSession || airgapEnabled || !hasFactoryAuth;
+}
 
 /** Task subagents, allowed only when the caller lists them. */
 export const AIRGAP_SUBAGENT_TOOL_IDS: readonly string[] = [
@@ -42,7 +81,6 @@ export const AIRGAP_LEAD_TOOL_IDS: readonly string[] = [
   'send-message',
   'list-agents',
   'interrupt-agent',
-  'create-listener',
   'archive-agent',
   'rename-agent',
 ];
@@ -57,6 +95,7 @@ const CACHE_ROOT = '/opt/hb-cache';
 const SANDBOX_PATH = [
   `${CACHE_ROOT}/cargo/bin`,
   `${CACHE_ROOT}/foundry/bin`,
+  `${CACHE_ROOT}/gobin`,
   '/usr/local/sbin',
   '/usr/local/bin',
   '/usr/bin',
@@ -258,6 +297,7 @@ export function buildAirgapBwrapArgv({
     [path.posix.join(home, '.rustup'), `${CACHE_ROOT}/rustup`],
     [path.posix.join(home, '.cargo'), `${CACHE_ROOT}/cargo`],
     [path.posix.join(home, 'go/pkg/mod'), `${CACHE_ROOT}/gomod`],
+    [path.posix.join(home, 'go/bin'), `${CACHE_ROOT}/gobin`],
     [path.posix.join(home, '.foundry'), `${CACHE_ROOT}/foundry`],
   ];
   for (const [source, dest] of caches) {

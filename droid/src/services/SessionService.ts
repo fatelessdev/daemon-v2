@@ -817,6 +817,8 @@ interface CreateSessionInitialSettings {
   sandboxProfile?: 'hackbot-airgap';
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
+  /** Daemon (Hackbot HQ): the session's workstream profile. */
+  workstreamProfile?: 'hackbot-hq';
 }
 
 interface CreateSessionWithIdParams {
@@ -3521,6 +3523,9 @@ export class SessionService implements SessionLike {
         sandboxProfile: this.sessionSettings.sandboxProfile,
         hbCapToken: this.sessionSettings.hbCapToken,
       }),
+      ...(this.sessionSettings.workstreamProfile !== undefined && {
+        workstreamProfile: this.sessionSettings.workstreamProfile,
+      }),
     };
   }
 
@@ -5757,6 +5762,9 @@ export class SessionService implements SessionLike {
         ...(initialSettings.hbCapToken !== undefined && {
           hbCapToken: initialSettings.hbCapToken,
         }),
+      }),
+      ...(initialSettings?.workstreamProfile !== undefined && {
+        workstreamProfile: initialSettings.workstreamProfile,
       }),
       ...(tags ? { tags } : {}),
       // Preserve enabledToolIds from params or pending settings (set before session created)
@@ -10145,7 +10153,9 @@ export class SessionService implements SessionLike {
   public areBuiltinSkillsDisabled(): boolean {
     return (
       this.processDisableBuiltinSkills ||
-      this.currentSessionDisableBuiltinSkills
+      this.currentSessionDisableBuiltinSkills ||
+      // Daemon (Hackbot HQ, factory-deviations row 233).
+      this.sessionSettings.workstreamProfile === 'hackbot-hq'
     );
   }
 
@@ -10174,6 +10184,11 @@ export class SessionService implements SessionLike {
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token, if any. */
   public getHbCapToken(): string | undefined {
     return this.sessionSettings.hbCapToken;
+  }
+
+  /** Daemon (Hackbot HQ): this session's workstream profile, if any. */
+  public getWorkstreamProfile(): 'hackbot-hq' | undefined {
+    return this.sessionSettings.workstreamProfile;
   }
 
   public setDisableBuiltinSkills(disableBuiltinSkills: boolean): void {

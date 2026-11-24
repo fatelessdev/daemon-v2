@@ -3,7 +3,7 @@
 //! `uKd` R:861281, `mKd` R:861726). The dialog's folders, its folder check,
 //! Start and Discard come here as `droid_call` ops; the launch's state, the
 //! step it is on or why it failed, is kept per chat and published as
-//! `launches = { [chat] = { step, failed? } }` (and to the window as
+//! `launches = { [chat] = { step, failed?, hackbot } }` (and to the window as
 //! `chat.droid_launches`, which the message box reads: hook C1).
 //!
 //! Start makes the lead's chat and answers with it at once, so the dialog
@@ -35,7 +35,11 @@ pub const CHECK_DROID_FOLDER: &str = "CheckDroidFolder";
 pub const DROID_DEFAULTS: &str = "DroidDefaults";
 pub const LAUNCH_DROID_WORKSTREAM: &str = "LaunchDroidWorkstream";
 
-pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branches", "ws_branch_rule", "ws_checkout", "ws_start", "ws_discard"];
+pub const OPS: &[&str] = &["ws_folders", "ws_check_folder", "ws_branches", "ws_branch_rule", "ws_checkout", "ws_start", "ws_discard", "ws_host"];
+
+/// Daemon (Hackbot HQ): the team's airgap is bubblewrap's, so it starts
+/// only where the workstream's Droid daemon runs on Linux.
+pub const HACKBOT_NEEDS_LINUX: &str = "Hackbot HQ requires a Linux daemon host (bubblewrap airgap)";
 
 /// `DroidDaemonCall`'s three reads behind the branch field (`fpn`, `WOo`,
 /// `hpn`; R:844420, R:849253).
@@ -62,11 +66,14 @@ pub struct Form {
     /// was made on (`branches`, `list_git_branches`' answer).
     pub choice: Choice,
     pub listing: Listing,
+    /// Daemon (Hackbot HQ): the lead and its agents run as an autonomous
+    /// security-audit team (`hackbot`).
+    pub hackbot: bool,
 }
 
 impl Form {
     pub fn json(&self) -> Json {
-        json!({ "title": self.title, "symbol": self.symbol, "path": self.path, "space": self.space, "choice": self.choice.json() })
+        json!({ "title": self.title, "symbol": self.symbol, "path": self.path, "space": self.space, "choice": self.choice.json(), "hackbot": self.hackbot })
     }
 }
 
@@ -85,6 +92,9 @@ pub enum Op {
     Checkout(Switch),
     Start(Form),
     Discard { chat: String },
+    /// Daemon (Hackbot HQ): the host the workstream's Droid daemon runs on
+    /// (`ws_host`): `{ platform, gateway }`.
+    Host,
 }
 
 pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
@@ -121,11 +131,13 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
                     space: field("space"),
                     choice: Choice::from_json(&asked["choice"]),
                     listing: Listing::from_json(&asked["branches"]),
+                    hackbot: asked["hackbot"] == true,
                 })),
                 None => Err("Choose a working directory".into()),
             }
         }
         "ws_discard" => field("chat").map(|chat| Op::Discard { chat }).ok_or_else(|| "Which workstream?".to_string()),
+        "ws_host" => Ok(Op::Host),
         _ => return None,
     })
 }
@@ -252,7 +264,29 @@ pub fn launch_params(form: &Form) -> Json {
             params["pullFromOrigin"] = json!(true);
         }
     }
+    // Daemon (Hackbot HQ): the profile lives in Droid's session settings and
+    // the lead's tag, never in the chat's config (which syncs to every
+    // device); no capability secret is sent from here.
+    if form.hackbot {
+        params["workstreamProfile"] = json!("hackbot-hq");
+        params["sandboxProfile"] = json!("hackbot-airgap");
+        params["autonomyLevel"] = json!("high");
+        params["mcpServers"] = json!([]);
+        params["droidSession"] = json!({ "disableBuiltinSkills": true });
+    }
     params
+}
+
+/// Daemon (Hackbot HQ): `ws_host`'s answer from `DroidDefaults`, which the
+/// engine running the workstream's Droid daemon fills: `{ platform, gateway }`.
+pub fn host(defaults: &Json) -> Json {
+    json!({ "platform": defaults["platform"].as_str().unwrap_or_default(), "gateway": defaults["hackbotGateway"] == true })
+}
+
+/// Daemon (Hackbot HQ): why `form` can't start on the host `defaults`
+/// describes, if it can't.
+pub fn host_refusal(form: &Form, defaults: &Json) -> Option<&'static str> {
+    (form.hackbot && defaults["platform"] != "linux").then_some(HACKBOT_NEEDS_LINUX)
 }
 
 /// The engine calls after the lead started (`lead`, the launch's answer):
@@ -323,6 +357,10 @@ impl Launches {
     pub fn end(&mut self, chat: &str) -> Option<Form> {
         self.by_chat.remove(chat).map(|l| l.form)
     }
+    /// Daemon (Hackbot HQ): the chats of Hackbot HQ leads being launched.
+    pub fn hackbot(&self) -> impl Iterator<Item = &str> {
+        self.by_chat.iter().filter(|(_, l)| l.form.hackbot).map(|(chat, _)| chat.as_str())
+    }
     pub fn published(&self) -> Json {
         let mut out = serde_json::Map::new();
         for (chat, l) in &self.by_chat {
@@ -330,7 +368,8 @@ impl Launches {
                 Step::Connect => "connect",
                 Step::Start => "start",
             };
-            out.insert(chat.clone(), json!({ "step": step, "failed": l.failed }));
+            // (`hackbot`: the welcome block describes the audit team.)
+            out.insert(chat.clone(), json!({ "step": step, "failed": l.failed, "hackbot": l.form.hackbot }));
         }
         Json::Object(out)
     }
@@ -349,7 +388,7 @@ mod tests {
     /// and its branch label the worktree's when one was cut.
     #[test]
     fn a_launched_leads_chat_runs_where_its_session_works() {
-        let form = Form { title: "Kestrel".into(), symbol: None, path: "C:/work".into(), space: None, choice: Default::default(), listing: Default::default() };
+        let form = Form { title: "Kestrel".into(), symbol: None, path: "C:/work".into(), space: None, choice: Default::default(), listing: Default::default(), hackbot: false };
         for lead in [
             json!({ "sessionId": "s-1", "cwd": "C:/wt/d6/work", "branch": "droid/kestrel-task", "autonomyLevel": "medium" }),
             json!({ "sessionId": "s-2", "cwd": "C:/work", "branch": null }),
@@ -372,6 +411,37 @@ mod tests {
             let works = lead["cwd"].as_str().unwrap_or("C:/work");
             assert_eq!(bound, Some(json!(works)), "{lead}");
             assert_eq!(branch, lead["branch"].as_str().map(|b| json!(b)), "{lead}");
+        }
+    }
+
+    /// Daemon (Hackbot HQ): Start with the switch on asks Droid for the
+    /// team (profile, airgap, High autonomy, no built-in skills) and only on
+    /// a Linux host; with it off or absent the launch is Factory's, anywhere.
+    #[test]
+    fn a_hackbot_hq_start_asks_for_the_team_and_only_on_linux() {
+        const TEAM: [&str; 5] = ["workstreamProfile", "sandboxProfile", "autonomyLevel", "mcpServers", "droidSession"];
+        for hackbot in [json!(true), json!(false), Json::Null] {
+            let Some(Ok(Op::Start(form))) = call("ws_start", &json!({ "title": "Audit", "path": "C:/work", "hackbot": hackbot })) else {
+                panic!("no start: {hackbot}");
+            };
+            let params = launch_params(&form);
+            let on = hackbot == true;
+            for key in TEAM {
+                assert_eq!(params.get(key).is_some(), on, "{key} with hackbot {hackbot}");
+            }
+            if on {
+                assert_eq!(params["workstreamProfile"], "hackbot-hq");
+                assert_eq!(params["sandboxProfile"], "hackbot-airgap");
+                assert_eq!(params["autonomyLevel"], "high");
+                assert_eq!(params["mcpServers"], json!([]));
+                assert_eq!(params["droidSession"], json!({ "disableBuiltinSkills": true }));
+            }
+            assert!(!params.to_string().contains("hbCapToken"), "no capability secret");
+            assert!(params["config"]["modelOptions"].get("workstreamProfile").is_none(), "not in the synced chat config");
+            for (platform, refused) in [("linux", false), ("windows", on), ("macos", on)] {
+                assert_eq!(host_refusal(&form, &json!({ "platform": platform })), refused.then_some(HACKBOT_NEEDS_LINUX), "{platform}");
+            }
+            assert_eq!(host_refusal(&form, &json!({})), on.then_some(HACKBOT_NEEDS_LINUX), "an unknown host is refused");
         }
     }
 }

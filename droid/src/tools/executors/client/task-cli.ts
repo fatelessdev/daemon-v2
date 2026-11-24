@@ -107,6 +107,7 @@ import {
   isDroidAvailableInSession,
   isDelegatedTurnExitSession,
 } from '@/services/mission/sessionTags';
+import { getHackbotChildInheritance } from '@/services/mission-v2/profile';
 import { schedulePromptCachePromotion } from '@/services/promptCachePromotion';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -1209,6 +1210,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
           sandboxProfile: HACKBOT_AIRGAP_PROFILE,
           hbCapToken: getSessionService().getHbCapToken(),
         }),
+        ...getHackbotChildInheritance('task'),
       };
       return childAdapter.initializeSession({
         ...initParams,
