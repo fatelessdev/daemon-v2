@@ -245,6 +245,11 @@ import {
 } from '@/runtime/agent/AgentRuntimeScope';
 import { AgentCrashSignal, AgentProcessHostKind } from '@/runtime/agent/enums';
 import type { AgentProcessHost } from '@/runtime/agent/types';
+import {
+  HACKBOT_AIRGAP_PROFILE,
+  isHackbotAirgapSession,
+  resolveAirgapRestrictToolIds,
+} from '@/sandbox/hackbotAirgap';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import {
   BTW_FORK_COPY_BOUNDARY,
@@ -3609,7 +3614,16 @@ export class JsonRpcStreamingExecRunner {
     // tools). resolveToolSelection skips unknown entries via
     // `ignoreUnknownRestrictTools` and collapses the allowlist to empty rather
     // than falling through to "unrestricted".
-    const restrictToolIds = sessionService.getRestrictToolIds();
+    // Daemon (Hackbot ADR-0003): an airgapped session's allowlist is never
+    // open; it is the caller's list cut to the tiers its role allows.
+    const restrictToolIds = isHackbotAirgapSession(sessionService)
+      ? resolveAirgapRestrictToolIds(
+          sessionService.getRestrictToolIds(),
+          getMissionV2SessionTagMetadata(
+            sessionService.getCurrentSessionTags()
+          )?.kind
+        )
+      : sessionService.getRestrictToolIds();
 
     // Session `enabledToolIds` is always additive opt-in — each gated tool
     // turns itself on via its own isToolEnabled check. Only `disabledToolIds`
@@ -3708,6 +3722,10 @@ export class JsonRpcStreamingExecRunner {
         blockOnMcpLoad,
         autoRejectPermissionRequests,
         disableBuiltinSkills,
+        allowedSkills,
+        droidShieldEnabled,
+        sandboxProfile,
+        hbCapToken,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
       } = request.params;
@@ -3781,6 +3799,12 @@ export class JsonRpcStreamingExecRunner {
           ...(disableBuiltinSkills !== undefined
             ? { disableBuiltinSkills }
             : {}),
+          ...(allowedSkills !== undefined ? { allowedSkills } : {}),
+          ...(droidShieldEnabled !== undefined ? { droidShieldEnabled } : {}),
+          ...(sandboxProfile !== undefined && {
+            sandboxProfile,
+            ...(hbCapToken !== undefined && { hbCapToken }),
+          }),
           initialSettings: {
             ...(!hasDecoupledAutonomyFields &&
               autonomyMode !== undefined && { autonomyMode }),
@@ -3896,8 +3920,13 @@ export class JsonRpcStreamingExecRunner {
         );
       }
 
-      // Register SDK-provided MCP servers (mirrors ACP adapter pattern)
-      if (request.params.mcpServers && request.params.mcpServers.length > 0) {
+      // Register SDK-provided MCP servers (mirrors ACP adapter pattern).
+      // Daemon (Hackbot ADR-0003): an airgapped session registers none.
+      if (
+        request.params.mcpServers &&
+        request.params.mcpServers.length > 0 &&
+        sandboxProfile !== HACKBOT_AIRGAP_PROFILE
+      ) {
         const mcpService = getMcpService();
         await mcpService.start();
         const clientConfigs = mergeJsonRpcMcpConfigs(
@@ -4090,8 +4119,13 @@ export class JsonRpcStreamingExecRunner {
     await snapshotService.initialize();
     await snapshotService.startSession(sessionId);
 
-    // Register SDK-provided MCP servers (mirrors ACP adapter pattern)
-    if (request.params.mcpServers && request.params.mcpServers.length > 0) {
+    // Register SDK-provided MCP servers (mirrors ACP adapter pattern).
+    // Daemon (Hackbot ADR-0003): an airgapped session registers none.
+    if (
+      request.params.mcpServers &&
+      request.params.mcpServers.length > 0 &&
+      !isHackbotAirgapSession()
+    ) {
       const mcpService = getMcpService();
       await mcpService.start();
       const clientConfigs = mergeJsonRpcMcpConfigs(

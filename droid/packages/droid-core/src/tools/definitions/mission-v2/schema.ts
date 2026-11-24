@@ -9,7 +9,18 @@ import {
   MissionAgentAttentionKind,
 } from '@factory/common/session';
 
+import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
+
 import type { InputJSONSchema } from '../../types';
+
+/** Daemon (Hackbot ADR-0003): where a spawned agent's folder comes from. */
+export const SpawnAgentIsolationSchema = z.enum([
+  'shared',
+  'worktree',
+  'clean-clone',
+]);
+export type SpawnAgentIsolation = z.infer<typeof SpawnAgentIsolationSchema>;
 
 /**
  * Tool inputs are fixed: the machine list lives in the workstream brief in the
@@ -43,6 +54,64 @@ export const SpawnAgentBaseInputSchema = z
       .optional()
       .describe(
         "A machine label from the workstream brief. Omit to use the brief's default machine."
+      ),
+    // Daemon (Hackbot ADR-0003): per-agent launch options. Every one is
+    // optional and, omitted, leaves the spawn exactly as Factory's.
+    model: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe(
+        "A model id for this agent alone. Omit to start it on the workstream's agent model; a later change to the workstream's agent model still switches it."
+      ),
+    reasoningEffort: z
+      .nativeEnum(ReasoningEffort)
+      .optional()
+      .describe(
+        "Reasoning effort for this agent alone. Omit for the workstream's agent effort."
+      ),
+    allowedSkills: z
+      .array(z.string().trim().min(1))
+      .optional()
+      .describe(
+        'The only skill names this agent may use (an empty list allows none). Omit to give it every skill.'
+      ),
+    allowedTools: z
+      .array(z.string().trim().min(1))
+      .optional()
+      .describe(
+        'The only tool ids this agent may use. Omit to give it the usual tools.'
+      ),
+    toolExecutionMode: z
+      .nativeEnum(ToolExecutionMode)
+      .optional()
+      .describe(
+        'direct_only exposes tools directly; script_only only through Script. Omit to resolve it from the model.'
+      ),
+    droidShieldEnabled: z
+      .boolean()
+      .optional()
+      .describe(
+        "false turns off Droid Shield's secret scan on this agent's git commands. Omit to follow the user's setting."
+      ),
+    isolation: SpawnAgentIsolationSchema.optional().describe(
+      "Where the agent works. shared (the default): the orchestrator's folder. worktree: a new git worktree of that repository. clean-clone: a fresh local clone of it, on this machine only."
+    ),
+    detachSpace: z
+      .boolean()
+      .optional()
+      .describe(
+        "true keeps the agent out of the workstream's shared folder and out of your folder. Needs isolation worktree or clean-clone (worktree when omitted)."
+      ),
+    maxDelegationDepth: z
+      .number()
+      .int()
+      .min(0)
+      .max(1)
+      .optional()
+      .describe(
+        'How deep the agent may delegate: 0 takes away its Task tool; 1 (the default) lets it run subagents.'
       ),
   })
   .strict();

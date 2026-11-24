@@ -36,6 +36,10 @@ import {
   getAgentRuntimeScope,
   getAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  isHackbotAirgapSession,
+  wrapAirgapShellCommand,
+} from '@/sandbox/hackbotAirgap';
 import { consumeDeniedDomains } from '@/sandbox/SandboxPermissionPrompt';
 import {
   deliverBackgroundExecuteCompletion,
@@ -545,7 +549,11 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         // Sandbox command wrapping for fire-and-forget
         let bgCommand = command;
         const bgSandboxService = getSandboxService();
-        if (
+        // Daemon (Hackbot ADR-0003): bubblewrap replaces SRT and its proxy;
+        // the airgap has no network to proxy.
+        if (isHackbotAirgapSession()) {
+          bgCommand = wrapAirgapShellCommand(command, cwd);
+        } else if (
           bgSandboxService.isEnabled() &&
           bgSandboxService.getMode() === SandboxMode.PerCommand
         ) {
@@ -799,7 +807,9 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       let execCommand = command;
       let sandboxEnv: Array<{ name: string; value: string }> | undefined;
       const sandboxService = getSandboxService();
-      if (
+      if (isHackbotAirgapSession()) {
+        execCommand = wrapAirgapShellCommand(command, cwd);
+      } else if (
         sandboxService.isEnabled() &&
         sandboxService.getMode() === SandboxMode.PerCommand
       ) {

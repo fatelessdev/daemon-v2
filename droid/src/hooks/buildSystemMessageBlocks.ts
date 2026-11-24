@@ -216,7 +216,15 @@ export function buildSystemMessageBlocks({
     if (isMissionV2LedgerOn(missionIdentity)) {
       pushBlock(getBuiltinSkillDefinitions().missionLedger.systemPrompt);
     }
-    pushBlock(MISSION_SHARED_FOLDER_GUIDANCE);
+    // Daemon (Hackbot ADR-0003): a detached agent has no shared folder.
+    if (
+      !(
+        missionIdentity.kind === MissionV2SessionKind.Agent &&
+        missionIdentity.detachedSpace
+      )
+    ) {
+      pushBlock(MISSION_SHARED_FOLDER_GUIDANCE);
+    }
   }
   // Block text carries content only. Separation between blocks belongs to the
   // provider send path, which is the only layer that knows whether the target

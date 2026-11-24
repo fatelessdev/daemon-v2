@@ -40,10 +40,27 @@ function withEffectiveEnabled(skill: Skill, enabled: boolean): Skill {
   return { ...skill, metadata: { ...skill.metadata, enabled } };
 }
 
+/**
+ * Daemon (Hackbot ADR-0003): the session's skill allowlist. Undefined leaves
+ * resolution exactly as Factory's; a set (even an empty one) keeps only the
+ * skills whose sanitized names it holds, as if no other skill existed: they
+ * appear in no record, collision or effective list.
+ */
+export interface ResolveEffectiveSkillsAllowlist {
+  allowedSkills?: ReadonlySet<string>;
+}
+
 export function resolveEffectiveSkills(
-  params: ResolveEffectiveSkillsParams
+  params: ResolveEffectiveSkillsParams & ResolveEffectiveSkillsAllowlist
 ): EffectiveSkillsResolution {
   const { buckets, disabledSkills } = params;
+  const allowedNames = params.allowedSkills
+    ? new Set(
+        [...params.allowedSkills]
+          .map((name) => sanitizeSkillName(name))
+          .filter((name) => name !== '')
+      )
+    : undefined;
 
   const collisions: WithinBucketCollision[] = [];
 
@@ -58,6 +75,9 @@ export function resolveEffectiveSkills(
 
     for (const skill of input.skills) {
       const name = sanitizeSkillName(skill.metadata.name);
+      // Outside the session's allowlist a skill does not exist here (an
+      // unnamed skill can never be allowed).
+      if (allowedNames && !allowedNames.has(name)) continue;
       // Effectively-unnamed skills (name sanitizes to '') have no join
       // identity: they never dedupe, collide, win, or shadow — each one
       // surfaces individually as Invalid in step 3.

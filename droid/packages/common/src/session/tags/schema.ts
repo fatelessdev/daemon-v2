@@ -221,6 +221,12 @@ export const MissionV2SessionTagMetadataSchema = z.discriminatedUnion('kind', [
      * identity.
      */
     listenerItem: ListenerItemFromTagSchema.optional().catch(undefined),
+    /**
+     * Daemon (Hackbot ADR-0003): an agent `SpawnAgent` started with
+     * `detachSpace`. It never attaches to the workstream's shared space,
+     * not even through the orchestrator's attachment. Set once at spawn.
+     */
+    detachedSpace: MissionV2LedgerFromTagSchema,
   })
     /**
      * On an agent, the orchestrator's agent settings it last took up, so a

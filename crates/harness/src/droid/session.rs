@@ -437,8 +437,18 @@ impl Runner {
         settings
     }
 
-    /// Zeron's MCP server, added to the session beside the user's own.
+    /// Zeron's MCP server, added to the session beside the user's own. None
+    /// for a session its `droidSession` airgaps (Daemon, Hackbot ADR-0003):
+    /// that session has no MCP servers at all.
     fn mcp_servers(&self) -> Option<Value> {
+        let airgapped = self
+            .request
+            .model_options
+            .get(zeron_proto::mission::DROID_SESSION_OPTION)
+            .is_some_and(|launch| launch["sandboxProfile"] == super::HACKBOT_AIRGAP);
+        if airgapped {
+            return None;
+        }
         let mcp = self.request.mcp.as_ref()?;
         Some(json!([{
             "name": mcp.name,
@@ -563,6 +573,9 @@ impl Runner {
         params["cwd"] = json!(self.request.cwd);
         if let Some(servers) = self.mcp_servers() {
             params["mcpServers"] = servers;
+        }
+        if params["sandboxProfile"] == super::HACKBOT_AIRGAP {
+            params["mcpServers"] = json!([]);
         }
         let opened = self.call("daemon.initialize_session", params, backlog).await?;
         self.session = string(&opened, "sessionId").to_owned();

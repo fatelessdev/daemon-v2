@@ -79,6 +79,10 @@ import { FILE_MOD_TOOL_IDS } from '@/hooks/segmentToolUsesByConcurrency';
 import { getI18n } from '@/i18n';
 import { getAllowedModelIds } from '@/models/availability';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  HACKBOT_AIRGAP_PROFILE,
+  isHackbotAirgapSession,
+} from '@/sandbox/hackbotAirgap';
 import { TOOL_EXECUTION_HEARTBEAT_INTERVAL_MS } from '@/services/constants';
 import { ChildSessionInactivityError } from '@/services/daemon/errors';
 import { getRemoteComputerDaemonService } from '@/services/daemon/RemoteComputerDaemonService';
@@ -1199,6 +1203,12 @@ export class TaskCliExecutor implements ClientToolExecutor<
         sessionSource: effectiveConfig.sessionSource,
         sessionLocation: effectiveConfig.sessionLocation,
         ...(disableBuiltinSkills !== undefined && { disableBuiltinSkills }),
+        // Daemon (Hackbot ADR-0003): a subagent of an airgapped run is
+        // airgapped too.
+        ...(isHackbotAirgapSession() && {
+          sandboxProfile: HACKBOT_AIRGAP_PROFILE,
+          hbCapToken: getSessionService().getHbCapToken(),
+        }),
       };
       return childAdapter.initializeSession({
         ...initParams,

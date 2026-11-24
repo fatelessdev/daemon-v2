@@ -103,6 +103,7 @@ import { ScriptRunError } from '@/repl/worker/errors';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { handleAllowAlways } from '@/sandbox/allowAlwaysPersistence';
 import { SandboxPromptResult } from '@/sandbox/enums';
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
 import {
   setSandboxDomainRequestFn,
   requestSandboxPermission,
@@ -1771,7 +1772,12 @@ export class ToolExecutor {
 
         // Update SRT's domain prompt delegate so Execute tool's network
         // requests can trigger interactive prompts through the proxy.
-        setSandboxDomainRequestFn(requestPermissionFn ?? null);
+        // Daemon (Hackbot ADR-0003): an airgapped session has no network to
+        // ask for, and nobody answers its prompts; with no delegate a domain
+        // ask is refused at once rather than after DOMAIN_PROMPT_TIMEOUT_MS.
+        setSandboxDomainRequestFn(
+          isHackbotAirgapSession() ? null : (requestPermissionFn ?? null)
+        );
 
         const runTool = () =>
           executeTool(toolUse.name, toolUse.input, toolUse, {

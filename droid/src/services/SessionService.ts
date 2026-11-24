@@ -809,6 +809,14 @@ interface CreateSessionInitialSettings {
   allowSubagentsInScripts?: boolean;
   systemPrompt?: SystemPromptConfig;
   standardModelsToRestoreWhenUsageIsAvailable?: StandardModelsToRestore;
+  /** Daemon (Hackbot ADR-0003): the session's skill allowlist. */
+  allowedSkills?: string[];
+  /** Daemon (Hackbot ADR-0003): the session's Droid Shield override. */
+  droidShieldEnabled?: boolean;
+  /** Daemon (Hackbot ADR-0003): the session's sandbox profile. */
+  sandboxProfile?: 'hackbot-airgap';
+  /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
+  hbCapToken?: string;
 }
 
 interface CreateSessionWithIdParams {
@@ -3500,6 +3508,19 @@ export class SessionService implements SessionLike {
       // when usage resets, as this session would have.
       standardModelsToRestoreWhenUsageIsAvailable:
         this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable,
+      // The successor is the same conversation, so it keeps the same skill
+      // allowlist and Droid Shield choice.
+      ...(this.sessionSettings.allowedSkills !== undefined && {
+        allowedSkills: this.sessionSettings.allowedSkills,
+      }),
+      ...(this.sessionSettings.droidShieldEnabled !== undefined && {
+        droidShieldEnabled: this.sessionSettings.droidShieldEnabled,
+      }),
+      // An airgapped run stays airgapped across the handoff.
+      ...(this.sessionSettings.sandboxProfile !== undefined && {
+        sandboxProfile: this.sessionSettings.sandboxProfile,
+        hbCapToken: this.sessionSettings.hbCapToken,
+      }),
     };
   }
 
@@ -5722,6 +5743,20 @@ export class SessionService implements SessionLike {
       ...(initialSettings?.standardModelsToRestoreWhenUsageIsAvailable && {
         standardModelsToRestoreWhenUsageIsAvailable:
           initialSettings.standardModelsToRestoreWhenUsageIsAvailable,
+      }),
+      // Daemon (Hackbot ADR-0003): kept in the session's own settings file,
+      // never in the user's settings, so a load restores them.
+      ...(initialSettings?.allowedSkills !== undefined && {
+        allowedSkills: [...initialSettings.allowedSkills],
+      }),
+      ...(initialSettings?.droidShieldEnabled !== undefined && {
+        droidShieldEnabled: initialSettings.droidShieldEnabled,
+      }),
+      ...(initialSettings?.sandboxProfile !== undefined && {
+        sandboxProfile: initialSettings.sandboxProfile,
+        ...(initialSettings.hbCapToken !== undefined && {
+          hbCapToken: initialSettings.hbCapToken,
+        }),
       }),
       ...(tags ? { tags } : {}),
       // Preserve enabledToolIds from params or pending settings (set before session created)
@@ -10112,6 +10147,33 @@ export class SessionService implements SessionLike {
       this.processDisableBuiltinSkills ||
       this.currentSessionDisableBuiltinSkills
     );
+  }
+
+  /**
+   * Daemon (Hackbot ADR-0003): the skill names this session may use, or
+   * undefined when it may use every skill.
+   */
+  public getAllowedSkills(): ReadonlySet<string> | undefined {
+    const allowed = this.sessionSettings.allowedSkills;
+    return allowed === undefined ? undefined : new Set(allowed);
+  }
+
+  /**
+   * Daemon (Hackbot ADR-0003): this session's Droid Shield override, or
+   * undefined when `general.enableDroidShield` decides.
+   */
+  public getDroidShieldEnabled(): boolean | undefined {
+    return this.sessionSettings.droidShieldEnabled;
+  }
+
+  /** Daemon (Hackbot ADR-0003): this session's sandbox profile, if any. */
+  public getSandboxProfile(): 'hackbot-airgap' | undefined {
+    return this.sessionSettings.sandboxProfile;
+  }
+
+  /** Daemon (Hackbot ADR-0003): the airgap run's capability token, if any. */
+  public getHbCapToken(): string | undefined {
+    return this.sessionSettings.hbCapToken;
   }
 
   public setDisableBuiltinSkills(disableBuiltinSkills: boolean): void {

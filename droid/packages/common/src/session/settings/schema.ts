@@ -233,6 +233,33 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   restrictToolIds: z.array(z.string()).optional(),
 
   /**
+   * Daemon (Hackbot ADR-0003): per-session skill allowlist. When set, only
+   * skills with these names resolve in this session (an empty list allows
+   * none); absent, every skill resolves as before.
+   */
+  allowedSkills: z.array(z.string()).optional(),
+
+  /**
+   * Daemon (Hackbot ADR-0003): per-session Droid Shield override. Absent,
+   * the session follows `general.enableDroidShield`.
+   */
+  droidShieldEnabled: z.boolean().optional(),
+
+  /**
+   * Daemon (Hackbot ADR-0003): the session's own sandbox profile, set once at
+   * creation. `hackbot-airgap` confines this session's tools
+   * (`src/sandbox/hackbotAirgap.ts`) without touching the process-wide
+   * `general.sandbox` other sessions run under.
+   */
+  sandboxProfile: z.literal('hackbot-airgap').optional(),
+
+  /**
+   * Daemon (Hackbot ADR-0003): the run's Hackbot capability token, handed to
+   * `hackbot-airgap` commands as `HB_CAP_TOKEN` and to nothing else.
+   */
+  hbCapToken: z.string().optional(),
+
+  /**
    * Current direct-tool and Script exposure. Resolved from the active model
    * at creation and at each turn boundary after a model switch, so it may
    * change between turns. Resume keeps the saved value.

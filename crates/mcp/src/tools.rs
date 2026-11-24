@@ -171,7 +171,8 @@ fn catalog() -> Vec<ToolDef> {
                     "cloud": { "type": "boolean", "default": false, "description": "Run on a Cloud machine of its own (cloning the project's GitHub repository) instead of the project's device. From a Cloud chat, the child clones the same repository; without cloud it shares this machine, unless device or project names another of the person's devices." },
                     "prompt": { "type": "string", "description": "First message to send right away." },
                     "wait": { "type": "boolean", "default": false, "description": "With prompt: block until the first turn finishes and return the reply." },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 },
+                    "droid_session": { "type": "object", "description": "Droid harness only: extra fields its new session starts with, such as {\"allowedSkills\": [\"name\"], \"droidShieldEnabled\": false}." }
                 }
             }),
         },
@@ -701,6 +702,11 @@ struct CreateChatArgs {
     #[serde(default)]
     wait: bool,
     timeout_secs: Option<u64>,
+    /// Daemon (Hackbot ADR-0003): extra `initialize_session` fields for a
+    /// Droid chat's fresh session (`allowedSkills`, `droidShieldEnabled`,
+    /// `restrictToolIds`, ...), kept as the chat's
+    /// [`zeron_proto::mission::DROID_SESSION_OPTION`].
+    droid_session: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -1301,11 +1307,26 @@ impl Tools {
                 "{harness:?} on device {device_id} has no plan mode"
             );
         }
+        // Daemon (Hackbot ADR-0003): only the Droid driver reads this option.
+        anyhow::ensure!(
+            args.droid_session.is_none() || harness == HarnessId::Droid,
+            "droid_session is for the Droid harness, not {harness:?}"
+        );
+        let model_options = args
+            .droid_session
+            .clone()
+            .map(|session| {
+                serde_json::Map::from_iter([(
+                    zeron_proto::mission::DROID_SESSION_OPTION.to_owned(),
+                    Value::Object(session),
+                )])
+            })
+            .unwrap_or_default();
         let config = ChatConfig {
             harness,
             model: args.model.clone(),
             reasoning,
-            model_options: Default::default(),
+            model_options,
             sandbox,
             access,
             plan: args.plan,

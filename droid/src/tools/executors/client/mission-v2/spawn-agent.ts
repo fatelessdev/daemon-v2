@@ -1,3 +1,9 @@
+import { execFile } from 'child_process';
+import fs from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
+import { promisify } from 'util';
+
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   MissionMachineTargetKind,
@@ -12,12 +18,18 @@ import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { clampAutonomyLevelToMax } from '@factory/utils/autonomy';
 import { getComputerStartFolder } from '@factory/utils/computers';
+import { buildWorktreePromptSlug } from '@factory/utils/git';
+import { taskCliTool } from '@factory/droid-core/tools/definitions/cli/taskCli';
 import {
   getMissionV2SessionTagMetadata,
   getMissionV2SpaceId,
   upsertMissionV2SessionTag,
 } from '@factory/utils/session';
 
+import {
+  HACKBOT_AIRGAP_PROFILE,
+  isHackbotAirgapSession,
+} from '@/sandbox/hackbotAirgap';
 import { DelegationCore } from '@/services/delegation/DelegationCore';
 import { recordMissionAgentTitle } from '@/services/mission-v2/agentTitles';
 import { MissionAgentSpawnPhase } from '@/services/mission-v2/enums';
@@ -55,6 +67,7 @@ import type {
   SpawnAgentInput,
   SpawnAgentResult,
 } from '@factory/droid-core/tools/definitions';
+import type { SpawnAgentIsolation } from '@factory/droid-core/tools/definitions/mission-v2/schema';
 import type {
   ClientToolExecutor,
   DraftToolFeedback,
@@ -84,6 +97,77 @@ function toTaggedListenerItem(item: ListenerItem): ListenerItem {
   };
 }
 
+/**
+ * Daemon (Hackbot ADR-0003): the per-agent launch options `SpawnAgent`
+ * takes beyond Factory's. All omitted, the spawn is exactly Factory's.
+ */
+export type AgentLaunchOptions = Pick<
+  SpawnAgentInput,
+  | 'model'
+  | 'reasoningEffort'
+  | 'allowedSkills'
+  | 'allowedTools'
+  | 'toolExecutionMode'
+  | 'droidShieldEnabled'
+  | 'isolation'
+  | 'detachSpace'
+  | 'maxDelegationDepth'
+>;
+
+const execFileAsync = promisify(execFile);
+
+/** The repository `cwd` is in, or a refusal naming the isolation asked for. */
+async function requireGitRepoRoot(
+  cwd: string,
+  isolation: SpawnAgentIsolation
+): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['rev-parse', '--show-toplevel'],
+      { cwd }
+    );
+    const root = stdout.trim();
+    if (root) return root;
+  } catch {
+    // Not a repository; refused below.
+  }
+  throw new MetaError(
+    `isolation "${isolation}" needs the workstream's folder to be in a git repository, and ${cwd} is not. Spawn the agent with isolation "shared" instead.`,
+    { reason: 'agent_isolation_not_a_repository' }
+  );
+}
+
+/**
+ * A fresh local clone of the repository `cwd` is in, made before the agent's
+ * session exists so the session starts there. Only committed history comes
+ * along: nothing untracked or uncommitted in the orchestrator's checkout.
+ */
+async function createCleanClone(
+  cwd: string,
+  sessionId: string
+): Promise<string> {
+  const repoRoot = await requireGitRepoRoot(cwd, 'clean-clone');
+  const clonePath = path.join(tmpdir(), 'droid-clean-clones', sessionId);
+  await fs.promises.mkdir(path.dirname(clonePath), { recursive: true });
+  try {
+    await execFileAsync('git', [
+      'clone',
+      '--quiet',
+      '--no-hardlinks',
+      '--',
+      repoRoot,
+      clonePath,
+    ]);
+  } catch (error) {
+    throw new MetaError(
+      `Could not clone ${repoRoot} for the agent: ${error instanceof Error ? error.message : String(error)}`,
+      { reason: 'agent_clean_clone_failed', cause: error }
+    );
+  }
+  return clonePath;
+}
+
 /** The steps of one agent spawn, reporting each phase as it starts. */
 async function startMissionAgentSession({
   identity,
@@ -95,6 +179,7 @@ async function startMissionAgentSession({
   listenerId,
   listenerItem,
   requestedAutonomyLevel,
+  launch,
   progress,
 }: {
   identity: Extract<
@@ -110,8 +195,20 @@ async function startMissionAgentSession({
   /** The listener's item the agent handles; only with `listenerId`. */
   listenerItem: ListenerItem | undefined;
   requestedAutonomyLevel: AutonomyLevel | undefined;
+  launch: AgentLaunchOptions;
   progress: MissionAgentSpawnProgress;
 }): Promise<string> {
+  // A detached agent must not work in the orchestrator's folder, where the
+  // orchestrator's notes are; it gets a worktree unless asked for a clone.
+  const detachSpace = launch.detachSpace === true;
+  const isolation: SpawnAgentIsolation =
+    launch.isolation ?? (detachSpace ? 'worktree' : 'shared');
+  if (detachSpace && isolation === 'shared') {
+    throw new MetaError(
+      'detachSpace keeps the agent away from the orchestrator\'s files, so it cannot share the orchestrator\'s folder. Spawn it with isolation "worktree" or "clean-clone".',
+      { reason: 'detached_agent_shared_folder' }
+    );
+  }
   const machine = resolveSpawnAgentMachine({
     machines: identity.machines,
     defaultMachineLabel: identity.defaultMachineLabel,
@@ -177,6 +274,12 @@ async function startMissionAgentSession({
     target?.kind === MissionMachineTargetKind.Template ||
     (target?.kind === MissionMachineTargetKind.Computer &&
       target.computerId !== localComputerId);
+  if (runsElsewhere && isolation === 'clean-clone') {
+    throw new MetaError(
+      'isolation "clean-clone" clones on the orchestrator\'s machine, so it cannot run on another machine. Use isolation "worktree" there, or omit target.',
+      { reason: 'agent_clean_clone_remote' }
+    );
+  }
   progress.setTarget(
     runsElsewhere && target ? target.kind : MissionMachineTargetKind.Local
   );
@@ -194,12 +297,38 @@ async function startMissionAgentSession({
         : undefined;
   // The agent attaches to the Mission's shared space from its own tag,
   // which works on any machine, and the tag is never updated after spawn;
-  // finish creating the space first, even inside the retry delay.
-  progress.enter(MissionAgentSpawnPhase.PrepareSpace);
-  await getSpaceSyncService().prepareMissionSession(identity.missionId, {
-    ignoreRetryDelay: true,
-  });
-  const spaceId = getMissionV2SpaceId(sessionService.getCurrentSessionTags());
+  // finish creating the space first, even inside the retry delay. A
+  // detached agent (Daemon, Hackbot ADR-0003) never attaches, so neither
+  // the space nor its id is touched for it.
+  let spaceId: string | undefined;
+  if (!detachSpace) {
+    progress.enter(MissionAgentSpawnPhase.PrepareSpace);
+    await getSpaceSyncService().prepareMissionSession(identity.missionId, {
+      ignoreRetryDelay: true,
+    });
+    spaceId = getMissionV2SpaceId(sessionService.getCurrentSessionTags());
+  }
+  const baseCwd = computer
+    ? getComputerStartFolder(computer)
+    : dependencies.workingDirectoryFullPath;
+  // Daemon (Hackbot ADR-0003): the agent's isolated folder exists before its
+  // session does, so the session starts in it. A clone is made here; a
+  // worktree is made by the target daemon from `worktree: true`, which it
+  // resolves before it starts the session (Factory's own worktree launch).
+  if (isolation === 'worktree' && !computer) {
+    await requireGitRepoRoot(baseCwd, isolation);
+  }
+  const cwd =
+    isolation === 'clean-clone'
+      ? await createCleanClone(baseCwd, sessionId)
+      : baseCwd;
+  // The agent starts on its own pick when given one; its tag still records
+  // the workstream's settings as taken up, so only a later change to those
+  // switches it.
+  const modelId = launch.model ?? agentModel;
+  const reasoningEffort = launch.reasoningEffort ?? agentReasoningEffort;
+  const disabledToolIds =
+    launch.maxDelegationDepth === 0 ? [taskCliTool.id] : undefined;
   const core = new DelegationCore(computer);
   if (dependencies.abortSignal?.aborted) throw new ToolAbortError();
   progress.enter(MissionAgentSpawnPhase.Connect);
@@ -207,9 +336,12 @@ async function startMissionAgentSession({
   progress.enter(MissionAgentSpawnPhase.SessionInit);
   await core.initializeSession({
     sessionId,
-    cwd: computer
-      ? getComputerStartFolder(computer)
-      : dependencies.workingDirectoryFullPath,
+    cwd,
+    ...(isolation === 'worktree' && {
+      worktree: true,
+      // Named as the workstream lead's own worktree launch names it.
+      worktreePromptSlug: buildWorktreePromptSlug(title),
+    }),
     title,
     tags: upsertMissionV2SessionTag(undefined, {
       metadata: {
@@ -228,7 +360,9 @@ async function startMissionAgentSession({
         // Taken up at spawn, so the agent's turns switch only on a later change.
         ...(agentModel !== undefined && { agentModel }),
         ...(agentReasoningEffort !== undefined && { agentReasoningEffort }),
+        ...(detachSpace && { detachedSpace: true as const }),
       },
+      // Undefined for a detached agent, so its tag names no space.
       spaceId,
       // What the agent follows until it reads the orchestrator's own record.
       cloudSync: getSettingsService().getCloudSessionSyncConsent().enabled,
@@ -238,16 +372,33 @@ async function startMissionAgentSession({
       callingSessionId: identity.missionId,
       callingToolUseId: dependencies.toolCallId,
     },
-    ...(agentModel !== undefined && { modelId: agentModel }),
-    ...(agentReasoningEffort !== undefined && {
-      reasoningEffort: agentReasoningEffort,
-    }),
+    ...(modelId !== undefined && { modelId }),
+    ...(reasoningEffort !== undefined && { reasoningEffort }),
     // Agents run as plain autonomous sessions, not in Mission mode like the
     // orchestrator.
     interactionMode: DroidInteractionMode.Auto,
     autonomyLevel,
     autoRejectPermissionRequests,
     ...(disableBuiltinSkills !== undefined && { disableBuiltinSkills }),
+    // Daemon (Hackbot ADR-0003): per-agent options, each only when given.
+    ...(launch.allowedSkills !== undefined && {
+      allowedSkills: launch.allowedSkills,
+    }),
+    ...(launch.droidShieldEnabled !== undefined && {
+      droidShieldEnabled: launch.droidShieldEnabled,
+    }),
+    ...(launch.toolExecutionMode !== undefined && {
+      toolExecutionMode: launch.toolExecutionMode,
+    }),
+    ...(launch.allowedTools !== undefined && {
+      restrictToolIds: launch.allowedTools,
+    }),
+    ...(disabledToolIds !== undefined && { disabledToolIds }),
+    // An agent of an airgapped workstream is airgapped too.
+    ...(isHackbotAirgapSession(sessionService) && {
+      sandboxProfile: HACKBOT_AIRGAP_PROFILE,
+      hbCapToken: sessionService.getHbCapToken(),
+    }),
     sessionSource,
     sessionLocation,
   });
@@ -296,6 +447,7 @@ export async function spawnMissionAgent({
   listenerId,
   listenerItem,
   autonomyLevel: requestedAutonomyLevel,
+  launch = {},
   preflight,
 }: {
   identity: MissionV2SessionTagMetadata;
@@ -310,6 +462,8 @@ export async function spawnMissionAgent({
   listenerItem?: ListenerItem;
   /** Replaces the level inherited from the orchestrator. */
   autonomyLevel?: AutonomyLevel;
+  /** Daemon (Hackbot ADR-0003): `SpawnAgent`'s per-agent launch options. */
+  launch?: AgentLaunchOptions;
   /**
    * The caller's own checks, run inside the tracked spawn so a refusal
    * counts as a failed spawn.
@@ -333,6 +487,7 @@ export async function spawnMissionAgent({
         listenerId,
         listenerItem,
         requestedAutonomyLevel,
+        launch,
         progress,
       });
     }
@@ -384,6 +539,17 @@ async function spawnAgent({
     target: parameters.target,
     listenerId,
     listenerItem,
+    launch: {
+      model: parameters.model,
+      reasoningEffort: parameters.reasoningEffort,
+      allowedSkills: parameters.allowedSkills,
+      allowedTools: parameters.allowedTools,
+      toolExecutionMode: parameters.toolExecutionMode,
+      droidShieldEnabled: parameters.droidShieldEnabled,
+      isolation: parameters.isolation,
+      detachSpace: parameters.detachSpace,
+      maxDelegationDepth: parameters.maxDelegationDepth,
+    },
     // A listener item agent runs unattended, so it starts at High whatever
     // level the user runs the orchestrator at.
     ...(listenerId !== undefined && {

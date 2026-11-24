@@ -256,6 +256,14 @@ export interface CreateSessionParams {
   autoRejectPermissionRequests?: boolean;
   /** When true, Factory-provided builtin skills are unavailable. */
   disableBuiltinSkills?: boolean;
+  /** Daemon (Hackbot ADR-0003): persisted per-session skill allowlist. */
+  allowedSkills?: string[];
+  /** Daemon (Hackbot ADR-0003): persisted per-session Droid Shield override. */
+  droidShieldEnabled?: boolean;
+  /** Daemon (Hackbot ADR-0003): persisted per-session sandbox profile. */
+  sandboxProfile?: 'hackbot-airgap';
+  /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
+  hbCapToken?: string;
 }
 
 /**
@@ -795,9 +803,31 @@ export class SessionController {
           })
         : params.tags;
 
-    const serviceInitialSettings = params.initialSettings
+    const baseInitialSettings = params.initialSettings
       ? toSessionServiceInitialSettings(params.initialSettings)
       : undefined;
+    // Daemon (Hackbot ADR-0003): baked into the session's first settings
+    // write with the rest, so they persist and survive a compaction handoff.
+    const serviceInitialSettings =
+      params.allowedSkills !== undefined ||
+      params.droidShieldEnabled !== undefined ||
+      params.sandboxProfile !== undefined
+        ? {
+            ...baseInitialSettings,
+            ...(params.allowedSkills !== undefined && {
+              allowedSkills: params.allowedSkills,
+            }),
+            ...(params.droidShieldEnabled !== undefined && {
+              droidShieldEnabled: params.droidShieldEnabled,
+            }),
+            ...(params.sandboxProfile !== undefined && {
+              sandboxProfile: params.sandboxProfile,
+              ...(params.hbCapToken !== undefined && {
+                hbCapToken: params.hbCapToken,
+              }),
+            }),
+          }
+        : baseInitialSettings;
 
     const sessionPersistStart = performance.now();
     let sessionPersistOutcome = 'success';

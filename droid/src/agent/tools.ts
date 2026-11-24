@@ -138,6 +138,7 @@ import { getToolExecutionSurfacePolicy } from '@/repl/settings';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { handleAllowAlways } from '@/sandbox/allowAlwaysPersistence';
 import { SandboxPromptResult } from '@/sandbox/enums';
+import { checkHackbotAirgapViolations } from '@/sandbox/hackbotAirgap';
 import { requestSandboxPermission } from '@/sandbox/SandboxPermissionPrompt';
 import {
   checkSandboxViolationsForTool,
@@ -596,6 +597,8 @@ export function getToolSandboxViolations({
   tool,
   cwd,
 }: ToolSandboxViolationParams) {
+  const airgap = checkHackbotAirgapViolations(toolName, toolInput, tool, cwd);
+  if (airgap.length > 0) return airgap;
   return checkSandboxViolationsForTool(toolName, toolInput, tool, { cwd });
 }
 
@@ -2061,9 +2064,11 @@ async function executeToolWithResultDestination({
     toolCallId:
       context?.toolCallId ?? baseDependencies?.toolCallId ?? 'unknown',
     repositoriesInContext: baseDependencies?.repositoriesInContext ?? [],
-    // In TUI/exec mode, get droidShieldEnabled from local settings
+    // In TUI/exec mode, get droidShieldEnabled from local settings; Daemon
+    // (Hackbot ADR-0003): a session's own override comes first.
     droidShieldEnabled:
       baseDependencies?.droidShieldEnabled ??
+      sessionService.getDroidShieldEnabled() ??
       settingsService.getEnableDroidShield(),
     // Pass user's confirmation decision for tools requiring confirmation
     confirmationOutcome:

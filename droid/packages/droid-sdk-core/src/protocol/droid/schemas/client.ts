@@ -280,6 +280,29 @@ export const InitializeSessionRequestParamsSchema = z
     autoRejectPermissionRequests: z.boolean().optional(),
     // When true, Factory-provided builtin skills are unavailable in this session.
     disableBuiltinSkills: z.boolean().optional(),
+    /**
+     * Daemon (Hackbot ADR-0003): skill names this session may use, persisted
+     * in its settings. Omitted, every skill is available; an empty list
+     * allows none.
+     */
+    allowedSkills: z.array(z.string()).optional(),
+    /**
+     * Daemon (Hackbot ADR-0003): Droid Shield for this session, persisted in
+     * its settings. Omitted, `general.enableDroidShield` decides.
+     */
+    droidShieldEnabled: z.boolean().optional(),
+    /**
+     * Daemon (Hackbot ADR-0003): this session's sandbox profile, persisted in
+     * its settings and inherited by its Task subagents and workstream agents.
+     * `hackbot-airgap` confines only this session; other sessions keep the
+     * process-wide `general.sandbox`.
+     */
+    sandboxProfile: z.literal('hackbot-airgap').optional(),
+    /**
+     * Daemon (Hackbot ADR-0003): the run's capability token, exported as
+     * `HB_CAP_TOKEN` inside `hackbot-airgap` commands only.
+     */
+    hbCapToken: z.string().min(1).optional(),
     // OAuth callback URI for MCP auth relay (set by frontend based on web vs desktop client)
     mcpOAuthCallbackUri: z.string().optional(),
     /**

@@ -585,6 +585,9 @@ export async function getEffectiveSkillsResolution(
 
   const sessionService = getSessionService();
   const tags = sessionService.getCurrentSessionTags();
+  // Daemon (Hackbot ADR-0003): the session's persisted skill allowlist,
+  // applied in this one canonical join so every consumer honours it.
+  const allowedSkills = sessionService.getAllowedSkills();
   if (
     getPullRequestLayerManifestActor(tags) ===
     PullRequestLayerManifestActor.Reviewer
@@ -609,6 +612,7 @@ export async function getEffectiveSkillsResolution(
               },
             ],
       disabledSkills: new Map(),
+      allowedSkills,
     });
   }
   const hierarchy = await getAgentSettingsManager().getSkillSettingsHierarchy();
@@ -707,7 +711,7 @@ export async function getEffectiveSkillsResolution(
       }))
   );
 
-  return resolveEffectiveSkills({ buckets, disabledSkills });
+  return resolveEffectiveSkills({ buckets, disabledSkills, allowedSkills });
 }
 
 /**

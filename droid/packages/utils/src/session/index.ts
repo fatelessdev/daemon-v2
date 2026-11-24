@@ -1291,6 +1291,7 @@ function flattenMissionV2SessionTagMetadata(
         ...(metadata.listenerItem
           ? { listenerItem: JSON.stringify(metadata.listenerItem) }
           : {}),
+        ...(metadata.detachedSpace ? { detachedSpace: 'true' } : {}),
         ...(metadata.agentModel ? { agentModel: metadata.agentModel } : {}),
         ...(metadata.agentReasoningEffort
           ? { agentReasoningEffort: metadata.agentReasoningEffort }

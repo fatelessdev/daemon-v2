@@ -40,6 +40,10 @@ import { ScriptRunError } from '@/repl/worker/errors';
 import { ensureScriptRuntimeBinary } from '@/repl/worker/nativeBinary';
 import { ScriptTranspiler, scriptStatementAt } from '@/repl/worker/transpiler';
 import { getAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  airgapWorkerDescriptor,
+  isHackbotAirgapSession,
+} from '@/sandbox/hackbotAirgap';
 import { ProcessCleanupTrigger, ProcessSource } from '@/services/enums';
 import { processTracker } from '@/services/ProcessTracker';
 import { getSandboxService } from '@/services/SandboxService';
@@ -1226,6 +1230,11 @@ async function spawnReplWorkerClient({
   source: 'prewarm' | 'script';
 }): Promise<ReplWorkerClient & { assertSuccessfulExit(): void }> {
   const assertCurrent = captureStartupGeneration();
+  // Daemon (Hackbot ADR-0003): an airgapped session's worker runs under
+  // bubblewrap, not the process-wide sandbox, and its failing to start says
+  // nothing about Script for the other sessions. The process-wide warmup
+  // runs no program and keeps the shared path.
+  const airgapped = source === 'script' && isHackbotAirgapSession();
   let client: ReplWorkerProcessClient | undefined;
   try {
     const binary = await ensureScriptRuntimeBinary();
@@ -1237,7 +1246,9 @@ async function spawnReplWorkerClient({
       process.platform === 'win32'
         ? quoteCommand(binary)
         : shellQuote.quote([binary]);
-    const descriptor = await sandbox.wrapCommandArgv(command, [binary]);
+    const descriptor = airgapped
+      ? airgapWorkerDescriptor(binary, cwd)
+      : await sandbox.wrapCommandArgv(command, [binary]);
     assertCurrent();
     const startedAt = performance.now();
     let outcome: 'success' | 'error' | 'cancelled' = 'error';
@@ -1306,11 +1317,15 @@ async function spawnReplWorkerClient({
       },
     };
   } catch (error) {
-    if (!(error instanceof ToolAbortError)) workerAvailable = false;
+    if (!(error instanceof ToolAbortError) && !airgapped) {
+      workerAvailable = false;
+    }
     await client?.dispose('abort');
     if (error instanceof ToolAbortError) throw error;
     const failure = new ScriptRunError(
-      'Script worker could not start. Use direct tools instead; Script is disabled until Droid restarts.',
+      airgapped
+        ? `Script worker could not start under hackbot-airgap: ${error instanceof Error ? error.message : String(error)}. Use direct tools instead.`
+        : 'Script worker could not start. Use direct tools instead; Script is disabled until Droid restarts.',
       ScriptFailureCategory.WorkerStartup,
       { cause: error }
     );

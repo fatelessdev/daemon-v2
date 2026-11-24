@@ -55,6 +55,73 @@ pub struct WorkstreamLaunch {
     /// Pull the base from origin as the session starts (`pullFromOrigin`,
     /// `Vef` R:1056920).
     pub pull_from_origin: bool,
+    /// Daemon (Hackbot ADR-0003): the run's own settings, where Factory takes
+    /// Droid's defaults.
+    pub run: RunSettings,
+}
+
+/// Daemon (Hackbot ADR-0003): what a caller that launches workstreams for
+/// itself fixes per run. Each absent leaves Factory's launch as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunSettings {
+    /// The lead's autonomy; absent, Droid's default (`gko`).
+    pub autonomy: Option<zeron_proto::droid_session::Autonomy>,
+    /// The lead's model (`modelId`); absent, Droid's default.
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    /// Script mode: on is `script_only`, off `direct_only` (catalog.rs).
+    pub script_mode: Option<bool>,
+    pub allow_subagents_in_scripts: Option<bool>,
+    /// `hackbot-airgap` confines this session alone (droid
+    /// `src/sandbox/hackbotAirgap.ts`).
+    pub sandbox_profile: Option<String>,
+    pub restrict_tool_ids: Option<Vec<String>>,
+    pub mcp_servers: Option<Value>,
+    /// More `initialize_session` fields, as a chat's
+    /// [`zeron_proto::mission::DROID_SESSION_OPTION`] carries them; the typed
+    /// fields above win over the same keys here.
+    pub session: serde_json::Map<String, Value>,
+}
+
+pub const HACKBOT_AIRGAP: &str = "hackbot-airgap";
+
+impl RunSettings {
+    /// Put these settings on `initialize_session`'s params: the chat's
+    /// `droidSession` first, then this run's, then the typed fields. An
+    /// airgapped session gets no MCP servers, whoever asked for them.
+    fn apply(&self, config: &ChatConfig, params: &mut Value) {
+        let chat_session = config
+            .model_options
+            .get(zeron_proto::mission::DROID_SESSION_OPTION)
+            .and_then(Value::as_object);
+        for (key, value) in chat_session.into_iter().flatten().chain(&self.session) {
+            params[key.as_str()] = value.clone();
+        }
+        if let Some(model) = &self.model_id {
+            params["modelId"] = json!(model);
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            params["reasoningEffort"] = json!(effort);
+        }
+        if let Some(on) = self.script_mode {
+            params["toolExecutionMode"] = json!(if on { "script_only" } else { "direct_only" });
+        }
+        if let Some(allow) = self.allow_subagents_in_scripts {
+            params["allowSubagentsInScripts"] = json!(allow);
+        }
+        if let Some(profile) = &self.sandbox_profile {
+            params["sandboxProfile"] = json!(profile);
+        }
+        if let Some(ids) = &self.restrict_tool_ids {
+            params["restrictToolIds"] = json!(ids);
+        }
+        if let Some(servers) = &self.mcp_servers {
+            params["mcpServers"] = servers.clone();
+        }
+        if params["sandboxProfile"] == HACKBOT_AIRGAP {
+            params["mcpServers"] = json!([]);
+        }
+    }
 }
 
 /// The lead as Droid's daemon started it.
@@ -91,26 +158,38 @@ pub(super) async fn launch_on(port: u16, launch: &WorkstreamLaunch) -> Result<La
     // own workstream's orchestrator.
     // Factory's `gko({current: {}, defaults, explicit: {}})` (R:861347): the
     // lead starts on Droid's default autonomy, Off when it has none (`Nbn`).
-    let defaults = store::call(port, "daemon.get_default_settings", json!({})).await?;
+    // A run that fixes its own autonomy (Daemon, Hackbot ADR-0003) skips
+    // the defaults.
+    let autonomy = match launch.run.autonomy {
+        Some(autonomy) => autonomy,
+        None => {
+            let defaults = store::call(port, "daemon.get_default_settings", json!({})).await?;
+            defaults["autonomyLevel"]
+                .as_str()
+                .and_then(zeron_proto::droid_session::Autonomy::from_wire)
+                .unwrap_or(zeron_proto::droid_session::Autonomy::Off)
+        }
+    };
     trust(port, &launch.cwd).await?;
-    let autonomy = defaults["autonomyLevel"]
-        .as_str()
-        .and_then(zeron_proto::droid_session::Autonomy::from_wire)
-        .unwrap_or(zeron_proto::droid_session::Autonomy::Off);
     let mut tags = mission_v2::lead_tags(&json!([]), &session_id, &agents);
     if let Some(symbol) = &launch.symbol {
         tags = mission_v2::with_symbol(&tags, symbol);
     }
-    let mut params = json!({
-        "sessionId": session_id,
-        "machineId": "local",
-        "cwd": launch.cwd,
-        "token": daemon_client::AIRGAPPED_TOKEN,
-        "interactionMode": "mission",
-        "autonomyLevel": autonomy.wire(),
-        "title": launch.title,
-        "tags": tags,
-    });
+    // The run's settings go first, so none of them can unmake the lead.
+    let mut params = json!({});
+    launch.run.apply(config, &mut params);
+    for (key, value) in [
+        ("sessionId", json!(session_id)),
+        ("machineId", json!("local")),
+        ("cwd", json!(launch.cwd)),
+        ("token", json!(daemon_client::AIRGAPPED_TOKEN)),
+        ("interactionMode", json!("mission")),
+        ("autonomyLevel", json!(autonomy.wire())),
+        ("title", json!(launch.title)),
+        ("tags", tags),
+    ] {
+        params[key] = value;
+    }
     if let Some(worktree) = &launch.worktree {
         params["worktree"] = json!(true);
         params["worktreeLifecycle"] = json!(worktree.lifecycle);
@@ -258,6 +337,7 @@ mod tests {
                     result
                 }
                 "daemon.add_user_message" => json!({}),
+                "daemon.check_folder_trust" => json!({"promptRequired": false}),
                 other => panic!("unexpected {other}"),
             };
             vec![json!({"type": "response", "id": frame["id"], "result": result})]
@@ -286,6 +366,7 @@ mod tests {
             }),
             symbol: None,
             pull_from_origin: false,
+            run: Default::default(),
         };
         launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
@@ -318,6 +399,7 @@ mod tests {
             }),
             symbol: Some("bug".into()),
             pull_from_origin: false,
+            run: Default::default(),
         };
         let lead = launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
@@ -345,7 +427,7 @@ mod tests {
         let (port, seen, _) = daemon(Value::Null).await;
         let mut config = config();
         config.model_options.insert(zeron_proto::droid_session::AUTONOMY_OPTION.into(), json!("high"));
-        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config, worktree: None, symbol: None, pull_from_origin: false };
+        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config, worktree: None, symbol: None, pull_from_origin: false, run: Default::default() };
         let lead = launch_on(port, &launch).await.unwrap();
         assert_eq!(seen.lock().unwrap().clone().unwrap()["autonomyLevel"], "medium");
         assert_eq!(lead.autonomy, zeron_proto::droid_session::Autonomy::Medium);
@@ -371,13 +453,17 @@ mod tests {
             }),
             symbol: None,
             pull_from_origin: false,
+            run: Default::default(),
         };
         launch_on(port, &launch).await.unwrap();
         let session = seen.lock().unwrap().clone().unwrap()["sessionId"].clone();
         let calls = calls.lock().unwrap().clone();
         let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(methods, ["daemon.get_default_settings", "daemon.initialize_session", "daemon.add_user_message"]);
-        let added = &calls[2].1;
+        assert_eq!(
+            methods,
+            ["daemon.get_default_settings", "daemon.check_folder_trust", "daemon.initialize_session", "daemon.add_user_message"]
+        );
+        let added = &calls[3].1;
         assert_eq!(added["sessionId"], session);
         assert_eq!(added["text"], "Read SETUP.md first");
         assert_eq!(added["skipAgentLoop"], true);
@@ -387,13 +473,55 @@ mod tests {
     #[tokio::test]
     async fn without_a_worktree_the_lead_starts_in_the_folder() {
         let (port, seen, _) = daemon(Value::Null).await;
-        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config: config(), worktree: None, symbol: None, pull_from_origin: false };
+        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Docs".into(), config: config(), worktree: None, symbol: None, pull_from_origin: false, run: Default::default() };
         let lead = launch_on(port, &launch).await.unwrap();
         let sent = seen.lock().unwrap().clone().unwrap();
         assert!(sent.get("worktree").is_none());
         assert!(sent.get("worktreeLifecycle").is_none());
         assert_eq!(lead.cwd, "C:/repo");
         assert_eq!(lead.branch, None);
+    }
+
+    // Daemon (Hackbot ADR-0003): a run's own settings reach Droid, its
+    // `droidSession` can't unmake the lead, and an airgapped run has no MCP
+    // servers even when it lists some.
+    #[tokio::test]
+    async fn a_runs_own_settings_reach_droid_and_an_airgapped_run_has_no_mcp() {
+        let (port, seen, calls) = daemon(Value::Null).await;
+        let mut config = config();
+        config.model_options.insert(
+            zeron_proto::mission::DROID_SESSION_OPTION.into(),
+            json!({"sessionSource": "hackbot", "interactionMode": "auto", "hbCapToken": "chat"}),
+        );
+        let run = RunSettings {
+            autonomy: Some(zeron_proto::droid_session::Autonomy::High),
+            model_id: Some("glm-5.3".into()),
+            reasoning_effort: Some("high".into()),
+            script_mode: Some(false),
+            allow_subagents_in_scripts: Some(true),
+            sandbox_profile: Some(HACKBOT_AIRGAP.into()),
+            restrict_tool_ids: Some(vec!["read-cli".into()]),
+            mcp_servers: Some(json!([{"name": "x", "command": "x"}])),
+            session: serde_json::Map::from_iter([("hbCapToken".to_owned(), json!("run"))]),
+        };
+        let launch = WorkstreamLaunch { cwd: "C:/repo".into(), title: "Arc".into(), config, worktree: None, symbol: None, pull_from_origin: false, run };
+        let lead = launch_on(port, &launch).await.unwrap();
+        let sent = seen.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["autonomyLevel"], "high");
+        assert_eq!(lead.autonomy, zeron_proto::droid_session::Autonomy::High);
+        assert_eq!(sent["modelId"], "glm-5.3");
+        assert_eq!(sent["reasoningEffort"], "high");
+        assert_eq!(sent["toolExecutionMode"], "direct_only");
+        assert_eq!(sent["allowSubagentsInScripts"], true);
+        assert_eq!(sent["sandboxProfile"], "hackbot-airgap");
+        assert_eq!(sent["restrictToolIds"], json!(["read-cli"]));
+        assert_eq!(sent["mcpServers"], json!([]), "airgapped");
+        assert_eq!(sent["sessionSource"], "hackbot");
+        assert_eq!(sent["hbCapToken"], "run", "the run's session wins over the chat's");
+        assert_eq!(sent["interactionMode"], "mission", "still a lead");
+        assert_eq!(sent["tags"][0]["metadata"]["kind"], "orchestrator");
+        let methods: Vec<String> = calls.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+        assert!(!methods.iter().any(|m| m == "daemon.get_default_settings"), "its own autonomy: {methods:?}");
     }
 
     /// A launch against a daemon that refuses `failing`, and the calls it made.
@@ -431,6 +559,7 @@ mod tests {
             }),
             symbol: None,
             pull_from_origin: false,
+            run: Default::default(),
         };
         let lead = launch_on(port, &launch).await;
         let calls = calls.lock().unwrap().clone();
@@ -451,7 +580,7 @@ mod tests {
     async fn a_refused_initialize_fails_the_launch_and_says_nothing_to_the_lead() {
         let (lead, calls) = launch_failing_at("daemon.initialize_session").await;
         assert!(lead.is_err());
-        assert_eq!(calls, ["daemon.get_default_settings", "daemon.initialize_session"]);
+        assert_eq!(calls, ["daemon.get_default_settings", "daemon.check_folder_trust", "daemon.initialize_session"]);
     }
 
     #[tokio::test]

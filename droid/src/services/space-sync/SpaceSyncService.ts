@@ -1223,6 +1223,10 @@ export class SpaceSyncService {
     const identity = getMissionV2SessionTagMetadata(tags);
     if (!identity) return false;
     if (identity.kind === MissionV2SessionKind.Agent) {
+      // Daemon (Hackbot ADR-0003): a detached agent never attaches, not even
+      // through the orchestrator's attachment that prepareMissionAgent falls
+      // back to when the tag names no space.
+      if (identity.detachedSpace) return true;
       return await this.prepareMissionAgent(
         sessionId,
         identity.missionId,

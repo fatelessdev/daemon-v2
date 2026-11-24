@@ -284,8 +284,58 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         symbol: Option<String>,
         #[serde(default)]
         pull_from_origin: bool,
+        // Daemon (Hackbot ADR-0003): the run's own settings, each optional.
+        #[serde(default)]
+        autonomy_level: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+        /// `on` or `off`, the chat's Script mode values.
+        #[serde(default)]
+        script_mode: Option<String>,
+        #[serde(default)]
+        allow_subagents_in_scripts: Option<bool>,
+        #[serde(default)]
+        sandbox_profile: Option<String>,
+        #[serde(default)]
+        restrict_tool_ids: Option<Vec<String>>,
+        #[serde(default)]
+        mcp_servers: Option<serde_json::Value>,
+        #[serde(default)]
+        droid_session: Option<serde_json::Map<String, serde_json::Value>>,
     }
     let p: Params = zeron_rpc::parse_params(params)?;
+    let autonomy = p
+        .autonomy_level
+        .as_deref()
+        .map(|wire| {
+            zeron_proto::droid_session::Autonomy::from_wire(wire)
+                .ok_or_else(|| RpcError::BadParams(format!("unknown autonomyLevel {wire:?}")))
+        })
+        .transpose()?;
+    let script_mode = match p.script_mode.as_deref() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(RpcError::BadParams(format!("scriptMode is on or off, not {other:?}"))),
+    };
+    if let Some(profile) = p.sandbox_profile.as_deref()
+        && profile != zeron_harness::droid::HACKBOT_AIRGAP
+    {
+        return Err(RpcError::BadParams(format!("unknown sandboxProfile {profile:?}")));
+    }
+    let run = zeron_harness::droid::RunSettings {
+        autonomy,
+        model_id: p.model_id.filter(|m| !m.is_empty()),
+        reasoning_effort: p.reasoning_effort.filter(|r| !r.is_empty()),
+        script_mode,
+        allow_subagents_in_scripts: p.allow_subagents_in_scripts,
+        sandbox_profile: p.sandbox_profile,
+        restrict_tool_ids: p.restrict_tool_ids,
+        mcp_servers: p.mcp_servers,
+        session: p.droid_session.unwrap_or_default(),
+    };
     let launch = zeron_harness::droid::WorkstreamLaunch {
         cwd: p.cwd,
         title: p.title,
@@ -303,6 +353,7 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
         }),
         symbol: p.symbol,
         pull_from_origin: p.pull_from_origin,
+        run,
     };
     let lead = zeron_harness::droid::launch_workstream(&launch)
         .await
