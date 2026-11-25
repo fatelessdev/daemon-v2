@@ -544,13 +544,15 @@ return function(zeron, droid, parts)
 						ui.column {
 							grow = 1,
 							min_w = 0,
-							Text { zeron.t("new_workstream.hackbot"), style = "body" },
-							ui.row {
-								gap = "$space.1",
-								items = "center",
-								Text { zeron.t("new_workstream.hackbot_profile"), style = "caption", tone = "tertiary" },
-								Text { "hackbot-hq", literal = true, style = "mono", tone = "tertiary" },
+							gap = "$zeron.space.hair",
+							ui.text {
+								zeron.t("new_workstream.hackbot"),
+								text_size = "$font.size.md",
+								line_height = "$font.line.md",
+								weight = "$font.weight.medium",
+								color = "$text.primary",
 							},
+							Text { zeron.t("new_workstream.hackbot_profile"), style = "caption", tone = "tertiary", wrap = true },
 						},
 						Switch {
 							value = hackbot,
@@ -570,9 +572,11 @@ return function(zeron, droid, parts)
 					end, ui.column {
 						class = "droid-new-workstream-capabilities",
 						w_full = true,
-						pl = "$space.6",
-						Text { zeron.t("new_workstream.hackbot_caps_sandbox"), style = "mono", tone = "secondary", wrap = true },
-						Text { zeron.t("new_workstream.hackbot_caps_team"), style = "mono", tone = "secondary", wrap = true },
+						gap = "$zeron.space.hair",
+						-- (Its words under the switch's name: past the glyph and its gap.)
+						pl = "$space.5",
+						Text { zeron.t("new_workstream.hackbot_caps_sandbox"), style = "caption", tone = "tertiary", wrap = true },
+						Text { zeron.t("new_workstream.hackbot_caps_team"), style = "caption", tone = "tertiary", wrap = true },
 					}),
 					ui.show(host_refused, ui.row {
 						class = "droid-new-workstream-host",

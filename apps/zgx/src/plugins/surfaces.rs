@@ -82,6 +82,14 @@ pub fn page(asked: &Json) -> Result<Json, String> {
     if let Some(icon) = name(&asked["icon"], 40) {
         out["icon"] = json!(icon);
     }
+    // Daemon (deviation 238): a count on the page's sidebar row, none at 0,
+    // in one of the two tones that mean something there.
+    if let Some(n) = asked["count"].as_f64().filter(|n| *n >= 1.0) {
+        out["count"] = json!(n.min(999.0) as u64);
+        if let Some(tone) = asked["count_tone"].as_str().filter(|t| ["info", "warning"].contains(t)) {
+            out["count_tone"] = json!(tone);
+        }
+    }
     // Daemon (hook S1): a Settings heading the page is listed under in
     // place of the sidebar; kept for a built-in plugin's alone (add_page).
     if let Some(group) = asked["settings"].as_str().filter(|g| SETTINGS_GROUPS.contains(g)) {
@@ -269,6 +277,13 @@ mod tests {
     fn a_page_is_an_id_and_a_title() {
         assert_eq!(page(&json!({ "id": "prs", "title": "Pull requests" })).unwrap(), json!({ "id": "prs", "title": "Pull requests" }));
         assert!(page(&json!({ "title": "x" })).is_err());
+        // Daemon (deviation 238): its count, held to what the row can show.
+        let counted = |n: Json, tone: &str| page(&json!({ "id": "prs", "title": "x", "count": n, "count_tone": tone })).unwrap();
+        assert_eq!((&counted(json!(3), "warning")["count"], &counted(json!(3), "warning")["count_tone"]), (&json!(3), &json!("warning")));
+        for none in [json!(0), json!(-4), json!("9"), Json::Null] {
+            assert_eq!(counted(none, "info").get("count"), None);
+        }
+        assert_eq!((&counted(json!(1e12), "red")["count"], counted(json!(2), "red").get("count_tone")), (&json!(999), None));
     }
 
     #[test]

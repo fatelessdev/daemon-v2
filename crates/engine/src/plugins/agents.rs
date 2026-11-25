@@ -64,6 +64,9 @@ pub const MODELS_SET: &str = "models.set";
 pub const MESSAGES_SEND: &str = "messages.send";
 const FILES_READ: &str = "files.read";
 const SESSIONS_READ: &str = "sessions.read";
+/// How the picker ids of Droid's Claude plan models start (deviation 223,
+/// `claude_plan.rs`).
+const CLAUDE_PLAN_MODEL: &str = "custom:claude-plan-";
 
 /// Every event a plugin may listen for (`zeron.on`).
 pub const EVENTS: &[&str] = &[
@@ -810,16 +813,23 @@ impl Agents {
             .ok_or_else(|| Refused::new(reason::NOT_FOUND, format!("There's no chat {id}")))
     }
 
-    /// Whether a chat on `harness` runs on this device now.
+    /// Whether a chat on `harness` runs on this device now. Daemon (deviation
+    /// 239): a Droid chat on a Claude plan model runs on Claude Code's live
+    /// login (deviation 220), so it counts as one of Claude Code's.
     fn busy(&self, host: &dyn AgentHost, harness: HarnessId) -> bool {
-        let chats: HashMap<String, HarnessId> = host
+        let chats: HashSet<String> = host
             .chats()
             .into_iter()
-            .filter_map(|c| Some((c.id, c.config?.harness)))
+            .filter_map(|c| {
+                let config = c.config?;
+                let plan = harness == HarnessId::ClaudeCode
+                    && config.harness == HarnessId::Droid
+                    && config.model.as_deref().is_some_and(|m| m.starts_with(CLAUDE_PLAN_MODEL));
+                (config.harness == harness || plan).then_some(c.id)
+            })
             .collect();
         host.sessions().iter().any(|s| {
-            matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput)
-                && chats.get(&s.chat_id) == Some(&harness)
+            matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput) && chats.contains(&s.chat_id)
         })
     }
 

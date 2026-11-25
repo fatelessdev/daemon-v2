@@ -690,7 +690,7 @@
     "files_changed": "{count, plural, one {# file changed} other {# files changed}}",
     "untracked_files": "{count, plural, one {# untracked file} other {# untracked files}}",
     "hackbot": "Hackbot HQ",
-    "hackbot_profile": "Workstream profile",
+    "hackbot_profile": "A sandboxed audit team that reports to Hackbot HQ",
     "hackbot_caps_sandbox": "bwrap --unshare-all · /run/hackbot/hb.sock · bb-* skills only",
     "hackbot_caps_team": "high autonomy · live WebSearch · optional steering",
     "hackbot_needs_linux": "Hackbot HQ requires a Linux daemon host (bubblewrap airgap)"
@@ -724,7 +724,7 @@
     "agent_ask_user": "AskUser: disabled",
     "profile": {
       "tab": "Profile",
-      "active": "active",
+      "active": "Active",
       "directory": "Directory",
       "branch": "Branch",
       "prompt": "Prompt",
@@ -732,9 +732,9 @@
       "shared_folder": "Shared Folder",
       "listener": "Listener",
       "ledger": "Ledger",
-      "stripped": "stripped",
+      "stripped": "Left out",
       "skills": "Skills",
-      "locked": "locked",
+      "locked": "Locked to",
       "builtin_skills": "Built-in skills",
       "sandbox": "Sandbox",
       "execute": "Execute",
@@ -745,14 +745,14 @@
       "web": "Web",
       "web_value": "WebSearch (live) · FetchUrl (off)",
       "raw_network": "Raw network",
-      "none": "none",
+      "none": "None",
       "agents": "Agents",
       "autonomy": "Autonomy",
-      "high": "high",
+      "high": "High",
       "child_ask_user": "Child AskUser",
-      "disabled": "disabled",
+      "disabled": "Off",
       "steering": "Steering",
-      "optional": "optional"
+      "optional": "Optional"
     }
   },
   "sd": {

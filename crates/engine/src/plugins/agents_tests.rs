@@ -434,6 +434,26 @@ async fn agents_a_switch_happens_at_once_or_waits_when_asked() {
     assert!(f.snapshot().accounts.iter().any(|a| a.id == "a1" && a.active));
 }
 
+/// Daemon (deviation 239): Droid's Claude plan models run on Claude Code's
+/// live login, so its waiting switch waits for them; other Droid chats don't
+/// hold it up.
+#[tokio::test]
+async fn agents_a_waiting_switch_waits_for_droid_on_the_claude_plan() {
+    for (model, status) in [("custom:claude-plan-opus-5-5", "waiting"), ("custom:deepseek", "switched")] {
+        let f = Fixture::new();
+        f.grant("p", &[ACCOUNTS_SWITCH]);
+        let mut droid = chat("d1", model);
+        droid.config.as_mut().expect("a config").harness = HarnessId::Droid;
+        lock(&f.host.chats).push(droid);
+        *lock(&f.host.sessions) = vec![session("d1", SessionStatus::Working, None)];
+        let now = f
+            .op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a2", "when_idle": true }))
+            .await
+            .unwrap();
+        assert_eq!(now["status"], status, "{model}");
+    }
+}
+
 #[tokio::test]
 async fn agents_setting_a_model_checks_it_against_the_catalog_and_is_told_with_by() {
     let f = Fixture::new();

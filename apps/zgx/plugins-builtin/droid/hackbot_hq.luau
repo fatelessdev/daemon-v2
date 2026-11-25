@@ -2,13 +2,16 @@
 -- Daemon (Hackbot HQ, deviation 237): a Hackbot HQ team in Daemon's window.
 -- Factory has no workstream profile; the user's brief decides each piece.
 --
--- - Its lead's sidebar row: an "H" tile before its title (palette red.600,
---   the hue the user chose for Hackbot beside the projects' tiles).
+-- - Its lead's sidebar row: an "H" tile before its title, Zeron's project
+--   tile (ds/tile) in red, the hue the user chose for Hackbot.
 -- - Its composer's foot, before the model: on its lead's chat "Hackbot HQ ·
 --   bwrap", which opens the Hackbot HQ page; on an agent's chat (a split
 --   pane beside the lead) "AskUser: disabled · bwrap".
 -- - Its lead's chat panel: a Profile tab, offered on the panel's empty page
 --   beside Agents (letter P), saying what the profile changes.
+--
+-- All of it on Zeron's own pieces: the tile, the composer's footer chip
+-- (ds/dropdown `chip`), and Settings' sections and cards for the tab.
 --
 -- Which chats are a team's comes from the proxy (droid.luau `hackbot`,
 -- droid.rs `hackbot_chats`).
@@ -20,6 +23,8 @@ local Text = require("@ds/text")
 local Icon = require("@ds/icon")
 local Badge = require("@ds/badge").Badge
 local PanelHome = require("@ds/panel_home")
+local Settings = require("@ds/settings")
+local Tile = require("@ds/tile")
 
 -- Where the composer's link goes: the Hackbot HQ plugin's page.
 local HQ_PAGE = { plugin = "hackbot-hq", page = "hackbot-hq" }
@@ -49,22 +54,27 @@ return function(zeron: any, droid: any)
 			end, ui.div {
 				class = "droid-hackbot-tile",
 				shrink = 0,
-				w = 16,
-				h = 16,
 				mr = "$zeron.space.tight",
-				rounded = "$radius.sm",
-				bg = "$palette.red.600",
-				color = "$palette.red.50",
-				items = "center",
-				justify = "center",
 				aria_hidden = true,
-				ui.text { "H", literal = true, text_size = "$font.size.xs", weight = "$font.weight.semibold" },
+				Tile { label = "H", hue = "red", size = 18 },
 			})
 		end,
 	}
 
-	local function dot(): Node
-		return Text { "·", literal = true, style = "caption", tone = "tertiary" }
+	-- The composer's footer chip (ds/dropdown `chip`, which a plugin's
+	-- button can't be): its height, corner, even inset, ink and washes, its
+	-- words lifted a point.
+	local CHIP = {
+		h = 24,
+		px = "$zeron.space.tight",
+		gap = "$zeron.space.tight",
+		items = "center",
+		shrink = 0,
+		rounded = "$radius.lg",
+		color = "$text.tertiary",
+	}
+	local function chip_words(words: any): Node
+		return ui.text { words, text_size = "$font.size.sm", mb = "$zeron.space.hair" }
 	end
 
 	-- The composer's foot, before the model.
@@ -85,34 +95,32 @@ return function(zeron: any, droid: any)
 					id = "droid-hackbot-status",
 					label = zeron.t("hackbot.open_hq"),
 					tooltip = zeron.s("hackbot.open_hq"),
-					h = 24,
-					px = "$space.1",
-					mr = "$space.1",
-					gap = "$space.1",
+					h = CHIP.h,
+					px = CHIP.px,
+					gap = CHIP.gap,
 					items = "center",
 					shrink = 0,
-					rounded = "$radius.sm",
+					rounded = CHIP.rounded,
 					cursor = "pointer",
-					color = "$text.secondary",
-					hover = { bg = "$zeron.secondary.hover" },
+					color = CHIP.color,
+					hover = { bg = "$hover", color = "$text.secondary" },
+					active = { bg = "$pressed", color = "$text.secondary" },
 					on_click = function()
 						zeron.open(HQ_PAGE)
 					end,
-					Icon { name = "shield-check", size = 13 },
-					Text { zeron.t("hackbot.status"), style = "caption", tone = "secondary" },
-					dot(),
-					Text { zeron.t("hackbot.sandbox"), style = "caption", tone = "tertiary" },
+					Icon { name = "shield-check", size = 12 },
+					chip_words(zeron.t("hackbot.status")),
 				},
 				agent = ui.row {
 					id = "droid-hackbot-agent-status",
-					px = "$space.1",
-					mr = "$space.1",
-					gap = "$space.1",
+					h = CHIP.h,
+					px = CHIP.px,
+					gap = CHIP.gap,
 					items = "center",
 					shrink = 0,
-					Text { zeron.t("hackbot.agent_ask_user"), style = "caption", tone = "tertiary" },
-					dot(),
-					Text { zeron.t("hackbot.sandbox"), style = "caption", tone = "tertiary" },
+					color = CHIP.color,
+					Icon { name = "shield-check", size = 12 },
+					chip_words(zeron.t("hackbot.agent_ask_user")),
 				},
 			})
 		end,
@@ -129,36 +137,20 @@ return function(zeron: any, droid: any)
 		}
 	end
 
-	local function section(title: string?, rows: { Node }): Node
-		local out: { Node } = {}
-		if title then
-			table.insert(out, Text { zeron.t(title), style = "label", tone = "secondary" })
-		end
-		for _, r in rows do
-			table.insert(out, r)
-		end
-		return ui.column { w_full = true, gap = "$space.2", table.unpack(out) }
-	end
-	-- A row: its name, and its value (a locale key, or a function giving
-	-- data, `mono` for code).
-	local function row(name: string, value: string | () -> string, mono: boolean?, quiet: boolean?): Node
-		return ui.row {
-			class = "droid-hackbot-row",
-			w_full = true,
-			gap = "$space.3",
-			items = "start",
-			Text { zeron.t(name), style = "caption", tone = "tertiary", w = 120, shrink = 0 },
-			if type(value) == "function"
-				then Text { value, literal = true, style = if mono then "mono" else "caption", wrap = true, grow = 1, min_w = 0 }
-				else Text {
-					if mono then value else zeron.t(value),
-					literal = mono == true,
-					style = if mono then "mono" else "caption",
-					tone = if quiet then "tertiary" else "primary",
-					wrap = true,
-					grow = 1,
-					min_w = 0,
-				},
+	-- A row of the tab: its name, and its value at its end (a locale key, or
+	-- a function giving data; `mono` for code, `under` for a long one, which
+	-- goes under the name).
+	local function row(name: string, value: string | () -> string, mono: boolean?, under: boolean?): Node
+		return Settings.Row {
+			label = zeron.t(name),
+			stacked = under,
+			control = Text {
+				if type(value) == "function" or mono then value else zeron.t(value),
+				literal = type(value) == "function" or mono == true,
+				style = if mono then "mono" else "caption",
+				tone = "secondary",
+				wrap = true,
+			},
 		}
 	end
 
@@ -186,53 +178,63 @@ return function(zeron: any, droid: any)
 			ui.column {
 				w_full = true,
 				p = "$space.4",
-				gap = "$space.5",
-				section(nil, {
-					ui.row {
-						gap = "$space.2",
-						items = "center",
-						Text { 'workstreamProfile: "hackbot-hq"', literal = true, style = "mono" },
-						Badge { zeron.s("hackbot.profile.active"), tone = "accent" },
+				gap = "$space.6",
+				Settings.Group {
+					Settings.Row {
+						icon = "shield-check",
+						label = zeron.t("hackbot.status"),
+						badge = Badge { zeron.s("hackbot.profile.active"), tone = "success", dot = true },
+						description = 'workstreamProfile: "hackbot-hq"',
 					},
 					row("hackbot.profile.directory", function(): string
 						return info().cwd or "—"
-					end, true),
+					end, true, true),
 					row("hackbot.profile.branch", function(): string
 						return info().branch or "—"
 					end, true),
-				}),
-				section("hackbot.profile.prompt", {
-					row("hackbot.profile.software_engineer", "hackbot.profile.stripped", false, true),
-					row("hackbot.profile.shared_folder", "hackbot.profile.stripped", false, true),
-					row("hackbot.profile.listener", "hackbot.profile.stripped", false, true),
-					row("hackbot.profile.ledger", "hackbot.profile.stripped", false, true),
-				}),
-				section("hackbot.profile.skills", {
-					ui.row {
-						gap = "$space.1",
-						items = "center",
-						Badge { "bb-*", icon = "lock-keyhole-unlocked", mono = true },
-						Text { zeron.t("hackbot.profile.locked"), style = "caption", tone = "tertiary" },
+				},
+				Settings.Section {
+					title = zeron.t("hackbot.profile.sandbox"),
+					Settings.Group {
+						row("hackbot.profile.gateway", function(): string
+							local g = gateway:get()
+							if g == nil then
+								return zeron.s("hackbot.profile.checking")
+							end
+							return zeron.s(if g then "hackbot.profile.bound" else "hackbot.profile.unbound")
+						end),
+						row("hackbot.profile.web", "hackbot.profile.web_value"),
+						row("hackbot.profile.raw_network", "hackbot.profile.none"),
+						row("hackbot.profile.execute", "bwrap --unshare-all --die-with-parent --clearenv", true, true),
 					},
-					row("hackbot.profile.builtin_skills", "disableBuiltinSkills: true", true),
-				}),
-				section("hackbot.profile.sandbox", {
-					row("hackbot.profile.execute", "bwrap --unshare-all --die-with-parent --clearenv", true),
-					row("hackbot.profile.gateway", function(): string
-						local g = gateway:get()
-						if g == nil then
-							return zeron.s("hackbot.profile.checking")
-						end
-						return zeron.s(if g then "hackbot.profile.bound" else "hackbot.profile.unbound")
-					end),
-					row("hackbot.profile.web", "hackbot.profile.web_value"),
-					row("hackbot.profile.raw_network", "hackbot.profile.none"),
-				}),
-				section("hackbot.profile.agents", {
-					row("hackbot.profile.autonomy", "hackbot.profile.high"),
-					row("hackbot.profile.child_ask_user", "hackbot.profile.disabled"),
-					row("hackbot.profile.steering", "hackbot.profile.optional"),
-				}),
+				},
+				Settings.Section {
+					title = zeron.t("hackbot.profile.agents"),
+					Settings.Group {
+						row("hackbot.profile.autonomy", "hackbot.profile.high"),
+						row("hackbot.profile.child_ask_user", "hackbot.profile.disabled"),
+						row("hackbot.profile.steering", "hackbot.profile.optional"),
+					},
+				},
+				Settings.Section {
+					title = zeron.t("hackbot.profile.skills"),
+					Settings.Group {
+						Settings.Row {
+							label = zeron.t("hackbot.profile.locked"),
+							control = Badge { "bb-*", icon = "lock-keyhole-unlocked", mono = true },
+						},
+						row("hackbot.profile.builtin_skills", "disableBuiltinSkills: true", true),
+					},
+				},
+				Settings.Section {
+					title = zeron.t("hackbot.profile.prompt"),
+					Settings.Group {
+						row("hackbot.profile.software_engineer", "hackbot.profile.stripped"),
+						row("hackbot.profile.shared_folder", "hackbot.profile.stripped"),
+						row("hackbot.profile.listener", "hackbot.profile.stripped"),
+						row("hackbot.profile.ledger", "hackbot.profile.stripped"),
+					},
+				},
 			},
 		}
 	end)

@@ -40,6 +40,7 @@ local island = require("@self/island")
 local TitleBar = require("@self/title_bar")
 local Tile = require("@self/tile")
 local Surface = require("@self/surface")
+local Count = require("@self/badge").Count
 local Avatar = require("@self/avatar")
 local Switch = require("@self/switch")
 local Glass = require("@self/glass")
@@ -182,7 +183,8 @@ export type Props = {
 	on_new: ((project: string?, device: string?) -> ())?,
 	on_search: (() -> ())?,
 	-- Plugins' pages ("pages.add"), each a row under Search: `{ plugin, id,
-	-- title, icon? }` as a state of a list, and what choosing one does.
+	-- title, icon?, count?, count_tone? }` as a state of a list, and what
+	-- choosing one does.
 	pages: State<{ any }>?,
 	on_page: ((page: any) -> ())?,
 	on_archive: ((id: string) -> ())?,
@@ -2059,7 +2061,24 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end, function(icon: string): Node
 						return Icon { name = icon :: any, size = 16 }
 					end),
-					words = line(label(title)),
+					-- (Daemon, deviation 238: the page's count, at the row's end
+					-- as a hint stands; made again only as its tone changes.)
+					words = line(
+						label(title),
+						ui.presence(function(): string
+							local n = now:get().count
+							return if type(n) == "number" and n > 0 then (now:get().count_tone or "neutral") else ""
+						end, function(tone: string): Node
+							return if tone == ""
+								then ui.div {}
+								else Count {
+									n = function(): number
+										return now:get().count or 0
+									end,
+									tone = tone :: any,
+								}
+						end)
+					),
 					on_click = function()
 						if props.on_page then
 							props.on_page(now:peek())
