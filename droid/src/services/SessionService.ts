@@ -817,6 +817,8 @@ interface CreateSessionInitialSettings {
   sandboxProfile?: 'hackbot-airgap';
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
+  /** Daemon (Hackbot ADR-0011): the run's sandbox. */
+  hbSandbox?: { allowNetwork?: boolean; cacheDir?: string; toolsDir?: string; hostsFile?: string };
   /** Daemon (Hackbot HQ): the session's workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -3522,6 +3524,7 @@ export class SessionService implements SessionLike {
       ...(this.sessionSettings.sandboxProfile !== undefined && {
         sandboxProfile: this.sessionSettings.sandboxProfile,
         hbCapToken: this.sessionSettings.hbCapToken,
+        hbSandbox: this.sessionSettings.hbSandbox,
       }),
       ...(this.sessionSettings.workstreamProfile !== undefined && {
         workstreamProfile: this.sessionSettings.workstreamProfile,
@@ -5761,6 +5764,9 @@ export class SessionService implements SessionLike {
         sandboxProfile: initialSettings.sandboxProfile,
         ...(initialSettings.hbCapToken !== undefined && {
           hbCapToken: initialSettings.hbCapToken,
+        }),
+        ...(initialSettings.hbSandbox !== undefined && {
+          hbSandbox: initialSettings.hbSandbox,
         }),
       }),
       ...(initialSettings?.workstreamProfile !== undefined && {
@@ -10184,6 +10190,11 @@ export class SessionService implements SessionLike {
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token, if any. */
   public getHbCapToken(): string | undefined {
     return this.sessionSettings.hbCapToken;
+  }
+
+  /** Daemon (Hackbot ADR-0011): the run's sandbox, as Hackbot set it. */
+  public getHbSandbox(): SessionSettings['hbSandbox'] {
+    return this.sessionSettings.hbSandbox;
   }
 
   /** Daemon (Hackbot HQ): this session's workstream profile, if any. */

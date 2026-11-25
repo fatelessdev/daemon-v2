@@ -304,6 +304,11 @@ export const InitializeSessionRequestParamsSchema = z
      */
     hbCapToken: z.string().min(1).optional(),
     /**
+     * Daemon (Hackbot ADR-0011): the run's sandbox (network for source
+     * hunters, program cache, tools folder, hosts file).
+     */
+    hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional() }).strict().optional(),
+    /**
      * Daemon (Hackbot HQ): this session's workstream profile, persisted in
      * its settings and inherited by its workstream agents and Task subagents.
      */

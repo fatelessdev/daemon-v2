@@ -217,6 +217,7 @@ export function wrapAirgapShellCommand(command: string, cwd: string): string {
       cwd,
       command: ['/bin/sh', '-c', command],
       capToken: getSessionService().getHbCapToken(),
+      hbSandbox: getSessionService().getHbSandbox(),
     })
   );
 }
@@ -232,6 +233,7 @@ export function airgapWorkerDescriptor(
       cwd,
       command: [binary],
       capToken: getSessionService().getHbCapToken(),
+      hbSandbox: getSessionService().getHbSandbox(),
       extraReadOnly: [binary],
     }),
     env: {},

@@ -3730,6 +3730,7 @@ export class JsonRpcStreamingExecRunner {
         droidShieldEnabled,
         sandboxProfile,
         hbCapToken,
+        hbSandbox,
         workstreamProfile,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
@@ -3809,6 +3810,7 @@ export class JsonRpcStreamingExecRunner {
           ...(sandboxProfile !== undefined && {
             sandboxProfile,
             ...(hbCapToken !== undefined && { hbCapToken }),
+            ...(hbSandbox !== undefined && { hbSandbox }),
           }),
           ...(workstreamProfile !== undefined && { workstreamProfile }),
           initialSettings: {

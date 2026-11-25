@@ -260,6 +260,12 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   hbCapToken: z.string().optional(),
 
   /**
+   * Daemon (Hackbot ADR-0011): the run's sandbox: network for source hunters,
+   * its program cache, the read-only tools folder, a hosts file.
+   */
+  hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional() }).strict().optional(),
+
+  /**
    * Daemon (Hackbot HQ): the session's workstream profile, set once at
    * creation and inherited by its workstream agents and Task subagents.
    * `hackbot-hq` adapts the workstream's prompts, skills and notices

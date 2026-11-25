@@ -1209,6 +1209,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
         ...(isHackbotAirgapSession() && {
           sandboxProfile: HACKBOT_AIRGAP_PROFILE,
           hbCapToken: getSessionService().getHbCapToken(),
+          hbSandbox: getSessionService().getHbSandbox(),
         }),
         ...getHackbotChildInheritance('task'),
       };

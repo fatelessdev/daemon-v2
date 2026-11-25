@@ -264,6 +264,8 @@ export interface CreateSessionParams {
   sandboxProfile?: 'hackbot-airgap';
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
+  /** Daemon (Hackbot ADR-0011): the run's sandbox. */
+  hbSandbox?: { allowNetwork?: boolean; cacheDir?: string; toolsDir?: string; hostsFile?: string };
   /** Daemon (Hackbot HQ): persisted per-session workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -827,6 +829,9 @@ export class SessionController {
               sandboxProfile: params.sandboxProfile,
               ...(params.hbCapToken !== undefined && {
                 hbCapToken: params.hbCapToken,
+              }),
+              ...(params.hbSandbox !== undefined && {
+                hbSandbox: params.hbSandbox,
               }),
             }),
             ...(params.workstreamProfile !== undefined && {

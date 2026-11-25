@@ -91,19 +91,68 @@ export const AIRGAP_AGENT_TOOL_IDS: readonly string[] = ['send-message'];
 export const HB_SOCKET_PATH = '/run/hackbot/hb.sock';
 
 const CACHE_ROOT = '/opt/hb-cache';
+const TOOLS_ROOT = '/opt/hb-tools';
 
+/**
+ * Hackbot ADR-0011: what Hackbot tells Daemon about a run's sandbox. Source
+ * hunters (`code`, `web3`) get the network and their program cache writable;
+ * every other airgapped session is offline with it read-only. Host tools are
+ * read-only at /opt/hb-tools; nothing of the Operator's home is mounted.
+ */
+export type HbSandbox = {
+  allowNetwork?: boolean;
+  cacheDir?: string;
+  toolsDir?: string;
+  hostsFile?: string;
+};
+
+/** System and read-only tools first; what a hunter installed last, so it can never shadow `sh`, `cargo` or `hb`. */
 const SANDBOX_PATH = [
-  `${CACHE_ROOT}/cargo/bin`,
-  `${CACHE_ROOT}/foundry/bin`,
-  `${CACHE_ROOT}/gobin`,
-  '/usr/local/sbin',
+  `${TOOLS_ROOT}/bin`,
   '/usr/local/bin',
   '/usr/bin',
   '/bin',
+  '/usr/local/sbin',
+  '/usr/sbin',
+  '/sbin',
+  `${CACHE_ROOT}/bin`,
+  `${CACHE_ROOT}/cargo/bin`,
+  `${CACHE_ROOT}/gobin`,
+  `${CACHE_ROOT}/foundry/bin`,
 ].join(':');
 
-/** Read-only system folders a command needs to start at all. */
-const SYSTEM_RO_BINDS = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc'];
+/** Every cache a toolchain knows how to move, inside the program cache. */
+const CACHE_ENV: Array<[string, string]> = [
+  ['RUSTUP_HOME', `${CACHE_ROOT}/rustup`],
+  ['CARGO_HOME', `${CACHE_ROOT}/cargo`],
+  ['GOMODCACHE', `${CACHE_ROOT}/gomod`],
+  ['GOBIN', `${CACHE_ROOT}/gobin`],
+  ['GOCACHE', `${CACHE_ROOT}/gocache`],
+  ['FOUNDRY_DIR', `${CACHE_ROOT}/foundry`],
+  ['PIP_CACHE_DIR', `${CACHE_ROOT}/pip`],
+  ['UV_CACHE_DIR', `${CACHE_ROOT}/uv`],
+  ['NPM_CONFIG_CACHE', `${CACHE_ROOT}/npm`],
+  ['ZIG_GLOBAL_CACHE_DIR', `${CACHE_ROOT}/zig`],
+  ['GRADLE_USER_HOME', `${CACHE_ROOT}/gradle`],
+  ['XDG_CACHE_HOME', `${CACHE_ROOT}/xdg`],
+];
+
+/** Read-only system folders a command needs to start at all; not all of /etc (its users, the host's name). */
+const SYSTEM_RO_BINDS = [
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib32',
+  '/lib64',
+  '/etc/ssl',
+  '/etc/ca-certificates',
+  '/etc/ld.so.cache',
+  '/etc/alternatives',
+  '/etc/localtime',
+];
+/** What name resolution needs, for a session with the network. */
+const NETWORK_RO_BINDS = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/gai.conf'];
 
 /** Home-relative roots no file tool may touch, inside the folder or not. */
 const DENY_HOME_ROOTS = [
@@ -224,7 +273,8 @@ export function airgapPathDenial(
 
 /** The fixed environment an airgapped command sees, and nothing else. */
 export function airgapEnvironment(
-  capToken: string | undefined
+  capToken: string | undefined,
+  allowNetwork = false
 ): Array<[string, string]> {
   return [
     ['PATH', SANDBOX_PATH],
@@ -233,14 +283,16 @@ export function airgapEnvironment(
     ...(capToken
       ? ([['HB_CAP_TOKEN', capToken]] as Array<[string, string]>)
       : []),
-    ['RUSTUP_HOME', `${CACHE_ROOT}/rustup`],
-    ['CARGO_HOME', `${CACHE_ROOT}/cargo`],
-    ['CARGO_NET_OFFLINE', 'true'],
-    ['GOMODCACHE', `${CACHE_ROOT}/gomod`],
-    ['GOCACHE', '/tmp/go-cache'],
-    ['GOPROXY', 'off'],
-    ['FOUNDRY_DIR', `${CACHE_ROOT}/foundry`],
-    ['FOUNDRY_OFFLINE', 'true'],
+    ...CACHE_ENV,
+    ...(allowNetwork
+      ? []
+      : ([
+          ['CARGO_NET_OFFLINE', 'true'],
+          ['GOPROXY', 'off'],
+          ['FOUNDRY_OFFLINE', 'true'],
+          ['PIP_NO_INDEX', '1'],
+          ['NPM_CONFIG_OFFLINE', 'true'],
+        ] as Array<[string, string]>)),
   ];
 }
 
@@ -260,9 +312,11 @@ function resolveBwrap(): string {
 }
 
 /**
- * The bubblewrap argv that runs `command` with no network, no host
- * environment, the session's folder as the only writable host path, and the
- * toolchain caches read-only at neutral paths. The Hackbot socket is bound
+ * The bubblewrap argv that runs `command` in the run's sandbox (Hackbot
+ * ADR-0011): no network unless Hackbot allowed it for a source hunter, no
+ * host environment, the session's folder writable, host tools read-only at
+ * /opt/hb-tools, the program cache at /opt/hb-cache (writable only with the
+ * network), and nothing of the Operator's home. The Hackbot socket is bound
  * read-write: `connect()` on an AF_UNIX socket needs write access to its
  * inode, so a read-only bind fails with EROFS.
  */
@@ -270,18 +324,22 @@ export function buildAirgapBwrapArgv({
   cwd,
   command,
   capToken,
-  home = os.homedir(),
+  home: _home = os.homedir(),
   extraReadOnly = [],
+  hbSandbox,
 }: {
   cwd: string;
   command: readonly string[];
   capToken: string | undefined;
   home?: string;
   extraReadOnly?: readonly string[];
+  hbSandbox?: HbSandbox;
 }): string[] {
+  const allowNetwork = hbSandbox?.allowNetwork === true;
   const argv = [
     resolveBwrap(),
     '--unshare-all',
+    ...(allowNetwork ? ['--share-net'] : []),
     '--die-with-parent',
     '--new-session',
     '--clearenv',
@@ -293,24 +351,25 @@ export function buildAirgapBwrapArgv({
     '/tmp',
   ];
   for (const dir of SYSTEM_RO_BINDS) argv.push('--ro-bind-try', dir, dir);
-  const caches: Array<[string, string]> = [
-    [path.posix.join(home, '.rustup'), `${CACHE_ROOT}/rustup`],
-    [path.posix.join(home, '.cargo'), `${CACHE_ROOT}/cargo`],
-    [path.posix.join(home, 'go/pkg/mod'), `${CACHE_ROOT}/gomod`],
-    [path.posix.join(home, 'go/bin'), `${CACHE_ROOT}/gobin`],
-    [path.posix.join(home, '.foundry'), `${CACHE_ROOT}/foundry`],
-    // Offline forge reads its pre-fetched solc builds from $HOME/.svm, and
-    // HOME is /tmp here (Hackbot ADR-0010).
-    [path.posix.join(home, '.svm'), '/tmp/.svm'],
-  ];
-  for (const [source, dest] of caches) {
-    argv.push('--ro-bind-try', source, dest);
+  if (allowNetwork) {
+    for (const file of NETWORK_RO_BINDS) argv.push('--ro-bind-try', file, file);
   }
+  if (hbSandbox?.toolsDir) argv.push('--ro-bind-try', hbSandbox.toolsDir, TOOLS_ROOT);
+  if (hbSandbox?.cacheDir) {
+    // Hackbot fills it (toolchain links, folders) before the run; it must exist to be bound.
+    fs.mkdirSync(hbSandbox.cacheDir, { recursive: true });
+    argv.push(allowNetwork ? '--bind' : '--ro-bind', hbSandbox.cacheDir, CACHE_ROOT);
+  } else {
+    argv.push('--tmpfs', CACHE_ROOT);
+  }
+  // Foundry looks for solc in $HOME/.svm, and HOME is /tmp.
+  argv.push('--symlink', `${CACHE_ROOT}/svm`, '/tmp/.svm');
+  if (hbSandbox?.hostsFile) argv.push('--ro-bind', hbSandbox.hostsFile, '/etc/hosts');
   for (const file of extraReadOnly) argv.push('--ro-bind', file, file);
   argv.push('--bind', cwd, cwd);
   argv.push('--bind-try', HB_SOCKET_PATH, HB_SOCKET_PATH);
   argv.push('--chdir', cwd);
-  for (const [name, value] of airgapEnvironment(capToken)) {
+  for (const [name, value] of airgapEnvironment(capToken, allowNetwork)) {
     argv.push('--setenv', name, value);
   }
   argv.push('--', ...command);

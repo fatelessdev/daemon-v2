@@ -403,6 +403,7 @@ async function startMissionAgentSession({
     ...(isHackbotAirgapSession(sessionService) && {
       sandboxProfile: HACKBOT_AIRGAP_PROFILE,
       hbCapToken: sessionService.getHbCapToken(),
+      hbSandbox: sessionService.getHbSandbox(),
     }),
     ...(inherited.workstreamProfile !== undefined && {
       workstreamProfile: inherited.workstreamProfile,

@@ -193,43 +193,70 @@ describe('hackbot-airgap', () => {
     ).toBe(false);
   });
 
-  test('offline forge finds the pre-fetched solc builds where HOME puts them', () => {
-    const argv = buildAirgapBwrapArgv({
+  // Hackbot ADR-0011 (factory-deviations row 241): source hunters get the
+  // network and a writable program cache; nothing of the Operator's home is
+  // mounted; everything else stays offline.
+  const sandboxArgs = (hbSandbox?: Parameters<typeof buildAirgapBwrapArgv>[0]['hbSandbox']) =>
+    buildAirgapBwrapArgv({
       cwd: '/work/run',
       command: ['true'],
       capToken: undefined,
       home: '/home/auditor',
+      hbSandbox,
     });
-    const bind = argv.findIndex(
-      (arg, i) =>
-        arg === '--ro-bind-try' &&
-        argv[i + 1] === '/home/auditor/.svm' &&
-        argv[i + 2] === '/tmp/.svm'
+  const envOf = (argv: string[]) =>
+    Object.fromEntries(
+      argv.flatMap((arg, i) => (arg === '--setenv' ? [[argv[i + 1], argv[i + 2]]] : []))
     );
-    expect(bind).toBeGreaterThan(argv.indexOf('/tmp'));
-    const home = argv.findIndex(
-      (arg, i) => arg === '--setenv' && argv[i + 1] === 'HOME'
-    );
-    expect(argv[home + 2]).toBe('/tmp');
+  const mounted = (argv: string[], flag: string, dest: string) =>
+    argv.some((arg, i) => arg === flag && argv[i + 2] === dest);
+  const cacheDir = path.join(root, 'caches', 'prg_arc');
+
+  test('a source hunter gets the network, its program cache writable, and nothing of the home', () => {
+    const argv = sandboxArgs({ allowNetwork: true, cacheDir, toolsDir: '/opt/hb-tools' });
+    expect(argv).toContain('--share-net');
+    expect(fs.existsSync(cacheDir)).toBe(true);
+    expect(mounted(argv, '--bind', '/opt/hb-cache')).toBe(true);
+    expect(mounted(argv, '--ro-bind-try', '/opt/hb-tools')).toBe(true);
+    expect(argv.some((arg) => arg.startsWith('/home/auditor'))).toBe(false);
+    expect(argv.join(' ')).toContain('--symlink /opt/hb-cache/svm /tmp/.svm');
+    expect(mounted(argv, '--ro-bind-try', '/etc')).toBe(false);
+    expect(mounted(argv, '--ro-bind-try', '/etc/resolv.conf')).toBe(true);
+    const env = envOf(argv);
+    for (const offline of ['CARGO_NET_OFFLINE', 'GOPROXY', 'FOUNDRY_OFFLINE']) {
+      expect(env[offline]).toBeUndefined();
+    }
+    expect(env.CARGO_HOME).toBe('/opt/hb-cache/cargo');
+    expect(env.HOME).toBe('/tmp');
+    const pathDirs = env.PATH.split(':');
+    expect(pathDirs[0]).toBe('/opt/hb-tools/bin');
+    expect(pathDirs.indexOf('/usr/bin')).toBeLessThan(pathDirs.indexOf('/opt/hb-cache/cargo/bin'));
+    expect(pathDirs.slice(pathDirs.indexOf('/sbin') + 1).every((d) => d.startsWith('/opt/hb-cache'))).toBe(true);
   });
 
-  test('Go tools installed with go install run inside the sandbox', () => {
-    const argv = buildAirgapBwrapArgv({
-      cwd: '/work/run',
-      command: ['true'],
-      capToken: undefined,
-      home: '/home/auditor',
-    });
-    const bind = argv.findIndex(
-      (arg, i) =>
-        arg === '--ro-bind-try' &&
-        argv[i + 1] === '/home/auditor/go/bin' &&
-        argv[i + 2] === '/opt/hb-cache/gobin'
-    );
-    expect(bind).toBeGreaterThan(-1);
-    const pathIndex = argv.findIndex(
-      (arg, i) => arg === '--setenv' && argv[i + 1] === 'PATH'
-    );
-    expect(argv[pathIndex + 2].split(':')).toContain('/opt/hb-cache/gobin');
+  test('every other airgapped session stays offline with its program cache read-only', () => {
+    const argv = sandboxArgs({ allowNetwork: false, cacheDir, toolsDir: '/opt/hb-tools' });
+    expect(argv).not.toContain('--share-net');
+    expect(mounted(argv, '--ro-bind', '/opt/hb-cache')).toBe(true);
+    expect(mounted(argv, '--bind', '/opt/hb-cache')).toBe(false);
+    expect(mounted(argv, '--ro-bind-try', '/etc/resolv.conf')).toBe(false);
+    const env = envOf(argv);
+    expect(env.CARGO_NET_OFFLINE).toBe('true');
+    expect(env.GOPROXY).toBe('off');
+  });
+
+  test("a program's live hosts are pointed nowhere by its own hosts file", () => {
+    const hostsFile = path.join(root, 'hosts');
+    fs.writeFileSync(hostsFile, '127.0.0.1 localhost\n0.0.0.0 app.example.com\n');
+    const argv = sandboxArgs({ allowNetwork: true, cacheDir, toolsDir: '/opt/hb-tools', hostsFile });
+    const binds = argv.flatMap((arg, i) => (argv[i + 2] === '/etc/hosts' && arg.startsWith('--') ? [argv[i + 1]] : []));
+    expect(binds.at(-1)).toBe(hostsFile);
+  });
+
+  test('without Hackbot sandbox settings nothing of the home is mounted and there is no network', () => {
+    const argv = sandboxArgs(undefined);
+    expect(argv).not.toContain('--share-net');
+    expect(argv.some((arg) => arg.startsWith('/home/auditor'))).toBe(false);
+    expect(argv.join(' ')).toContain('--tmpfs /opt/hb-cache');
   });
 });
