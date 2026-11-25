@@ -193,6 +193,26 @@ describe('hackbot-airgap', () => {
     ).toBe(false);
   });
 
+  test('offline forge finds the pre-fetched solc builds where HOME puts them', () => {
+    const argv = buildAirgapBwrapArgv({
+      cwd: '/work/run',
+      command: ['true'],
+      capToken: undefined,
+      home: '/home/auditor',
+    });
+    const bind = argv.findIndex(
+      (arg, i) =>
+        arg === '--ro-bind-try' &&
+        argv[i + 1] === '/home/auditor/.svm' &&
+        argv[i + 2] === '/tmp/.svm'
+    );
+    expect(bind).toBeGreaterThan(argv.indexOf('/tmp'));
+    const home = argv.findIndex(
+      (arg, i) => arg === '--setenv' && argv[i + 1] === 'HOME'
+    );
+    expect(argv[home + 2]).toBe('/tmp');
+  });
+
   test('Go tools installed with go install run inside the sandbox', () => {
     const argv = buildAirgapBwrapArgv({
       cwd: '/work/run',

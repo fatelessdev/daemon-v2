@@ -299,6 +299,9 @@ export function buildAirgapBwrapArgv({
     [path.posix.join(home, 'go/pkg/mod'), `${CACHE_ROOT}/gomod`],
     [path.posix.join(home, 'go/bin'), `${CACHE_ROOT}/gobin`],
     [path.posix.join(home, '.foundry'), `${CACHE_ROOT}/foundry`],
+    // Offline forge reads its pre-fetched solc builds from $HOME/.svm, and
+    // HOME is /tmp here (Hackbot ADR-0010).
+    [path.posix.join(home, '.svm'), '/tmp/.svm'],
   ];
   for (const [source, dest] of caches) {
     argv.push('--ro-bind-try', source, dest);
