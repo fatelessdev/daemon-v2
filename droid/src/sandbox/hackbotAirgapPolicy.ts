@@ -403,7 +403,9 @@ export function buildAirgapBwrapArgv({
   const argv = [
     // The scope gives Hackbot's build runner one cgroup per command to cap;
     // systemd-run execs bubblewrap in place, so --die-with-parent still
-    // follows the shell.
+    // follows the shell. With systemd's default OOMPolicy=stop, a compiler
+    // killed at its cap stops the whole scope, hb build with it, and the
+    // agent never hears why; the policy can't be changed once it runs.
     ...(hbSandbox?.cgroupSlice
       ? [
           resolveSystemBinary('systemd-run'),
@@ -412,6 +414,7 @@ export function buildAirgapBwrapArgv({
           '--collect',
           '--quiet',
           `--slice=${hbSandbox.cgroupSlice}`,
+          '--property=OOMPolicy=continue',
           '--',
         ]
       : []),

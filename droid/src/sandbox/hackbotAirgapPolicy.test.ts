@@ -318,6 +318,8 @@ describe('hackbot-airgap', () => {
           }
           expect(argv.slice(0, 3).map((a) => path.basename(a))).toEqual(['systemd-run', '--user', '--scope']);
           expect(argv).toContain('--slice=hackbot-builds.slice');
+          // A compiler killed at its cap must not take the shell and hb build down with the scope.
+          expect(argv).toContain('--property=OOMPolicy=continue');
           const env = envOf(argv);
           expect(env.HB_SESSION_ID).toBe('sess-1');
           expect(env.HB_SESSION_TITLE).toBe('scout: auth');
