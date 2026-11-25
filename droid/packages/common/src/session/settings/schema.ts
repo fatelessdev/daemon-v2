@@ -263,7 +263,14 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
    * Daemon (Hackbot ADR-0011): the run's sandbox: network for source hunters,
    * its program cache, the read-only tools folder, a hosts file.
    */
-  hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional() }).strict().optional(),
+  hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional(), readOnlyRoots: z.array(z.string().regex(/^\//)).optional(), writableRoots: z.array(z.string().regex(/^\//)).optional(), cgroupSlice: z.string().regex(/^[A-Za-z0-9_.-]+\.slice$/).optional(), cargoTargetDir: z.string().regex(/^\//).optional() }).strict().optional(),
+
+  /**
+   * Daemon (Hackbot v7): a Stop hook of this session alone (Hackbot's
+   * coverage check), run on the host even when hooks are off or the folder
+   * is untrusted, for a `hackbot-airgap` session only.
+   */
+  hbStopHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
 
   /**
    * Daemon (Hackbot HQ): the session's workstream profile, set once at

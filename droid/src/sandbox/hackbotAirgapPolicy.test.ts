@@ -65,7 +65,7 @@ describe('hackbot-airgap', () => {
         fc.constantFrom(cwd, home, root, sibling),
         (segments, base) => {
           const target = path.join(base, ...segments);
-          if (airgapPathDenial(target, cwd, home) !== null) return;
+          if (airgapPathDenial(target, 'write', { cwd }, home) !== null) return;
           // What the path really names once every link on it is followed.
           let real = path.resolve(target);
           const rest: string[] = [];
@@ -83,6 +83,43 @@ describe('hackbot-airgap', () => {
       ),
       { numRuns: 500 }
     );
+  });
+
+  // Hackbot v7: the target is read-only to every session; a prover writes
+  // only in its work copy and the shared folder.
+  test('with roots, reads stay in a root and writes in a writable root, symlinks resolved', () => {
+    const target = path.join(home, 'hackbot', 'var', 'targets', 't1');
+    const work = path.join(home, 'hackbot', 'var', 'work', 'prover');
+    for (const dir of [path.join(target, 'src'), work]) fs.mkdirSync(dir, { recursive: true });
+    if (!fs.existsSync(path.join(work, 'up'))) fs.symlinkSync(target, path.join(work, 'up'), 'junction');
+    const scope = { cwd: work, readOnlyRoots: [target], writableRoots: [work] };
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom('..', 'src', 'up', 'notes.md', '.ssh', '.netrc', 't1', 'prover'), {
+          maxLength: 6,
+        }),
+        fc.constantFrom(target, work, home, cwd),
+        fc.constantFrom('read' as const, 'write' as const),
+        (segments, base, access) => {
+          const candidate = path.join(base, ...segments);
+          if (airgapPathDenial(candidate, access, scope, home) !== null) return;
+          let real = path.resolve(candidate);
+          const rest: string[] = [];
+          while (!fs.existsSync(real)) {
+            rest.unshift(path.basename(real));
+            real = path.dirname(real);
+          }
+          real = path.join(fs.realpathSync.native(real), ...rest);
+          expect(within(real, work) || (access === 'read' && within(real, target))).toBe(true);
+          expect(path.relative(home, real).split(path.sep)).not.toContain('.netrc');
+        }
+      ),
+      { numRuns: 500 }
+    );
+    // The property above holds vacuously if everything is refused.
+    expect(airgapPathDenial(path.join(target, 'src'), 'read', scope, home)).toBeNull();
+    expect(airgapPathDenial(path.join(work, 'notes.md'), 'write', scope, home)).toBeNull();
+    expect(airgapPathDenial(path.join(work, 'up', 'src'), 'write', scope, home)).toContain('read-only target');
   });
 
   test('the allowlist is never empty and never wider than the role allows', () => {
@@ -251,6 +288,47 @@ describe('hackbot-airgap', () => {
     const argv = sandboxArgs({ allowNetwork: true, cacheDir, toolsDir: '/opt/hb-tools', hostsFile });
     const binds = argv.flatMap((arg, i) => (argv[i + 2] === '/etc/hosts' && arg.startsWith('--') ? [argv[i + 1]] : []));
     expect(binds.at(-1)).toBe(hostsFile);
+  });
+
+  test('with roots the target is never bound writable, and each command gets its scope, build folder and caller', () => {
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(fc.constantFrom('/t/a', '/t/b', '/t/a/sub', '/w/x', '/s'), { minLength: 1, maxLength: 4 }),
+        fc.boolean(),
+        (roots, cwdReadOnly) => {
+          const readOnlyRoots = roots.filter((_, i) => i % 2 === 0);
+          const writableRoots = roots.filter((_, i) => i % 2 === 1);
+          const runCwd = (cwdReadOnly ? readOnlyRoots : writableRoots)[0] ?? roots[0];
+          const argv = buildAirgapBwrapArgv({
+            cwd: runCwd,
+            command: ['true'],
+            capToken: 'cap',
+            hbSandbox: { readOnlyRoots, writableRoots, cgroupSlice: 'hackbot-builds.slice' },
+            session: { id: 'sess-1', title: 'scout: auth' },
+          });
+          // bubblewrap applies mounts in order, so the last one over a path decides.
+          for (const dir of roots) {
+            const last = argv.findLast(
+              (arg, i) => (arg === '--bind' || arg === '--ro-bind') && within(dir, argv[i + 2])
+            );
+            const nearest = roots
+              .filter((r) => within(dir, r))
+              .reduce((a, b) => (b.length > a.length ? b : a));
+            expect(last).toBe(writableRoots.includes(nearest) ? '--bind' : '--ro-bind');
+          }
+          expect(argv.slice(0, 3).map((a) => path.basename(a))).toEqual(['systemd-run', '--user', '--scope']);
+          expect(argv).toContain('--slice=hackbot-builds.slice');
+          const env = envOf(argv);
+          expect(env.HB_SESSION_ID).toBe('sess-1');
+          expect(env.HB_SESSION_TITLE).toBe('scout: auth');
+        }
+      )
+    );
+    const cargoTargetDir = path.join(root, 'cargo-target', 'prover');
+    const argv = sandboxArgs({ writableRoots: ['/work/run'], cargoTargetDir });
+    expect(envOf(argv).CARGO_TARGET_DIR).toBe(cargoTargetDir);
+    expect(mounted(argv, '--bind', cargoTargetDir)).toBe(true);
+    expect(argv[0]).toEndWith('bwrap');
   });
 
   test('without Hackbot sandbox settings nothing of the home is mounted and there is no network', () => {

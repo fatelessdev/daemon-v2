@@ -7,7 +7,9 @@
  * all of them. This profile is a session setting instead, so a Hackbot run is
  * confined without changing how any other session (ordinary zgx coding) runs:
  *
- * - file tools reach only the session's own folder, never the deny roots;
+ * - file tools reach only the session's own folder, or the read-only and
+ *   writable roots Hackbot set (writes only in a writable one), never the
+ *   deny roots;
  * - the tool allowlist is never open, whatever the caller asked for;
  * - MCP tools are refused;
  * - Execute and the Script worker run under bubblewrap with no network and a
@@ -28,13 +30,17 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
+import { HookEventName } from '@/hooks/enums';
 import {
   airgapPathDenial,
+  airgapScopeEnvironment,
   buildAirgapBwrapArgv,
   HACKBOT_AIRGAP_PROFILE,
 } from '@/sandbox/hackbotAirgapPolicy';
 import type { SandboxViolation } from '@/sandbox/types';
 import { getSessionService } from '@/services/SessionService';
+
+import type { HookCommand } from '@factory/common/cli';
 
 export {
   HACKBOT_AIRGAP_PROFILE,
@@ -45,10 +51,37 @@ type SessionProfileSource = {
   getSandboxProfile(): string | undefined;
 };
 
+type SessionHookSource = SessionProfileSource & {
+  getHbStopHook(): { command: string; timeout?: number } | undefined;
+};
+
 export function isHackbotAirgapSession(
   sessionService: SessionProfileSource = getSessionService()
 ): boolean {
   return sessionService.getSandboxProfile() === HACKBOT_AIRGAP_PROFILE;
+}
+
+/**
+ * The hooks Hackbot set on this session alone (its Stop hook, the coverage
+ * check). They come from the run, not from any settings file, so neither the
+ * hooks-off setting nor folder trust holds them back; `[]` for any session
+ * that isn't airgapped.
+ */
+export function getHackbotSessionHooks(
+  eventName: string,
+  sessionService: SessionHookSource = getSessionService()
+): HookCommand[] {
+  if (eventName !== HookEventName.Stop) return [];
+  if (!isHackbotAirgapSession(sessionService)) return [];
+  const hook = sessionService.getHbStopHook();
+  if (!hook) return [];
+  return [
+    {
+      type: 'command',
+      command: hook.command,
+      ...(hook.timeout !== undefined && { timeout: hook.timeout }),
+    },
+  ];
 }
 
 function violation(
@@ -184,7 +217,11 @@ export function checkHackbotAirgapViolations(
   }
   const violations: SandboxViolation[] = [];
   for (const target of targets) {
-    const denial = airgapPathDenial(target.path, cwd);
+    const denial = airgapPathDenial(
+      target.path,
+      target.operations.includes(SandboxOperationType.Write) ? 'write' : 'read',
+      { cwd, ...getSessionService().getHbSandbox() }
+    );
     if (denial) {
       violations.push(
         violation(
@@ -209,6 +246,14 @@ function requireLinux(what: string): void {
   }
 }
 
+function currentSessionIdentity(): { id: string | null; title: string | null } {
+  const sessionService = getSessionService();
+  return {
+    id: sessionService.getCurrentSessionId(),
+    title: sessionService.getSessionTitle(),
+  };
+}
+
 /** A shell command line that runs `command` inside the airgap. */
 export function wrapAirgapShellCommand(command: string, cwd: string): string {
   requireLinux('commands');
@@ -218,6 +263,7 @@ export function wrapAirgapShellCommand(command: string, cwd: string): string {
       command: ['/bin/sh', '-c', command],
       capToken: getSessionService().getHbCapToken(),
       hbSandbox: getSessionService().getHbSandbox(),
+      session: currentSessionIdentity(),
     })
   );
 }
@@ -235,7 +281,10 @@ export function airgapWorkerDescriptor(
       capToken: getSessionService().getHbCapToken(),
       hbSandbox: getSessionService().getHbSandbox(),
       extraReadOnly: [binary],
+      session: currentSessionIdentity(),
     }),
-    env: {},
+    env: getSessionService().getHbSandbox()?.cgroupSlice
+      ? airgapScopeEnvironment()
+      : {},
   };
 }

@@ -19,6 +19,7 @@ import { HookExecutionResult, HookInput } from '@/hooks/types';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { DROID_SANDBOXED_ENV } from '@/sandbox/constants';
 import { prepareToolChildProcessEnv } from '@/sandbox/env';
+import { getHackbotSessionHooks } from '@/sandbox/hackbotAirgap';
 import {
   stripInheritedProxyEnv,
   withLowercaseProxyMirror,
@@ -192,16 +193,21 @@ export class HookService {
   }): HookCommand[] {
     const { eventName, matcher, command } = params;
     const settingsService = getSettingsService();
+    // Daemon (Hackbot v7): a session's own hooks run even with hooks off.
+    const sessionHooks = getHackbotSessionHooks(eventName);
     if (settingsService.getHooksDisabled()) {
-      return [];
+      return sessionHooks;
     }
 
     const hookConfigs = settingsService.getHooksForType(
       eventName as keyof HooksSettings
     );
-    return matchHookCommands(hookConfigs, matcher, command).filter(
-      (hookCommand) => !isRetiredCheckpointHookCommand(hookCommand.command)
-    );
+    return [
+      ...matchHookCommands(hookConfigs, matcher, command).filter(
+        (hookCommand) => !isRetiredCheckpointHookCommand(hookCommand.command)
+      ),
+      ...sessionHooks,
+    ];
   }
 
   async executeHooks(params: {
@@ -227,25 +233,33 @@ export class HookService {
     try {
       const settingsService = getSettingsService();
 
+      // Daemon (Hackbot v7): the session's own hooks come from the run that
+      // created it, not from the folder, so neither gate below holds them.
+      let gated = false;
+
       // Check if hooks are globally disabled
       if (settingsService.getHooksDisabled()) {
-        return [];
+        gated = true;
       }
 
       // Folder trust gate (CLI-897): resume/fork flows load sessions (and
       // would fire SessionStart hooks) before the interactive trust prompt
       // can render, so hook execution is suppressed at this choke point
       // until the folder is trusted.
-      if (getFolderTrustService().isTrustGateActive()) {
+      else if (getFolderTrustService().isTrustGateActive()) {
         logInfo('[Agent] Skipping hooks: folder not trusted yet', {
           name: eventName,
         });
-        return [];
+        gated = true;
       }
 
-      const matchedCommands =
-        precomputedMatchedCommands ??
-        this.getMatchingHookCommands({ eventName, matcher, command });
+      const matchedCommands = gated
+        ? getHackbotSessionHooks(eventName)
+        : (precomputedMatchedCommands ??
+          this.getMatchingHookCommands({ eventName, matcher, command }));
+      if (gated && matchedCommands.length === 0) {
+        return [];
+      }
 
       // The tool's own input (`command`) is user-generated content and must
       // not reach telemetry.

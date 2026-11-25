@@ -126,6 +126,8 @@ import { formatForkSessionTitle } from '@/utils/sessionFork';
 import { getFirstVisibleUserText } from '@/utils/sessionTitleSource';
 import { recordRuntimeLatency } from '@/utils/startupLatency';
 
+import type { HbSandbox } from '@/sandbox/hackbotAirgapPolicy';
+
 function cloneSessionMessages(
   messages: FactoryDroidMessage[]
 ): FactoryDroidMessage[] {
@@ -265,7 +267,9 @@ export interface CreateSessionParams {
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
   /** Daemon (Hackbot ADR-0011): the run's sandbox. */
-  hbSandbox?: { allowNetwork?: boolean; cacheDir?: string; toolsDir?: string; hostsFile?: string };
+  hbSandbox?: HbSandbox;
+  /** Daemon (Hackbot v7): a Stop hook of this session alone, run on the host. */
+  hbStopHook?: { command: string; timeout?: number };
   /** Daemon (Hackbot HQ): persisted per-session workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -832,6 +836,9 @@ export class SessionController {
               }),
               ...(params.hbSandbox !== undefined && {
                 hbSandbox: params.hbSandbox,
+              }),
+              ...(params.hbStopHook !== undefined && {
+                hbStopHook: params.hbStopHook,
               }),
             }),
             ...(params.workstreamProfile !== undefined && {

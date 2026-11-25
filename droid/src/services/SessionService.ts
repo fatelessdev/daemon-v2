@@ -221,6 +221,7 @@ import { getEnv, getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { CompactionSummaryKind } from '@/hooks/compaction/enums';
 import type { RetainedLists } from '@/hooks/compaction/types';
+import type { HbSandbox } from '@/sandbox/hackbotAirgapPolicy';
 import {
   HookEventName,
   HookExecutionStatus,
@@ -818,7 +819,9 @@ interface CreateSessionInitialSettings {
   /** Daemon (Hackbot ADR-0003): the airgap run's capability token. */
   hbCapToken?: string;
   /** Daemon (Hackbot ADR-0011): the run's sandbox. */
-  hbSandbox?: { allowNetwork?: boolean; cacheDir?: string; toolsDir?: string; hostsFile?: string };
+  hbSandbox?: HbSandbox;
+  /** Daemon (Hackbot v7): a Stop hook of this session alone, run on the host. */
+  hbStopHook?: { command: string; timeout?: number };
   /** Daemon (Hackbot HQ): the session's workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -3525,6 +3528,7 @@ export class SessionService implements SessionLike {
         sandboxProfile: this.sessionSettings.sandboxProfile,
         hbCapToken: this.sessionSettings.hbCapToken,
         hbSandbox: this.sessionSettings.hbSandbox,
+        hbStopHook: this.sessionSettings.hbStopHook,
       }),
       ...(this.sessionSettings.workstreamProfile !== undefined && {
         workstreamProfile: this.sessionSettings.workstreamProfile,
@@ -5767,6 +5771,9 @@ export class SessionService implements SessionLike {
         }),
         ...(initialSettings.hbSandbox !== undefined && {
           hbSandbox: initialSettings.hbSandbox,
+        }),
+        ...(initialSettings.hbStopHook !== undefined && {
+          hbStopHook: initialSettings.hbStopHook,
         }),
       }),
       ...(initialSettings?.workstreamProfile !== undefined && {
@@ -10195,6 +10202,11 @@ export class SessionService implements SessionLike {
   /** Daemon (Hackbot ADR-0011): the run's sandbox, as Hackbot set it. */
   public getHbSandbox(): SessionSettings['hbSandbox'] {
     return this.sessionSettings.hbSandbox;
+  }
+
+  /** Daemon (Hackbot v7): the session's own Stop hook, as Hackbot set it. */
+  public getHbStopHook(): SessionSettings['hbStopHook'] {
+    return this.sessionSettings.hbStopHook;
   }
 
   /** Daemon (Hackbot HQ): this session's workstream profile, if any. */

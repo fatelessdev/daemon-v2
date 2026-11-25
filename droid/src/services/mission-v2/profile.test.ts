@@ -133,22 +133,30 @@ describe('hackbot-hq profile', () => {
     );
   });
 
-  test('the headless base prompt keeps the exec guidance but never asks to delete helper files or the human', () => {
+  test('the headless base prompt keeps the exec guidance, follows the sandbox network, and never asks to delete helper files or the human', () => {
     for (const mode of [
       ToolExecutionMode.Direct,
       ToolExecutionMode.ScriptOnly,
     ] as ToolExecutionMode[]) {
-      const prompt = getHackbotHeadlessBasePrompt(mode);
-      expect(prompt).toContain('# Working in repositories');
-      expect(prompt).toContain('# Communication');
-      expect(prompt).toContain('Pass absolute paths to every tool.');
-      expect(prompt).toContain('No one answers questions');
-      expect(prompt).toContain('security auditor');
-      // Validation reads reproduction scripts and ./bundle/ after the run.
-      expect(prompt).not.toMatch(/clean up these files|removing them at the end/);
-      expect(prompt).not.toContain('AskUser');
-      expect(prompt).not.toContain('json-render');
-      expect(prompt).not.toContain('Use FetchUrl');
+      for (const allowNetwork of [false, true]) {
+        const prompt = getHackbotHeadlessBasePrompt(mode, allowNetwork);
+        // Provers build with the internet; a prompt that says otherwise makes
+        // them give up on dependency fetches.
+        expect(prompt.includes('with no network')).toBe(!allowNetwork);
+        expect(prompt.includes('with internet access')).toBe(allowNetwork);
+        expect(prompt).toContain('# Working in repositories');
+        expect(prompt).toContain('# Communication');
+        expect(prompt).toContain('Pass absolute paths to every tool.');
+        expect(prompt).toContain('No one answers questions');
+        expect(prompt).toContain('security auditor');
+        // Hackbot reads the agent's tests and reports after the run.
+        expect(prompt).not.toMatch(
+          /clean up these files|removing them at the end/
+        );
+        expect(prompt).not.toContain('AskUser');
+        expect(prompt).not.toContain('json-render');
+        expect(prompt).not.toContain('Use FetchUrl');
+      }
     }
   });
 
@@ -179,9 +187,10 @@ describe('hackbot-hq profile', () => {
       'RenameAgent({ sessionId, title })',
       'ArchiveAgent({ sessionId })',
       'Messages without a header come from the human',
-      'repro_cmd',
-      'neg_control_cmd',
-      'hb claim submit',
+      'hb candidate add',
+      'Spawn every audit agent with "shared"',
+      "you don't build",
+      'shared folder your opening message names',
     ]) {
       expect(guidance).toContain(kept);
     }
@@ -190,15 +199,17 @@ describe('hackbot-hq profile', () => {
       'CreateAutomation',
       'CreateListener',
       'ProposeWorkstream',
-      'shared folder',
+      'when anyone will need them later',
       'Ledger',
       'you do not do the work',
+      'repro_cmd',
+      'hb claim submit',
     ]) {
       expect(guidance).not.toContain(dropped);
     }
   });
 
-  test('a Hackbot HQ agent reports evidence to its lead and never patches or asks the human', () => {
+  test('a Hackbot HQ agent files candidates, reports to its lead, and never builds or asks the human', () => {
     const guidance = getHackbotRoleGuidance(agent, roleOptions, hq);
     for (const kept of [
       '# Workstream agent',
@@ -207,8 +218,8 @@ describe('hackbot-hq profile', () => {
       'SendMessage({ sessionId: "lead-1", message })',
       'Your own session id is agent-7.',
       'Messages without a header come from the human.',
-      'negative control',
-      'dead ends',
+      'hb candidate add',
+      "you don't build",
     ]) {
       expect(guidance).toContain(kept);
     }
@@ -216,8 +227,8 @@ describe('hackbot-hq profile', () => {
       'AskUser',
       'CreateAutomation',
       'ProposeWorkstream',
-      'shared folder',
       'what changed',
+      'negative control',
     ]) {
       expect(guidance).not.toContain(dropped);
     }
@@ -256,13 +267,19 @@ describe('hackbot-hq profile', () => {
           if (isHackbot(profiles)) {
             expect(notice).not.toContain('tell the user');
           } else {
-            expect(notice).toBe(getFailedTurnNotice(reason, failedTurns, standard));
+            expect(notice).toBe(
+              getFailedTurnNotice(reason, failedTurns, standard)
+            );
           }
         }
       )
     );
     expect(
-      getFailedTurnNotice(AgentTurnCompletionReason.ModelRequestRejected, 1, standard)
+      getFailedTurnNotice(
+        AgentTurnCompletionReason.ModelRequestRejected,
+        1,
+        standard
+      )
     ).toContain('so tell the user');
   });
 
@@ -314,7 +331,10 @@ describe('hackbot-hq profile', () => {
             if (allowed) expect(allowed).toContain(name);
           }
           for (const name of new Set([...userSkills, ...builtinSkills])) {
-            if (name.startsWith('bb-') && (!allowed || allowed.includes(name))) {
+            if (
+              name.startsWith('bb-') &&
+              (!allowed || allowed.includes(name))
+            ) {
               expect(locked).toContain(name);
             }
           }
@@ -371,7 +391,12 @@ describe('hackbot-hq profile', () => {
         status: 'executing',
         waitingOn: null,
       },
-      { sessionId: 's-2', title: null, status: 'idle', waitingOn: 'permission' },
+      {
+        sessionId: 's-2',
+        title: null,
+        status: 'idle',
+        waitingOn: 'permission',
+      },
     ]);
     expect(reminder).toContain('s-1');
     expect(reminder).toContain('s-2');

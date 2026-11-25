@@ -3731,6 +3731,7 @@ export class JsonRpcStreamingExecRunner {
         sandboxProfile,
         hbCapToken,
         hbSandbox,
+        hbStopHook,
         workstreamProfile,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
@@ -3811,6 +3812,7 @@ export class JsonRpcStreamingExecRunner {
             sandboxProfile,
             ...(hbCapToken !== undefined && { hbCapToken }),
             ...(hbSandbox !== undefined && { hbSandbox }),
+            ...(hbStopHook !== undefined && { hbStopHook }),
           }),
           ...(workstreamProfile !== undefined && { workstreamProfile }),
           initialSettings: {

@@ -307,7 +307,13 @@ export const InitializeSessionRequestParamsSchema = z
      * Daemon (Hackbot ADR-0011): the run's sandbox (network for source
      * hunters, program cache, tools folder, hosts file).
      */
-    hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional() }).strict().optional(),
+    hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional(), readOnlyRoots: z.array(z.string().regex(/^\//)).optional(), writableRoots: z.array(z.string().regex(/^\//)).optional(), cgroupSlice: z.string().regex(/^[A-Za-z0-9_.-]+\.slice$/).optional(), cargoTargetDir: z.string().regex(/^\//).optional() }).strict().optional(),
+    /**
+     * Daemon (Hackbot v7): a Stop hook of this session alone, run on the
+     * host even with hooks off or the folder untrusted (`hackbot-airgap`
+     * sessions only).
+     */
+    hbStopHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
     /**
      * Daemon (Hackbot HQ): this session's workstream profile, persisted in
      * its settings and inherited by its workstream agents and Task subagents.

@@ -104,7 +104,30 @@ export type HbSandbox = {
   cacheDir?: string;
   toolsDir?: string;
   hostsFile?: string;
+  /**
+   * Hackbot v7: folders bound at their own host path, so the file tools and
+   * commands see the same paths. Set either and the session's folder is no
+   * longer bound or allowed on its own.
+   */
+  readOnlyRoots?: string[];
+  writableRoots?: string[];
+  /** Hackbot v7: each command runs in its own transient scope under this user slice. */
+  cgroupSlice?: string;
+  /** Hackbot v7: a warm Cargo build folder kept across a role's candidates. */
+  cargoTargetDir?: string;
 };
+
+/** What a file tool does to a path. */
+export type AirgapAccess = 'read' | 'write';
+
+/** The folders an airgapped session may reach. */
+export type AirgapScope = Pick<HbSandbox, 'readOnlyRoots' | 'writableRoots'> & {
+  cwd: string;
+};
+
+function hasRoots(scope: Pick<HbSandbox, 'readOnlyRoots' | 'writableRoots'> | undefined): boolean {
+  return (scope?.readOnlyRoots?.length ?? 0) + (scope?.writableRoots?.length ?? 0) > 0;
+}
 
 /** System and read-only tools first; what a hunter installed last, so it can never shadow `sh`, `cargo` or `hb`. */
 const SANDBOX_PATH = [
@@ -240,20 +263,40 @@ function realTarget(target: string): string {
 }
 
 /**
- * Why `target` is refused to an airgapped session working in `cwd`, or
- * `null` when it is allowed. Both reads and writes stay inside `cwd`; the
- * deny roots and credential files are refused even there, except a root the
- * session's own folder lies under (a run folder inside `~/hackbot/var`).
+ * Why `access` to `target` is refused to an airgapped session, or `null`
+ * when it is allowed. Without roots, reads and writes stay inside the
+ * session's folder. With roots (Hackbot v7), reads stay inside a read-only
+ * or writable root and writes inside a writable root. The deny roots and
+ * credential files are refused even there, except a deny root the allowing
+ * root lies under (a target folder inside `~/hackbot/var`).
  */
 export function airgapPathDenial(
   target: string,
-  cwd: string,
+  access: AirgapAccess,
+  scope: AirgapScope,
   home: string = os.homedir()
 ): string | null {
   const real = realTarget(expandTilde(target));
-  const root = realTarget(cwd);
-  if (!isWithin(real, root)) {
-    return `${real} is outside this run's folder ${root}`;
+  let root: string | undefined;
+  if (hasRoots(scope)) {
+    const writable = (scope.writableRoots ?? []).map(realTarget);
+    const readOnly = (scope.readOnlyRoots ?? []).map(realTarget);
+    root = writable.find((dir) => isWithin(real, dir));
+    if (root === undefined) {
+      const readOnlyRoot = readOnly.find((dir) => isWithin(real, dir));
+      if (readOnlyRoot === undefined) {
+        return `${real} is outside this run's folders`;
+      }
+      if (access === 'write') {
+        return `${real} is in a read-only target (${readOnlyRoot})`;
+      }
+      root = readOnlyRoot;
+    }
+  } else {
+    root = realTarget(scope.cwd);
+    if (!isWithin(real, root)) {
+      return `${real} is outside this run's folder ${root}`;
+    }
   }
   for (const relative of DENY_HOME_ROOTS) {
     const denied = realTarget(path.join(home, relative));
@@ -274,16 +317,21 @@ export function airgapPathDenial(
 /** The fixed environment an airgapped command sees, and nothing else. */
 export function airgapEnvironment(
   capToken: string | undefined,
-  allowNetwork = false
+  allowNetwork = false,
+  { session, cargoTargetDir }: { session?: AirgapSessionIdentity; cargoTargetDir?: string } = {}
 ): Array<[string, string]> {
+  const optional = (name: string, value: string | null | undefined): Array<[string, string]> =>
+    value ? [[name, value]] : [];
   return [
     ['PATH', SANDBOX_PATH],
     ['HOME', '/tmp'],
     ['HB_SOCKET', HB_SOCKET_PATH],
-    ...(capToken
-      ? ([['HB_CAP_TOKEN', capToken]] as Array<[string, string]>)
-      : []),
+    ...optional('HB_CAP_TOKEN', capToken),
+    // Subagents carry their lead's token; these tell Hackbot which one called.
+    ...optional('HB_SESSION_ID', session?.id),
+    ...optional('HB_SESSION_TITLE', session?.title),
     ...CACHE_ENV,
+    ...optional('CARGO_TARGET_DIR', cargoTargetDir),
     ...(allowNetwork
       ? []
       : ([
@@ -300,15 +348,29 @@ export function airgapEnvironment(
  * The Script worker is spawned with a scrubbed environment that has no
  * `PATH`, so bubblewrap is named by its full path when it can be found.
  */
-function resolveBwrap(): string {
-  for (const candidate of [
-    '/usr/bin/bwrap',
-    '/bin/bwrap',
-    '/usr/local/bin/bwrap',
-  ]) {
+function resolveSystemBinary(name: string): string {
+  for (const dir of ['/usr/bin', '/bin', '/usr/local/bin']) {
+    const candidate = path.join(dir, name);
     if (fs.existsSync(candidate)) return candidate;
   }
-  return 'bwrap';
+  return name;
+}
+
+/** The session a sandboxed command runs for, as Hackbot is told it. */
+export type AirgapSessionIdentity = { id?: string | null; title?: string | null };
+
+/**
+ * What `systemd-run --user` needs from the host to reach the user manager;
+ * the Script worker starts with an empty environment.
+ */
+export function airgapScopeEnvironment(
+  env: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'].flatMap((name) =>
+      env[name] ? [[name, env[name]]] : []
+    )
+  );
 }
 
 /**
@@ -327,6 +389,7 @@ export function buildAirgapBwrapArgv({
   home: _home = os.homedir(),
   extraReadOnly = [],
   hbSandbox,
+  session,
 }: {
   cwd: string;
   command: readonly string[];
@@ -334,10 +397,25 @@ export function buildAirgapBwrapArgv({
   home?: string;
   extraReadOnly?: readonly string[];
   hbSandbox?: HbSandbox;
+  session?: AirgapSessionIdentity;
 }): string[] {
   const allowNetwork = hbSandbox?.allowNetwork === true;
   const argv = [
-    resolveBwrap(),
+    // The scope gives Hackbot's build runner one cgroup per command to cap;
+    // systemd-run execs bubblewrap in place, so --die-with-parent still
+    // follows the shell.
+    ...(hbSandbox?.cgroupSlice
+      ? [
+          resolveSystemBinary('systemd-run'),
+          '--user',
+          '--scope',
+          '--collect',
+          '--quiet',
+          `--slice=${hbSandbox.cgroupSlice}`,
+          '--',
+        ]
+      : []),
+    resolveSystemBinary('bwrap'),
     '--unshare-all',
     ...(allowNetwork ? ['--share-net'] : []),
     '--die-with-parent',
@@ -366,10 +444,28 @@ export function buildAirgapBwrapArgv({
   argv.push('--symlink', `${CACHE_ROOT}/svm`, '/tmp/.svm');
   if (hbSandbox?.hostsFile) argv.push('--ro-bind', hbSandbox.hostsFile, '/etc/hosts');
   for (const file of extraReadOnly) argv.push('--ro-bind', file, file);
-  argv.push('--bind', cwd, cwd);
+  if (hasRoots(hbSandbox)) {
+    // A later mount hides an earlier one over the same path, so the roots go
+    // outermost first and each nested root keeps its own access. The
+    // session's folder is one of the roots, never bound again on its own.
+    const mounts = [
+      ...(hbSandbox?.readOnlyRoots ?? []).map((dir) => ['--ro-bind', dir] as const),
+      ...(hbSandbox?.writableRoots ?? []).map((dir) => ['--bind', dir] as const),
+    ].sort(([, a], [, b]) => path.resolve(a).split(path.sep).length - path.resolve(b).split(path.sep).length);
+    for (const [flag, dir] of mounts) argv.push(flag, dir, dir);
+  } else {
+    argv.push('--bind', cwd, cwd);
+  }
+  if (hbSandbox?.cargoTargetDir) {
+    fs.mkdirSync(hbSandbox.cargoTargetDir, { recursive: true });
+    argv.push('--bind', hbSandbox.cargoTargetDir, hbSandbox.cargoTargetDir);
+  }
   argv.push('--bind-try', HB_SOCKET_PATH, HB_SOCKET_PATH);
   argv.push('--chdir', cwd);
-  for (const [name, value] of airgapEnvironment(capToken, allowNetwork)) {
+  for (const [name, value] of airgapEnvironment(capToken, allowNetwork, {
+    session,
+    cargoTargetDir: hbSandbox?.cargoTargetDir,
+  })) {
     argv.push('--setenv', name, value);
   }
   argv.push('--', ...command);
