@@ -383,6 +383,8 @@ describe('hackbot-airgap', () => {
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
     expect(env.ALL_PROXY).toBe('http://127.0.0.1:18080');
     expect(env.HB_PROXY_URL).toBe('http://127.0.0.1:18080');
+    expect(env.AGENT_BROWSER_PROXY).toBe('http://127.0.0.1:18080');
+    expect(env.AGENT_BROWSER_PROXY_BYPASS).toBe('<-loopback>');
     expect(env.NO_PROXY).toBe('');
     expect(env.SSL_CERT_FILE).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.CURL_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');

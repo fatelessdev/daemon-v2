@@ -390,6 +390,8 @@ export function airgapEnvironment(
   const optional = (name: string, value: string | null | undefined): Array<[string, string]> =>
     value ? [[name, value]] : [];
   const noProxy = proxyNoProxy !== undefined ? proxyNoProxy : '127.0.0.1,localhost,::1';
+  // Chromium implicitly bypasses loopback unless `<-loopback>` is set via AGENT_BROWSER_PROXY_BYPASS.
+  const agentBrowserBypass = noProxy === '' ? '<-loopback>' : noProxy;
   const proxyEnv: Array<[string, string]> =
     allowNetwork && proxyUrl
       ? [
@@ -402,6 +404,8 @@ export function airgapEnvironment(
           ['NO_PROXY', noProxy],
           ['no_proxy', noProxy],
           ['HB_PROXY_URL', proxyUrl],
+          ['AGENT_BROWSER_PROXY', proxyUrl],
+          ['AGENT_BROWSER_PROXY_BYPASS', agentBrowserBypass],
           ...(proxyCaFile
             ? ([
                 ['SSL_CERT_FILE', proxyCaFile],
