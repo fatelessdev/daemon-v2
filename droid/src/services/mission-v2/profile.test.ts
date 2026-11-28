@@ -133,7 +133,7 @@ describe('hackbot-hq profile', () => {
     );
   });
 
-  test('the headless base prompt keeps the exec guidance, follows the sandbox network, and never asks to delete helper files or the human', () => {
+  test('the headless base prompt is surface-agnostic, follows the sandbox network, and never asks to delete helper files or the human', () => {
     for (const mode of [
       ToolExecutionMode.Direct,
       ToolExecutionMode.ScriptOnly,
@@ -144,23 +144,27 @@ describe('hackbot-hq profile', () => {
         // them give up on dependency fetches.
         expect(prompt.includes('with no network')).toBe(!allowNetwork);
         expect(prompt.includes('with internet access')).toBe(allowNetwork);
-        expect(prompt).toContain('# Working in repositories');
+        expect(prompt).toContain('# Workspace discipline');
         expect(prompt).toContain('# Communication');
         expect(prompt).toContain('Pass absolute paths to every tool.');
         expect(prompt).toContain('No one answers questions');
         expect(prompt).toContain('security auditor');
-        // Hackbot reads the agent's tests and reports after the run.
+        expect(prompt).toContain('active skill and opening prompt');
+        // Hackbot reads the agent's tests, artifacts and reports after the run.
         expect(prompt).not.toMatch(
           /clean up these files|removing them at the end/
         );
         expect(prompt).not.toContain('AskUser');
         expect(prompt).not.toContain('json-render');
         expect(prompt).not.toContain('Use FetchUrl');
+        // Surface-agnostic: zero coding-assistant or code-repo-only leaks.
+        expect(prompt).not.toContain('linters');
+        expect(prompt).not.toContain('production source files');
       }
     }
   });
 
-  test('a Hackbot HQ lead keeps every workstream mechanic and loses what an audit cannot use', () => {
+  test('a Hackbot HQ lead keeps every workstream mechanic and stays 100% surface-agnostic', () => {
     const guidance = getHackbotRoleGuidance(lead, roleOptions, hq);
     expect(guidance).toBeDefined();
     for (const kept of [
@@ -187,29 +191,34 @@ describe('hackbot-hq profile', () => {
       'RenameAgent({ sessionId, title })',
       'ArchiveAgent({ sessionId })',
       'Messages without a header come from the human',
-      'hb candidate add',
-      'Spawn every audit agent with "shared"',
-      "you don't build",
-      'shared folder your opening message names',
+      'active skill and opening prompt',
+      'folder your opening message names',
     ]) {
       expect(guidance).toContain(kept);
     }
     for (const dropped of [
       'AskUser',
       'CreateAutomation',
-      'CreateListener',
       'ProposeWorkstream',
       'when anyone will need them later',
       'Ledger',
       'you do not do the work',
       'repro_cmd',
       'hb claim submit',
+      // Surface-specific code-only rules live in bb-scout/prompts.md, never here.
+      'manifests, lockfiles',
+      'Spawn every audit agent with "shared"',
+      "you don't build",
+      'hb candidate add',
+      'prover, checker',
+      'file and line',
+      'version that ships',
     ]) {
       expect(guidance).not.toContain(dropped);
     }
   });
 
-  test('a Hackbot HQ agent files candidates, reports to its lead, and never builds or asks the human', () => {
+  test('a Hackbot HQ agent reports to its lead, stays 100% surface-agnostic, and never asks the human', () => {
     const guidance = getHackbotRoleGuidance(agent, roleOptions, hq);
     for (const kept of [
       '# Workstream agent',
@@ -218,8 +227,7 @@ describe('hackbot-hq profile', () => {
       'SendMessage({ sessionId: "lead-1", message })',
       'Your own session id is agent-7.',
       'Messages without a header come from the human.',
-      'hb candidate add',
-      "you don't build",
+      'active skill and opening prompt',
     ]) {
       expect(guidance).toContain(kept);
     }
@@ -229,6 +237,10 @@ describe('hackbot-hq profile', () => {
       'ProposeWorkstream',
       'what changed',
       'negative control',
+      'hb candidate add',
+      "you don't build",
+      'file and line',
+      'version that ships',
     ]) {
       expect(guidance).not.toContain(dropped);
     }

@@ -270,6 +270,10 @@ export interface CreateSessionParams {
   hbSandbox?: HbSandbox;
   /** Daemon (Hackbot v7): a Stop hook of this session alone, run on the host. */
   hbStopHook?: { command: string; timeout?: number };
+  /** Daemon (Hackbot v8): a PreCompact hook of this session alone, run on the host. */
+  hbPreCompactHook?: { command: string; timeout?: number };
+  /** Daemon (Hackbot v8): optional per-session orchestrator compaction token limit. */
+  orchestratorCompactionTokenLimit?: number;
   /** Daemon (Hackbot HQ): persisted per-session workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -820,7 +824,8 @@ export class SessionController {
       params.allowedSkills !== undefined ||
       params.droidShieldEnabled !== undefined ||
       params.sandboxProfile !== undefined ||
-      params.workstreamProfile !== undefined
+      params.workstreamProfile !== undefined ||
+      params.orchestratorCompactionTokenLimit !== undefined
         ? {
             ...baseInitialSettings,
             ...(params.allowedSkills !== undefined && {
@@ -840,6 +845,13 @@ export class SessionController {
               ...(params.hbStopHook !== undefined && {
                 hbStopHook: params.hbStopHook,
               }),
+              ...(params.hbPreCompactHook !== undefined && {
+                hbPreCompactHook: params.hbPreCompactHook,
+              }),
+            }),
+            ...(params.orchestratorCompactionTokenLimit !== undefined && {
+              orchestratorCompactionTokenLimit:
+                params.orchestratorCompactionTokenLimit,
             }),
             ...(params.workstreamProfile !== undefined && {
               workstreamProfile: params.workstreamProfile,

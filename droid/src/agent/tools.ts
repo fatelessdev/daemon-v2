@@ -2070,11 +2070,15 @@ async function executeToolWithResultDestination({
       context?.toolCallId ?? baseDependencies?.toolCallId ?? 'unknown',
     repositoriesInContext: baseDependencies?.repositoriesInContext ?? [],
     // In TUI/exec mode, get droidShieldEnabled from local settings; Daemon
-    // (Hackbot ADR-0003): a session's own override comes first.
+    // (Hackbot ADR-0003 / v8): a session's own override comes first, and
+    // airgapped Hackbot sessions default Droid Shield off so disposable web
+    // tokens/cookies never stall headless runs (gateway handles redaction).
     droidShieldEnabled:
       baseDependencies?.droidShieldEnabled ??
       sessionService.getDroidShieldEnabled() ??
-      settingsService.getEnableDroidShield(),
+      (isHackbotAirgapSession(sessionService)
+        ? false
+        : settingsService.getEnableDroidShield()),
     // Pass user's confirmation decision for tools requiring confirmation
     confirmationOutcome:
       context?.confirmationOutcome ?? baseDependencies?.confirmationOutcome,

@@ -3,9 +3,12 @@ import { MissionV2SessionKind } from '@factory/common/session';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
 
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
 import {
   createListenerConfig,
+  createLocalListenerConfig,
   getListenerOpeningPrompt,
+  getLocalListenerOpeningPrompt,
   requireMissionSpaceId,
 } from '@/services/mission-v2/listeners';
 import { resolveSpawnAgentMachine } from '@/services/mission-v2/machines';
@@ -36,7 +39,8 @@ async function createListener({
   dependencies: CliClientToolDependencies;
   parameters: CreateListenerInput;
 }): Promise<CreateListenerResult> {
-  if (!getFlag(FactoryFeatureFlags.Listeners)) {
+  const localAirgap = isHackbotAirgapSession();
+  if (!localAirgap && !getFlag(FactoryFeatureFlags.Listeners)) {
     throw new MetaError('Listeners are not enabled for this workstream.', {
       reason: 'listeners_disabled',
     });
@@ -53,28 +57,50 @@ async function createListener({
     defaultMachineLabel: identity.defaultMachineLabel,
     target: parameters.target,
   });
-  const spaceId = await requireMissionSpaceId(identity);
   // The listener id is the listener's session id, and the listener's tag
   // must carry it from spawn on, so the id exists before the session does.
   const listenerId = generateUUID();
   if (dependencies.abortSignal?.aborted) throw new ToolAbortError();
-  const { slug } = await createListenerConfig({
-    spaceId,
-    listenerId,
-    name: parameters.name,
-    description: parameters.goal,
-  });
+  let slug: string;
+  let openingPrompt: string;
+  if (localAirgap) {
+    const local = await createLocalListenerConfig({
+      cwd: dependencies.workingDirectoryFullPath,
+      listenerId,
+      name: parameters.name,
+      description: parameters.goal,
+    });
+    slug = local.slug;
+    openingPrompt = getLocalListenerOpeningPrompt({
+      listenerId,
+      slug,
+      name: parameters.name,
+      goal: parameters.goal,
+      dir: local.dir,
+    });
+  } else {
+    const spaceId = await requireMissionSpaceId(identity);
+    if (dependencies.abortSignal?.aborted) throw new ToolAbortError();
+    const remote = await createListenerConfig({
+      spaceId,
+      listenerId,
+      name: parameters.name,
+      description: parameters.goal,
+    });
+    slug = remote.slug;
+    openingPrompt = getListenerOpeningPrompt({
+      listenerId,
+      slug,
+      name: parameters.name,
+      goal: parameters.goal,
+    });
+  }
   dependencies.onSideEffectCommitted?.();
   await spawnMissionAgent({
     identity,
     dependencies,
     title: parameters.name,
-    prompt: getListenerOpeningPrompt({
-      listenerId,
-      slug,
-      name: parameters.name,
-      goal: parameters.goal,
-    }),
+    prompt: openingPrompt,
     target: parameters.target,
     sessionId: listenerId,
     listenerId,

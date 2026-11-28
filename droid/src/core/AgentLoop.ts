@@ -339,6 +339,7 @@ import {
   omitsWorkstreamExtras,
   readHackbotLeadRosterReminder,
 } from '@/services/mission-v2/profile';
+import { takePendingPreCompactReminder } from '@/hooks/compaction/CompactionManager';
 import {
   abortActiveModelInit,
   prewarmModelConnection,
@@ -1975,6 +1976,18 @@ export class AgentLoop {
         }
       );
       persisted = persisted || persistedAgents;
+    }
+    const preCompactReminder = takePendingPreCompactReminder(sessionId);
+    if (preCompactReminder) {
+      const persistedBrief = await persistLlmOnlyReminder(
+        this.params.updateAction,
+        preCompactReminder,
+        {
+          compactionSummaryId,
+          messageId: `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}hb-precompact-brief__${compactionSummaryId}`,
+        }
+      );
+      persisted = persisted || persistedBrief;
     }
     // Peek rather than construct: a session that never ran a Script must not
     // start the coordinator just to learn that nothing is running.

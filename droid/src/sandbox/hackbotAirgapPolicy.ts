@@ -13,6 +13,18 @@ import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
 export const HACKBOT_AIRGAP_PROFILE = 'hackbot-airgap';
 
+/** The 8 native Hackbot v8 gateway tools (4 core + 4 deferred). */
+export const HACKBOT_NATIVE_TOOL_IDS: readonly string[] = [
+  'hb-http',
+  'hb-browse',
+  'hb-state',
+  'hb-finding',
+  'hb-sweep-authz-fk-workflow',
+  'hb-race-burst',
+  'hb-oob-canary',
+  'hb-recon-js-subdomains',
+];
+
 /** The base tier every airgapped session may use. */
 export const AIRGAP_BASE_TOOL_IDS: readonly string[] = [
   'read-cli',
@@ -27,6 +39,12 @@ export const AIRGAP_BASE_TOOL_IDS: readonly string[] = [
   'wait-for-script-cli',
   'skill',
   'todo_write',
+  // Deferred tool search & structured JSON verdicts (gated per role via restrictToolIds).
+  'tool-search-cli',
+  'structured-output-cli',
+  // Native Hackbot v8 tools (only active when sandboxProfile === 'hackbot-airgap',
+  // narrowed per role via restrictToolIds; omitted for Variant 01 CLI / code roles).
+  ...HACKBOT_NATIVE_TOOL_IDS,
   // Searched from the daemon host, never from inside bubblewrap; FetchUrl
   // stays out, so no page body reaches an airgapped run.
   'web_search',
@@ -83,6 +101,9 @@ export const AIRGAP_LEAD_TOOL_IDS: readonly string[] = [
   'interrupt-agent',
   'archive-agent',
   'rename-agent',
+  // Offline local-disk listener + local watchdog loop (Hackbot v8 ADR-0018).
+  'create-listener',
+  'loop-cli',
 ];
 
 /** A workstream agent's tools: it only reports back to its lead. */
@@ -115,6 +136,16 @@ export type HbSandbox = {
   cgroupSlice?: string;
   /** Hackbot v7: a warm Cargo build folder kept across a role's candidates. */
   cargoTargetDir?: string;
+  /** Hackbot v8: active surface (`code` | `web3` | `web` | `mobile`) exported as HB_SURFACE for CLI help filtering and inherited by workstream children. */
+  surface?: 'code' | 'web3' | 'web' | 'mobile';
+  /** Hackbot v8 transparent web proxy URL (`http://127.0.0.1:<port>`) exported as HTTP_PROXY/HTTPS_PROXY when `allowNetwork` is true. */
+  proxyUrl?: string;
+  /** Hackbot v8 combined CA bundle path mounted read-only and exported as SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS. */
+  proxyCaFile?: string;
+  /** Optional NO_PROXY override (empty string for local fixture labs so loopback goes through the proxy). */
+  proxyNoProxy?: string;
+  /** Optional isolated HB_SOCKET path (defaults to `/run/hackbot/hb.sock`). */
+  socketPath?: string;
 };
 
 /** What a file tool does to a path. */
@@ -203,11 +234,33 @@ const DENY_BASENAMES = new Set([
   'ipc-token-agent',
 ]);
 
-/**
- * The airgapped session's allowlist: never empty, and never wider than the
- * tiers its role allows. An empty request gets the base tier plus the role's
- * workstream tier; Task subagents are only there when asked for.
- */
+/** Pure resolution of Hackbot's per-session Stop and PreCompact hooks. */
+export function resolveHackbotSessionHooks(
+  eventName: string,
+  source: {
+    getSandboxProfile(): string | undefined;
+    getHbStopHook(): { command: string; timeout?: number } | undefined;
+    getHbPreCompactHook?: () => { command: string; timeout?: number } | undefined;
+  }
+): Array<{ type: 'command'; command: string; timeout?: number }> {
+  if (source.getSandboxProfile() !== HACKBOT_AIRGAP_PROFILE) return [];
+  const hook =
+    eventName === 'Stop'
+      ? source.getHbStopHook()
+      : eventName === 'PreCompact'
+        ? source.getHbPreCompactHook?.()
+        : undefined;
+  if (!hook) return [];
+  return [
+    {
+      type: 'command',
+      command: hook.command,
+      ...(hook.timeout !== undefined && { timeout: hook.timeout }),
+    },
+  ];
+}
+
+/** The airgap's allowlist: never empty, and never wider than the tiers its role allows. */
 export function resolveAirgapRestrictToolIds(
   requested: readonly string[],
   missionKind: MissionV2SessionKind | undefined
@@ -318,20 +371,61 @@ export function airgapPathDenial(
 export function airgapEnvironment(
   capToken: string | undefined,
   allowNetwork = false,
-  { session, cargoTargetDir }: { session?: AirgapSessionIdentity; cargoTargetDir?: string } = {}
+  {
+    session,
+    cargoTargetDir,
+    surface,
+    proxyUrl,
+    proxyCaFile,
+    proxyNoProxy,
+    socketPath,
+  }: {
+    session?: AirgapSessionIdentity;
+    cargoTargetDir?: string;
+    surface?: HbSandbox['surface'];
+    proxyUrl?: string;
+    proxyCaFile?: string;
+    proxyNoProxy?: string;
+    socketPath?: string;
+  } = {}
 ): Array<[string, string]> {
   const optional = (name: string, value: string | null | undefined): Array<[string, string]> =>
     value ? [[name, value]] : [];
+  const noProxy = proxyNoProxy !== undefined ? proxyNoProxy : '127.0.0.1,localhost,::1';
+  const proxyEnv: Array<[string, string]> =
+    allowNetwork && proxyUrl
+      ? [
+          ['HTTP_PROXY', proxyUrl],
+          ['HTTPS_PROXY', proxyUrl],
+          ['ALL_PROXY', proxyUrl],
+          ['http_proxy', proxyUrl],
+          ['https_proxy', proxyUrl],
+          ['all_proxy', proxyUrl],
+          ['NO_PROXY', noProxy],
+          ['no_proxy', noProxy],
+          ['HB_PROXY_URL', proxyUrl],
+          ...(proxyCaFile
+            ? ([
+                ['SSL_CERT_FILE', proxyCaFile],
+                ['REQUESTS_CA_BUNDLE', proxyCaFile],
+                ['CURL_CA_BUNDLE', proxyCaFile],
+                ['NODE_EXTRA_CA_CERTS', proxyCaFile],
+              ] as Array<[string, string]>)
+            : []),
+        ]
+      : [];
   return [
     ['PATH', SANDBOX_PATH],
     ['HOME', '/tmp'],
-    ['HB_SOCKET', HB_SOCKET_PATH],
+    ['HB_SOCKET', socketPath || HB_SOCKET_PATH],
     ...optional('HB_CAP_TOKEN', capToken),
+    ...optional('HB_SURFACE', surface),
     // Subagents carry their lead's token; these tell Hackbot which one called.
     ...optional('HB_SESSION_ID', session?.id),
     ...optional('HB_SESSION_TITLE', session?.title),
     ...CACHE_ENV,
     ...optional('CARGO_TARGET_DIR', cargoTargetDir),
+    ...proxyEnv,
     ...(allowNetwork
       ? []
       : ([
@@ -463,11 +557,20 @@ export function buildAirgapBwrapArgv({
     fs.mkdirSync(hbSandbox.cargoTargetDir, { recursive: true });
     argv.push('--bind', hbSandbox.cargoTargetDir, hbSandbox.cargoTargetDir);
   }
-  argv.push('--bind-try', HB_SOCKET_PATH, HB_SOCKET_PATH);
+  if (allowNetwork && hbSandbox?.proxyCaFile) {
+    argv.push('--ro-bind-try', hbSandbox.proxyCaFile, hbSandbox.proxyCaFile);
+  }
+  const sockPath = hbSandbox?.socketPath || HB_SOCKET_PATH;
+  argv.push('--bind-try', sockPath, sockPath);
   argv.push('--chdir', cwd);
   for (const [name, value] of airgapEnvironment(capToken, allowNetwork, {
     session,
     cargoTargetDir: hbSandbox?.cargoTargetDir,
+    surface: hbSandbox?.surface,
+    proxyUrl: hbSandbox?.proxyUrl,
+    proxyCaFile: hbSandbox?.proxyCaFile,
+    proxyNoProxy: hbSandbox?.proxyNoProxy,
+    socketPath: hbSandbox?.socketPath,
   })) {
     argv.push('--setenv', name, value);
   }

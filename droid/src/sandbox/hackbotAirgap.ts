@@ -36,6 +36,7 @@ import {
   airgapScopeEnvironment,
   buildAirgapBwrapArgv,
   HACKBOT_AIRGAP_PROFILE,
+  resolveHackbotSessionHooks,
 } from '@/sandbox/hackbotAirgapPolicy';
 import type { SandboxViolation } from '@/sandbox/types';
 import { getSessionService } from '@/services/SessionService';
@@ -53,6 +54,7 @@ type SessionProfileSource = {
 
 type SessionHookSource = SessionProfileSource & {
   getHbStopHook(): { command: string; timeout?: number } | undefined;
+  getHbPreCompactHook?: () => { command: string; timeout?: number } | undefined;
 };
 
 export function isHackbotAirgapSession(
@@ -62,26 +64,16 @@ export function isHackbotAirgapSession(
 }
 
 /**
- * The hooks Hackbot set on this session alone (its Stop hook, the coverage
- * check). They come from the run, not from any settings file, so neither the
- * hooks-off setting nor folder trust holds them back; `[]` for any session
- * that isn't airgapped.
+ * The hooks Hackbot set on this session alone (its Stop coverage hook and
+ * PreCompact state-brief hook). They come from the run, not from any settings
+ * file, so neither the hooks-off setting nor folder trust holds them back;
+ * `[]` for any session that isn't airgapped.
  */
 export function getHackbotSessionHooks(
   eventName: string,
   sessionService: SessionHookSource = getSessionService()
 ): HookCommand[] {
-  if (eventName !== HookEventName.Stop) return [];
-  if (!isHackbotAirgapSession(sessionService)) return [];
-  const hook = sessionService.getHbStopHook();
-  if (!hook) return [];
-  return [
-    {
-      type: 'command',
-      command: hook.command,
-      ...(hook.timeout !== undefined && { timeout: hook.timeout }),
-    },
-  ];
+  return resolveHackbotSessionHooks(eventName, sessionService);
 }
 
 function violation(

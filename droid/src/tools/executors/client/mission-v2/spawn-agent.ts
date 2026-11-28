@@ -36,6 +36,7 @@ import { MissionAgentSpawnPhase } from '@/services/mission-v2/enums';
 import { getHackbotChildInheritance } from '@/services/mission-v2/profile';
 import {
   findListener,
+  findLocalListener,
   requireMissionSpaceId,
 } from '@/services/mission-v2/listeners';
 import {
@@ -404,6 +405,9 @@ async function startMissionAgentSession({
       sandboxProfile: HACKBOT_AIRGAP_PROFILE,
       hbCapToken: sessionService.getHbCapToken(),
       hbSandbox: sessionService.getHbSandbox(),
+      ...(sessionService.getHbPreCompactHook() !== undefined && {
+        hbPreCompactHook: sessionService.getHbPreCompactHook(),
+      }),
     }),
     ...(inherited.workstreamProfile !== undefined && {
       workstreamProfile: inherited.workstreamProfile,
@@ -504,10 +508,20 @@ export async function spawnMissionAgent({
 }
 
 /** Refuses a listenerId this mission cannot attach an agent to. */
-async function assertMissionListener(
+export async function assertMissionListener(
   identity: MissionV2SessionTagMetadata,
-  listenerId: string
+  listenerId: string,
+  cwd: string = process.cwd()
 ): Promise<void> {
+  if (isHackbotAirgapSession()) {
+    if (!(await findLocalListener(cwd, listenerId))) {
+      throw new MetaError(
+        'No local listener in this airgapped workstream has that listenerId. Use the listenerId from the listener-item message, or omit it for an agent outside any listener.',
+        { missionId: identity.missionId, reason: 'unknown_listener' }
+      );
+    }
+    return;
+  }
   if (!getFlag(FactoryFeatureFlags.Listeners)) {
     throw new MetaError(
       'Listeners are not enabled, so SpawnAgent does not take a listenerId here. Spawn the agent without it.',
@@ -563,7 +577,12 @@ async function spawnAgent({
     // level the user runs the orchestrator at.
     ...(listenerId !== undefined && {
       autonomyLevel: AutonomyLevel.High,
-      preflight: () => assertMissionListener(identity, listenerId),
+      preflight: () =>
+        assertMissionListener(
+          identity,
+          listenerId,
+          dependencies.workingDirectoryFullPath
+        ),
     }),
   });
   return { sessionId };

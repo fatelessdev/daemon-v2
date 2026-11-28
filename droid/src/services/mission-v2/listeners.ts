@@ -1,3 +1,6 @@
+import fs from 'fs/promises';
+import path from 'path';
+
 import {
   SHARED_FOLDERS_COMPLIANCE_DISABLED_CODE,
   SHARED_FOLDERS_DISABLED_CODE,
@@ -205,5 +208,138 @@ export function getListenerOpeningPrompt({
     `- Goal: ${goal}`,
     '',
     'Start by interviewing the user to set the listener up.',
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Daemon (Hackbot v8 ADR-0018): 100% offline local-disk listeners for airgap
+// ---------------------------------------------------------------------------
+
+/** Local-disk listeners root for an airgapped workstream. */
+export function getLocalListenersRoot(cwd: string): string {
+  return path.join(path.resolve(cwd), LISTENERS_DIRECTORY);
+}
+
+/**
+ * Publishes the starter local-disk listener files under
+ * `<cwd>/listeners/<slug>/` (`listener.json`, `poll.py`, `triage.md`,
+ * `state/cursor.json`) with zero network or SpaceSyncService calls.
+ */
+export async function createLocalListenerConfig({
+  cwd,
+  listenerId,
+  name,
+  description,
+}: {
+  cwd: string;
+  listenerId: string;
+  name: string;
+  description: string;
+}): Promise<{ slug: string; dir: string }> {
+  const root = getLocalListenersRoot(cwd);
+  await fs.mkdir(root, { recursive: true });
+  const taken = new Set<string>();
+  try {
+    for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+      if (entry.isDirectory()) taken.add(entry.name);
+    }
+  } catch {
+    // Empty root.
+  }
+  const config: ListenerConfig = {
+    listenerId,
+    name,
+    description,
+    sources: [],
+  };
+  const body = `${JSON.stringify(config, null, 2)}\n`;
+  const base = slugifyListenerName(name);
+  for (let attempt = 0; attempt < MAX_SLUG_ATTEMPTS; attempt++) {
+    const slug = nextFreeSlug(base, taken);
+    const dir = path.join(root, slug);
+    try {
+      await fs.mkdir(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+        taken.add(slug);
+        continue;
+      }
+      throw error;
+    }
+    const stateDir = path.join(dir, 'state');
+    await fs.mkdir(stateDir, { recursive: true });
+    await Promise.all([
+      fs.writeFile(path.join(dir, 'listener.json'), body, 'utf8'),
+      fs.writeFile(
+        path.join(dir, 'poll.py'),
+        '#!/usr/bin/env python3\n"""Local Hackbot listener poller stub."""\nimport json, sys\nprint(json.dumps({"items": []}))\n',
+        { encoding: 'utf8', mode: 0o755 }
+      ),
+      fs.writeFile(
+        path.join(dir, 'triage.md'),
+        `# Listener Triage: ${name}\n\nGoal: ${description}\n`,
+        'utf8'
+      ),
+      fs.writeFile(path.join(stateDir, 'cursor.json'), '{}\n', 'utf8'),
+    ]);
+    return { slug, dir };
+  }
+  throw new MetaError(
+    'Other local listeners kept claiming the folder for this name. Try again with a different name.',
+    { reason: 'listener_slug_unavailable' }
+  );
+}
+
+/** Finds a local-disk listener under `<cwd>/listeners/<slug>/listener.json`. */
+export async function findLocalListener(
+  cwd: string,
+  listenerId: string
+): Promise<{ slug: string; config: ListenerConfig; dir: string } | undefined> {
+  const root = getLocalListenersRoot(cwd);
+  let entries: Array<{ name: string; isDirectory(): boolean }>;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(root, entry.name);
+    try {
+      const raw = await fs.readFile(path.join(dir, 'listener.json'), 'utf8');
+      const config = parseListenerConfig(raw);
+      if (config?.listenerId === listenerId) {
+        return { slug: entry.name, config, dir };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/** Headless opening message for a local-disk airgap listener (never interviews a human). */
+export function getLocalListenerOpeningPrompt({
+  listenerId,
+  slug,
+  name,
+  goal,
+  dir,
+}: {
+  listenerId: string;
+  slug: string;
+  name: string;
+  goal: string;
+  dir: string;
+}): string {
+  return [
+    `You are the local listener "${name}" in this airgapped workstream.`,
+    '',
+    `- Listener id: ${listenerId} (your own session id)`,
+    `- Slug: ${slug}`,
+    `- Local folder: ${dir} (contains listener.json, poll.py, triage.md, and state/cursor.json)`,
+    `- Goal: ${goal}`,
+    '',
+    'This run is headless. Configure poll.py, triage.md, and state/cursor.json locally and report new items to the orchestrator with SendMessage.',
   ].join('\n');
 }

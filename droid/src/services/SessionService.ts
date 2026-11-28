@@ -822,6 +822,10 @@ interface CreateSessionInitialSettings {
   hbSandbox?: HbSandbox;
   /** Daemon (Hackbot v7): a Stop hook of this session alone, run on the host. */
   hbStopHook?: { command: string; timeout?: number };
+  /** Daemon (Hackbot v8): a PreCompact hook of this session alone, run on the host. */
+  hbPreCompactHook?: { command: string; timeout?: number };
+  /** Daemon (Hackbot v8): optional per-session orchestrator compaction token limit. */
+  orchestratorCompactionTokenLimit?: number;
   /** Daemon (Hackbot HQ): the session's workstream profile. */
   workstreamProfile?: 'hackbot-hq';
 }
@@ -3529,6 +3533,11 @@ export class SessionService implements SessionLike {
         hbCapToken: this.sessionSettings.hbCapToken,
         hbSandbox: this.sessionSettings.hbSandbox,
         hbStopHook: this.sessionSettings.hbStopHook,
+        hbPreCompactHook: this.sessionSettings.hbPreCompactHook,
+      }),
+      ...(this.sessionSettings.orchestratorCompactionTokenLimit !== undefined && {
+        orchestratorCompactionTokenLimit:
+          this.sessionSettings.orchestratorCompactionTokenLimit,
       }),
       ...(this.sessionSettings.workstreamProfile !== undefined && {
         workstreamProfile: this.sessionSettings.workstreamProfile,
@@ -5775,6 +5784,13 @@ export class SessionService implements SessionLike {
         ...(initialSettings.hbStopHook !== undefined && {
           hbStopHook: initialSettings.hbStopHook,
         }),
+        ...(initialSettings.hbPreCompactHook !== undefined && {
+          hbPreCompactHook: initialSettings.hbPreCompactHook,
+        }),
+      }),
+      ...(initialSettings?.orchestratorCompactionTokenLimit !== undefined && {
+        orchestratorCompactionTokenLimit:
+          initialSettings.orchestratorCompactionTokenLimit,
       }),
       ...(initialSettings?.workstreamProfile !== undefined && {
         workstreamProfile: initialSettings.workstreamProfile,
@@ -10207,6 +10223,16 @@ export class SessionService implements SessionLike {
   /** Daemon (Hackbot v7): the session's own Stop hook, as Hackbot set it. */
   public getHbStopHook(): SessionSettings['hbStopHook'] {
     return this.sessionSettings.hbStopHook;
+  }
+
+  /** Daemon (Hackbot v8): the session's own PreCompact hook, as Hackbot set it. */
+  public getHbPreCompactHook(): SessionSettings['hbPreCompactHook'] {
+    return this.sessionSettings.hbPreCompactHook;
+  }
+
+  /** Daemon (Hackbot v8): optional per-session orchestrator compaction token limit. */
+  public getOrchestratorCompactionTokenLimit(): number | undefined {
+    return this.sessionSettings.orchestratorCompactionTokenLimit;
   }
 
   /** Daemon (Hackbot HQ): this session's workstream profile, if any. */

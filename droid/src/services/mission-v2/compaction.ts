@@ -3,6 +3,7 @@ import { resolveMissionOrchestratorCompactionTokenLimit } from '@factory/utils/m
 import { getMissionV2SessionTagMetadata } from '@factory/utils/session';
 
 import { getCachedMissionDefaults } from '@/api/missionDefaults';
+import { getSessionService } from '@/services/SessionService';
 
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
@@ -30,6 +31,12 @@ export function getMissionOrchestratorCompactionTokenLimit(
 ): number | undefined {
   const identity = getMissionV2SessionTagMetadata(currentSessionTags?.());
   if (identity?.kind !== MissionV2SessionKind.Orchestrator) return undefined;
+  const sessionLimit = getSessionService().getOrchestratorCompactionTokenLimit?.();
+  if (sessionLimit !== undefined) {
+    return resolveMissionOrchestratorCompactionTokenLimit({
+      orchestratorCompactionTokenLimit: sessionLimit,
+    });
+  }
   return resolveMissionOrchestratorCompactionTokenLimit(
     getCachedMissionDefaults() ?? {
       orchestratorCompactionTokenLimit: localLimit,

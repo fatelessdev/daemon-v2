@@ -132,6 +132,7 @@ import {
   reconcileTaskToolRemoteExecution,
 } from '@/tools/managers/taskToolManager';
 import { getTUIToolRegistry, registerBuiltinTuiTool } from '@/tools/registry';
+import { registerHackbotNativeTools } from '@/tools/hackbot';
 import type { BuiltinTuiTool } from '@/tools/types';
 
 import type { z } from 'zod';
@@ -580,6 +581,10 @@ registerBuiltinTuiTool({
   tool: dismissHandoffItemsTool,
   executorFactory: () => new DismissHandoffItemsExecutor(),
 });
+
+// Daemon (Hackbot v8): 8 native gateway tools (4 core + 4 deferred), gated by
+// `isHackbotAirgapSession()` so non-Hackbot sessions see zero `hb_*` tools.
+registerHackbotNativeTools();
 
 /**
  * Bring every flag-derived tool surface in line with one captured flag value:

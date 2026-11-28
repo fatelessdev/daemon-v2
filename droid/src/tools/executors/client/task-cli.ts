@@ -1210,6 +1210,9 @@ export class TaskCliExecutor implements ClientToolExecutor<
           sandboxProfile: HACKBOT_AIRGAP_PROFILE,
           hbCapToken: getSessionService().getHbCapToken(),
           hbSandbox: getSessionService().getHbSandbox(),
+          ...(getSessionService().getHbPreCompactHook() !== undefined && {
+            hbPreCompactHook: getSessionService().getHbPreCompactHook(),
+          }),
         }),
         ...getHackbotChildInheritance('task'),
       };

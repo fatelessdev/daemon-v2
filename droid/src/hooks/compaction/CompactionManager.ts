@@ -539,6 +539,21 @@ function cleanPreviousSummaryForSummarizer(text: string): string {
 }
 
 /**
+ * Daemon (Hackbot v8): holds the latest non-empty PreCompact hook stdout
+ * (e.g. `hb compact-brief`) per session so AgentLoop injects it right after
+ * compaction alongside the workstream roster reminder.
+ */
+const pendingPreCompactReminders = new Map<string, string>();
+
+export function takePendingPreCompactReminder(
+  sessionId: string
+): string | undefined {
+  const reminder = pendingPreCompactReminders.get(sessionId);
+  if (reminder !== undefined) pendingPreCompactReminders.delete(sessionId);
+  return reminder;
+}
+
+/**
  * Runs PreCompact hooks. Only a manual compaction can be blocked (exit code
  * 2 or 3); an automatic one is needed to continue the turn, so its hooks
  * report through the hook display and compaction proceeds. Returns whether
@@ -574,6 +589,16 @@ async function runPreCompactHooks(params: {
       undefined,
       { sessionId, ...(signal && { abortSignal: signal }) }
     );
+    const stdoutChunks = hookResults
+      .filter((result) => result.exitCode === 0 && typeof result.stdout === 'string')
+      .map((result) => result.stdout.trim())
+      .filter((text) => text.length > 0);
+    if (stdoutChunks.length > 0) {
+      pendingPreCompactReminders.set(
+        sessionId,
+        `<system-reminder>\n${stdoutChunks.join('\n\n')}\n</system-reminder>`
+      );
+    }
     const blocking = hookResults.find(
       (result) => result.exitCode === 2 || result.exitCode === 3
     );

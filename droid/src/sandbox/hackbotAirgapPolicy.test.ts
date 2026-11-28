@@ -157,10 +157,14 @@ describe('hackbot-airgap', () => {
           ]);
           const allowed = resolveAirgapRestrictToolIds(requested, kind);
           expect(allowed.length).toBeGreaterThan(0);
-          // No page body and no listener (it needs the shared folder) ever
-          // reaches an airgapped run; WebSearch does unless narrowed away.
+          // No page body ever reaches an airgapped run; create-listener &
+          // loop-cli are allowed only for Orchestrator leads (offline local
+          // disk listeners); WebSearch stays unless narrowed away.
           expect(allowed).not.toContain('fetch_url');
-          expect(allowed).not.toContain('create-listener');
+          if (kind !== MissionV2SessionKind.Orchestrator) {
+            expect(allowed).not.toContain('create-listener');
+            expect(allowed).not.toContain('loop-cli');
+          }
           if (requested.length === 0 || requested.includes('web_search')) {
             expect(allowed).toContain('web_search');
           }
@@ -338,5 +342,64 @@ describe('hackbot-airgap', () => {
     expect(argv).not.toContain('--share-net');
     expect(argv.some((arg) => arg.startsWith('/home/auditor'))).toBe(false);
     expect(argv.join(' ')).toContain('--tmpfs /opt/hb-cache');
+  });
+
+  test('HbSandbox.surface exports HB_SURFACE inside bwrap and PreCompact fires for airgap sessions', () => {
+    const argv = sandboxArgs({ surface: 'web', writableRoots: ['/work/run'] });
+    expect(envOf(argv).HB_SURFACE).toBe('web');
+
+    const { resolveHackbotSessionHooks } = require('@/sandbox/hackbotAirgapPolicy');
+    const airgapSource = {
+      getSandboxProfile: () => 'hackbot-airgap',
+      getHbStopHook: () => ({ command: 'hb coverage-hook', timeout: 60 }),
+      getHbPreCompactHook: () => ({ command: 'hb compact-brief', timeout: 15 }),
+    };
+    expect(resolveHackbotSessionHooks('PreCompact', airgapSource)).toEqual([
+      { type: 'command', command: 'hb compact-brief', timeout: 15 },
+    ]);
+    expect(resolveHackbotSessionHooks('Stop', airgapSource)).toEqual([
+      { type: 'command', command: 'hb coverage-hook', timeout: 60 },
+    ]);
+    expect(
+      resolveHackbotSessionHooks('PreCompact', {
+        ...airgapSource,
+        getSandboxProfile: () => undefined,
+      })
+    ).toEqual([]);
+  });
+
+  test('HbSandbox proxyUrl/proxyCaFile/proxyNoProxy/socketPath export proxy env only when allowNetwork is true', () => {
+    const argv = sandboxArgs({
+      allowNetwork: true,
+      surface: 'web',
+      writableRoots: ['/work/run'],
+      proxyUrl: 'http://127.0.0.1:18080',
+      proxyCaFile: '/work/shared/proxy-ca-bundle.pem',
+      proxyNoProxy: '',
+      socketPath: '/tmp/custom-hb.sock',
+    });
+    const env = envOf(argv);
+    expect(env.HTTP_PROXY).toBe('http://127.0.0.1:18080');
+    expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:18080');
+    expect(env.ALL_PROXY).toBe('http://127.0.0.1:18080');
+    expect(env.HB_PROXY_URL).toBe('http://127.0.0.1:18080');
+    expect(env.NO_PROXY).toBe('');
+    expect(env.SSL_CERT_FILE).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.CURL_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.REQUESTS_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.NODE_EXTRA_CA_CERTS).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.HB_SOCKET).toBe('/tmp/custom-hb.sock');
+    expect(mounted(argv, '--ro-bind-try', '/work/shared/proxy-ca-bundle.pem')).toBe(true);
+    expect(mounted(argv, '--bind-try', '/tmp/custom-hb.sock')).toBe(true);
+
+    const offlineArgv = sandboxArgs({
+      allowNetwork: false,
+      writableRoots: ['/work/run'],
+      proxyUrl: 'http://127.0.0.1:18080',
+      proxyCaFile: '/work/shared/proxy-ca-bundle.pem',
+    });
+    const offlineEnv = envOf(offlineArgv);
+    expect(offlineEnv.HTTP_PROXY).toBeUndefined();
+    expect(offlineEnv.SSL_CERT_FILE).toBeUndefined();
   });
 });
