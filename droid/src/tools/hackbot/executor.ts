@@ -64,6 +64,7 @@ export class HackbotGatewayToolExecutor<
     });
     try {
       const response = await this.caller(payload, {
+        socketPath: sessionService.getHbSandbox()?.socketPath,
         signal: dependencies.abortSignal,
       });
       if (response.ok === false) {

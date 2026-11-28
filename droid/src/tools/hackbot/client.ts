@@ -107,15 +107,6 @@ export function buildGatewayPayload(
 
   let gatewayOp: string;
   switch (toolId) {
-    case 'hb-http':
-      gatewayOp = String(clean.op ?? 'fetch');
-      delete clean.op;
-      break;
-    case 'hb-browse':
-      gatewayOp = 'browse';
-      clean.action = clean.op;
-      delete clean.op;
-      break;
     case 'hb-state':
       gatewayOp = String(clean.op ?? 'status');
       delete clean.op;
@@ -138,17 +129,10 @@ export function buildGatewayPayload(
       gatewayOp = clean.op === 'poll' ? 'oob_poll' : 'oob_new';
       delete clean.op;
       break;
-    case 'hb-recon-js-subdomains': {
-      const sub = String(clean.op ?? 'probe');
-      if (sub.startsWith('js_')) {
-        gatewayOp = sub;
-      } else {
-        gatewayOp = 'recon';
-        clean.kind = sub;
-      }
+    case 'hb-js-decompile':
+      gatewayOp = String(clean.op ?? 'js_extract');
       delete clean.op;
       break;
-    }
     default:
       gatewayOp = String(clean.op ?? toolId);
       delete clean.op;

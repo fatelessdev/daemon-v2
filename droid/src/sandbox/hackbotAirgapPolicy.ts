@@ -13,16 +13,14 @@ import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
 export const HACKBOT_AIRGAP_PROFILE = 'hackbot-airgap';
 
-/** The 8 native Hackbot v8 gateway tools (4 core + 4 deferred). */
+/** The 6 live native Hackbot v8 gateway tools (2 core + 4 deferred). */
 export const HACKBOT_NATIVE_TOOL_IDS: readonly string[] = [
-  'hb-http',
-  'hb-browse',
   'hb-state',
   'hb-finding',
   'hb-sweep-authz-fk-workflow',
   'hb-race-burst',
   'hb-oob-canary',
-  'hb-recon-js-subdomains',
+  'hb-js-decompile',
 ];
 
 /** The base tier every airgapped session may use. */

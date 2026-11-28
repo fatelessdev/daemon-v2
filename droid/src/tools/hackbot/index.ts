@@ -10,7 +10,7 @@ export {
   HackbotGatewayToolExecutor,
 } from '@/tools/hackbot/executor';
 
-/** Registers all 8 native `hb_*` tools (dynamically gated on `isHackbotAirgapSession()`). */
+/** Registers all 6 live native `hb_*` tools (dynamically gated on `isHackbotAirgapSession()`). */
 export function registerHackbotNativeTools(): void {
   for (const tool of HACKBOT_NATIVE_TOOLS) {
     registerBuiltinTuiTool({

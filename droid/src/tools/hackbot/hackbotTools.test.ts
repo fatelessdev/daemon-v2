@@ -25,24 +25,19 @@ afterAll(async () => {
 });
 
 describe('Hackbot v8 native hb_* Droid tools', () => {
-  test('4 core + 4 self-describing deferred tools fit Turn-1 token budget with zero nested root unions', () => {
-    expect(HACKBOT_NATIVE_TOOLS).toHaveLength(8);
+  test('2 core + 4 self-describing deferred tools fit Turn-1 token budget with zero nested root unions', () => {
+    expect(HACKBOT_NATIVE_TOOLS).toHaveLength(6);
     expect(HACKBOT_NATIVE_TOOLS.map((t) => t.id)).toEqual([
       ...HACKBOT_NATIVE_TOOL_IDS,
     ]);
     const core = HACKBOT_NATIVE_TOOLS.filter((t) => !t.deferred);
     const deferred = HACKBOT_NATIVE_TOOLS.filter((t) => t.deferred);
-    expect(core.map((t) => t.llmId)).toEqual([
-      'hb_http',
-      'hb_browse',
-      'hb_state',
-      'hb_finding',
-    ]);
+    expect(core.map((t) => t.llmId)).toEqual(['hb_state', 'hb_finding']);
     expect(deferred.map((t) => t.llmId)).toEqual([
       'hb_sweep_authz_fk_workflow',
       'hb_race_burst',
       'hb_oob_canary',
-      'hb_recon_js_subdomains',
+      'hb_js_decompile',
     ]);
 
     let turn1Chars = 0;
@@ -61,8 +56,8 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
       expect(words.length).toBeGreaterThanOrEqual(2);
       turn1Chars += (tool.llmId ?? '').length + 4;
     }
-    // Budget from docs/specs/templates/tool-schemas.md: strictly <= 1,500 tokens (<= 6,000 chars)
-    expect(turn1Chars).toBeLessThanOrEqual(6000);
+    // Budget from docs/specs/templates/tool-schemas.md: strictly <= 1,000 tokens (<= 4,000 chars)
+    expect(turn1Chars).toBeLessThanOrEqual(4000);
   });
 
   test('deferred partition hides Tier-2 tools behind ToolSearch until loaded', () => {
@@ -76,8 +71,6 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     }));
     const initial = partitionDeferredTools(descriptors, new Set());
     expect(initial.exposed.map((s) => s.name)).toEqual([
-      'hb_http',
-      'hb_browse',
       'hb_state',
       'hb_finding',
     ]);
@@ -85,31 +78,41 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
       'hb_sweep_authz_fk_workflow',
       'hb_race_burst',
       'hb_oob_canary',
-      'hb_recon_js_subdomains',
+      'hb_js_decompile',
     ]);
   });
 
-  test('airgap ceiling allows tool-search-cli, structured-output-cli, and requested hb_* while blocking unrequested tools', () => {
+  test('airgap ceiling allows tool-search-cli, structured-output-cli, and requested hb_* while blocking retired or unrequested tools', () => {
     expect(AIRGAP_BASE_TOOL_IDS).toContain('tool-search-cli');
     expect(AIRGAP_BASE_TOOL_IDS).toContain('structured-output-cli');
     for (const id of HACKBOT_NATIVE_TOOL_IDS) {
       expect(AIRGAP_BASE_TOOL_IDS).toContain(id);
     }
+    for (const retired of ['hb-http', 'hb-browse', 'hb-recon-js-subdomains']) {
+      expect(AIRGAP_BASE_TOOL_IDS).not.toContain(retired);
+    }
 
-    // Verifier role: only hb-http, hb-state, hb-finding, structured-output-cli
-    const verifierAllowed = resolveAirgapRestrictToolIds(
-      ['read-cli', 'hb-http', 'hb-state', 'hb-finding', 'structured-output-cli'],
+    // Offline role (final_gate / Var 06 web_broad): only hb-state, hb-finding, hb-js-decompile
+    const offlineAllowed = resolveAirgapRestrictToolIds(
+      [
+        'read-cli',
+        'hb-state',
+        'hb-finding',
+        'hb-js-decompile',
+        'structured-output-cli',
+        'hb-http', // retired -> stripped by ceiling
+      ],
       undefined
     );
-    expect(verifierAllowed).toEqual([
+    expect(offlineAllowed).toEqual([
       'read-cli',
-      'hb-http',
       'hb-state',
       'hb-finding',
+      'hb-js-decompile',
       'structured-output-cli',
     ]);
-    expect(verifierAllowed).not.toContain('hb-browse');
-    expect(verifierAllowed).not.toContain('hb-race-burst');
+    expect(offlineAllowed).not.toContain('hb-race-burst');
+    expect(offlineAllowed).not.toContain('hb-http');
 
     // Variant 01 CLI baseline: omits all hb_* tools cleanly
     const cliAllowed = resolveAirgapRestrictToolIds(
@@ -120,20 +123,20 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     expect(cliAllowed.some((id) => id.startsWith('hb-'))).toBe(false);
   });
 
-  test('buildGatewayPayload maps all 8 native tools to canonical gateway NDJSON ops', () => {
+  test('buildGatewayPayload maps all 6 live native tools to canonical gateway NDJSON ops', () => {
     const auth = { capToken: 'tok-1', sessionId: 's-1', sessionTitle: 'web_deep' };
     expect(
-      buildGatewayPayload('hb-http', { op: 'fetch', url: 'https://a.test' }, auth)
+      buildGatewayPayload('hb-state', { op: 'obs_get', flow_id: 'flow_123' }, auth)
     ).toEqual({
-      op: 'fetch',
+      op: 'obs_get',
       token: 'tok-1',
       session_id: 's-1',
       session_title: 'web_deep',
-      url: 'https://a.test',
+      flow_id: 'flow_123',
     });
     expect(
-      buildGatewayPayload('hb-browse', { op: 'snapshot', actor: 'user_a' }, auth)
-    ).toMatchObject({ op: 'browse', action: 'snapshot', actor: 'user_a' });
+      buildGatewayPayload('hb-state', { op: 'obs_list', filter: '/api/', limit: 10 }, auth)
+    ).toMatchObject({ op: 'obs_list', filter: '/api/', limit: 10 });
     expect(
       buildGatewayPayload('hb-finding', { op: 'verdict_set', candidate_id: 3 }, auth)
     ).toMatchObject({ op: 'verdict', candidate_id: 3 });
@@ -147,11 +150,11 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
       buildGatewayPayload('hb-oob-canary', { op: 'new', label: 'ssrf' }, auth)
     ).toMatchObject({ op: 'oob_new', label: 'ssrf' });
     expect(
-      buildGatewayPayload('hb-recon-js-subdomains', { op: 'js_decompile' }, auth)
+      buildGatewayPayload('hb-js-decompile', { op: 'js_decompile' }, auth)
     ).toMatchObject({ op: 'js_decompile' });
     expect(
-      buildGatewayPayload('hb-recon-js-subdomains', { op: 'well_known', target: 'https://a.test' }, auth)
-    ).toMatchObject({ op: 'recon', kind: 'well_known', target: 'https://a.test' });
+      buildGatewayPayload('hb-js-decompile', { op: 'js_extract', filter: 'admin' }, auth)
+    ).toMatchObject({ op: 'js_extract', filter: 'admin' });
   });
 
   test('callHackbotGateway speaks NDJSON over AF_UNIX socket', async () => {

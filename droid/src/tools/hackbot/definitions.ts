@@ -1,11 +1,17 @@
 /**
- * Daemon (Hackbot v8): 8 native gateway tools (`4` always-loaded core + `4`
+ * Daemon (Hackbot v8): 6 live native gateway tools (`2` always-loaded core + `4`
  * self-describing deferred tools) registered ONLY for `hackbot-airgap`
  * sessions (`isToolEnabled: () => isHackbotAirgapSession()`).
  *
- * Exact copy of `docs/specs/templates/tool-schemas.md` — flat input schemas,
+ * Exact 1:1 copy of `docs/specs/templates/tool-schemas.md` — flat input schemas,
  * zero nested root unions, self-describing Tier-2 names for Droid's
  * name-only `ToolSearch` keyword matcher (`deferredTools.ts:373`).
+ *
+ * Native HTTP & Browser A (`curl`, `python3`, `agent-browser --proxy "$HB_PROXY_URL"`)
+ * run directly through `WebScopeProxy` via auto-exported `HbSandbox` proxy env;
+ * Stage 0 handles host recon automatically (`stage0.py`), so retired `hb-http`,
+ * `hb-browse`, and `_op_recon` wrappers are deleted (`obs_get`/`obs_list` live on
+ * `hb-state` and `js_mirror`/`js_decompile`/`js_extract` live on `hb-js-decompile`).
  */
 import { z } from 'zod';
 
@@ -26,80 +32,20 @@ const airgapOnly = false;
 // Tier 1 — Always-Loaded Core Tools (`deferred: false`, cache-pinned Turn 1)
 // ---------------------------------------------------------------------------
 
-export const hbHttpSchema = z.object({
-  op: z.enum(['fetch', 'replay', 'obs_get', 'obs_list']),
-  actor: z.string().optional().describe('unauth|user_a|user_b|admin'),
-  url: z.string().optional(),
-  method: z.string().optional(),
-  headers: z.record(z.string()).optional(),
-  json: z.unknown().optional().describe('JSON body'),
-  body: z.string().optional(),
-  body_file: z.string().optional(),
-  flow_id: z.string().optional(),
-  set: z.record(z.unknown()).optional().describe('Dot-path overrides for replay'),
-  no_follow: z.boolean().optional(),
-  via_browser: z.boolean().optional().describe('Send via Browser A when TLS-bound'),
-  filter: z.string().optional(),
-  limit: z.number().int().min(1).max(100).optional(),
-});
-
-export const hbHttpTool = createTool({
-  id: 'hb-http',
-  llmId: 'hb_http',
-  uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
-  displayName: 'Hackbot HTTP',
-  description:
-    'Send scoped HTTP/GraphQL requests (fetch), mutate and replay captured flows (replay), or inspect recorded traffic (obs_get, obs_list) through Hackbot gateway. Returns compact receipt {flow_id, status, elapsed_ms, size_bytes, headers, preview, body_file, auto_ids, signals}. Use Read/Grep on body_file for full bodies.',
-  deferred: false,
-  executionLocation: ToolExecutionLocation.Client,
-  modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
-  inputSchema: hbHttpSchema,
-  outputSchemas: { result: z.unknown() },
-  isVisibleToUser: false,
-  isTopLevelTool: true,
-  requiresConfirmation: false,
-  sideEffects: [SandboxSideEffect.Network],
-  toolkit: Toolkit.Base,
-  isToolEnabled: airgapOnly,
-});
-
-export const hbBrowseSchema = z.object({
-  op: z.enum([
-    'open', 'snapshot', 'click', 'fill', 'type', 'press', 'select', 'upload',
-    'wait_for', 'batch', 'eval', 'cookies', 'dialog', 'console',
-    'react', 'webmcp', 'unlock_flags', 'screenshot', 'record', 'handoff',
-  ]),
-  actor: z.string().describe('unauth|user_a|user_b|admin'),
-  url: z.string().optional(),
-  ref: z.string().optional().describe('@eN ref or CSS selector'),
-  value: z.string().optional(),
-  actions: z.array(z.array(z.string())).optional(),
-  path: z.string().optional(),
-  annotate: z.boolean().optional(),
-});
-
-export const hbBrowseTool = createTool({
-  id: 'hb-browse',
-  llmId: 'hb_browse',
-  uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
-  displayName: 'Hackbot Browser A',
-  description:
-    'Drive isolated host agent-browser for SPA interaction, compact @eN snapshots, unredacted HAR & HttpOnly cookie sync, React fiber inspection (react), WebMCP discovery, dark-launch flag unlocks (unlock_flags), XSS dialog/console capture, annotated screenshots (pass path to image()), video PoC (record), and visible human login/CAPTCHA handoff.',
-  deferred: false,
-  executionLocation: ToolExecutionLocation.Client,
-  modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
-  inputSchema: hbBrowseSchema,
-  outputSchemas: { result: z.unknown() },
-  isVisibleToUser: false,
-  isTopLevelTool: true,
-  requiresConfirmation: false,
-  sideEffects: [SandboxSideEffect.Network],
-  toolkit: Toolkit.Base,
-  isToolEnabled: airgapOnly,
-});
-
 export const hbStateSchema = z.object({
-  op: z.enum(['status', 'scope', 'fact_add', 'fact_list', 'obj_add', 'obj_list', 'session_list', 'evidence_index', 'compact_brief']),
+  op: z.enum([
+    'status',
+    'scope',
+    'obs_get',
+    'obs_list',
+    'fact_add',
+    'fact_list',
+    'obj_add',
+    'obj_list',
+    'session_list',
+    'evidence_index',
+    'compact_brief',
+  ]),
   kind: z.string().optional(),
   text: z.string().optional(),
   actor: z.string().optional(),
@@ -111,16 +57,16 @@ export const hbStateSchema = z.object({
   collection: z.enum(['routes', 'graphql_ops', 'flags', 'sinks', 'unknowns']).optional(),
   filter: z.string().optional(),
   offset: z.number().int().min(0).optional(),
-  limit: z.number().int().min(1).max(50).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
 });
 
 export const hbStateTool = createTool({
   id: 'hb-state',
   llmId: 'hb_state',
   uiGroupId: ToolUIGroupId.ViewFile,
-  displayName: 'Hackbot State',
+  displayName: 'Hackbot State & Observations',
   description:
-    'Read/write durable target state in SQLite: approved scope & exclusions (scope), target status (status), durable facts & unknowns (fact_add/fact_list), seeded actor_objects & canaries (obj_add/obj_list), actor session health (session_list), summary-first retained evidence paging (evidence_index), and compact checkpoint summary (compact_brief).',
+    'Read/write durable target state and recorded proxy flows in SQLite: approved scope & exclusions (scope), target status (status), captured HTTP flow receipts/lists (obs_get, obs_list), durable facts & unknowns (fact_add/fact_list), seeded actor_objects & canaries (obj_add/obj_list), actor session health (session_list), summary-first retained evidence paging (evidence_index), and compact checkpoint summary (compact_brief).',
   deferred: false,
   executionLocation: ToolExecutionLocation.Client,
   modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
@@ -268,43 +214,39 @@ export const hbOobTool = createTool({
   isToolEnabled: airgapOnly,
 });
 
-export const hbReconSchema = z.object({
-  op: z.enum(['subdomains', 'archive', 'well_known', 'probe', 'crawl', 'js_mirror', 'js_decompile', 'js_extract']),
-  target: z.string().optional().describe('In-scope domain or base URL'),
-  urls: z.array(z.string()).max(25).optional().describe('Up to 25 in-scope URLs (for probe or js_mirror)'),
-  depth: z.number().int().min(1).max(3).optional().describe('Crawl depth for katana (1-3)'),
+export const hbJsDecompileSchema = z.object({
+  op: z.enum(['js_mirror', 'js_decompile', 'js_extract']),
+  urls: z.array(z.string()).max(25).optional().describe('Up to 25 in-scope JS/WASM URLs (for js_mirror)'),
   filter: z.string().optional().describe('Summary-first filter when paging js_extract output'),
   offset: z.number().int().min(0).optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
 
-export const hbReconTool = createTool({
-  id: 'hb-recon-js-subdomains',
-  llmId: 'hb_recon_js_subdomains',
+export const hbJsDecompileTool = createTool({
+  id: 'hb-js-decompile',
+  llmId: 'hb_js_decompile',
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
-  displayName: 'Hackbot On-Demand Recon & JS Decompile',
+  displayName: 'Hackbot JS Decompile & Extract',
   description:
-    'On-demand extra discovery when a new in-scope subdomain or lazy JS chunk appears mid-hunt: subdomains (subfinder), archive (passive gau, 0 target packets), well_known (~25 curated metadata paths), probe (httpx), crawl (katana), and offline js_mirror / js_decompile (.js.map + wakaru + wasm-decompile) / js_extract (jsluice + GraphQL AST, summary-first).',
+    'On-demand JS/WASM bundle intelligence when new lazy chunks appear mid-hunt: js_mirror (save in-scope JS/sourcemap/WASM into shared/js/), js_decompile (.js.map unpack + wakaru + wasm-decompile), and js_extract (jsluice + offline GraphQL AST schema, summary-first).',
   deferred: true,
   executionLocation: ToolExecutionLocation.Client,
   modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
-  inputSchema: hbReconSchema,
+  inputSchema: hbJsDecompileSchema,
   outputSchemas: { result: z.unknown() },
   isVisibleToUser: false,
   isTopLevelTool: true,
   requiresConfirmation: false,
-  sideEffects: [SandboxSideEffect.Network],
+  sideEffects: [],
   toolkit: Toolkit.Base,
   isToolEnabled: airgapOnly,
 });
 
 export const HACKBOT_NATIVE_TOOLS = [
-  hbHttpTool,
-  hbBrowseTool,
   hbStateTool,
   hbFindingTool,
   hbSweepTool,
   hbRaceTool,
   hbOobTool,
-  hbReconTool,
+  hbJsDecompileTool,
 ] as const;
