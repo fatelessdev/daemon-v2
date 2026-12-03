@@ -876,6 +876,9 @@ fn hook_part(hook: &HookExecution) -> MessagePart {
         exit_code: None,
         output_truncated: false,
         review: None,
+        chats: Vec::new(),
+        privacy_suppressed: false,
+        execution_key: None,
     }
 }
 

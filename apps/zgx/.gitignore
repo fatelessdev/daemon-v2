@@ -4,5 +4,4 @@ ui/.zgx/
 # Runtime staging written by scripts/staging-app.sh, never commit.
 /.zeron-staging/
 **/locales/.lock
-# Translation scratch, never shipped.
 /tools/i18n-work/

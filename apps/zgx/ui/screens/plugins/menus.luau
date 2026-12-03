@@ -21,16 +21,13 @@ local M = {}
 
 export type Item = { plugin: string, plugin_name: string, kind: string, id: string, label: string, only: { string }? }
 
--- Published by the host from each plugin's items (src/plugins).
 M.items = ui.shared("plugins.menus", {} :: { Item })
 
--- `kind`'s items as menu entries (ds.ContextMenu's), for `context`.
 function M.entries(kind: string, context: { [string]: any }): { any }
 	local out: { any } = {}
 	local heading: string? = nil
 	for _, item in M.items:peek() do
 		if item.kind == kind and (item.only == nil or table.find(item.only, context.id) ~= nil) then
-			-- Under its plugin's name (the host lists them by plugin).
 			if heading ~= item.plugin then
 				heading = item.plugin
 				table.insert(out, { heading = item.plugin_name })
@@ -59,7 +56,6 @@ function M.first(kind: string, context: { [string]: any }): (() -> ())?
 	return nil
 end
 
--- `entries` with `kind`'s items added at its end, after a separator.
 function M.extend(entries: { any }, kind: string, context: { [string]: any }): { any }
 	local extra = M.entries(kind, context)
 	if #extra > 0 then

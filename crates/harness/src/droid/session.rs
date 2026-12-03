@@ -1948,6 +1948,9 @@ mod background_tests {
     fn request(resume: Option<&str>) -> RunRequest {
         RunRequest {
             code_mode: false,
+            zeron_mcp_only: false,
+            system_instructions: None,
+            disable_native_subagents: false,
             mcp: None,
             prompt: "hi".into(),
             harness: None,
@@ -2373,6 +2376,9 @@ mod mode_tests {
     fn planning() -> RunRequest {
         RunRequest {
             code_mode: false,
+            zeron_mcp_only: false,
+            system_instructions: None,
+            disable_native_subagents: false,
             mcp: None,
             prompt: "hi".into(),
             harness: None,

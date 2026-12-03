@@ -584,6 +584,9 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
                 output_truncated: old_truncated,
                 output_lines: old_output_lines,
                 review: old_review,
+                chats: old_chats,
+                privacy_suppressed: old_suppressed,
+                execution_key: old_execution_key,
                 ..
             },
             MessagePart::Tool {
@@ -605,6 +608,9 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
                 output_truncated,
                 output_lines,
                 review,
+                chats,
+                privacy_suppressed,
+                execution_key,
             },
         ) => MessagePart::Tool {
             id,
@@ -625,6 +631,9 @@ fn as_written(old: &MessagePart, new: MessagePart) -> MessagePart {
             output_truncated: output_truncated || *old_truncated,
             output_lines: output_lines.or(*old_output_lines),
             review: review.or_else(|| old_review.clone()),
+            chats: if chats.is_empty() { old_chats.clone() } else { chats },
+            privacy_suppressed: privacy_suppressed || *old_suppressed,
+            execution_key: execution_key.or_else(|| old_execution_key.clone()),
         },
         (
             MessagePart::Input { answers: old_answers, .. },
@@ -1464,6 +1473,9 @@ mod tests {
             output_truncated: false,
             output_lines: None,
             review: None,
+            chats: Vec::new(),
+            privacy_suppressed: false,
+            execution_key: None,
         }
     }
 

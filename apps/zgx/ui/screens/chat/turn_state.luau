@@ -24,42 +24,25 @@ local function say(key: string, english: string, args: { [string]: any }?): stri
 	return ui.t(`chat.turn_state.{key}`, args):get()
 end
 
--- A reply just begun may be heard of before its session says the turn's
--- running: its word stands this long before it's doubted.
 M.GRACE = 15
 
--- `step`: a send's Cloud machine starting ("start") or waking ("wake"), said
--- as the machine's own first setup step, a tool row under the message
--- (`summary`, its group's line), until the machine's own steps replace it.
 export type State = { text: string, spinner: boolean?, step: string?, summary: string? }
 export type Turn = {
-	-- An unfinished reply (or a prompt whose reply hasn't begun).
 	streaming: boolean,
-	-- The session says a turn runs, and was heard from lately.
 	live: boolean,
-	-- When the reply began, and now (Unix seconds).
 	started: number?,
 	now: number,
-	-- The chat's Cloud session, when it runs on one.
 	cloud: any?,
-	-- Its host is another computer, and that's gone quiet.
 	host_unreachable: boolean?,
 	host: string?,
-	-- A prompt whose reply hasn't begun, on its way.
 	sending: boolean?,
-	-- Its Cloud machine's wake failed (the deck's alert says why).
 	wake_failed: boolean?,
-	-- The prompt is still in the engine's outbox, its files uploading:
-	-- nothing has gone to the machine yet.
 	held: boolean?,
-	-- The reply is its machine's own setup steps (`<message>.cloud-setup`):
-	-- they say how its machine is coming up themselves.
 	setup: boolean?,
 	-- Daemon: a plugin's words in the working word's place (above).
 	instead: State?,
 }
 
--- A stage the edge names, in words (as screens/chat/cloud_machine's line).
 local function stage_words(stage: string?): string?
 	if stage == "clone" then
 		return say("stage_clone", "cloning the repository")
@@ -71,14 +54,10 @@ local function stage_words(stage: string?): string?
 	return nil
 end
 
--- A send's machine coming up, as its first setup step: at once, before the
--- machine says it's starting (asleep, it wakes for the send; not yet known,
--- a new chat's is starting), and with its stage as it goes.
 local function step(s: any): State?
 	local state = s.state
 	local up = state == "ready"
 	local starting = state == "starting" or state == "provisioning"
-	-- (One that can't wake holds the send, and the deck says why.)
 	if s.wake_blocked then
 		return nil
 	end
@@ -113,12 +92,6 @@ local function step(s: any): State?
 	return nil
 end
 
--- A send's machine step (`shown`) where there's now nothing to say (`now`):
--- kept while that machine is up or coming up and the prompt is still on its
--- way, until the machine's own setup steps replace it. Once it's up its first
--- step is on its way, and a "Sending…" between the two read as the machine
--- starting over. Anything else said (`now`), a failed wake, or a send still
--- uploading takes its place.
 function M.keep_step(shown: State?, now: State?, t: Turn): State?
 	if now ~= nil or shown == nil or not t.sending or t.wake_failed or t.held then
 		return now
@@ -145,13 +118,8 @@ local function judged(t: Turn): State?
 	if s then
 		local state = s.state
 		local starting = state == "starting" or state == "provisioning"
-		-- Up, and installing a release before it answers (the edge's stage:
-		-- said only once its engine is up, and taken back when it's done).
 		local updating = s.stage == "updating" and (state == "ready" or starting)
-		-- A wake far slower than normal, the edge kicking it meanwhile.
 		local slow = s.stage == "slow" and (state == "ready" or starting)
-		-- A prompt on its way to a machine coming up: that it is, as its
-		-- first setup step. (A wake that failed says why in the deck.)
 		if t.sending then
 			return if t.wake_failed or t.held then nil else step(s)
 		end
@@ -167,13 +135,10 @@ local function judged(t: Turn): State?
 		elseif state == "sleeping" or state == "stopping" then
 			return interrupted(say("asleep", "Interrupted — its Cloud machine went to sleep"))
 		elseif updating then
-			-- (Woken for a turn it was cut off in, it updates before it picks
-			-- the turn up.)
 			return { text = say("resuming_updating", "Resuming — updating its Cloud machine…"), spinner = true }
 		elseif slow then
 			return { text = say("resuming_slow", "Resuming — its Cloud machine is taking longer than usual to wake…"), spinner = true }
 		elseif starting then
-			-- (A machine that died mid-turn is woken and picks its turn up.)
 			return { text = say("resuming", "Resuming — waking its Cloud machine…"), spinner = true }
 		elseif state == "deleting" or state == "off" then
 			return interrupted()

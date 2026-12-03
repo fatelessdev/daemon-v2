@@ -1,11 +1,6 @@
-//! The subcommands that run the engine's own code ([`zeron_cli::EngineCommand`]),
-//! in a binary that links it: `zeron` itself, and `zeron-engine`, the helper
-//! an interface without the engine hands them to. Logging is set up by
-//! [`zeron_cli::run`] before these run.
-
 use zeron_cli::EngineCommand;
 
-use crate::{auth_cli, engine_config_from_env, ipc_cli, plugin_cli};
+use crate::{auth_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};
 
 /// Daemon: the engine's own runtime, its workers given 8 MiB of stack (Tokio's
 /// default is 2 MiB). In a debug build `EngineRpc::handle`'s frame alone takes
@@ -21,9 +16,15 @@ pub(crate) fn engine_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
     match command {
         EngineCommand::Headless => {
+            crate::crash::install_panic_hook();
+            let config = engine_config_from_env();
             let runtime = engine_runtime()?;
             runtime.block_on(async {
-                let engine = zeron_engine::Engine::new(engine_config_from_env());
+                crate::crash::maybe_spawn_startup_upload(
+                    config.data_dir.clone(),
+                    config.edge_url.clone(),
+                );
+                let engine = zeron_engine::Engine::new(config);
                 engine.run().await
             })
         }
@@ -50,6 +51,13 @@ pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
             runtime.block_on(ipc_cli::quiesce_cli(config.ipc_port, &config.data_dir))
         }
         EngineCommand::Mcp => crate::run_mcp(),
+        EngineCommand::McpPool(args) => zeron_mcp::cli::run_mcp_command(&args),
+        EngineCommand::Tool(args) => zeron_mcp::cli::run_tool_command(&args),
+        EngineCommand::McpServers(command) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let config = engine_config_from_env();
+            runtime.block_on(mcp_cli::run(command, config.ipc_port, &config.data_dir))
+        }
         EngineCommand::Plugin(command) => {
             let runtime = tokio::runtime::Runtime::new()?;
             let config = engine_config_from_env();

@@ -62,6 +62,7 @@ Rules for this file (the user, 2026-11-10):
 - [claude-plan-in-droid](#claude-plan-in-droid): 2026-11-22 Claude on the user's plan inside Droid via the Agent SDK, OpenCode's claude-agent pattern; the user says Anthropic approved it, don't re-argue
 - [small-tasks-in-main-session](#small-tasks-in-main-session): Small to medium tasks the planning session already has context for are done in the main session, not a subagent
 - [zgx-window-errors](#zgx-window-errors): The installed zgx Daemon logs nothing; launch Daemon.exe with stderr redirected to see Luau and plugin errors. Text from data containing `{name}` throws
+- [build-env-linux](#build-env-linux): This machine is Linux now (2026-12): mbx 1.32 shim on PATH, both Daemon targets mbx-managed, no bun (reuse the installed Droid), and the Linux install routine
 
 ## pwsh7-audit-gate
 
@@ -777,3 +778,20 @@ zgx reads `{name}` in any string shown as text as a state binding (zgx-script `n
 - 2026-11-22: a Daemon started by the installer's last page inherits Inno Setup 6.7's RedirectionGuard, so its sessions (bun, cargo, pwsh, even processes they start through WMI) can't follow any symlink or junction: "untrusted mount point", or bun's `EUNKNOWN` on `node_modules`. Check a PID with `GetProcessMitigationPolicy(…, 16, …)` (0x1 = on). `daemon.iss` now sets `RedirectionGuard=no`. In a session that still has it, hand a `.cmd` to `explorer.exe` to run it without the guard, or start Daemon again from the Start menu.
 
 Related: [[droid-harness]], [[no-factory-account-concepts]].
+
+## build-env-linux
+
+*project*
+
+Since late 2026-11 Daemon is built and installed on Linux (fish login shell); the Windows entries ([[build-env-windows]], [[install-new-builds]]) describe the old laptop.
+
+mbx (jdx's Mr. Boxington, crates.io `mbx`) was installed 2026-12-04 at the user's request ("take full advantage of it"): `cargo install mbx --locked`, `mbx setup --yes` (shim `~/.local/share/mbx/bin/cargo`, rust-analyzer check through it). The shim is first on PATH in fish (`fish_add_path -m`, universal) and in `~/.bashrc`; a shell opened before that still resolves `~/.cargo/bin/cargo`. Both `target/` and `apps/zgx/target/` were `mbx adopt`ed: they are links into `~/.cache/mbx/targets/v1/<hash>`, so `rm -rf target` frees nothing (use `mbx clean`). Budgets raised from the defaults, which would evict one Daemon target while the other builds: `target.max_size = 40GiB`, `gc.max_size = 15GiB` (disk ~114 GiB).
+
+There is no bun here, so `droid/dist/droid` can't be built. When `droid/` hasn't changed since the installed Droid was built (compare `~/.local/opt/daemon/current/bin/droid` with `git log -1 -- droid`), copy it into `droid/dist/droid` for the installer.
+
+**Install routine (Linux):** merge upstream; `LUAU_CXXFLAGS=-DNDEBUG cargo build --release --locked -p zeron`; `(cd apps/zgx && cargo build --release --locked --features daemon)`; `scripts/install-daemon-linux.sh` (installs into `~/.local/opt/daemon/<version>`, `current` link, `~/.local/bin/daemon` launcher, desktop entry).
+
+Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages_zeron_app_s_engine` (a macOS bundle path).
+
+**Why:** the user's builds and installs now happen here, and mbx changes where build output lives.
+**How to apply:** build through the shim; check `mbx doctor` if a build looks cold; follow the routine above for installs.

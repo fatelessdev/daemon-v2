@@ -901,6 +901,9 @@ pub fn open_calls(spec: &AutomationRunSpec, host: &str, chat: &str, message: &st
         worktree: None,
         env: Default::default(),
         code_mode: false,
+        zeron_mcp_only: false,
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let config_json = serde_json::to_value(&config).unwrap_or(Json::Null);
     let request = serde_json::to_value(&request).unwrap_or(Json::Null);

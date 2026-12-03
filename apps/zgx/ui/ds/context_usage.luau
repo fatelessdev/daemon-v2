@@ -17,7 +17,6 @@
 -- GPUI's session card row, "Cache hits 91%" and, muted, "last call 12%",
 -- its tooltip's breakdown below it (zgx shows one tooltip at a time, and
 -- the card is one).
-
 local locale = require("@self/locale")
 local HoverCard = require("@self/hover_card")
 local progress = require("@self/progress")
@@ -30,7 +29,6 @@ export type Usage = { tokens: number?, window: number?, cache: { session: CacheF
 
 local M = {}
 
--- A count of tokens, its thousands grouped ("408,389").
 function M.grouped(n: number): string
 	local digits = string.format("%d", math.max(0, math.floor(n + 0.5)))
 	local out = string.reverse((string.gsub(string.reverse(digits), "(%d%d%d)", "%1,")))
@@ -44,8 +42,6 @@ function M.fraction(u: Usage?): number?
 	return nil
 end
 
--- Used of the window and what is left; or what is known of it (tokens
--- with no window, a window with nothing counted yet, nothing at all).
 function M.lines(u: Usage?): (string, string?)
 	local tokens = if u then u.tokens else nil
 	local window = if u then u.window else nil
@@ -64,9 +60,6 @@ function M.ink(f: number): string
 	return if f >= 0.9 then "$danger" elseif f >= 0.75 then "$warning" else "$text.secondary"
 end
 
--- The ring itself: a faint track under an arc from twelve o'clock, in the
--- ink of how full it is, the chips' glyph size (12 across its ink, so it
--- reads as one of them rather than a size up).
 function M.Ring(props: { fraction: () -> number, ink: ((f: number) -> string)? }): Node
 	local ink = props.ink or M.ink
 	return ui.canvas {
@@ -83,8 +76,6 @@ function M.Ring(props: { fraction: () -> number, ink: ((f: number) -> string)? }
 	}
 end
 
--- A plan's usage, as Zeron's account ring reads it: the accent, so it reads
--- apart from the context ring; amber from four fifths, red from 95%.
 function M.usage_ink(f: number): string
 	return if f >= 0.95 then "$danger" elseif f >= 0.8 then "$warning" else "$accent"
 end
@@ -120,11 +111,6 @@ local function tone(f: number): progress.Tone
 	return if f >= 0.9 then "danger" elseif f >= 0.75 then "warning" else "neutral"
 end
 
--- The card: a hover card (ds/hover_card: the menus' glass, framed once),
--- a group's inset (its heading's row, then the
--- body on the heading's text edge). The percentage sits at the heading's
--- end in the ring's ink; the figures are tabular, so they don't jitter as
--- they count.
 function M.Card(props: { usage: () -> Usage? }): Node
 	local usage = props.usage
 	local function fraction(): number?
