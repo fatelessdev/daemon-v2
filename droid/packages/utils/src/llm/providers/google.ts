@@ -49,7 +49,7 @@ export function geminiLimits(
 ): ContextLimitsFn {
   const adjustForThinkingBudget = opts?.hasThinking ?? false;
 
-  const compactionLimit = Math.min(contextWindow, 250000);
+  const compactionLimit = Math.min(contextWindow, 400000);
 
   return (effort) => {
     // No budget adjustment needed (Off, Dynamic, undefined, or model doesn't adjust)

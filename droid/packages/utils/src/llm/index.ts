@@ -953,7 +953,7 @@ export function getLLMModel({
  * Input window of the model a selection resolves to, or undefined when it
  * has none we know of (routers, unregistered ids). A custom/BYOK model is not
  * in the registry, so its user-declared window is the only ceiling we have;
- * without it the 250K compaction default lets a 128K model run straight into
+ * without it the 400K compaction default lets a 128K model run straight into
  * its provider's limit.
  */
 export function resolveModelInputWindow({

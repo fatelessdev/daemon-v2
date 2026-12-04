@@ -187,10 +187,10 @@ return function(zeron, droid, parts)
 				}
 			end)
 			-- "Add override" (`Bzu`): a model with no override yet and its
-			-- limit, 250000 to start with.
+			-- limit, 400000 to start with (Droid's default limit).
 			local AddOverride = ui.component(function(): Node
 				local model = ui.use_state(nil :: string?)
-				local limit = ui.use_state("250000")
+				local limit = ui.use_state("400000")
 				local function add()
 					local m = model:peek()
 					if m == nil or m == "" then
@@ -198,7 +198,7 @@ return function(zeron, droid, parts)
 					end
 					set_override(m, limit:peek(), function() end)
 					model:set(nil)
-					limit:set("250000")
+					limit:set("400000")
 				end
 				return SettingsUI.Row {
 					label = zeron.t("sd.add_override"),

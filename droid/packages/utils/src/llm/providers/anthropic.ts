@@ -121,7 +121,7 @@ export function claudeDefaultLimits(effort: ReasoningEffort) {
  * @param opts.maxInputTokens - Absolute max input tokens allowed by the API provider.
  *   Defaults to 180000 (200K context window minus output).
  * @param opts.defaultCompactionLimit - Default compaction threshold. When the model's
- *   maxInputTokens >= 250K, this defaults to 250K. Otherwise matches maxInputTokens.
+ *   maxInputTokens >= 400K, this defaults to 400K. Otherwise matches maxInputTokens.
  * @param opts.thinkingConsumesContext - Whether thinking tokens reduce available input tokens.
  * @param opts.maxOutputTokens - Maximum output tokens.
  */
@@ -136,7 +136,7 @@ export function claudeLimits(opts: {
   const maxOutput = opts.maxOutputTokens ?? 32000;
   const consumesContext = opts.thinkingConsumesContext ?? true;
   const compactionLimit =
-    opts.defaultCompactionLimit ?? (maxInput >= 250000 ? 250000 : maxInput);
+    opts.defaultCompactionLimit ?? (maxInput >= 400000 ? 400000 : maxInput);
 
   return (effort) => {
     const isThinking =

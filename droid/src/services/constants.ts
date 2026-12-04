@@ -46,8 +46,9 @@ export const BACKGROUND_PROCESSES_NOTIFICATION_DEBOUNCE_MS = 100;
 export const WINDOWS_LIVENESS_CACHE_TTL_MS = 10_000;
 export const WINDOWS_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
 
-/** Compaction token limit when no setting names one. */
-export const DEFAULT_COMPACTION_TOKEN_LIMIT = 250_000;
+/** Compaction token limit when no setting names one (Daemon: 400K, Factory's
+ * 250K raised by the user 2026-12-05). */
+export const DEFAULT_COMPACTION_TOKEN_LIMIT = 400_000;
 
 /** The spec save directory's Project Root preset. */
 export const PROJECT_SPEC_SAVE_DIR = '.factory/docs';

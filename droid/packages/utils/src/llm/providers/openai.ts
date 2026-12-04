@@ -86,7 +86,7 @@ export function isOpenAIPlatformApiProvider(
 
 /**
  * Fixed context limits (no dynamic adjustment).
- * Automatically sets defaultCompactionLimit to min(maxInputTokens, 250K) if not provided.
+ * Automatically sets defaultCompactionLimit to min(maxInputTokens, 400K) if not provided.
  */
 export function fixedLimits(
   limits: TokenLimits | Omit<TokenLimits, 'defaultCompactionLimit'>
@@ -96,7 +96,7 @@ export function fixedLimits(
     defaultCompactionLimit:
       'defaultCompactionLimit' in limits
         ? limits.defaultCompactionLimit
-        : Math.min(limits.maxInputTokens, 250000),
+        : Math.min(limits.maxInputTokens, 400000),
   };
   return () => fullLimits;
 }

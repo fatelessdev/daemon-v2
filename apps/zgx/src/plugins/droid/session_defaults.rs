@@ -331,12 +331,12 @@ fn limit_row(defaults: &Json, key: &str, limit: u64) -> Json {
     row(defaults, key, &value, keep(choices, &value, tokens_label(limit)))
 }
 
-/// Compaction (`Fzu`'s third section): the default limit (250K), each
+/// Compaction (`Fzu`'s third section): the default limit (400K, Droid's `DEFAULT_COMPACTION_TOKEN_LIMIT`), each
 /// model's override (`Tzu`) and what may still get one (`Bzu`: models with
 /// none), the compaction model ("Current model" `lfe` and the models that
 /// aren't routers, `Gzu`), the threshold switch (on unless saved off).
 fn compaction(defaults: &Json, models: &[Json], rows: &mut Map<String, Json>) {
-    rows.insert("compactionTokenLimit".into(), limit_row(defaults, "compactionTokenLimit", defaults["compactionTokenLimit"].as_u64().unwrap_or(250_000)));
+    rows.insert("compactionTokenLimit".into(), limit_row(defaults, "compactionTokenLimit", defaults["compactionTokenLimit"].as_u64().unwrap_or(400_000)));
     let per_model = defaults["compactionTokenLimitPerModel"].as_object().cloned().unwrap_or_default();
     let name = |id: &str| models.iter().find(|m| m["value"] == id).and_then(|m| m["label"].as_str()).unwrap_or(id).to_owned();
     let overrides: Vec<Json> = per_model

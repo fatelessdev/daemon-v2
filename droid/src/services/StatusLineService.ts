@@ -71,7 +71,7 @@ function buildContextUsage(
  */
 function buildProbeContext(): StatusLineContext {
   const cwd = getAgentWorkingDirectory();
-  const tokenLimit = 250_000;
+  const tokenLimit = 400_000;
   const lastTokenUsage = 50_000;
 
   return {
