@@ -444,14 +444,15 @@ fn shared_files_is_offered_on_a_leads_panel_and_opened_from_migrations_chips() {
 }
 
 /// What a Droid chat's session touched, as the Factory desktop app's
-/// Artifacts tool (artifacts_tab.luau, artifacts.rs): offered on the
-/// panel's empty page only once there is one (`Nh`, R:910484), letter L;
-/// the tab groups GitHub, Linear, Jira, GitLab, Notion, Web in that order
-/// (`YQn`), pull requests before issues in a group (`vSl`) whatever their
-/// age, a title cleaned of its restated "GitHub PR #12: " (`cbl`), an
-/// untitled one named as `pSl` names it, "Linked" for what the person
-/// linked (`ySl`); what the app doesn't draw (a file, a Web document, an
-/// action Droid's schema doesn't know) isn't drawn; a row opens its link.
+/// (1.28.0) Artifacts tool (artifacts_tab.luau, artifacts.rs): offered on
+/// the panel's empty page only once there is one (`Nh`, R:910484), letter
+/// L; groups in `LBi`'s order (GitHub, Linear, local files by group, Web),
+/// pull requests before issues in a group (`Q4d`) whatever their age, a
+/// title cleaned of its restated "GitHub PR #12: ", an untitled one named
+/// as `L4d` names it, "Linked" for what the person linked (`o5d`), a file
+/// under its group with its folder; what the app doesn't draw (a Web
+/// document, an action Droid's schema doesn't know) isn't drawn; a group
+/// folds under its heading (`AJe`); a row opens its link, a file its app.
 #[test]
 fn a_chats_artifacts_are_offered_and_grouped_as_factorys_panel() {
     use zeron_proto::droid_session::SessionArtifact;
@@ -467,6 +468,7 @@ fn a_chats_artifacts_are_offered_and_grouped_as_factorys_panel() {
         action: action.into(),
         source: source.into(),
         created_at: at.into(),
+        ..Default::default()
     };
     // (As Droid writes them, oldest first.)
     let list = vec![
@@ -506,7 +508,7 @@ fn a_chats_artifacts_are_offered_and_grouped_as_factorys_panel() {
     let tab = said(&told, "open_tab").pop().unwrap();
     assert_eq!(
         (tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["chat"].as_str(), tab["data"]["key"].as_str()),
-        (Some("droid-artifacts"), Some("Artifacts"), Some("paperclip"), Some("c-lead"), Some("droid-artifacts:c-lead")),
+        (Some("droid-artifacts"), Some("Artifacts"), Some("link"), Some("c-lead"), Some("droid-artifacts:c-lead")),
         "{tab}"
     );
     assert!(super::super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
@@ -519,23 +521,39 @@ fn a_chats_artifacts_are_offered_and_grouped_as_factorys_panel() {
     assert!(app.wait_until(|a| a.find("#droid-artifacts-github").is_some()), "{}", app.tree());
     let tree = app.tree();
     let at = |what: &str| tree.find(what).unwrap_or_else(|| panic!("{what}: {tree}"));
-    assert!(at("droid-artifacts-github") < at("droid-artifacts-linear") && at("droid-artifacts-linear") < at("droid-artifacts-web"), "{tree}");
+    assert!(
+        at("droid-artifacts-github") < at("droid-artifacts-linear")
+            && at("droid-artifacts-linear") < at("droid-artifacts-local-documents")
+            && at("droid-artifacts-local-documents") < at("droid-artifacts-web"),
+        "{tree}"
+    );
     assert!(at("\"Fix the parser\"") < at("\"Crash on start\""), "a pull request before a newer issue: {tree}");
     assert!(tree.contains("\"r#12 · Merged "), "{tree}");
     assert!(tree.contains("\"r#3 · Updated "), "{tree}");
     assert!(tree.contains("\"FAC-7\"") && tree.contains("\"Created "), "an untitled issue by its id: {tree}");
     assert!(tree.contains("\"docs.rs/serde/latest/serde/\"") && tree.contains("\"Linked "), "{tree}");
-    for gone in ["report.pdf", "A web document", "Archived one", "droid-artifacts-local"] {
+    assert!(tree.contains("\"report.pdf\"") && tree.contains("\"u · Created "), "a file under Documents, by its folder: {tree}");
+    for gone in ["A web document", "Archived one"] {
         assert!(!tree.contains(gone), "{gone} isn't drawn: {tree}");
     }
     app.click("role:button \"Fix the parser\"");
     assert!(app.wait_until(|_| !said(&told, "open_url").is_empty()), "{:?}", told.borrow());
     assert_eq!(said(&told, "open_url").pop().unwrap(), json!("https://github.com/o/r/pull/12"));
+    app.click("role:button \"report.pdf\"");
+    assert!(app.wait_until(|_| !asked(&told, "review_file").is_empty()), "{:?}", told.borrow());
+    let file = asked(&told, "review_file").pop().unwrap();
+    assert_eq!((file["path"].as_str(), file["how"].as_str()), (Some("/home/u/report.pdf"), Some("open")), "{file}");
+    // A group folds under its heading, and opens again.
+    app.click("#droid-artifacts-fold-github");
+    assert!(app.wait_until(|a| !a.tree().contains("\"Fix the parser\"")), "{}", app.tree());
+    assert!(app.tree().contains("\"FAC-7\"") && app.tree().contains("\"report.pdf\""), "only that group folds: {}", app.tree());
+    app.click("#droid-artifacts-fold-github");
+    assert!(app.wait_until(|a| a.tree().contains("\"Fix the parser\"")), "{}", app.tree());
     ok(&app, &told, "tab");
 
     // Emptied: Factory's empty words.
     app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&with(None)));
-    assert!(app.wait_until(|a| a.tree().contains("No pull requests, issues, pages, or links yet")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.tree().contains("No artifacts yet")), "{}", app.tree());
     ok(&app, &told, "empty");
     let _ = play;
 }

@@ -94,6 +94,12 @@ pub struct SessionArtifact {
     pub external_id: Option<String>,
     pub provider: String,
     pub kind: String,
+    /// The connected app a `record` came from (provider `connector`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    /// `spec` when the file is the agent's spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_role: Option<String>,
     /// Records written before it existed are creations (`.default(Create)`).
     #[serde(default = "SessionArtifact::created")]
     pub action: String,

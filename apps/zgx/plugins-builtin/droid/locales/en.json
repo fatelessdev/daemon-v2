@@ -541,7 +541,7 @@
   },
   "artifacts": {
     "tab": "Artifacts",
-    "empty": "No pull requests, issues, pages, or links yet",
+    "empty": "No artifacts yet",
     "activity": "{action} {time}",
     "action": {
       "closed": "Closed",
@@ -553,11 +553,15 @@
       "viewed": "Viewed"
     },
     "group": {
+      "documents": "Documents",
+      "files": "Files",
       "github": "GitHub",
       "gitlab": "GitLab",
+      "images": "Images",
       "jira": "Jira",
       "linear": "Linear",
       "notion": "Notion",
+      "specs": "Specs",
       "web": "Web"
     }
   },

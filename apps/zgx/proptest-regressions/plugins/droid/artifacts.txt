@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 271dd71033829fe02f3a2f263331652f0d583a23f4e2f9a5bee0f04f0e14e0cd # shrinks to list = [SessionArtifact { id: "local:file:///w/out/shot.png", url: "file:///w/out/shot.png", title: None, external_id: None, provider: "local", kind: "file", connector: None, file_role: None, action: "create", source: "tool", created_at: "2027-01-15T08:00:00.000Z" }, SessionArtifact { id: "local:file:///w/out/shot.png", url: "file:///w/out/shot.png", title: None, external_id: None, provider: "local", kind: "file", connector: None, file_role: None, action: "create", source: "user_message", created_at: "2027-01-15T08:00:00.000Z" }]
+cc dcb41ca1df78ebe388001f3ac0f5d5d2f38686f4a5400109b59ee83fdada1a46 # shrinks to list = [SessionArtifact { id: "github:https://github.com/o/r/issues/2", url: "https://github.com/o/r/issues/2", title: None, external_id: Some("o/r#2"), provider: "github", kind: "issue", connector: None, file_role: None, action: "create", source: "tool", created_at: "2027-01-15T08:00:00.000Z" }, SessionArtifact { id: "github:https://github.com/o/r/pull/7", url: "https://github.com/o/r/pull/7", title: None, external_id: Some("o/r#7"), provider: "github", kind: "pull_request", connector: None, file_role: None, action: "create", source: "tool", created_at: "2027-01-15T08:00:00.000Z" }]

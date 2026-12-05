@@ -1949,6 +1949,28 @@ async fn a_pull_request_the_session_opened_is_its_artifact(backend: Backend) {
         .unwrap();
     let listed = zeron_proto::droid_session::SessionArtifact::list(&loaded["settings"]["artifacts"]);
     assert!(listed.contains(&pr), "the load's settings carry it: {:?}", loaded["settings"]["artifacts"]);
+
+    // An output: with `OutputsPanel` pinned, a document or image the agent
+    // writes is the session's artifact too (`detectFileArtifacts`; a Markdown
+    // file only when it is a spec, `isListedFile`), a local file by its
+    // `file://` URL, which the desktop app 1.28.0 lists under its group.
+    say(
+        &s,
+        Some(&session),
+        "Use the Create tool to write a file named chart.svg in the current directory containing exactly: \
+         <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/> Then reply with exactly: DONE.",
+        false,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let file = loop {
+        if let Some(f) = watching.borrow().artifacts.iter().find(|a| a.kind == "file").cloned() {
+            break f;
+        }
+        tokio::time::timeout_at(deadline, watching.changed()).await.expect("no file reached the watching window").unwrap();
+    };
+    assert_eq!((file.provider.as_str(), file.action.as_str()), ("local", "create"), "{file:?}");
+    assert!(file.url.starts_with("file://") && file.url.ends_with("/chart.svg"), "{file:?}");
 }
 
 macro_rules! both {

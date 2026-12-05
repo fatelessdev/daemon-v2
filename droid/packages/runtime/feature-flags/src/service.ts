@@ -136,6 +136,10 @@ const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   // (DroidSessionState.attention_requests); the zgx look lands before this
   // branch merges.
   [FactoryFeatureFlags.WorkstreamDocCollabM2.statsigName]: true,
+  // Outputs: the files, pages and connected apps' records a session acts on
+  // are recorded as its artifacts (`detectors.ts`), drawn in a chat's
+  // Artifacts tab as the desktop app 1.28.0 draws them (artifacts.rs).
+  [FactoryFeatureFlags.OutputsPanel.statsigName]: true,
 };
 
 function withAirgapPins(
