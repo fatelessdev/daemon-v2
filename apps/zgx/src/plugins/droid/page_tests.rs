@@ -24,7 +24,7 @@ fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Tol
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_progress", "droid_watch_reviews", "droid_watch_session", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_progress", "droid_watch_reviews", "droid_watch_session", "droid_watch_tasks", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }

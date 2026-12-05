@@ -29,6 +29,11 @@ struct Play {
     deliver: RefCell<bool>,
     /// The transfers' asks (B16d), the answers among them done in `pump`.
     transfers: RefCell<Vec<super::files_transfers::Ask>>,
+    /// The Tasks tabs' asks (`droid_watch_tasks`), done in `pump`.
+    task_watches: RefCell<Vec<Json>>,
+    /// The folder's tasks, when set: listed in place of the files, each
+    /// `(document id, path, body)`, their reads answered with the body.
+    tasks: RefCell<Option<Vec<(String, String, String)>>>,
 }
 
 const LEAD_ROWS: fn() -> Json = || json!([{ "id": "lead", "chat": "c-lead", "title": "Port billing", "agents": 0, "state": "idle", "sessions": ["lead"] }]);
@@ -63,6 +68,13 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
             });
         }
         {
+            let (heard, play) = (heard.clone(), play.clone());
+            host.action("plugin.droid.droid_watch_tasks", move |v: Value| {
+                heard.borrow_mut().push(("droid_watch_tasks".into(), v.to_json()));
+                play.task_watches.borrow_mut().push(value_json(&v));
+            });
+        }
+        {
             // (Storage as the host keeps it: written, then published.)
             let (heard, store) = (heard.clone(), host.shared("plugin.droid.store", json_value(&json!({}))));
             host.action("plugin.droid.store_set", move |v: Value| {
@@ -89,6 +101,8 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
                     play.transfers.borrow_mut().push(ask);
                     Ok(Json::Null)
                 }
+                // (As automations_bridge.rs: the view set, then published in `pump`.)
+                Ok(super::Asked::TasksView { workstream, view }) => play.proxy.borrow_mut().tasks.set(&workstream, &view).map(|()| Json::Null),
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
@@ -116,8 +130,25 @@ fn land(play: &Play, space: &str) {
         return;
     }
     let mut proxy = play.proxy.borrow_mut();
-    if let Some(ticket) = proxy.folders.list_wanted(space) {
+    let Some(ticket) = proxy.folders.list_wanted(space) else { return };
+    let tasks = play.tasks.borrow();
+    let Some(tasks) = tasks.as_ref() else {
         proxy.folders.listed(space, ticket, Some(&listing()));
+        return;
+    };
+    // (Each task's version its body, so a changed task is read again; the
+    // file's time the task's own `updated_at`.)
+    let docs: Vec<Json> = tasks
+        .iter()
+        .map(|(id, path, body)| {
+            let updated = serde_json::from_str::<Json>(body).unwrap()["updated_at"].clone();
+            json!({ "id": id, "path": path, "version": format!("v{}", body.len()), "updatedAt": updated })
+        })
+        .collect();
+    let super::shared_folder::Listed::Done { reads, .. } = proxy.folders.listed(space, ticket, Some(&json!({ "documents": docs }))) else { return };
+    for r in reads {
+        let body = tasks.iter().find(|(id, ..)| *id == r.id).map(|(.., b)| b.clone()).unwrap();
+        proxy.folders.read_landed(space, &r.id, &r.version, r.ticket, Some(&json!({ "text": body })));
     }
 }
 
@@ -129,6 +160,13 @@ fn pump(app: &mut TestApp, play: &Play) {
         let watches: Vec<Json> = play.watches.borrow_mut().drain(..).collect();
         for w in &watches {
             play.proxy.borrow_mut().files.show("droid", w["workstream"].as_str().unwrap(), w["on"] == true);
+        }
+        let watches: Vec<Json> = play.task_watches.borrow_mut().drain(..).collect();
+        for w in &watches {
+            let starts = play.proxy.borrow_mut().show_tasks("droid", w["workstream"].as_str().unwrap(), w["on"] == true);
+            for s in starts.iter().filter(|s| s.list_now) {
+                land(play, &s.space);
+            }
         }
         let starts = play.proxy.borrow_mut().read_files();
         for s in starts.iter().filter(|s| s.list_now) {
@@ -556,6 +594,135 @@ fn a_chats_artifacts_are_offered_and_grouped_as_factorys_panel() {
     assert!(app.wait_until(|a| a.tree().contains("No artifacts yet")), "{}", app.tree());
     ok(&app, &told, "empty");
     let _ = play;
+}
+
+/// A workstream's tasks, as the Factory desktop app's (1.28.0) Tasks tab
+/// (tasks_tab.luau, tasks.rs), its folder read by the real proxy: offered
+/// on the lead's empty page only once there is a task (`TR`, R28:408910),
+/// letter T; the List's groups in `E8e`'s order, newest updated first in a
+/// group (`q$l`), Done folded until opened (`x$l`), a status of its own under
+/// Other with its words as the row's line (`Q$l`); a row opened to its notes
+/// and links, a pull request labelled as `oBt` and opened in the browser; a
+/// search that matches nothing in Factory's words; the Board's columns
+/// (`k$l`, Other once a task has a status of its own) with an empty
+/// column's words (`_eo`).
+#[test]
+fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
+    let play = Rc::new(Play::default());
+    {
+        let mut proxy = play.proxy.borrow_mut();
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+    }
+    *play.deliver.borrow_mut() = true;
+    *play.tasks.borrow_mut() = Some(Vec::new());
+    let (mut app, told) = page_in("droid_migration_fixture.luau", play.clone());
+    let task = |id: &str, title: &str, status: &str, updated: &str, more: Json| {
+        let mut t = json!({ "id": id, "title": title, "status": status, "created_at": "2026-12-05T08:00:00Z", "updated_at": updated });
+        t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        (format!("doc-{id}"), format!("tasks/{id}/task.json"), t.to_string())
+    };
+
+    // None yet: no row, and T opens nothing.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("empty")).unwrap();
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-open-files").is_some()), "{}", app.tree());
+    assert_eq!(said(&told, "droid_watch_tasks"), [json!({ "workstream": "lead", "on": true })], "read to know whether to offer it");
+    assert_eq!(play.proxy.borrow().published()["tasks"]["lead"]["state"], "ready");
+    assert!(app.find("#droid-open-tasks").is_none(), "{}", app.tree());
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "t", "n": 1 }))).unwrap();
+    app.frames(10);
+    assert!(said(&told, "open_tab").is_empty(), "not offered: {:?}", told.borrow());
+
+    // Some: the row, its letter, its click and its key.
+    *play.tasks.borrow_mut() = Some(vec![
+        task("TASK-1", "Write the parser", "in_progress", "2026-12-05T10:00:00Z", json!({
+            "notes": "Parse the ledger's lines",
+            "links": [{ "document": { "path": "notes/plan.md" } }, { "pr_url": "https://github.com/o/r/pull/12" }],
+        })),
+        task("TASK-2", "Ship the docs", "in_progress", "2026-12-05T11:00:00Z", json!({})),
+        task("TASK-3", "Review the API", "in_review", "2026-12-05T09:00:00Z", json!({})),
+        task("TASK-4", "Old cleanup", "done", "2026-12-05T08:30:00Z", json!({})),
+        task("TASK-5", "Polish the UI", "Polish the UI: blocked on design", "2026-12-05T08:40:00Z", json!({})),
+    ]);
+    land(&play, "sp");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-open-tasks").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    let at = |id: &str| tree.find(id).unwrap_or_else(|| panic!("{id}: {tree}"));
+    // (`Tbh`'s order: progress, tasks, then files; Agents first, deviation 169.)
+    assert!(at("droid-open-agents") < at("droid-open-tasks") && at("droid-open-tasks") < at("droid-open-files"), "{tree}");
+    assert!(tree.contains("\"T\""), "its letter: {tree}");
+    app.click("#droid-open-tasks");
+    assert!(app.wait_until(|_| said(&told, "open_tab").len() == 1), "{:?}", told.borrow());
+    let tab = said(&told, "open_tab").pop().unwrap();
+    assert_eq!(
+        (tab["kind"].as_str(), tab["title"].as_str(), tab["icon"].as_str(), tab["data"]["chat"].as_str(), tab["data"]["key"].as_str()),
+        (Some("droid-tasks"), Some("Tasks"), Some("clipboard"), Some("c-lead"), Some("droid-tasks:c-lead")),
+        "{tab}"
+    );
+    assert!(super::super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
+    app.host.set_state("droid_migration_fixture.panel_key", json_value(&json!({ "key": "T", "n": 2 }))).unwrap();
+    assert!(app.wait_until(|_| said(&told, "open_tab").len() == 2), "{:?}", told.borrow());
+    ok(&app, &told, "offered");
+
+    // The List: Factory's groups and order, Done folded, Other's line.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("tasks")).unwrap();
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-tasks-list").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    let at = |what: &str| tree.find(what).unwrap_or_else(|| panic!("{what}: {tree}"));
+    assert!(
+        at("\"Review the API\"") < at("\"Ship the docs\"")
+            && at("\"Ship the docs\"") < at("\"Write the parser\"")
+            && at("\"Write the parser\"") < at("\"Polish the UI\"")
+            && at("\"Polish the UI\"") < at("droid-tasks-head-done"),
+        "{tree}"
+    );
+    assert!(tree.contains("\"blocked on design\""), "a status of its own, under its title: {tree}");
+    assert!(tree.contains("\"TASK-1\""), "{tree}");
+    assert!(!tree.contains("Old cleanup"), "Done starts folded: {tree}");
+    app.click("#droid-tasks-head-done");
+    pump(&mut app, &play);
+    let views = asked(&told, "tasks_view");
+    assert_eq!(views.last().unwrap()["open"].as_array().map(|o| o.iter().any(|g| g == "done")), Some(true), "{:?}", told.borrow());
+    assert_eq!(views.iter().filter(|v| v.get("query").is_some()).count(), 1, "the search sent once a change, not once a publish: {views:?}");
+    assert!(app.wait_until(|a| a.tree().contains("\"Old cleanup\"")), "{}", app.tree());
+    ok(&app, &told, "list");
+
+    // A row opened: its notes and links; the pull request opens its page.
+    app.click("role:button \"Expand: Write the parser\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Parse the ledger's lines\"")), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"notes/plan.md\"") && tree.contains("\"r #12\""), "{tree}");
+    app.click("role:button \"r #12\"");
+    assert!(app.wait_until(|_| !said(&told, "open_url").is_empty()), "{:?}", told.borrow());
+    assert_eq!(said(&told, "open_url").pop().unwrap(), json!("https://github.com/o/r/pull/12"));
+    ok(&app, &told, "row");
+
+    // A search that matches nothing, in Factory's words; cleared, the rows.
+    app.type_text("role:textbox \"Search tasks\"", "zzz");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("No tasks match \u{201c}zzz\u{201d}")), "{}", app.tree());
+    app.fill("role:textbox \"Search tasks\"", "");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("\"Review the API\"")), "{}", app.tree());
+    ok(&app, &told, "searched");
+
+    // The Board: its columns in order, Other among them, an empty one's words.
+    app.click("role:radio \"Board\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-tasks-board").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    let columns = ["waiting_on_you", "in_review", "in_progress", "todo", "other", "done", "canceled"].map(|g| at_or(&tree, &format!("droid-tasks-column-{g}")));
+    assert!(columns.windows(2).all(|w| w[0] < w[1]), "{columns:?}: {tree}");
+    assert!(tree.contains("\"Nothing is waiting on you\"") && tree.contains("\"Old cleanup\""), "{tree}");
+    ok(&app, &told, "board");
+}
+
+fn at_or(tree: &str, what: &str) -> usize {
+    tree.find(what).unwrap_or_else(|| panic!("{what}: {tree}"))
 }
 
 /// The open file (B16c), as Factory's `zoc` draws it: Zeron's files pane,

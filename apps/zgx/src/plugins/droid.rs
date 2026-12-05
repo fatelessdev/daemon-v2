@@ -144,6 +144,8 @@ mod shared_files;
 mod shared_folder;
 mod shared_upload;
 mod spec;
+mod tasks;
+mod tasks_bridge;
 mod spec_bridge;
 
 /// The window's Droid, as the bridge holds it.
@@ -177,6 +179,12 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         }
         // The lead's attention card's Open file and Dismiss on an agent's
         // doc request (agent_requests.rs, `Fas`).
+        // A Tasks tab's view: layout, search, filters, sort, open groups
+        // (tasks.rs `Shown::set`).
+        Some("tasks_view") => match asked["workstream"].as_str().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(workstream) => Ok(Asked::TasksView { workstream: workstream.to_string(), view: asked.clone() }),
+            None => Err("Which workstream's tasks?".into()),
+        },
         Some("attention_clear") => {
             let field = |k: &str| asked[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
             match (field("workstream"), field("path"), field("session"), field("request")) {
@@ -249,6 +257,8 @@ pub enum Asked {
     /// Doc requests cleared from a lead's attention card: one, or every
     /// one with a path (agent_requests_bridge.rs).
     Attention { workstream: String, clear: agent_requests::Clear },
+    /// A Tasks tab's view changed (tasks.rs), then published.
+    TasksView { workstream: String, view: Json },
     /// The automations read again now, for every page (the list's Refresh).
     Refresh,
     /// A folder chosen in the window's folder dialog (`title` its title),
@@ -472,6 +482,9 @@ pub struct Proxy<S, W, E> {
     /// The shown rosters' agents' doc requests, each agent's session
     /// watched (agent_requests.rs).
     pub agent_requests: agent_requests::AgentRequests<W>,
+    /// The workstreams whose Tasks tab plugins show, and each one's view
+    /// (tasks.rs).
+    pub tasks: tasks::Shown,
     /// Daemon: New Workstream's launches, by chat (new_workstream.rs).
     pub launches: new_workstream::Launches,
     /// The missions (Droid 1.0) plugins show, by orchestrator chat
@@ -518,6 +531,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             transfers: Default::default(),
             roster: Default::default(),
             agent_requests: Default::default(),
+            tasks: Default::default(),
             launches: Default::default(),
             missions: Default::default(),
             missions_page: Default::default(),
@@ -637,6 +651,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "automations": automations,
             "sessions": self.sessions.published(),
             "progress": progress,
+            "tasks": self.tasks.published(self.listing.as_ref(), &self.folders, |w| self.task_sessions(w, chrono::Utc::now().timestamp_millis())),
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
             "files": self.files_published(),
             "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
@@ -718,6 +733,7 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(&self.automations.watching)
             .chain(self.sessions.showing())
             .chain(self.reports.showing.values().flatten())
+            .chain(self.tasks.showing.values().flatten())
             .chain(&self.reviews.watching)
             .chain(self.files.showing.values().flatten())
             .chain(self.roster.showing())
@@ -740,6 +756,20 @@ impl<S, W, E> Proxy<S, W, E> {
     pub fn read_progress(&mut self) -> Vec<shared_folder::Start> {
         let wanted = self.reports.wanted(self.listing.as_ref());
         self.folders.read_only(progress::READER, &wanted, progress::report)
+    }
+
+    /// Plugin `plugin` showing workstream `workstream`'s Tasks tab, or no
+    /// longer; then the folders to read, as `read_tasks` leaves them.
+    pub fn show_tasks(&mut self, plugin: &str, workstream: &str, on: bool) -> Vec<shared_folder::Start> {
+        self.tasks.show(plugin, workstream, on);
+        self.read_tasks()
+    }
+
+    /// The shared folders the Tasks tabs read: each shown workstream's,
+    /// every 15 s while shown (`Q4h` polls while the tab is open).
+    pub fn read_tasks(&mut self) -> Vec<shared_folder::Start> {
+        let wanted = self.tasks.wanted(self.listing.as_ref());
+        self.folders.read_only(tasks::READER, &wanted, tasks::picks)
     }
 
     /// The reports read since, parsed (once a version) before publishing.
@@ -1097,7 +1127,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {}, "hackbot_chats": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {}, "hackbot_chats": {}, "tasks": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

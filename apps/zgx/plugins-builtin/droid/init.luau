@@ -189,6 +189,12 @@ local Artifacts = require("./artifacts_tab")(zeron, droid)
 zeron.tab(Artifacts.KIND, function(tab: any): Node
 	return Artifacts.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
+-- A workstream's tasks, Factory 1.28.0's Tasks tab, in its lead's panel
+-- (tasks_tab.luau).
+local Tasks = require("./tasks_tab")(zeron, droid, Agents)
+zeron.tab(Tasks.KIND, function(tab: any): Node
+	return Tasks.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
 -- The mission's header over its chats, and its flag in the sidebar (B24f;
 -- before the handoff card, which follows it at the transcript's head).
 require("./mission_header")(zeron, droid)
@@ -212,6 +218,15 @@ zeron.place {
 		local teams = droid.workstreams()
 		local mission_of = droid.mission_of(session.id)
 		local touched = Artifacts.offered(session.id)
+		-- (Tasks once the workstream has one: `TR`, R28:408910.)
+		local tasked = Tasks.offered(function(): string?
+			for _, w in teams() or {} do
+				if w.chat ~= nil and w.chat == session.id then
+					return w.id
+				end
+			end
+			return nil
+		end)
 		local function lead(): boolean
 			return automations.sessions_of(teams(), session.id) ~= nil
 		end
@@ -256,6 +271,10 @@ zeron.place {
 				ui.after(0, open)
 			elseif letter == "M" and ledgered() then
 				ui.after(0, open_migration)
+			elseif letter == "T" and lead() and tasked() then
+				ui.after(0, function()
+					Tasks.tab(panel, session.id)
+				end)
 			elseif letter == "D" and lead() then
 				ui.after(0, function()
 					Link.tab(panel)
@@ -331,6 +350,15 @@ zeron.place {
 					label = zeron.t("progress.tab") :: any,
 					key = "M",
 					on_click = open_migration,
+				}),
+				ui.show(tasked, PanelHome.Choice {
+					id = "droid-open-tasks",
+					icon = "clipboard",
+					label = zeron.t("tasks.tab") :: any,
+					key = "T",
+					on_click = function()
+						Tasks.tab(panel, session.id)
+					end,
 				}),
 				PanelHome.Choice {
 					id = "droid-open-files",

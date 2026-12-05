@@ -1115,5 +1115,83 @@
       "toast_not_removed": "Worktree could not be removed. Remove it manually with git worktree remove.",
       "failed": "Failed to delete worktree: {err}"
     }
+  },
+  "tasks": {
+    "tab": "Tasks",
+    "launcher": "What the workstream is working on",
+    "group": {
+      "waiting_on_you": "Waiting on you",
+      "in_review": "In review",
+      "in_progress": "In progress",
+      "todo": "To do",
+      "other": "Other",
+      "done": "Done",
+      "canceled": "Canceled"
+    },
+    "state": {
+      "waiting_on_you": "Waiting on you",
+      "in_review": "In review",
+      "in_progress": "In progress",
+      "todo": "To do",
+      "done": "Done",
+      "canceled": "Canceled",
+      "in_progress_working": "In progress, Droid working",
+      "in_progress_idle": "In progress, no Droid working",
+      "agent_waiting": "Droid is waiting on you"
+    },
+    "layout": {
+      "label": "Layout",
+      "list": "List",
+      "board": "Board"
+    },
+    "search": {
+      "placeholder": "Search tasks",
+      "no_match_title": "No tasks match “{query}”",
+      "no_match_description": "Search looks at each task’s ID, title, and notes."
+    },
+    "list": {
+      "loading": "Loading tasks",
+      "empty": "No tasks yet",
+      "empty_description": "Tasks show here as the Droids pick up work.",
+      "no_match_title": "No tasks match these filters",
+      "no_match_description": "Clear a filter to see more."
+    },
+    "row": {
+      "expand": "Expand",
+      "collapse": "Collapse"
+    },
+    "view": {
+      "no_description": "No description"
+    },
+    "empty": {
+      "waiting_on_you": {
+        "title": "Nothing is waiting on you",
+        "description": "Tasks whose Droid needs your answer or approval show here."
+      },
+      "in_review": {
+        "title": "Nothing in review",
+        "description": "Tasks ready for your review show here."
+      },
+      "in_progress": {
+        "title": "Nothing in progress",
+        "description": "Tasks the Droids are working on show here."
+      },
+      "todo": {
+        "title": "Nothing to do",
+        "description": "Tasks no Droid has started yet show here."
+      },
+      "other": {
+        "title": "No other tasks",
+        "description": "Tasks with a status of their own show here."
+      },
+      "done": {
+        "title": "Nothing done yet",
+        "description": "Finished tasks show here."
+      },
+      "canceled": {
+        "title": "Nothing canceled",
+        "description": "Abandoned tasks show here."
+      }
+    }
   }
 }

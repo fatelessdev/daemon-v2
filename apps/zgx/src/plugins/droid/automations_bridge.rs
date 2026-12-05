@@ -70,6 +70,13 @@ impl Bridge {
             Asked::RosterOpen { workstream, session } => Bridge::droid_roster_open(me.clone(), workstream, session).await,
             // A doc request cleared from the lead's card (agent_requests_bridge.rs).
             Asked::Attention { workstream, clear } => Bridge::droid_attention_clear(me.clone(), workstream, clear).await,
+            // A Tasks tab's view (tasks.rs).
+            Asked::TasksView { workstream, view } => {
+                let b = me.upgrade().ok_or("This plugin isn't on")?;
+                b.droid.borrow_mut().tasks.set(&workstream, &view)?;
+                b.droid_publish();
+                Ok(Json::Null)
+            }
             Asked::Engine { method, params, answer } => {
                 let reply = call(method, params).await;
                 match answer {

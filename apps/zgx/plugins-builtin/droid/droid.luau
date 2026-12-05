@@ -492,6 +492,17 @@ return function(id: string): any
 		end
 	end
 
+	-- A workstream's tasks, read while a node shows them (tasks.rs): `{
+	-- state, layout, query, ui, groups, none, count, statuses, agents,
+	-- unreadable, truncated }`.
+	local tasking = per_team("droid_watch_tasks")
+	function M.tasks(workstream: string | () -> string?): () -> any
+		local team = tasking(workstream)
+		return function(): any
+			return ((heard:get() or {}).tasks or {})[team() or ""]
+		end
+	end
+
 	-- A workstream's roster, kept while a node shows it (B17a: the listing
 	-- read every 15 s, the lead's `WatchMission` held, apps/zgx/src/plugins/
 	-- droid/roster_bridge.rs).
@@ -524,6 +535,14 @@ return function(id: string): any
 		local asked: { [string]: any } = fields or {}
 		asked.op = op
 		return ui.call(`{prefix}.droid_call`, asked)
+	end
+
+	-- A Tasks tab's view changed: `{ layout?, query?, statuses?, agents?,
+	-- open?, sort?, descending? }` (tasks.rs `Shown::set`).
+	function M.tasks_view(workstream: string, view: { [string]: any }): any
+		local asked = table.clone(view)
+		asked.workstream = workstream
+		return ask("tasks_view", asked)
 	end
 	local function rule(op: string, fields: { [string]: any }?): any
 		local asked: { [string]: any } = fields or {}

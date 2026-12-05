@@ -121,6 +121,29 @@ impl<S, W, E> Proxy<S, W, E> {
         })
     }
 
+    /// What a Tasks tab says of the sessions its tasks link (`J4h`'s
+    /// `sessions`): the lead (its chat's title; waiting on you while it
+    /// asks, working while Droid works) and each roster agent, by name and
+    /// status.
+    pub fn task_sessions(&self, workstream: &str, now_ms: i64) -> super::tasks::Sessions {
+        let mut out: super::tasks::Sessions = self
+            .team(workstream, now_ms)
+            .into_iter()
+            .filter(|a| a.pending.is_none())
+            .map(|a| (a.session, (Some(a.name), Some(a.status.key()))))
+            .collect();
+        let lead = self.lead_chat(workstream);
+        let status = if lead.is_some_and(|c| self.roster.asking.contains(&c.id)) {
+            Some("waiting_on_you")
+        } else if self.lead_state(workstream) != "idle" {
+            Some("working")
+        } else {
+            None
+        };
+        out.insert(workstream.to_string(), (lead.and_then(|c| c.title.clone()), status));
+        out
+    }
+
     /// The agents whose sessions are watched for their doc requests: every
     /// agent the shown rosters list, on its lead's device (another
     /// device's named, as `roster_opening` names it).

@@ -84,6 +84,15 @@ impl Bridge {
                 }
             }
         });
+        // A workstream's Tasks tab drawn (tasks_bridge.rs).
+        host.action(format!("plugin.{id}.droid_watch_tasks"), {
+            let (me, plugin) = (me.clone(), plugin.clone());
+            move |asked: Value| {
+                if let Some(b) = me.upgrade() {
+                    b.droid_watch_tasks(&plugin, &asked);
+                }
+            }
+        });
         // A workstream's Shared files tab drawn (files_bridge.rs).
         host.action(format!("plugin.{id}.droid_watch_files"), {
             let (me, plugin) = (me.clone(), plugin.clone());
@@ -344,6 +353,8 @@ impl Bridge {
         // (The Ledger's and the Shared files tabs' folders, as the listing
         // leaves them.)
         self.droid_progress_listed();
+        let starts = self.droid.borrow_mut().read_tasks();
+        self.droid_folders_start(starts);
         self.droid_files_listed();
         if again {
             self.droid_list();
