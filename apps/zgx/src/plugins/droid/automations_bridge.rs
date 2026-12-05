@@ -68,6 +68,8 @@ impl Bridge {
             }
             // A roster's agent (roster_bridge.rs).
             Asked::RosterOpen { workstream, session } => Bridge::droid_roster_open(me.clone(), workstream, session).await,
+            // A doc request cleared from the lead's card (agent_requests_bridge.rs).
+            Asked::Attention { workstream, clear } => Bridge::droid_attention_clear(me.clone(), workstream, clear).await,
             Asked::Engine { method, params, answer } => {
                 let reply = call(method, params).await;
                 match answer {

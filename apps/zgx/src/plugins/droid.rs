@@ -70,6 +70,8 @@ use serde_json::{Value as Json, json};
 
 use super::github::Retry;
 
+mod agent_requests;
+mod agent_requests_bridge;
 mod automations;
 mod branch_choice;
 mod branch_switch;
@@ -173,6 +175,16 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
                 _ => Err("Which workstream's agent?".into()),
             }
         }
+        // The lead's attention card's Open file and Dismiss on an agent's
+        // doc request (agent_requests.rs, `Fas`).
+        Some("attention_clear") => {
+            let field = |k: &str| asked[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+            match (field("workstream"), field("path"), field("session"), field("request")) {
+                (Some(workstream), Some(path), _, _) => Ok(Asked::Attention { workstream, clear: agent_requests::Clear::Path(path) }),
+                (Some(workstream), None, Some(session), Some(request)) => Ok(Asked::Attention { workstream, clear: agent_requests::Clear::One { session, request } }),
+                _ => Err("Which doc request?".into()),
+            }
+        }
         // A folder for a form's Working directory: the window's own dialog,
         // for a plugin that may also see your files.
         Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
@@ -234,6 +246,9 @@ pub enum Asked {
     /// in its chat under the lead's, answered with the chat
     /// (roster_bridge.rs `droid_roster_open`).
     RosterOpen { workstream: String, session: String },
+    /// Doc requests cleared from a lead's attention card: one, or every
+    /// one with a path (agent_requests_bridge.rs).
+    Attention { workstream: String, clear: agent_requests::Clear },
     /// The automations read again now, for every page (the list's Refresh).
     Refresh,
     /// A folder chosen in the window's folder dialog (`title` its title),
@@ -454,6 +469,9 @@ pub struct Proxy<S, W, E> {
     /// The workstreams whose roster plugins show, and what every roster
     /// reads (roster.rs).
     pub roster: roster::Rosters<W>,
+    /// The shown rosters' agents' doc requests, each agent's session
+    /// watched (agent_requests.rs).
+    pub agent_requests: agent_requests::AgentRequests<W>,
     /// Daemon: New Workstream's launches, by chat (new_workstream.rs).
     pub launches: new_workstream::Launches,
     /// The missions (Droid 1.0) plugins show, by orchestrator chat
@@ -499,6 +517,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             files: Default::default(),
             transfers: Default::default(),
             roster: Default::default(),
+            agent_requests: Default::default(),
             launches: Default::default(),
             missions: Default::default(),
             missions_page: Default::default(),

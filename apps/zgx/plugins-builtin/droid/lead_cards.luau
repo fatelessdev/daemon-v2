@@ -8,6 +8,14 @@
 --   "Needs your attention"), "{count} waiting" when more than one, and View
 --   Agent (its chat opened beside the lead, its unread mark cleared, and the
 --   Agents tab opened: R:904668).
+-- - When what it waits on is a doc it asked you to look at (1.28.0's `GVd`
+--   R28:236829, `Gwh`): a file mark, "{line} · {path} › {heading}", and
+--   Open file and Dismiss in place of View Agent. Open file (`Fas`,
+--   R28:409023): the agent's chat opened beside the lead (not the Agents
+--   tab), the Shared files tab at the file (at its top: Daemon's viewer has
+--   no jump to a heading, deviation 253), then every pending request for
+--   that file cleared, the lead's and each agent's; Dismiss clears that one.
+--   A failed clear is logged, not shown (`Fas`).
 -- - The line: "{count} agents working" and View agents (the Agents tab),
 --   its tooltip "As of the last check of the agent list." unless one of
 --   them is followed live (`VWd`).
@@ -100,6 +108,7 @@ local function ActivityPill(props: { count: () -> number, live: () -> boolean, v
 end
 
 return function(zeron: any, droid: any, Agents: any)
+	local Link = require("./files_link")(zeron, droid)
 	-- Each lead's activations as last counted (Q6's auto-open), kept while
 	-- the plugin runs, as Factory keeps them per lead page.
 	local activations: { [string]: any } = {}
@@ -222,13 +231,32 @@ return function(zeron: any, droid: any, Agents: any)
 				pb = function(): any
 					return if card() ~= nil or line() ~= nil then "$space.2" else 0
 				end,
-				ui.show(function(): boolean
-					return card() ~= nil
-				end, ui.div {
+				-- (Drawn again when what it offers changes: View Agent, or a
+				-- doc's Open file and Dismiss.)
+				ui.presence(function(): string
+					local c = card()
+					if not c then
+						return ""
+					end
+					return if type(c.request) == "table" then `doc:{c.session}:{c.request.requestId}` else "agent"
+				end, function(key: string): Node
+					if key == "" then
+						return ui.div {}
+					end
+					local doc = string.sub(key, 1, 4) == "doc:"
+					local function clear(asked: { [string]: any })
+						local ws = workstream()
+						if ws then
+							asked.workstream = ws
+							droid.attention_clear(asked):after(function() end, function() end)
+						end
+					end
+					return ui.div {
 						id = "droid-attention-card",
 						w_full = true,
 						Banner.Banner {
-							tone = "warning",
+							tone = if doc then "neutral" else "warning",
+							icon = if doc then "document" else nil,
 							title = function(): string
 								local c = card()
 								return if c then tostring(c.name or "") else ""
@@ -239,23 +267,55 @@ return function(zeron: any, droid: any, Agents: any)
 									return ""
 								end
 								local said = if type(c.summary) == "string" and c.summary ~= "" then c.summary else zeron.s("lead_cards.needs_attention")
+								local r = c.request
+								if type(r) == "table" then
+									said ..= " · " .. (if type(r.heading) == "string" and r.heading ~= "" then `{r.path} › {r.heading}` else tostring(r.path))
+								end
 								if (c.waiting or 0) > 1 then
 									said ..= " · " .. zeron.s("lead_cards.waiting_count", { count = c.waiting })
 								end
 								return said
 							end,
-							action = {
-								label = zeron.s("lead_cards.view_agent"),
-								on_click = function()
-									local c, ws = card(), workstream()
-									if c and ws then
-										Agents.open_agent(ws, c.session, lead, false)
-										agents_tab()
-									end
-								end,
-							},
+							actions = if doc
+								then {
+									{
+										label = zeron.s("lead_cards.open_file"),
+										primary = true,
+										on_click = function()
+											local c, ws = card(), workstream()
+											if not (c and ws and type(c.request) == "table") then
+												return
+											end
+											Agents.open_agent(ws, c.session, lead, false)
+											Link.opener(panel).path(ws, c.request.path)
+											clear({ path = c.request.path })
+										end,
+									},
+									{
+										label = zeron.s("lead_cards.dismiss"),
+										on_click = function()
+											local c = card()
+											if c and type(c.request) == "table" then
+												clear({ session = c.session, request = c.request.requestId })
+											end
+										end,
+									},
+								}
+								else {
+									{
+										label = zeron.s("lead_cards.view_agent"),
+										on_click = function()
+											local c, ws = card(), workstream()
+											if c and ws then
+												Agents.open_agent(ws, c.session, lead, false)
+												agents_tab()
+											end
+										end,
+									},
+								},
 						},
-					}),
+					}
+				end, { w_full = true }),
 				-- (Its tooltip, in the pill, only while none of them is
 				-- followed live.)
 				ui.presence(function(): string?

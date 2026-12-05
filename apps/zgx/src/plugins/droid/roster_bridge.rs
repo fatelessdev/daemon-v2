@@ -38,6 +38,9 @@ impl Bridge {
             (was, d.roster_show(plugin, workstream, on))
         };
         self.droid_roster_watches(watches);
+        // (Its agents' doc requests watched while it shows:
+        // agent_requests_bridge.rs.)
+        self.droid_agent_requests();
         self.droid_held(was, on);
         if on {
             // (Told from the plugin's script: published after it.)
@@ -143,6 +146,8 @@ impl Bridge {
             (moved, d.roster_chats_read())
         };
         self.droid_roster_watches(watches);
+        // (The listing or a lead's device moved: the agents watched.)
+        self.droid_agent_requests();
         moved
     }
 

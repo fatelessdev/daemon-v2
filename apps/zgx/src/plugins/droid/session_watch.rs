@@ -341,6 +341,13 @@ impl<W, E> Sessions<W, E> {
         self.try_for(chat)
     }
 
+    /// Chat `chat`'s pending doc requests (`attentionRequests`), as its
+    /// session last said them: what the lead's attention card's Open file
+    /// also clears (agent_requests.rs).
+    pub fn attention(&self, chat: &str) -> &[zeron_proto::droid_session::AttentionRequest] {
+        self.chats.get(chat).and_then(|w| w.state.as_ref()).map_or(&[], |s| s.attention_requests.as_slice())
+    }
+
     /// `sessions`: each shown Droid chat whose session has said something.
     pub fn published(&self) -> Json {
         let mut out = Map::new();

@@ -24,7 +24,7 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 ## Where each piece is
 
 - `apps/zgx/src/plugins/droid/roster.rs`: the rules, pure. `agents(&Inputs)` (status `rLo`, name R:902240, since R:902247, Q8's `listed_wait`), `pending_spawns` (`aLo`), `sorted` (groups and sorts, `yYd`), `line` (`kYd`), `row` (the published row), `stamp_returned` (deviation 99). `Rosters<W>`: what the proxy keeps (shown workstreams, one `WatchMission` try each, the broadcast with `changedAtMs`, the unread marks `settle`/`open`, `focused`, `asking`).
-- `lead_cards.rs`: `card` (the attention card, `xYd`: live requests only) and `line` (the activity line, `IYd` minus the Agents tab being on show).
+- `lead_cards.rs`: `card` (the attention card, `xYd`: live requests and agents' doc requests) and `line` (the activity line, `IYd` minus the Agents tab being on show).
 - `roster_proxy.rs`: `impl Proxy`: `held`, `pace`, `roster_show`, `roster_heard`, `roster_settle`, `roster_published`, `roster_opening`, and `agent_name(session)` (B17d's accessor).
 - `roster_bridge.rs`: `droid_watch_roster`, the `WatchMission` tries (again after 2 s), the front/focus hook, `droid_roster_open`.
 - `bridge.rs`: `droid_held(was, on)` holds the broadcast watch, the chats and the listing re-read for a page or a roster; the re-read sleeps `pace()` (15 s while a roster shows, else 30 s); `droid_publish` settles the unread marks first.
@@ -44,7 +44,8 @@ Part of the zgx move's notes; the index is `docs/zgx/HANDOFF.md`. What B17a buil
 - `chat`: the lead's chat id, or nil.
 - `rows`: in group order (waiting_on_you, working, idle, archived), each group sorted as Factory sorts it. Each row: `{ session, name, status, line?, shimmer, since (Unix ms), unread, pending, order, pr? = { url, label }, listener? }`. `pending` true for a "New agent" row (its `session` is the tool call id until it has one; its `line` is "Starting" while in flight). `line` is already worded in English for the request texts ("Needs your approval", "Has N questions for you", the live summary, the step, "Working", "Starting"), and so is a pending row's `name` ("New agent"): B17b maps the fixed ones to its locale keys, or publishes keys instead.
 - `waiting`: how many agents have a live request (`xYd`): the Agents tab badge.
-- `card`: `{ session, name, summary, waiting }` or nil: the lead's attention card.
+- `card`: `{ session, name, summary, waiting, request? }` or nil: the lead's attention card; `request` = `{ requestId, path, heading? }` when what the agent waits on is a doc it asked you to look at (1.28.0's `GVd`).
+- Agents' doc requests: `agent_requests.rs` watches each listed agent's own session (`WatchDroidSession`) while its roster shows (`agent_requests_bridge.rs`, started from `droid_watch_roster` and `droid_roster_chats`); a request becomes the agent's `attention` when nothing else waits (`vXn`/`Zar`). `droid.attention_clear` sends Open file (every request for the path, the lead's included) or Dismiss (one), as `Fas`.
 - `line`: `{ working, live }` or nil: the lead's activity line. The plugin hides it while its Agents tab is on show (`agentsViewFocused`, only it knows).
 
 ## B17b, the Agents tab (committed `f1e1ec3c`)

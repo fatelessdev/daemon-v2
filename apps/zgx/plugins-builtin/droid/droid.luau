@@ -123,6 +123,9 @@
 --                         "What's published")
 --   droid.roster_open(workstream, session)  an agent's row pressed: a
 --                         promise of { chat }, its child chat under the lead's
+--   droid.attention_clear(asked)  a lead card's doc request cleared: `{
+--                         workstream, path }` every one for that file, `{
+--                         workstream, session, request }` one (agent_requests.rs)
 --
 --   droid.turn_word(chat, line?)  says `line` (`{ text?, spinner, live? }`,
 --                         or nil: nothing now) in the chat's turn's working
@@ -877,6 +880,13 @@ return function(id: string): any
 	-- cleared; "not listed" for a "New agent" row.
 	function M.roster_open(workstream: string, session: string): any
 		return ask("roster_open", { workstream = workstream, session = session })
+	end
+
+	-- A lead card's doc request cleared (agent_requests.rs): `{ workstream,
+	-- path }` every pending one for that file (Open file), `{ workstream,
+	-- session, request }` one (Dismiss).
+	function M.attention_clear(asked: { [string]: any }): any
+		return ask("attention_clear", asked)
 	end
 
 	-- The highlighter's extensions, sent once (5.25 Q7: what is Code).

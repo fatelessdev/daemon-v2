@@ -537,7 +537,9 @@
     "view_agent": "View Agent",
     "working": "{count, plural, one {# agent working} other {# agents working}}",
     "view_agents": "View agents",
-    "as_of_last_check": "As of the last check of the agent list."
+    "as_of_last_check": "As of the last check of the agent list.",
+    "open_file": "Open file",
+    "dismiss": "Dismiss"
   },
   "artifacts": {
     "tab": "Artifacts",

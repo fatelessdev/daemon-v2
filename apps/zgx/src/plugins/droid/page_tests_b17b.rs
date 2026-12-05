@@ -39,7 +39,7 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_turn_word", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -278,6 +278,111 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert_eq!(said(&told, "open_tab").len(), tabs + 1, "opened once: {:?}", told.borrow());
     assert_eq!(said(&told, "open_tab").last().unwrap()["kind"], "droid-agents");
     ok(&app, &told, "auto-open");
+}
+
+/// An agent's doc request (`RequestAttention`) as the desktop app 1.28.0
+/// shows it (`J_h`, `vXn`, `GVd`, `Fas`): read from each listed agent's own
+/// session, it makes the agent wait on you with the note's first line, and
+/// the lead's card shows the oldest with its file, Open file and Dismiss.
+/// Dismiss clears that one; Open file opens the agent beside the lead and
+/// the file in Shared files, then clears every request for the file, the
+/// lead's own included; the card moves on as Droid drops each.
+#[test]
+fn an_agents_doc_request_is_on_its_leads_card_and_open_file_clears_it_everywhere() {
+    use super::agent_requests::Clear;
+    use zeron_proto::droid_session::{AttentionHeading, AttentionRequest, DroidSessionState};
+    let play = Rc::new(Play::default());
+    let chats = json!([{ "id": "c-lead", "deviceId": "d", "title": null, "archived": false, "createdAt": "2026-11-01T00:00:00Z", "harnessSessionId": "lead", "parentChatId": null, "config": { "harness": zeron_proto::DROID_SLUG, "modelOptions": { "missionMode": "v2" } } }]);
+    play.proxy.borrow_mut().chats_read(Some("d"), &chats);
+    let (mut app, told) = page(play.clone());
+    publish(&app, &play);
+    pump(&mut app, &play);
+    let request = |id: &str, path: &str, heading: Option<&str>, note: &str, at: i64| AttentionRequest {
+        request_id: id.into(),
+        path: path.into(),
+        heading: heading.map(|h| AttentionHeading { slug: h.to_lowercase(), text: h.into() }),
+        note: note.into(),
+        requested_at: at,
+    };
+    let frame = |requests: Vec<AttentionRequest>| serde_json::to_value(DroidSessionState { attention_requests: requests, ..Default::default() }).unwrap();
+    let tickets = {
+        let mut p = play.proxy.borrow_mut();
+        let ticket = p.read_wanted().unwrap();
+        p.read_answered(
+            ticket,
+            Some(json!([{ "sessionId": "lead", "agents": [
+                { "sessionId": "a1", "status": "idle", "title": "Parser" },
+                { "sessionId": "a2", "status": "idle", "title": "Tests" },
+            ] }])),
+        );
+        // The listed agents' sessions watched, as the bridge starts them.
+        let wanted = p.agent_requests_wanted();
+        let tries = p.agent_requests.want(wanted).tries;
+        assert_eq!(tries.iter().map(|t| t.target.params()).collect::<Vec<_>>(), [json!({ "sessionId": "a1" }), json!({ "sessionId": "a2" })]);
+        for t in &tries {
+            assert!(p.agent_requests.started(&t.session, t.ticket, ()).is_none());
+        }
+        // Tests asked later than Parser; the lead has one for the same file.
+        assert!(p.agent_requests.heard("a1", tries[0].ticket, &frame(vec![request("q1", "plan.md", Some("Goals"), "Read the plan\nthen the rest", 1_000)])));
+        assert!(p.agent_requests.heard("a2", tries[1].ticket, &frame(vec![request("q2", "plan.md", None, "Check it", 2_000)])));
+        let lead = p.sessions.show("other", "c-lead", true, Some("d"), &chats).tries;
+        assert!(p.sessions.started("c-lead", lead[0].ticket, ()).is_none());
+        assert!(p.sessions.heard("c-lead", lead[0].ticket, &frame(vec![request("l1", "plan.md", None, "Mine", 500)])));
+        (tries[0].ticket, tries[1].ticket)
+    };
+    pump(&mut app, &play);
+    // The oldest agent's request on the card, the file in its line.
+    assert!(app.wait_until(|a| a.find("#droid-attention-card >> role:button \"Open file\"").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"Read the plan · plan.md \u{203a} Goals · 2 waiting\""), "{tree}");
+    assert!(app.find("#droid-attention-card >> role:button \"View Agent\"").is_none(), "{tree}");
+    // Both wait on you in the Agents tab, each with its note's first line.
+    assert!(app.wait_until(|a| a.find("role:button \"Parser\"").is_some()), "{}", app.tree());
+    for text in ["Waiting on you", "Read the plan", "Check it"] {
+        assert!(app.tree().contains(&format!("\"{text}\"")), "{text}: {}", app.tree());
+    }
+    ok(&app, &told, "requested");
+
+    // Dismiss: that one request.
+    app.click("#droid-attention-card >> role:button \"Dismiss\"");
+    app.frames(5);
+    let clears = asked(&told, "attention_clear");
+    assert_eq!(clears.last().map(|c| (&c["workstream"], &c["session"], &c["request"], &c["path"])), Some((&json!("lead"), &json!("a1"), &json!("q1"), &Json::Null)), "{clears:?}");
+    let dismissed = match super::call(clears.last().unwrap(), |p| p == "droid") {
+        Ok(super::Asked::Attention { workstream, clear }) => play.proxy.borrow().attention_clears(&workstream, &clear),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(dismissed, [json!({ "sessionId": "a1", "action": { "kind": "clearAttention", "requestId": "q1" } })]);
+
+    // Open file: the agent beside the lead (not the Agents tab), the file in
+    // Shared files, then the file's requests cleared everywhere.
+    let tabs: Vec<Json> = said(&told, "open_tab");
+    app.click("#droid-attention-card >> role:button \"Open file\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "roster_open").last().map(|o| o["session"].clone()), Some(json!("a1")));
+    assert!(app.wait_until(|_| said(&told, "open").last() == Some(&json!({ "session": "c-a1", "beside": "c-lead", "add": false }))), "{:?}", told.borrow());
+    assert_eq!(asked(&told, "files_open_path").last().map(|o| (o["workstream"].clone(), o["path"].clone())), Some((json!("lead"), json!("plan.md"))));
+    let opened: Vec<Json> = said(&told, "open_tab")[tabs.len()..].to_vec();
+    assert!(opened.iter().all(|t| t["kind"] != "droid-agents") && !opened.is_empty(), "{opened:?}");
+    let open = asked(&told, "attention_clear").last().cloned().unwrap();
+    assert_eq!((&open["workstream"], &open["path"]), (&json!("lead"), &json!("plan.md")));
+    let cleared = play.proxy.borrow().attention_clears("lead", &Clear::Path("plan.md".into()));
+    let ids: Vec<(&str, &str)> = cleared.iter().map(|c| (c["sessionId"].as_str().unwrap(), c["action"]["requestId"].as_str().unwrap())).collect();
+    assert_eq!(ids, [("lead", "l1"), ("a1", "q1"), ("a2", "q2")]);
+    ok(&app, &told, "opened");
+
+    // Droid drops Parser's: the card moves to Tests; then Tests': gone.
+    assert!(play.proxy.borrow_mut().agent_requests.heard("a1", tickets.0, &frame(vec![])));
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("\"Check it · plan.md\"")), "{}", app.tree());
+    assert!(play.proxy.borrow_mut().agent_requests.heard("a2", tickets.1, &frame(vec![])));
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-attention-card").is_none()), "{}", app.tree());
+    // No roster shows it any longer: its agents let go.
+    play.proxy.borrow_mut().roster_show("droid", "lead", false);
+    let wanted = play.proxy.borrow().agent_requests_wanted();
+    assert_eq!(play.proxy.borrow_mut().agent_requests.want(wanted).let_go.len(), 2);
+    ok(&app, &told, "cleared");
 }
 
 /// A file link into the lead's shared folder (B16e): the chat hands it to

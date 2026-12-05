@@ -23,6 +23,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use zeron_proto::mission::{MissionSnapshot, MissionV2Agent, MissionV2AgentStatus, WorkstreamPullRequest};
+use zeron_proto::droid_session::AttentionRequest;
 
 /// The engine's call behind a lead's live state.
 pub const MISSION: &str = "WatchMission";
@@ -116,6 +117,9 @@ pub struct Agent {
     pub pr: Option<(String, String)>,
     /// What it's doing now (`latestActivity`).
     pub step: Option<String>,
+    /// The doc it asked you to look at, when that is what it waits on
+    /// (`attention.request`, `vXn` R28:380143).
+    pub request: Option<AttentionRequest>,
 }
 
 /// What the roster reads.
@@ -135,6 +139,9 @@ pub struct Inputs<'a> {
     pub unread: &'a HashSet<String>,
     /// When each spawn was seen to return (`returnedAtMs`, deviation 99).
     pub returned: &'a HashMap<String, i64>,
+    /// Each agent's pending doc requests, from its own session
+    /// (agent_requests.rs; `J_h` R28:397378).
+    pub requests: &'a HashMap<String, Vec<AttentionRequest>>,
     pub now_ms: i64,
 }
 
@@ -158,6 +165,14 @@ pub fn agents(i: &Inputs) -> Vec<Agent> {
             .filter(|s| s.agent_attention.contains_key(session))
             .map(|s| s.agent_attention_summary.get(session).cloned().unwrap_or_else(|| "Needs your approval".into()));
         let attention_since_ms = attention.as_ref().and(snapshot.and_then(|s| s.agent_attention_since.get(session).copied()));
+        // A doc request counts only when nothing else waits (`Zar` sorts
+        // them after permissions and questions), the oldest first; its
+        // line the note's first line (`vXn`).
+        let request = attention.is_none().then(|| doc_request(i.requests.get(session).map_or(&[], Vec::as_slice))).flatten();
+        let (attention, attention_since_ms) = match &request {
+            Some(r) => (Some(r.note.split('\n').next().unwrap_or(&r.note).to_owned()), Some(r.requested_at)),
+            None => (attention, attention_since_ms),
+        };
         let waiting_listed = listed.pending_questions > 0 || listed.pending_permissions > 0 || listed.status == MissionV2AgentStatus::WaitingOnYou;
         // `rLo` (R:864378): the listing's state counts only when not live.
         let status = match live {
@@ -189,11 +204,18 @@ pub fn agents(i: &Inputs) -> Vec<Agent> {
             pending: None,
             pr: pull_request_badge(&listed.pull_requests),
             step: snapshot.and_then(|s| s.worker_step.get(session).cloned()),
+            request,
         });
     }
     let pending = pending_spawns(i, &agents);
     agents.extend(pending);
     agents
+}
+
+/// The doc request an agent waits on: its oldest (`Zar`'s `sinceMs`
+/// order, a stable sort).
+fn doc_request(requests: &[AttentionRequest]) -> Option<AttentionRequest> {
+    requests.iter().min_by_key(|r| r.requested_at).cloned()
 }
 
 fn newest<'a>(a: Option<(&'a str, i64)>, b: Option<(&'a str, i64)>) -> Option<(&'a str, i64)> {
@@ -289,6 +311,7 @@ fn pending_spawns(i: &Inputs, agents: &[Agent]) -> Vec<Agent> {
             pending: Some(in_flight),
             pr: None,
             step: None,
+            request: None,
         });
     }
     rows
@@ -702,6 +725,7 @@ mod tests {
                 titles: &self.titles,
                 unread: &HashSet::new(),
                 returned: &self.returned,
+                requests: &HashMap::new(),
                 now_ms: self.now_ms,
             })
         }
@@ -765,6 +789,7 @@ mod tests {
             pending: None,
             pr: None,
             step: None,
+            request: None,
         }
     }
 

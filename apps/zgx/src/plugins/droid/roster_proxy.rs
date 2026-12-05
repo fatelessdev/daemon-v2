@@ -5,13 +5,15 @@
 //! card?, line? } }` (the keep-file B17a-keep.md says what each holds).
 //! Pure: roster_bridge.rs spawns and publishes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Map, Value as Json, json};
+use zeron_proto::droid_session::AttentionRequest;
 use zeron_proto::mission::MissionV2Agent;
 
-use super::{Chat, Proxy, REFRESH, lead_cards, roster};
+use super::session_watch::Target;
+use super::{Chat, Proxy, REFRESH, agent_requests, lead_cards, roster};
 
 impl<S, W, E> Proxy<S, W, E> {
     /// Whether the broadcast watch, the chats and the listing's re-read are
@@ -104,6 +106,7 @@ impl<S, W, E> Proxy<S, W, E> {
         // which a rename changes, Q3.)
         let titles: HashMap<String, String> =
             self.agent_chats().into_iter().filter_map(|(s, c)| Some((s.to_string(), c.title.clone()?))).collect();
+        let requests = self.agent_requests.all();
         roster::agents(&roster::Inputs {
             listed: &listed,
             snapshot,
@@ -113,8 +116,46 @@ impl<S, W, E> Proxy<S, W, E> {
             titles: &titles,
             unread: self.roster.unread(),
             returned: self.roster.returned(),
+            requests: &requests,
             now_ms,
         })
+    }
+
+    /// The agents whose sessions are watched for their doc requests: every
+    /// agent the shown rosters list, on its lead's device (another
+    /// device's named, as `roster_opening` names it).
+    pub fn agent_requests_wanted(&self) -> BTreeMap<String, Target> {
+        let mut wanted = BTreeMap::new();
+        for w in self.roster.workstreams() {
+            let device = self.lead_chat(w).map(|c| c.device.clone()).filter(|d| self.here.as_deref() != Some(d.as_str()));
+            for a in self.listed_agents(w) {
+                wanted.insert(a.session_id.clone(), Target { session: a.session_id, device: device.clone() });
+            }
+        }
+        wanted
+    }
+
+    /// What Open file or Dismiss on workstream `workstream`'s card clears:
+    /// `DroidSessionAction` params, one per request, over the lead's session
+    /// and its listed agents' (`Fas`). The lead's requests are its chat's
+    /// session as watched (session_watch.rs).
+    pub fn attention_clears(&self, workstream: &str, clear: &agent_requests::Clear) -> Vec<Json> {
+        let lead = self.lead_chat(workstream);
+        let lead_target = lead.and_then(|c| Some(Target {
+            session: workstream.to_string(),
+            device: Some(c.device.clone()).filter(|d| self.here.as_deref() != Some(d.as_str())),
+        }));
+        let lead_requests = lead.map_or(&[][..], |c| self.sessions.attention(&c.id));
+        let agents = self.listed_agents(workstream);
+        let mut sessions: Vec<(&str, &[AttentionRequest])> = vec![(workstream, lead_requests)];
+        sessions.extend(agents.iter().map(|a| (a.session_id.as_str(), self.agent_requests.of(&a.session_id))));
+        agent_requests::clears(clear, &sessions)
+            .into_iter()
+            .filter_map(|(session, request)| {
+                let target = if session == workstream { lead_target.clone() } else { self.agent_requests.target(&session).cloned() }?;
+                Some(agent_requests::clear_params(&target, &request))
+            })
+            .collect()
     }
 
     /// The unread marks brought up to date with what each shown roster

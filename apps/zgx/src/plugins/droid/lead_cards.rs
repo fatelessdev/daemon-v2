@@ -3,9 +3,11 @@
 //! R:864502-864520, R:878280-878310, R:880100-880125), carried from the GPUI
 //! app's crates/ui/src/harness/lead_cards.rs (findings 5.11):
 //!
-//! - The attention card (`Xjl`): the agent that has waited on you longest
-//!   (`xYd`: by `attention.sinceMs`, then spawn order), its line, how many
-//!   wait, and View Agent.
+//! - The attention card (`Xjl`; 1.28.0's `GVd` R28:236829): the agent that
+//!   has waited on you longest (`xYd`: by `attention.sinceMs`, then spawn
+//!   order), its line, how many wait, and View Agent; or, when what it
+//!   waits on is a doc it asked you to look at, that doc (`Gwh`: its path
+//!   and heading, for Open file and Dismiss).
 //! - The activity line (`OFl`): how many agents work (Working agents and the
 //!   lead's spawns not yet listed), shown only while the lead itself isn't
 //!   busy (`IYd`), and whether one of them is followed live (`VWd`; else
@@ -26,12 +28,16 @@ pub fn card(agents: &[Agent]) -> Option<Json> {
     let mut waiting: Vec<&Agent> = agents.iter().filter(|a| a.attention.is_some()).collect();
     waiting.sort_by(|a, b| a.attention_since_ms.unwrap_or_default().cmp(&b.attention_since_ms.unwrap_or_default()).then(a.order.cmp(&b.order)));
     let first = waiting.first()?;
-    Some(json!({
+    let mut card = json!({
         "session": first.session,
         "name": first.name,
         "summary": first.attention,
         "waiting": waiting.len(),
-    }))
+    });
+    if let Some(r) = &first.request {
+        card["request"] = json!({ "requestId": r.request_id, "path": r.path, "heading": r.heading.as_ref().map(|h| &h.text) });
+    }
+    Some(card)
 }
 
 /// What decides whether the activity line shows (`IYd`), but for the
@@ -77,6 +83,7 @@ mod tests {
             pending: None,
             pr: None,
             step: None,
+            request: None,
         }
     }
 
