@@ -128,6 +128,10 @@ const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   [FactoryFeatureFlags.CveRemediationSkill.statsigName]: true,
   [FactoryFeatureFlags.AutomationMemoryTools.statsigName]: true,
   [FactoryFeatureFlags.AutomationRunOutcomeRule.statsigName]: true,
+  // ON+DAEMON-UI, each pinned in the change that draws it: queued AskUser
+  // (Daemon's driver declares `nonBlockingAskUser`; its records show as
+  // question cards, crates/harness/src/droid/queued_ask.rs).
+  [FactoryFeatureFlags.QueuedAskUser.statsigName]: true,
 };
 
 function withAirgapPins(

@@ -924,6 +924,21 @@ async fn workstream_agent_questions_reach_the_person(backend: Backend) {
     }
     assert!(answered, "the agent's question waited in its own session");
     assert!(controls.asked.try_recv().is_err(), "the lead's chat didn't ask it");
+    // The driver declares `nonBlockingAskUser` and Droid has QueuedAskUser
+    // pinned, so the question was queued: the agent kept its turn, and the
+    // answer came back as Droid's record (`ask-user-answer:<call>`), drawn as
+    // the answered card, not as the person's text.
+    let (agent, _watch) = agent.expect("the agent's session");
+    let view = store::thread_view(port, &agent).expect("watched");
+    let record = view.pieces.iter().find(|p| p.id.starts_with("ask-user-answer:"));
+    let card = record.and_then(|p| p.parts.first());
+    assert!(
+        matches!(card, Some(zeron_doc::MessagePart::Input { resolved: true, answers: Some(a), .. })
+            if a.iter().any(|a| a.labels.iter().any(|l| l.contains("Blue")))),
+        "{:#?}",
+        view.pieces
+    );
+    assert!(record.is_some_and(|p| !p.user), "the record is Droid's, not the person's");
     s.assert_file("colour.txt", |c| c.is_some_and(|c| c.contains("Blue")));
     ends(stream, controls).await;
 }

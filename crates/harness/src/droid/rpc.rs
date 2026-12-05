@@ -39,8 +39,16 @@ pub(super) fn response_frame(id: &str, result: Value) -> Value {
     frame
 }
 
-/// A request in Factory's envelope.
-pub(super) fn request_frame(id: &str, method: &str, params: Value) -> Value {
+/// A request in Factory's envelope. Every session it creates or loads
+/// declares that this client holds a queued (non-blocking) AskUser set across
+/// turns: Droid offers one only when every client that opened the session
+/// did (`recordNonBlockingAskUserDeclaration`, `ClientCapabilitiesSchema`
+/// `protocol/droid/schemas/client.ts:261`), and the store keeps such a
+/// question open after its turn (`Prompt::Question { blocking: false }`).
+pub(super) fn request_frame(id: &str, method: &str, mut params: Value) -> Value {
+    if matches!(method, "daemon.initialize_session" | "daemon.load_session") && params.is_object() {
+        params["clientCapabilities"] = json!({"nonBlockingAskUser": true});
+    }
     let mut frame = envelope("request");
     frame["id"] = json!(id);
     frame["method"] = json!(method);

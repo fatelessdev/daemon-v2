@@ -19,6 +19,7 @@ use zeron_proto::{
 };
 
 use super::normalize::{card, result_event, string};
+use super::queued_ask;
 use super::system_blocks;
 
 const HOOK_PREFIX: &str = "hook-";
@@ -194,8 +195,19 @@ impl Thread {
             }
         }
         self.thinking_blocks.retain(|(held, _), _| held != id);
-        let hidden = message["hiddenFromUserViews"] == true || string(message, "visibility") == "llm_only";
-        let parts = if hidden { Vec::new() } else { self.parts_of(id, role, message, blocks) };
+        let hidden = message["hiddenFromUserViews"] == true
+            || string(message, "visibility") == "llm_only"
+            || queued_ask::is_receipt(id);
+        // A queued AskUser set's record shows as Droid's block of the
+        // answers, not as the person's text (`EYi`, `MGa`).
+        let record = !hidden && role == Role::User && queued_ask::is_answer_record(id);
+        let parts = if hidden {
+            Vec::new()
+        } else if record {
+            queued_ask::card(id, &text_of(message, blocks)).into_iter().collect()
+        } else {
+            self.parts_of(id, role, message, blocks)
+        };
         // The streamed call's stand-in gives way to the saved reply, which
         // takes its place in the order.
         if role == Role::Assistant
@@ -207,6 +219,7 @@ impl Thread {
             self.messages.remove(&pending);
         }
         self.order_if_new(id);
+        let role = if record { Role::Assistant } else { role };
         self.messages.insert(id.to_owned(), Message { role, created_at, updated_at, parts });
     }
 
@@ -671,6 +684,14 @@ fn asked_and_answered(text: &str) -> Vec<(String, String)> {
 fn tag<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let head = line.get(..name.len())?;
     head.eq_ignore_ascii_case(name).then(|| line[name.len()..].trim_start_matches([' ', '\t']))
+}
+
+/// A message's text, as the app joins its text blocks (`k1a`).
+fn text_of(message: &Value, blocks: &[Value]) -> String {
+    if let Some(text) = message["content"].as_str() {
+        return text.to_owned();
+    }
+    blocks.iter().filter(|b| string(b, "type") == "text").map(|b| string(b, "text")).collect()
 }
 
 /// A prompt given as plain text, as the block it stands for.

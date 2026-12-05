@@ -35,6 +35,7 @@ pub mod readiness;
 mod normalize;
 pub mod opencode;
 mod permission;
+mod queued_ask;
 mod rpc;
 mod session;
 pub mod session_markdown;
