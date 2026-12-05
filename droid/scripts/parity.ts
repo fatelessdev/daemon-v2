@@ -157,9 +157,18 @@ const INTENDED_TOOLS = new Set([
   'RunAutomation',
 ]);
 
+/**
+ * Host state that changes between runs on its own, whichever binary sends it:
+ * free disk space in the environment block ("/tmp: 3.5 GB of 7.5 GB"). Two
+ * Factory runs can agree on it and the next one not, so it is read the same on
+ * every side instead of left to the run-to-run check.
+ */
+const HOST_STATE: [RegExp, string][] = [[/\b\d+(?:\.\d+)? [KMGT]?B of (\d+(?:\.\d+)? [KMGT]?B)\b/g, '<free> of $1']];
+
 function withoutIntended(value: unknown): unknown {
   if (typeof value === 'string') {
-    return INTENDED_TEXT.reduce((text, pattern) => text.replace(pattern, ''), value);
+    const steady = HOST_STATE.reduce((text, [pattern, to]) => text.replace(pattern, to), value);
+    return INTENDED_TEXT.reduce((text, pattern) => text.replace(pattern, ''), steady);
   }
   if (Array.isArray(value)) {
     return value
