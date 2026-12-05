@@ -835,7 +835,6 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
     );
     let mut stream = s.harness.run(request, run).await.unwrap();
     let deadline = tokio::time::Instant::now() + MISSION_TURN;
-    let mut turns = 0;
     let mut said = String::new();
     loop {
         let event = tokio::time::timeout_at(deadline, stream.next())
@@ -846,7 +845,6 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
         match event {
             AgentEvent::TextDelta { text } => said.push_str(&text),
             AgentEvent::Done { .. } => {
-                turns += 1;
                 if s.work.join("result.txt").exists() && said.contains("ELKNIWIREP") {
                     break;
                 }
@@ -854,8 +852,6 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
             _ => {}
         }
     }
-    // Spawning, then Asker's question, Keeper's answer and Asker's report.
-    assert!(turns >= 3, "the lead woke for its agents: {turns} turns");
     s.assert_file("result.txt", |c| c.is_some_and(|c| c.contains("ELKNIWIREP")));
     // The daemon lists the workstream with both agents, as its roster does.
     let port: u16 = s
@@ -870,6 +866,29 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
         .find(|w| w.agents.len() >= 2)
         .unwrap_or_else(|| panic!("the lead and its agents: {workstreams:?}"));
     assert!(lead.agents.iter().all(|a| a.title.is_some()), "{lead:?}");
+    // Relayed through the lead: its session sent each agent a message.
+    // (Not how many turns it took: Droid delivers an agent's message into a
+    // lead turn still running, "it steers a running recipient or starts its
+    // next turn", send-message.ts:176, drained at each response boundary,
+    // AgentLoop.ts:9253; two turns can carry the whole relay.)
+    let loaded = zeron_harness::droid::store::call(
+        port,
+        "daemon.load_session",
+        serde_json::json!({ "sessionId": lead.session_id, "token": "airgapped-token" }),
+    )
+    .await
+    .unwrap();
+    let sent_to: Vec<String> = loaded["session"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "tool_use" && b["name"] == "SendMessage")
+        .filter_map(|b| b["input"]["sessionId"].as_str().map(str::to_lowercase))
+        .collect();
+    for agent in &lead.agents {
+        assert!(sent_to.contains(&agent.session_id.to_lowercase()), "the lead messaged {agent:?}: it sent to {sent_to:?}");
+    }
     ends(stream, controls).await;
 }
 
@@ -1408,13 +1427,18 @@ async fn session_store_follows_the_daemon(backend: Backend) {
         .map(|(_, v)| v.parse().unwrap())
         .expect("a live scenario has its own daemon");
     let (run, controls) = answering("Yes");
+    // (The count flag is Windows' `-n`, elsewhere `-c`: on Linux `ping -n 300
+    // 127.0.0.1` exits at once, so nothing stays in the background.)
+    let count = if cfg!(windows) { "-n" } else { "-c" };
     let mut stream = s
         .harness
         .run(
             s.request(
-                "Test. First run `ping -n 4 127.0.0.1` with the Execute tool and wait for it. \
-                 Then start `ping -n 300 127.0.0.1` with the Execute tool as a background \
-                 process (do not wait for it). Then reply with the single word READY.",
+                &format!(
+                    "Test. First run `ping {count} 4 127.0.0.1` with the Execute tool and wait for it. \
+                     Then start `ping {count} 300 127.0.0.1` with the Execute tool as a background \
+                     process (do not wait for it). Then reply with the single word READY."
+                ),
                 AccessMode::FullAccess,
             ),
             run,
