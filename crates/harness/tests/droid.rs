@@ -15,7 +15,11 @@
 //!   (fixtures/droid/record.py) into `<DROID_RECORD_DIR>/<scenario>`. A
 //!   scenario that runs through its own daemon needs `--features
 //!   native-fixture` to record (the daemon's sessions start through the
-//!   `harness-record-launcher` fixture). Turn a recording into its fixture with
+//!   `harness-record-launcher` fixture), and a Droid built without the
+//!   `shared_process_agents` pin (`AIRGAP_PINNED_FLAGS`): with it, the daemon
+//!   hosts sessions in its own process and never launches `--droid-path`, and
+//!   under Airgap Mode Droid reads no flag snapshot that could turn it off.
+//!   Off, every session is a `droid exec` child speaking the same frames. Turn a recording into its fixture with
 //!   `python fixtures/droid/fake-droid.py convert <that dir> fixtures/droid/<scenario>.ndjson`.
 //!
 //! Each run gets its own Droid home and work directory.
@@ -89,7 +93,6 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: bool) -> s
         args.extend(["--droid-path".to_owned(), launcher.to_owned()]);
         command
             .env("DROID_RECORD_SCRIPT", fixtures().join("record.py"))
-            .env("FACTORY_FEATURE_FLAGS_SNAPSHOT_PATH", subprocess_flags(home))
             .envs(env.iter().filter(|(k, _)| k.starts_with("DROID_RECORD_")).cloned());
     }
     let child = command
@@ -110,26 +113,6 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: bool) -> s
     }
     env.push(("ZERON_DROID_DAEMON_PORT".into(), port.to_string()));
     child
-}
-
-/// The account's flags with `shared_process_agents` off, as a snapshot file
-/// beside `home`. With it on, the daemon hosts sessions in its own process
-/// (`RoutingDroidAgentHost`) and never launches `--droid-path`, so record.py
-/// would see nothing; off, every session is a `droid exec` child, speaking
-/// the same frames.
-fn subprocess_flags(home: &Path) -> PathBuf {
-    let live = PathBuf::from(std::env::var("DROID_LIVE_HOME").expect("DROID_LIVE_HOME")).join(".factory");
-    let mut snapshot = [live.join("cache").join("feature-flags.json"), live.join("feature-flags-snapshot.json")]
-        .iter()
-        .find_map(|path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).ok()?).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !snapshot["flags"].is_object() {
-        snapshot["flags"] = serde_json::json!({});
-    }
-    snapshot["flags"]["shared_process_agents"] = serde_json::json!(false);
-    let path = home.parent().unwrap().join("flags.json");
-    std::fs::write(&path, snapshot.to_string()).unwrap();
-    path
 }
 
 /// A launcher running `script` with Python as `droid` (`.cmd` on Windows).
