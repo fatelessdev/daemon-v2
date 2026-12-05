@@ -58,7 +58,7 @@ import {
   updateAutomationRunOutcome as updateCloudRunOutcome,
 } from '@/api/automation';
 import type { RunOutcomeChangeAnswer } from '@/api/types';
-import { getRuntimeAuthConfig } from '@/environment';
+import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import {
   findHostedTwin,
@@ -1858,7 +1858,10 @@ export async function changeRunOutcome(
   }
   let backend: 'updated' | 'skipped' = 'skipped';
   let revision: number | undefined;
-  if (target.cloudAutomationId !== undefined) {
+  // Our build: under Airgap Mode no backend knows a local automation, though
+  // its scaffold carries a minted id (automation-loader.ts
+  // `writeAutomationStateIdentity`), so the local record is the only one.
+  if (target.cloudAutomationId !== undefined && !isAirgapEnabled()) {
     // From here the change may stand: the request is on the wire, and the
     // backend can commit it and lose the reply. A cancel past this point is
     // an unknown outcome to the caller, never "nothing happened".

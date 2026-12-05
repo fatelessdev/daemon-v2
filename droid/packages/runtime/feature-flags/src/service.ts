@@ -77,13 +77,57 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
  * Flags this build turns on in Airgap Mode whatever the account answered:
  * features that run on this machine alone. Missions 2.0, lead and agents on
  * this machine, with its shared folders served by `droid daemon` itself
- * (`packages/daemon-core/src/context-store`). Shared-session automation
- * delivery and Ledger are always on in Droid 1.27.0 (both moved to
- * DEPRECATED_FEATURE_FLAGS), so they need no pin.
+ * (`packages/daemon-core/src/context-store`). Airgap implies
+ * `missions_v2_tui` (`missionV2Access.ts` `isMissionsV2TuiEnabled`), and
+ * shared-session automation delivery and Ledger are always on in Droid
+ * 1.27.0 (DEPRECATED_FEATURE_FLAGS), so none of them needs a pin.
+ *
+ * The rest are Droid 1.27.0's default-off flags the user chose to turn on
+ * (droid-re `notes/handoff-1.27.0-flags`, `work/classified.tsv`): ON, which
+ * work under airgap as they are, and ON+REMOVE-CHECK, whose airgap check this
+ * build lifts (mode.ts `usesLocalFolderOnly`; feature-flags/service.ts
+ * `areAutomationMemoryToolsEnabled`). Left off: Factory-hosted models, cloud
+ * and account features, TUI-only ones, the user's deferred calls, and the
+ * ON+DAEMON-UI flags until Daemon draws them.
  */
 const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   [FactoryFeatureFlags.MissionsV2.statsigName]: true,
-  [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
+  // ON
+  [FactoryFeatureFlags.SharedProcessAgents.statsigName]: true,
+  [FactoryFeatureFlags.ClaudeProgressUpdates.statsigName]: true,
+  [FactoryFeatureFlags.ClaudeProgressUpdateCadence.statsigName]: true,
+  [FactoryFeatureFlags.AdaptiveCompactionPrompt.statsigName]: true,
+  [FactoryFeatureFlags.OutputStyleSetting.statsigName]: true,
+  [FactoryFeatureFlags.ExecuteBackgroundCompletionWake.statsigName]: true,
+  [FactoryFeatureFlags.RollSearchIntoExecute.statsigName]: true,
+  [FactoryFeatureFlags.WorkstreamCheckIn.statsigName]: true,
+  [FactoryFeatureFlags.ExecWorkstream.statsigName]: true,
+  [FactoryFeatureFlags.OneHourAnthropicCaching.statsigName]: true,
+  [FactoryFeatureFlags.OrchestratorOneHourCache.statsigName]: true,
+  [FactoryFeatureFlags.WorkstreamAgentOneHourCache.statsigName]: true,
+  [FactoryFeatureFlags.PromptCacheKeepWarm.statsigName]: true,
+  [FactoryFeatureFlags.CliRulesEngine.statsigName]: true,
+  [FactoryFeatureFlags.PromptCacheKeyHandoff.statsigName]: true,
+  [FactoryFeatureFlags.BuildIosAppsSkill.statsigName]: true,
+  [FactoryFeatureFlags.FaultLine.statsigName]: true,
+  [FactoryFeatureFlags.ByokProviders.statsigName]: true,
+  [FactoryFeatureFlags.EnforceCustomModelEnvBaseUrlAllowlist.statsigName]: true,
+  [FactoryFeatureFlags.EnforceBedrockEndpointForUntrustedOrigins.statsigName]: true,
+  [FactoryFeatureFlags.BlockCustomModelCrossOriginRedirectCredentials.statsigName]: true,
+  [FactoryFeatureFlags.ArchivePluginSource.statsigName]: true,
+  [FactoryFeatureFlags.SessionIndexSearch.statsigName]: true,
+  [FactoryFeatureFlags.SearchSessionsTool.statsigName]: true,
+  [FactoryFeatureFlags.RiskAssessment.statsigName]: true,
+  [FactoryFeatureFlags.ReviewRecallSkill.statsigName]: true,
+  [FactoryFeatureFlags.LearnedReviewGuidelines.statsigName]: true,
+  [FactoryFeatureFlags.Mcp20260728.statsigName]: true,
+  // ON+REMOVE-CHECK
+  [FactoryFeatureFlags.WorkstreamTasks.statsigName]: true,
+  [FactoryFeatureFlags.WorkstreamSpawnRequiresTask.statsigName]: true,
+  [FactoryFeatureFlags.WorkstreamsAutoresearch.statsigName]: true,
+  [FactoryFeatureFlags.CveRemediationSkill.statsigName]: true,
+  [FactoryFeatureFlags.AutomationMemoryTools.statsigName]: true,
+  [FactoryFeatureFlags.AutomationRunOutcomeRule.statsigName]: true,
 };
 
 function withAirgapPins(

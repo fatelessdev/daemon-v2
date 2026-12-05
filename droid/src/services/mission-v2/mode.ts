@@ -3,6 +3,7 @@ import {
   isMissionV2Lead,
   MissionMachineTargetKind,
 } from '@factory/droid-sdk-core/protocol/session';
+import { LOCAL_CONTEXT_API_ORIGIN_ENV } from '@factory/daemon-core/context-store/origin';
 import { getCachedPremBaseHost } from '@factory/runtime/auth';
 
 import { isAirgapEnabled } from '@/environment';
@@ -38,6 +39,32 @@ export function resolveMissionStorageMode({
  */
 export function isLocalOnlyDeployment(): boolean {
   return isAirgapEnabled();
+}
+
+/**
+ * Our build: whether this process reaches the local Context API `droid daemon`
+ * serves under Airgap Mode (its context store). Only the daemon sets the
+ * variable, once it has bound (`advertiseLocalContextApi`), for itself and
+ * the sessions it starts; `localContextApiOrigin()` always has a fallback, so
+ * it cannot answer this. With it, a workstream's shared folder is a space in
+ * that store, as on Prem, and shared context (tasks, comments, the
+ * shared-context skill) stays on; without it (a plain `droid` from a shell)
+ * Factory's local directory is the folder.
+ */
+export function hasLocalContextApi(): boolean {
+  return (
+    isLocalOnlyDeployment() &&
+    process.env[LOCAL_CONTEXT_API_ORIGIN_ENV] !== undefined
+  );
+}
+
+/**
+ * Whether a workstream's shared folder must be a directory here: nothing
+ * beyond this machine is reachable and no local Context API stands in for
+ * Prem.
+ */
+export function usesLocalFolderOnly(): boolean {
+  return isLocalOnlyDeployment() && !hasLocalContextApi();
 }
 
 function readMissionStorageSettings(): Pick<

@@ -33,7 +33,10 @@ import {
   runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { isMissionsV2SharedContextEnabled } from '@/services/mission/missionV2Access';
-import { isLocalOnlyDeployment } from '@/services/mission-v2/mode';
+import {
+  isLocalOnlyDeployment,
+  usesLocalFolderOnly,
+} from '@/services/mission-v2/mode';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import {
@@ -1557,7 +1560,9 @@ export class SpaceSyncService {
     }
     if (identity.missionId !== sessionId) return;
     const existing = await this.findMissionAttachment(sessionId, sessionId);
-    if (isLocalOnlyDeployment()) {
+    // Our build: with the daemon's local Context API the folder is a space
+    // there, as on Prem (mode.ts `usesLocalFolderOnly`).
+    if (usesLocalFolderOnly()) {
       // A space a connected run attached stays the folder; turn admission
       // refuses the workstream, and a directory here would split its files.
       if (getMissionV2SpaceId(tags) ?? existing) return;
@@ -1647,8 +1652,9 @@ export class SpaceSyncService {
       if (folder.kind === 'local') return folder;
     }
     // Nothing beyond this machine can be reached, so an agent without the
-    // local folder has none.
-    if (isLocalOnlyDeployment()) return;
+    // local folder has none. (Our build: unless the daemon's local Context API
+    // holds the workstream's space.)
+    if (usesLocalFolderOnly()) return;
     const orchestrator = await this.findMissionAttachment(
       orchestratorSessionId,
       orchestratorSessionId
@@ -2039,7 +2045,10 @@ export class SpaceSyncService {
     if (!isMissionV2Lead(getMissionV2SessionTagMetadata(tags))) {
       return false;
     }
-    if (isLocalOnlyDeployment()) return true;
+    // Our build: with the daemon's local Context API a workstream's folder is
+    // a space there and holds tasks, as a Prem space does, so only a
+    // directory-only deployment answers here (mode.ts `usesLocalFolderOnly`).
+    if (usesLocalFolderOnly()) return true;
     if (this.findLocalFolder(sessionId, tags) !== undefined) return true;
     // As `prepareMission` settles it: a Prem space stays put, and settings
     // that haven't loaded settle nothing.

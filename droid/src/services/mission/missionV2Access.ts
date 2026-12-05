@@ -33,7 +33,7 @@ import { getAttributedClientType } from '@/api/config';
 import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { getI18n, loadUserLocale } from '@/i18n';
 import { MissionV2EntryAvailability } from '@/services/mission/enums';
-import { isLocalOnlyDeployment } from '@/services/mission-v2/mode';
+import { usesLocalFolderOnly } from '@/services/mission-v2/mode';
 import { getSettingsService } from '@/services/SettingsService';
 
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
@@ -75,7 +75,9 @@ export function isMissionsV2FlagEnabled(): boolean {
  * whatever a flag snapshot says.
  */
 export function isMissionsV2SharedContextEnabled(): boolean {
-  return getFlag(FactoryFeatureFlags.MissionsV2) && !isLocalOnlyDeployment();
+  // Our build: a daemon's local Context API stands in for Prem under Airgap
+  // Mode (mode.ts `usesLocalFolderOnly`).
+  return getFlag(FactoryFeatureFlags.MissionsV2) && !usesLocalFolderOnly();
 }
 
 /**
@@ -247,7 +249,8 @@ export async function assertWorkstreamReachableHere(
     isSavedHere: (sessionId: string) => boolean;
   }
 ): Promise<void> {
-  if (!isLocalOnlyDeployment()) return;
+  // Our build: a space in the daemon's local Context API is reachable here.
+  if (!usesLocalFolderOnly()) return;
   const identity = getMissionV2SessionTagMetadata(tags);
   if (!identity) return;
   const unreachable =

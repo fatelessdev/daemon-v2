@@ -1070,10 +1070,15 @@ async fn workstream_agents_stream_and_take_steering(backend: Backend) {
     }
     let agent = agent.expect("the agent streamed");
     let own = agent_events(&events, &agent);
-    assert!(
-        own.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("READY"))),
-        "{own:?}"
-    );
+    // The agent's words as streamed: a word can arrive split across deltas.
+    let said: String = own
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(said.contains("READY"), "{own:?}");
     assert!(own.iter().any(|e| matches!(e, AgentEvent::UserMessage { text } if text.contains("steer.txt"))));
     assert!(own.iter().any(|e| matches!(e, AgentEvent::ToolCall { .. })));
     // The agent's words stay out of the lead's own transcript.
@@ -1495,6 +1500,11 @@ Say hello.
     automations::act("nightly", AutomationAction::Resume, port).await.unwrap();
     assert!(!find(automations::list(port).await.unwrap()).paused);
 
+    // No run has drawn a page yet. Asked before the run is prepared: Droid's
+    // `handleRunAutomation` writes the "No visual output yet" placeholder
+    // (`ensureAutomationVisualFile`), so after it a page exists.
+    assert!(!automations::visual("nightly", None, port).await.unwrap().exists);
+
     let spec = automations::prepare_run("nightly", port).await.unwrap();
     assert_eq!(spec.title, "[Automation] Nightly check");
     assert!(spec.prompt.trim_end().ends_with("Say hello."), "{}", spec.prompt);
@@ -1518,8 +1528,6 @@ Say hello.
     assert_eq!(saved.schedule.as_deref(), Some("0 3 * * 1-5"));
     assert_eq!(saved.description.as_deref(), Some("Says hello"));
     assert_eq!(saved.prompt.as_deref(), Some("Say hello twice."));
-    // No run has drawn a page yet.
-    assert!(!automations::visual("nightly", None, port).await.unwrap().exists);
 
     automations::act("nightly", AutomationAction::Delete, port).await.unwrap();
     assert!(
@@ -1761,6 +1769,39 @@ async fn fork_keeps_the_conversation_and_splits(backend: Backend) {
     assert!(!messages_of(port, &session).await.iter().any(|(_, t)| t.contains("ONLY-FORK")), "the source doesn't see the fork's turn");
 }
 
+/// Droid 1.27.0's default-off features this build turns on under Airgap Mode
+/// (factory-deviations rows 250 and 251): on a daemon that serves its local
+/// Context API, a workstream lead keeps shared context, its folder a space
+/// that holds tasks, and its skills include those the pinned flags bring.
+/// Droid 1.27.0 as Factory ships it offers none of these five under airgap.
+/// Live only: the skills are the real daemon's.
+async fn pinned_features_reach_a_workstream_lead(backend: Backend) {
+    let s = setup(backend, "pins");
+    let (run, controls) = answering(PROCEED);
+    let mut request = s.request("Reply with exactly: READY. Use no tools.", AccessMode::FullAccess);
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, lead) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    let lead = lead.expect("the turn names the lead's session");
+    let listed = zeron_harness::droid::store::call(daemon_port(&s), "daemon.list_skills", serde_json::json!({"sessionId": lead}))
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed["skills"].as_array().into_iter().flatten().filter_map(|skill| skill["name"].as_str()).collect();
+    // shared-context: shared context on (mode.ts `usesLocalFolderOnly`);
+    // cve-remediation and autoresearch: their pins, on shared context and
+    // (autoresearch) the space's tasks; pr-risk-assessment: RiskAssessment's
+    // pin; automation-memory: its pin and the lifted airgap veto.
+    for skill in ["shared-context", "cve-remediation", "autoresearch", "pr-risk-assessment", "automation-memory"] {
+        assert!(names.contains(&skill), "{skill} missing from the lead's skills: {names:?}");
+    }
+    ends(stream, controls).await;
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -1792,6 +1833,12 @@ mod run {
         subagents_stream_into_their_chip => live_subagents_stream_into_their_chip,
         plan_mode_asks_before_implementing => live_plan_mode_asks_before_implementing,
         missions_run_with_live_workers => live_missions_run_with_live_workers,
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_pinned_features_reach_a_workstream_lead() {
+        super::pinned_features_reach_a_workstream_lead(super::Backend::Live).await;
     }
 
     #[tokio::test]

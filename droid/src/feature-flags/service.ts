@@ -4,7 +4,7 @@ import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
 import { isSessionIndexSearchEnabled } from '@factory/runtime/session-index';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
-import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
+import { getRuntimeAuthConfig } from '@/environment';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getSettingsService } from '@/services/SettingsService';
 import { initAgentTelemetry } from '@/telemetry/agent/AgentTelemetry';
@@ -43,14 +43,13 @@ export function isTuiFullscreenAvailable(): boolean {
  * Shared live gate for the automation file tools (ReadAutomationFiles and
  * EditAutomationFiles, over `memory/` and `skills/`) and
  * SetAutomationRunOutcome: their registration, the `/automations` enablement,
- * and the matching skill. The tools register with the automation tools,
- * which an airgapped CLI never loads.
+ * and the matching skill. Our build loads the automation tools under Airgap
+ * Mode (local automations, tools/tui.ts) and keeps a local automation's run
+ * outcome on this machine (automationFileService.ts `changeRunOutcome`), so
+ * Factory's airgap veto is lifted.
  */
 export function areAutomationMemoryToolsEnabled(): boolean {
-  return (
-    !isAirgapEnabled() &&
-    getFlag(FactoryFeatureFlags.AutomationMemoryTools) === true
-  );
+  return getFlag(FactoryFeatureFlags.AutomationMemoryTools) === true;
 }
 
 /** Shared live gate for tool registration and the matching skill variant. */

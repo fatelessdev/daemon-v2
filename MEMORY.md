@@ -62,7 +62,7 @@ Rules for this file (the user, 2026-11-10):
 - [claude-plan-in-droid](#claude-plan-in-droid): 2026-11-22 Claude on the user's plan inside Droid via the Agent SDK, OpenCode's claude-agent pattern; the user says Anthropic approved it, don't re-argue
 - [small-tasks-in-main-session](#small-tasks-in-main-session): Small to medium tasks the planning session already has context for are done in the main session, not a subagent
 - [zgx-window-errors](#zgx-window-errors): The installed zgx Daemon logs nothing; launch Daemon.exe with stderr redirected to see Luau and plugin errors. Text from data containing `{name}` throws
-- [build-env-linux](#build-env-linux): This machine is Linux now (2026-12): mbx 1.32 shim on PATH, both Daemon targets mbx-managed, no bun (reuse the installed Droid), and the Linux install routine
+- [build-env-linux](#build-env-linux): This machine is Linux now (2026-12): mbx 1.32 shim on PATH, both Daemon targets mbx-managed, bun 1.4.5 builds Droid natively (from Factory's Linux binary), the Linux install routine
 
 ## pwsh7-audit-gate
 
@@ -787,7 +787,11 @@ Since late 2026-11 Daemon is built and installed on Linux (fish login shell); th
 
 mbx (jdx's Mr. Boxington, crates.io `mbx`) was installed 2026-12-04 at the user's request ("take full advantage of it"): `cargo install mbx --locked`, `mbx setup --yes` (shim `~/.local/share/mbx/bin/cargo`, rust-analyzer check through it). The shim is first on PATH in fish (`fish_add_path -m`, universal) and in `~/.bashrc`; a shell opened before that still resolves `~/.cargo/bin/cargo`. Both `target/` and `apps/zgx/target/` were `mbx adopt`ed: they are links into `~/.cache/mbx/targets/v1/<hash>`, so `rm -rf target` frees nothing (use `mbx clean`). Budgets raised from the defaults, which would evict one Daemon target while the other builds: `target.max_size = 40GiB`, `gc.max_size = 15GiB` (disk ~114 GiB).
 
-There is no bun here, so `droid/dist/droid` can't be built. When `droid/` hasn't changed since the installed Droid was built (compare `~/.local/opt/daemon/current/bin/droid` with `git log -1 -- droid`), copy it into `droid/dist/droid` for the installer.
+Bun 1.4.5 is installed (Droid 1.27.0's own version), so Droid builds here natively (2026-12-05, the 1.27.0 update). Natives come from Factory's **Linux** release, not the Windows extract (its natives are Windows builds): `~/Reverse Engineer/droid-re/runtime/bin/1.27.0-linux/droid`, from Factory's CDN (sha256 published, checked). Build order in `droid/` (README "Build"): `bun install`; `bun scripts/natives.ts <that binary>`; `bun scripts/reconstruct.ts <droid-re>/extracted/1.27.0` (rerun after any import change: barrels re-export only what importers name; run it after natives, or it writes stub natives); `bun scripts/check-dependencies.ts <extract>`; `bun scripts/build.ts` → `dist/droid`.
+
+The bundler never checks free identifiers, so a name a merge leaves unimported compiles and throws a ReferenceError at runtime. After a merge, run `npx tsc --noEmit -p .` and keep only the errors on lines that aren't in Factory's own source of that version (the recovered source has ~12k erased-type errors of its own); any TS2304 there is a real bug.
+
+Live suite model: `custom:opencode-go-deepseek-v4.1-flash` at low effort (the user's pick for E2E), through a scratch home holding a copy of `~/.factory/settings.json` with `sessionDefaultSettings.reasoningEffort: low`.
 
 **Install routine (Linux):** merge upstream; `LUAU_CXXFLAGS=-DNDEBUG cargo build --release --locked -p zeron`; `(cd apps/zgx && cargo build --release --locked --features daemon)`; `scripts/install-daemon-linux.sh` (installs into `~/.local/opt/daemon/<version>`, `current` link, `~/.local/bin/daemon` launcher, desktop entry).
 
