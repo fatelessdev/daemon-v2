@@ -13,7 +13,7 @@ import {
   resolveModelId,
   usesNeutralTranscriptSerialization,
 } from '@factory/utils/llm';
-import { shouldBeVisibleToLLM } from '@factory/utils/messages';
+import { serializeTranscriptForModel } from '@factory/utils/messages';
 import {
   buildCustomModelId,
   findCustomModel,
@@ -430,26 +430,12 @@ export async function serializeAndPersistForProviderSwitch(
   const messagesToSerialize = sanitizeSystemRemindersForCompaction(
     stripPerTurnStatusReminderBlocks(messagesWithSummary),
     unfilteredMessages
-  )
-    // Text only the user sees is never sent to a model, so it is not
-    // written for one. A user-only row that holds a tool call or a result
-    // stays: a Script run's nested rows are stored that way, and so is the
-    // record of a call settled without running, which a request sends as
-    // that call's result.
-    .filter(
-      (message) =>
-        shouldBeVisibleToLLM(message) ||
-        message.content.some(
-          (block) =>
-            block.type === MessageContentBlockType.ToolUse ||
-            block.type === MessageContentBlockType.ToolResult
-        )
-    );
+  );
 
   // This serialization becomes the first context the destination provider
   // sees, so its transcript dialect must be safe for that provider's
   // classifiers.
-  const serializedText = serializeConversation(messagesToSerialize, {
+  const serializedText = serializeTranscriptForModel(messagesToSerialize, {
     neutralLabels: usesNeutralTranscriptSerialization(
       resolveEffectiveModelId(
         destinationModelId,

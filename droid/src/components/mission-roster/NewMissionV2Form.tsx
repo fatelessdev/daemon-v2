@@ -55,7 +55,10 @@ import {
   safeErrorText,
 } from '@/components/droids-view/utils';
 import { MissionDefaultsEditor } from '@/components/mission-defaults/MissionDefaultsEditor';
-import { formatMissionDefaultsSize } from '@/components/mission-defaults/utils';
+import {
+  formatMissionDefaultsSize,
+  missionDefaultsComputers,
+} from '@/components/mission-defaults/utils';
 import {
   NewMissionV2ReviewRow,
   NewMissionV2Step,
@@ -101,6 +104,8 @@ import {
 } from '@/utils/displayWidth';
 import { cleanPastedText } from '@/utils/pasteHandler';
 import { truncateMiddle } from '@/utils/truncate';
+
+import type { ReactNode } from 'react';
 
 /**
  * Rows around the machine or folder list: borders, title, label, the line
@@ -207,6 +212,35 @@ export function NewMissionV2Form({
   const missionDefaults = useMissionDefaults();
   const userDefaults =
     missionDefaults.settings ?? (missionDefaults.settled ? null : undefined);
+  // The computer list leaves out an unlisted computer, such as a template's,
+  // so the inventory is asked for the ones the defaults name that it lacks,
+  // and the lead waits for its answer too, whatever it finds: its agents'
+  // machines are those the inventory holds when it starts. The wait is for
+  // those computers, not for the defaults: defaults that name none of them
+  // start no lookup, which would wait for the first computer list, and a
+  // refresh that names the same ones reopens nothing.
+  const lackedComputerIds = (
+    userDefaults ? missionDefaultsComputers(userDefaults) : []
+  )
+    .filter((computer) => inventory.lacksComputers([computer]))
+    .map(({ computerId }) => computerId)
+    .toSorted()
+    .join(',');
+  const [lookedUpComputerIds, setLookedUpComputerIds] = useState('');
+  useEffect(() => {
+    if (!lackedComputerIds) return;
+    let current = true;
+    void inventory
+      .lookUpComputers(
+        lackedComputerIds.split(',').map((computerId) => ({ computerId }))
+      )
+      .then(() => {
+        if (current) setLookedUpComputerIds(lackedComputerIds);
+      });
+    return () => {
+      current = false;
+    };
+  }, [inventory, lackedComputerIds]);
   // It also waits for where the organization lets shared folders live,
   // which decides whether those machines apply.
   const [sharedFolders, setSharedFolders] =
@@ -224,7 +258,9 @@ export function NewMissionV2Form({
     };
   });
   const defaultsSettled =
-    userDefaults !== undefined && sharedFolders !== undefined;
+    userDefaults !== undefined &&
+    (!lackedComputerIds || lookedUpComputerIds === lackedComputerIds) &&
+    sharedFolders !== undefined;
   const [step, setStep] = useState(
     draft ? NewMissionV2Step.Machine : NewMissionV2Step.Name
   );
@@ -382,6 +418,9 @@ export function NewMissionV2Form({
     worktree?: NewDroidWorktree;
   }) => {
     if (startingRef.current) return;
+    // Defaults that came to name a computer the inventory lacks since the
+    // machine step, by their refresh or an edit, have it looked up first.
+    if (waitingForDefaults) return;
     // The machine can stop being startable while the review shows.
     if (!isMissionLeadChoiceStartable(selected)) {
       setStartError(
@@ -853,6 +892,11 @@ export function NewMissionV2Form({
             }),
           ];
         });
+  const defaultsLoading = (
+    <>
+      <Spinner /> {t('common:newMission.defaultsLoading')}
+    </>
+  );
   const reviewLabels = {
     orchestrator: t('common:newMission.reviewOrchestrator'),
     agents: t('common:missionSettings.agentsRunOn'),
@@ -863,7 +907,7 @@ export function NewMissionV2Form({
   const reviewLabelWidth = Math.max(
     ...Object.values(reviewLabels).map(displayWidth)
   );
-  const reviewTerm = (label: string, value: string) => (
+  const reviewTerm = (label: string, value: ReactNode) => (
     <Box>
       <Box flexShrink={0}>
         <Text>
@@ -992,7 +1036,7 @@ export function NewMissionV2Form({
           <Box marginTop={1}>
             {waitingForDefaults ? (
               <Text color={COLORS.text.muted} wrap="truncate-end">
-                <Spinner /> {t('common:newMission.defaultsLoading')}
+                {defaultsLoading}
               </Text>
             ) : (
               <Text color={COLORS.text.muted} wrap="wrap">
@@ -1059,7 +1103,9 @@ export function NewMissionV2Form({
               // The machine step explains why a local lead keeps its agents.
               selected.kind === MissionMachineTargetKind.Local
                 ? t('common:missionSettings.agentsLeadOnly')
-                : getMissionAgentMachinesValue(snapshot)
+                : waitingForDefaults
+                  ? defaultsLoading
+                  : getMissionAgentMachinesValue(snapshot)
             )}
             {sizedMachines.map((line, index) => (
               <Box key={`${index}:${line}`}>

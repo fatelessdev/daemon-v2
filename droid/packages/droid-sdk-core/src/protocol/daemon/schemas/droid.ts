@@ -34,6 +34,7 @@ import {
   ClientResolveQueuedUserMessageParamsSchema,
   ResolveQueuedUserMessageResultSchema,
   SessionNotificationSchemaList,
+  SessionPageSchema,
   UpdateMissionMachinesSettingsSchema,
   UpdateSessionSettingsFieldsSchema,
   UpdateSessionSettingsResultSchema,
@@ -62,6 +63,7 @@ import {
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseSuccessSchema,
   JsonRpcBaseResponseFailureSchema,
+  wireRole,
 } from '../../shared';
 import {
   filterInvalidArrayEntries,
@@ -253,10 +255,33 @@ const createAckCompatibleResponseSchema = <T extends z.ZodTypeAny>(
     JsonRpcBaseResponseFailureSchema,
   ]);
 
+/**
+ * Launch the session's worker so that none of the session's work starts
+ * (MCP servers, hooks, sync, model warmup, turns) until the worker's own
+ * settings confirm and apply the organization's policy for its credential.
+ * When they cannot within the settings loader's own bounds, the open fails
+ * with `data.reason` `org_policy_unconfirmed`, under `INTERNAL_ERROR`, or
+ * under `AUTHENTICATION_ERROR` when the policy request rejected the
+ * credential. No worker session work has started, and the same request
+ * launches a new worker, with one exception. Daemon worktree setup may
+ * already have run, and its rollback keeps a branch the initialize created
+ * from `worktreeNewBranch`: the same request then fails because the branch
+ * exists, so retry it with another branch name.
+ *
+ * It holds only the worker this open launches. An open that finds the
+ * session already served is answered by that worker, which may not have
+ * waited, and a later open without it launches a worker that does not wait.
+ * `false` is the same as omitting it.
+ *
+ * Requires daemon protocol 1.401.0 or newer. An older daemon ignores the
+ * field, so a successful open there does not mean the worker waited.
+ */
+const RequireOrgPolicySchema = z.boolean().optional();
+
 // Normalize the deprecated startup-load wire option at the daemon boundary.
 export const DaemonInitializeSessionRequestParamsSchema =
   InitializeSessionRequestParamsSchema.innerType()
-    .omit({ importedHistory: true })
+    .omit({ importedHistory: true, heldBySender: true })
     .extend({
       token: z.string(),
       inactivityTimeoutMs: z.number().int().positive().optional(),
@@ -272,6 +297,7 @@ export const DaemonInitializeSessionRequestParamsSchema =
        * `createFromOrigin` on the checkout request instead.
        */
       pullFromOrigin: z.boolean().optional(),
+      requireOrgPolicy: RequireOrgPolicySchema,
     })
     .transform(normalizeStartupLoadOptions);
 
@@ -285,11 +311,12 @@ export const DaemonLoadSessionSpawnOptionsSchema = z.object({
 });
 
 export const DaemonLoadSessionRequestParamsSchema =
-  LoadSessionRequestParamsSchema.merge(
-    DaemonLoadSessionSpawnOptionsSchema
-  ).extend({
-    token: z.string(),
-  });
+  LoadSessionRequestParamsSchema.omit({ heldBySender: true })
+    .merge(DaemonLoadSessionSpawnOptionsSchema)
+    .extend({
+      requireOrgPolicy: RequireOrgPolicySchema,
+      token: z.string(),
+    });
 
 export const DaemonAddUserMessageRequestParamsSchema =
   AddUserMessageRequestParamsSchema.extend({
@@ -386,16 +413,31 @@ export const DaemonListAvailableSessionsFilterSchema =
     /**
      * Lists only sessions whose working directory is the directory it names.
      * The daemon resolves it as it resolves an initialize `cwd`, so one path
-     * names one directory in both. Daemons before
-     * `SDK_DAEMON_PROTOCOL_VERSION` strip it and list every directory's
-     * sessions.
+     * names one directory in both. Daemons before protocol 1.387.0 strip it
+     * and list every directory's sessions.
      */
     cwd: z.string().optional(),
   });
 
 export const DaemonListAvailableSessionsRequestParamsSchema = z.object({
   limit: z.number().default(50), // Default 50
-  endBefore: z.number().optional(), // Unix epoch seconds cursor
+  /**
+   * Fractional epoch seconds; the page lists sessions below it, and on a strict
+   * page those at it after `strictPage.afterSessionId`. Pass a page's
+   * `nextCursor` back unchanged.
+   */
+  endBefore: z.number().optional(),
+  /**
+   * Caps the page at `limit`, so it may end inside an instant; resume with
+   * `nextCursor` as `endBefore` and `nextCursorSessionId` as `afterSessionId`.
+   * Without it a page also holds every session sharing its last instant,
+   * since `endBefore` alone resumes below that instant.
+   */
+  strictPage: z
+    .object({
+      afterSessionId: z.string().optional(),
+    })
+    .optional(),
   includeArchived: z.boolean().optional(),
   includeMissionMetadata: z.boolean().optional(),
   filter: DaemonListAvailableSessionsFilterSchema.optional(),
@@ -462,6 +504,12 @@ export const DaemonLoadSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DaemonDroidMethod.LOAD_SESSION),
   params: DaemonLoadSessionRequestParamsSchema,
 });
+
+export const DaemonLoadSessionPageRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.LOAD_SESSION_PAGE),
+    params: DaemonLoadSessionRequestParamsSchema,
+  });
 
 export const DaemonAddUserMessageRequestSchema =
   JsonRpcBaseRequestSchema.extend({
@@ -642,6 +690,27 @@ export const DaemonValidateWorkingDirectoryRequestSchema =
 export const DaemonInitializeSessionResultSchema =
   InitializeSessionResultSchema;
 
+/**
+ * `error.data` on the `CONFLICT` that refuses an initialize joining a running
+ * session whose tools go beyond a list it named: which list (`option`), the
+ * ids the initialize named (for `enabledToolIds`, with its
+ * `additionalToolIds`), and the ids the session runs with, left out when the
+ * daemon could not read them. The ids are compared literally, so two
+ * spellings of one tool count as different ids. A list this reader does not
+ * know reads as none.
+ */
+export const DaemonInitializeSessionToolListConflictDataSchema = wireRole(
+  z.object({
+    option: z
+      .enum(['restrictToolIds', 'enabledToolIds'])
+      .optional()
+      .catch(undefined),
+    requestedToolIds: z.array(z.string()),
+    appliedToolIds: z.array(z.string()).optional(),
+  }),
+  'read'
+);
+
 // eslint-disable-next-line factory/constants-file-organization -- PLT-76: migrated from file-level disable
 export const DaemonLoadSessionResultSchema = LoadSessionResultSchema;
 
@@ -703,7 +772,7 @@ export const DaemonAvailableSessionInfoSchema = z.object({
   sessionId: z.string(),
   hostId: HostIdSchema.optional(),
   createdAt: z.number().optional(), // Unix epoch seconds (file birth time)
-  updatedAt: z.number(), // Unix epoch seconds (file mtime)
+  updatedAt: z.number(), // Unix epoch seconds to the millisecond (file mtime), the unit of `endBefore`
   title: z.string().optional(), // May be missing on parse errors
   // Prompts the daemon holds for the session, whether or not it is opened:
   // after a restart, a restored prompt waits on the user before any worker
@@ -746,7 +815,14 @@ export const DaemonListOpenedSessionsResultSchema = z.object({
 export const DaemonListAvailableSessionsResultSchema = z.object({
   sessions: filterInvalidArrayEntries(DaemonAvailableSessionInfoSchema),
   hasMore: z.boolean(),
+  /**
+   * Fractional epoch seconds, present exactly when `hasMore` is true. Pass it back
+   * unchanged as `endBefore`; on a strict page, with `nextCursorSessionId` as
+   * `strictPage.afterSessionId`.
+   */
   nextCursor: z.number().optional(),
+  /** On a strict page, the id of the session `nextCursor` stops at; present exactly when `nextCursor` is. */
+  nextCursorSessionId: z.string().optional(),
 });
 
 export const DaemonGetSessionMessagesResultSchema = z.object({
@@ -1541,6 +1617,63 @@ export const DaemonGetMissionAgentRosterRequestSchema =
 
 export const DaemonGetMissionAgentRosterResponseSchema = createResponseSchema(
   DaemonGetMissionAgentRosterResultSchema
+);
+
+// ============================================================
+// Subagent sessions
+// ============================================================
+
+export const DaemonListSubagentSessionIdsRequestParamsSchema = z.object({
+  sessionId: z.string(),
+});
+
+/**
+ * The sessions `sessionId` started with the Task tool, running or finished,
+ * in the order its Task ledger recorded them. A subagent that a later Task
+ * resumed belongs to that Task's session instead. Only sessions that exist
+ * on this machine and that the caller's organization can read.
+ */
+export const DaemonListSubagentSessionIdsResultSchema = z.object({
+  sessionIds: z.array(z.string()),
+});
+
+export const DaemonListSubagentSessionIdsRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.LIST_SUBAGENT_SESSION_IDS),
+    params: DaemonListSubagentSessionIdsRequestParamsSchema,
+  });
+
+export const DaemonListSubagentSessionIdsResponseSchema = createResponseSchema(
+  DaemonListSubagentSessionIdsResultSchema
+);
+
+export const DaemonObserveSessionRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  /**
+   * `true` asks for copies of the session's broadcast notifications, marked
+   * `observed`, from the worker hosting it now. `false` stops them.
+   */
+  observe: z.boolean(),
+});
+
+/**
+ * Whether this connection now observes the session. `false` answers every
+ * `observe: false`, and an `observe: true` for a session no live worker
+ * hosts. An observation ends with one marked `session_unsubscribed` when its
+ * worker ends.
+ */
+export const DaemonObserveSessionResultSchema = z.object({
+  observing: z.boolean(),
+});
+
+export const DaemonObserveSessionRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.OBSERVE_SESSION),
+    params: DaemonObserveSessionRequestParamsSchema,
+  });
+
+export const DaemonObserveSessionResponseSchema = createResponseSchema(
+  DaemonObserveSessionResultSchema
 );
 
 export const DaemonRecordMissionAgentTitleRequestParamsSchema = z.object({
@@ -3138,6 +3271,7 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonDeleteModelProviderEntryRequestSchema,
   DaemonInitializeSessionRequestSchema,
   DaemonLoadSessionRequestSchema,
+  DaemonLoadSessionPageRequestSchema,
   DaemonAddUserMessageRequestSchema,
   DaemonResolveQueuedUserMessageRequestSchema,
   DaemonAnswerElicitationRequestSchema,
@@ -3241,6 +3375,8 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonGetFolderStarterSignalsRequestSchema,
   DaemonGetMissionAgentRosterRequestSchema,
   DaemonRecordMissionAgentTitleRequestSchema,
+  DaemonListSubagentSessionIdsRequestSchema,
+  DaemonObserveSessionRequestSchema,
   DaemonGetGitDiffRequestSchema,
   DaemonInspectMissionReadinessRequestSchema,
   DaemonAcknowledgeMissionReadinessWarningRequestSchema,
@@ -3308,6 +3444,11 @@ export const DaemonLoadSessionResponseSchema = z.union([
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);
+
+/** The page itself precedes this reply as a `daemon.session_page`. */
+export const DaemonLoadSessionPageResponseSchema = createResponseSchema(
+  DaemonCommandAckResultSchema
+);
 
 export const DaemonAddUserMessageResponseSchema =
   createAckCompatibleResponseSchema(DaemonAddUserMessageResultSchema);
@@ -3398,7 +3539,8 @@ const SessionClosedNotificationSchema = z.object({
   timestamp: z.number(),
 });
 
-// Session unsubscribed params - daemon-level notification when another client connects
+// The last notification an observer receives from a worker, sent when that
+// worker stops hosting the session.
 export const SessionUnsubscribedNotificationSchema = z.object({
   type: z.literal(DaemonSpecificNotificationType.SESSION_UNSUBSCRIBED),
   message: z.string(),
@@ -3407,6 +3549,12 @@ export const SessionUnsubscribedNotificationSchema = z.object({
 // Daemon session notification schema - extends SDK schema with sessionId
 export const DaemonSessionNotificationParamsSchema = z.object({
   sessionId: z.string(),
+  /**
+   * Set only on the copy sent to a connection that observes the session
+   * (`OBSERVE_SESSION`). Strict on purpose: a malformed marker must fail the
+   * frame, never read as an unmarked frame the observer would act on.
+   */
+  observed: z.literal(true).optional(),
   notification: z.discriminatedUnion('type', [
     ...SessionNotificationSchemaList,
     SessionInactivityNotificationSchema,
@@ -3422,6 +3570,16 @@ export const DaemonSessionNotificationSchema =
   JsonRpcBaseNotificationSchema.extend({
     method: z.literal(DaemonDroidEvent.SESSION_NOTIFICATION),
     params: DaemonSessionNotificationParamsSchema,
+  });
+
+export const DaemonSessionPageNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DaemonDroidEvent.SESSION_PAGE),
+    params: z.object({
+      /** The `daemon.load_session_page` request this page answers. */
+      requestId: z.string(),
+      page: SessionPageSchema,
+    }),
   });
 
 // Permission request schema - daemon-level request for tool permissions

@@ -4,6 +4,7 @@ import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
   type McpStatusChangedNotification,
+  type McpToolInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageContentBlockType,
@@ -12,11 +13,18 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarn } from '@factory/logging';
-import { McpSettingsManager } from '@factory/runtime/settings';
+import {
+  canMemberChangeMcpServerTools,
+  canMemberRemoveMcpServer,
+  McpSettingsManager,
+  SettingsOrigin,
+} from '@factory/runtime/settings';
 import { findGitRoot } from '@factory/runtime/shell';
+import { findErrorCause } from '@factory/utils/errors';
 import {
   canonicalizeMcpServerNameMap,
   getMcpServerUiState,
+  isMcpToolAllowedByConfig,
   normalizeServerName,
   isRemoteMcpServerType,
   toMcpServerType,
@@ -37,6 +45,11 @@ import { getMcpStdioStartupFailureReason } from '@/mcp/clients/stdio';
 import { McpStdioStartupFailureReason } from '@/mcp/enums';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
+import {
+  MCP_VAULT_CONNECT_IN_ACCOUNT_REASON,
+  MCP_VAULT_GUIDANCE_REASONS,
+} from '@/services/mcp/credentials/constants';
+import { McpVaultCacheState } from '@/services/mcp/credentials/enums';
 import { McpServiceEventType } from '@/services/mcp/enums';
 import { findFirstMcpConfigParseError } from '@/services/mcp/mcpConfigDiagnostics';
 import {
@@ -44,6 +57,7 @@ import {
   getMcpServiceIfCreated,
   type McpService,
 } from '@/services/mcp/McpService';
+import { McpOAuthGuidanceError } from '@/services/mcp/oauth/core/errors';
 import { getSessionService } from '@/services/SessionService';
 import { sanitizeInlineText } from '@/utils/sanitizeInlineText';
 import {
@@ -55,6 +69,8 @@ import {
   reminderTextsMatching,
 } from '@/utils/systemReminderUtils';
 
+import type { McpServerAttribution } from '@factory/runtime/settings';
+
 const MCP_STATUS_CONTEXT_HEADING = 'MCP status context for this turn.';
 const MCP_READINESS_RECOVERY_HEADING = 'MCP readiness update:';
 const MCP_STATUS_NOTICE_MAX_SERVER_COUNT = 5;
@@ -62,6 +78,24 @@ const MCP_STATUS_NOTICE_MAX_TEXT_LENGTH = 160;
 
 function isAuthenticationRequiredError(error: Error | undefined): boolean {
   return error?.message === 'Authentication required';
+}
+
+/**
+ * Whether a failed connection of a vault-only server failed because the
+ * member has to connect or reconnect it in their Factory account. Any other
+ * failure, such as a vault outage, offers nothing there.
+ */
+function needsAccountConnection(error: Error | undefined): boolean {
+  const guidance = findErrorCause(
+    error,
+    (cause) => cause instanceof McpOAuthGuidanceError
+  );
+  if (!(guidance instanceof McpOAuthGuidanceError)) return false;
+  const reason = guidance.metadata?.reason;
+  return (
+    reason === MCP_VAULT_CONNECT_IN_ACCOUNT_REASON ||
+    reason === MCP_VAULT_GUIDANCE_REASONS[McpVaultCacheState.Reconnect]
+  );
 }
 
 function formatMcpServerStatusError(error: Error): string {
@@ -238,6 +272,40 @@ export function buildMcpStatusWarning(
 }
 
 /**
+ * The tools `droid.list_mcp_tools` answers with: a snapshot that does not wait
+ * for servers still connecting. A tool is read-only when the daemon refuses to
+ * change its server's tools (organization and user servers (cloud)), so a
+ * client that does not know those servers still disables the switch.
+ */
+export async function buildMcpToolList(
+  mcpService: Pick<McpService, 'getAllToolsSnapshot' | 'getUserMcpConfigs'>
+): Promise<McpToolInfo[]> {
+  const toolsByServer = await mcpService.getAllToolsSnapshot({
+    includeDisabled: true,
+  });
+  const attribution =
+    await getAgentMcpSettingsManager().getMcpServerAttribution();
+  const userConfigs = mcpService.getUserMcpConfigs();
+
+  return Object.entries(toolsByServer).flatMap(([serverName, serverTools]) => {
+    const owner = attribution[normalizeServerName(serverName)];
+    const isReadOnly = owner ? !canMemberChangeMcpServerTools(owner) : false;
+    return serverTools.map((tool) => ({
+      serverName,
+      name: tool.name,
+      description: tool.description,
+      isEnabled: isMcpToolAllowedByConfig(
+        serverName,
+        tool.name,
+        userConfigs[serverName]
+      ),
+      ...(isReadOnly ? { isReadOnly: true } : {}),
+      inputSchema: tool.inputSchema,
+    }));
+  });
+}
+
+/**
  * Build MCP status notification from current service state.
  *
  * This is the single source of truth for MCP status. It reads the complete
@@ -295,13 +363,18 @@ export async function buildMcpStatusNotification(
       const config = allConfigs[name];
       const normalizedName = normalizeServerName(name);
       const displayName = getRegistryDisplayName(name);
-      const { source, isManaged, memberCanToggle } = attribution[
-        normalizedName
-      ] ?? {
+      const owner: McpServerAttribution = attribution[normalizedName] ?? {
         source: SettingsLevel.User,
+        origin: SettingsOrigin.UserSettings,
         isManaged: false,
         memberCanToggle: true,
       };
+      const { source, memberCanToggle } = owner;
+      const isUserCloud = owner.origin === SettingsOrigin.UserCloud;
+      // A running connection keeps the mode it was built under until it is
+      // replaced, and its OAuth driver refuses a device sign-in by that mode.
+      const memberCanSignIn =
+        mcpService.canSignInOnDevice(normalizedName) ?? !isUserCloud;
       const serverType = toMcpServerType(config.type);
       const blockedByPolicy = !McpSettingsManager.isServerAllowedByPolicy(
         config,
@@ -314,7 +387,12 @@ export async function buildMcpStatusNotification(
       let hasAuthTokens: boolean | undefined;
       let credentialFingerprint: string | undefined;
       let requiresAuth: boolean | undefined;
-      if (isRemoteServer && !config.disabled && !blockedByPolicy) {
+      if (isRemoteServer && !memberCanSignIn) {
+        // A vault-only connection never sends a device grant, and OAuth
+        // discovery says nothing about why it failed: only its failure
+        // decides whether the member connects it in their account.
+        requiresAuth = needsAccountConnection(serverErrors.get(normalizedName));
+      } else if (isRemoteServer && !config.disabled && !blockedByPolicy) {
         const [fingerprint, oauthSupport] = await Promise.all([
           mcpService.getValidOAuthCredentialFingerprint(normalizedName),
           mcpService.checkOAuthSupport
@@ -335,8 +413,15 @@ export async function buildMcpStatusNotification(
         name,
         ...(displayName ? { displayName } : {}),
         source,
-        isManaged,
+        isManaged: owner.isManaged || isUserCloud,
         memberCanToggle,
+        memberCanRemove: canMemberRemoveMcpServer(owner),
+        memberCanChangeTools: canMemberChangeMcpServerTools(owner),
+        memberCanSignIn,
+        ...(isUserCloud ? { isUserCloud: true } : {}),
+        ...(owner.overridesUserCloudServer
+          ? { overridesUserCloudServer: true }
+          : {}),
         status,
         serverType,
         ...(blockedByPolicy ? { blockedByPolicy: true } : {}),
@@ -882,7 +967,14 @@ export function setupMcpStatusListeners(
   emitNotification: McpStatusEmitter,
   mcpService: McpService = getMcpService()
 ): McpStatusListenerHandle {
-  let lastEmittedJson: string | null = null;
+  let lastEmitted: McpStatusChangedNotification | undefined;
+  let publish: McpStatusEmitter | undefined = emitNotification;
+  const emitIfChanged = (notification: McpStatusChangedNotification) => {
+    if (JSON.stringify(notification) !== JSON.stringify(lastEmitted)) {
+      lastEmitted = notification;
+      publish?.(notification);
+    }
+  };
   let pendingEmit: Promise<void> = Promise.resolve();
   // Coalesce bursts of settle events (N per-server SERVER_STARTED during a
   // bulk reload) into a single buildMcpStatusNotification call per tick.
@@ -901,12 +993,7 @@ export function setupMcpStatusListeners(
     pendingEmit = pendingEmit
       .then(async () => {
         coalesceQueued = false;
-        const notification = await buildMcpStatusNotification(mcpService);
-        const json = JSON.stringify(notification);
-        if (json !== lastEmittedJson) {
-          lastEmittedJson = json;
-          emitNotification(notification);
-        }
+        emitIfChanged(await buildMcpStatusNotification(mcpService));
       })
       .catch((error) => {
         logWarn('[McpStatus] Failed to build MCP status notification', {
@@ -932,7 +1019,7 @@ export function setupMcpStatusListeners(
 
   // Handler for MCP errors - emit immediately without debounce
   const handleError = (_error: Error) => {
-    const notification: McpStatusChangedNotification = {
+    emitIfChanged({
       type: SessionNotificationType.MCP_STATUS_CHANGED,
       servers: [],
       summary: {
@@ -942,12 +1029,7 @@ export function setupMcpStatusListeners(
         failed: 1,
         disabled: 0,
       },
-    };
-    const json = JSON.stringify(notification);
-    if (json !== lastEmittedJson) {
-      lastEmittedJson = json;
-      emitNotification(notification);
-    }
+    });
   };
 
   // Subscribe to MCP events. SERVERS_RELOADING is subscribed so the UI can
@@ -968,11 +1050,15 @@ export function setupMcpStatusListeners(
 
   return {
     cleanup: () => {
+      // A status built for this handle after its cleanup is stale.
+      publish = undefined;
       for (const event of dedupedEvents) {
         mcpService.off(event, scheduleEmit);
       }
       mcpService.off(McpServiceEventType.ERROR, handleError);
     },
     emitCurrentStatus: emitStatusWithDedup,
+    emit: emitIfChanged,
+    lastEmitted: () => lastEmitted,
   };
 }

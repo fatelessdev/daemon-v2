@@ -95,6 +95,7 @@ export function runWithAttribution<T>(
     turnId: _turnId,
     turnTrigger: _turnTrigger,
     rootTurnId: _rootTurnId,
+    routerId: _routerId,
     requestAttribution: _requestAttribution,
     ...ambient
   } = getRequestStore() ?? {};

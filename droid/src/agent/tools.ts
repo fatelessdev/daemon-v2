@@ -386,7 +386,8 @@ const TOP_LEVEL_FORBIDDEN_TOOL_IDS = new Set([
 ]);
 // An orchestrator coordinates rather than plans in spec mode, and delegates
 // through its agents rather than subagents. An agent answers to its
-// orchestrator, not to the app's settings card.
+// orchestrator, not to the app's settings card, and runs without spec mode, so
+// a plan it proposed would block on an approval nobody asked for.
 const MISSION_V2_ORCHESTRATOR_FORBIDDEN_TOOL_IDS = new Set([
   exitSpecModeTool.id,
   taskCliTool.id,
@@ -394,6 +395,7 @@ const MISSION_V2_ORCHESTRATOR_FORBIDDEN_TOOL_IDS = new Set([
   taskStopCliTool.id,
 ]);
 const MISSION_V2_AGENT_FORBIDDEN_TOOL_IDS = new Set([
+  exitSpecModeTool.id,
   listSettingsTool.id,
   stageSettingsChangesTool.id,
 ]);
@@ -418,7 +420,7 @@ type SessionToolContext = {
  * - Missions 2.0 orchestrators: every Missions 2.0 tool
  * - Missions 2.0 agents: tools allowed by MISSION_V2_TOOL_CALLERS
  * - Missions 2.0 orchestrators also lose ExitSpecMode and the subagent
- *   tools; agents lose the settings tools
+ *   tools; agents lose ExitSpecMode and the settings tools
  * - Top-level sessions: no shell, file-edit or subagent tools
  * - Normal sessions: none of these
  * - Task tools: only while workstream tasks are on (the live flag), so every
@@ -1595,6 +1597,24 @@ export async function generateToolsFromRegistry(
   return descriptors;
 }
 
+/** Joins the connector catalog when the session's selection can reach connector tools. */
+async function joinConnectorCatalog(): Promise<void> {
+  if (isUnifiedToolGatewayActive() && execSelectionMayIncludeConnectorTools()) {
+    await prewarmConnectorToolsCache();
+  }
+}
+
+/** Which tool names the model can call: the turn's catalog reaches them, directly or through Script. */
+async function getModelCallablePredicate(
+  sessionId: string | null
+): Promise<(toolName: string) => boolean> {
+  const catalog = await generateToolsFromRegistry({ sessionId });
+  const catalogToolNames = new Set(catalog.map(({ spec }) => spec.name));
+  const policy = getToolExecutionSurfacePolicy();
+  return (toolName) =>
+    isToolCallableInCatalog({ toolName, catalogToolNames, policy });
+}
+
 /**
  * Build the session's turn context in the window between the initialize
  * response and the first user message: the connector catalog join, the
@@ -1607,10 +1627,22 @@ export async function prepareSessionTurnContext(
   sessionId: string
 ): Promise<void> {
   openEagerTurnToolContext();
-  if (isUnifiedToolGatewayActive() && execSelectionMayIncludeConnectorTools()) {
-    await prewarmConnectorToolsCache();
-  }
+  await joinConnectorCatalog();
   await generateToolsFromRegistry({ sessionId });
+}
+
+/**
+ * Of `tools`, those a session about to start offers its model, as its first
+ * request will: the connector catalog joins first, so a connector covering
+ * an MCP tool removes that tool here as it does there.
+ */
+export async function getToolsOfferedAtStart(
+  sessionId: string,
+  tools: readonly FactoryTool[]
+): Promise<FactoryTool[]> {
+  await joinConnectorCatalog();
+  const callable = await getModelCallablePredicate(sessionId);
+  return tools.filter((tool) => callable(tool.llmId));
 }
 
 /**
@@ -1740,12 +1772,7 @@ export async function canModelCallTool(
   sessionId: string | null
 ): Promise<boolean> {
   if (isToolNameRefusedInSideChat(toolName, undefined)) return false;
-  const catalog = await generateToolsFromRegistry({ sessionId });
-  return isToolCallableInCatalog({
-    toolName,
-    catalogToolNames: new Set(catalog.map(({ spec }) => spec.name)),
-    policy: getToolExecutionSurfacePolicy(),
-  });
+  return (await getModelCallablePredicate(sessionId))(toolName);
 }
 
 /**

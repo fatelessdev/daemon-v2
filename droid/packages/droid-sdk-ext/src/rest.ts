@@ -33,7 +33,7 @@ import {
   RefreshComputerResponseSchema,
   RemoteSessionListResponseSchema,
 } from './rest-types.js';
-import { isRecord } from './utils.js';
+import { apiKeyAsSent, isRecord } from './utils.js';
 
 import type {
   AnswerRemoteSessionElicitationOptions,
@@ -129,7 +129,7 @@ async function sendRequest(
 ): Promise<Response> {
   const url = `${baseUrl ?? DEFAULT_BASE_URL}${path}`;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
+    Authorization: `Bearer ${apiKeyAsSent(apiKey)}`,
     Accept: accept,
     [FACTORY_CLIENT_HEADER]: ClientType.SDK,
     [FACTORY_SDK_HEADER]: SDK_IDENTITY,
@@ -149,12 +149,11 @@ async function sendRequest(
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.redirect ? { redirect: options.redirect } : {}),
     });
-  } catch (error) {
+  } catch {
+    // fetch's message quotes a header value it refuses, the API key included.
     throw (
       abortError(options?.signal) ??
-      new ConnectionError(
-        `Failed to reach Factory API: ${error instanceof Error ? error.message : String(error)}`
-      )
+      new ConnectionError('Failed to reach Factory API')
     );
   }
 }

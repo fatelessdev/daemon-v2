@@ -1,17 +1,8 @@
 import { spawn } from 'child_process';
-import {
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readdir,
-  readFile,
-  rm,
-  stat,
-  utimes,
-} from 'fs/promises';
-import { tmpdir } from 'os';
+import { readFile } from 'fs/promises';
 import path from 'path';
 
+import { SAFE_GIT_READ_GLOBAL_OPTIONS } from '@factory/utils/git';
 import { ScanLimitExceededError } from '@factory/utils/secretScrubber';
 import {
   parseGitleaksAllowlistPathPatterns,
@@ -64,7 +55,6 @@ const GIT_FAILURE_PATTERNS: ReadonlyArray<[GitFailureClass, RegExp]> = [
   [GitFailureClass.IndexLock, /\.lock': File exists/],
   [GitFailureClass.UnmergedIndex, /error building trees|: unmerged \(/],
   [GitFailureClass.NotARepository, /not a git repository/],
-  [GitFailureClass.OutsideRepository, /is outside repository/],
   [
     GitFailureClass.MissingObject,
     /unable to read [0-9a-f]{40}|invalid object [0-7]{6}|could not fetch [0-9a-f]+ from promisor|missing (?:blob|tree|commit) object/,
@@ -84,41 +74,50 @@ function classifyGitFailure(stderr: string): GitFailureClass {
 
 // Git ends a refusal with its `fatal:` line; the tail is enough to classify.
 const STDERR_TAIL_LENGTH = 4096;
+const FAILED_EXIT_DRAIN_MS = 1000;
 
 /**
  * Streams a git read to `onChunk`. The deadline covers the whole read,
- * including the time `onChunk` spends on the output.
+ * including the time `onChunk` spends on the output. `stop` ends the read
+ * with its own reason, which is not a scan failure.
  */
 const gitStreamExecutor =
-  (env: NodeJS.ProcessEnv, gitArgs: string[] = []): GitStreamExecutor =>
+  (env: NodeJS.ProcessEnv, stop: AbortSignal): GitStreamExecutor =>
   async ({ args, cwd, okExitCodes }, onChunk) => {
     const timeoutMs =
       args[0] === 'log' ? GIT_HISTORY_TIMEOUT_MS : GIT_READ_TIMEOUT_MS;
     const deadline = AbortSignal.timeout(timeoutMs);
     const startedAt = performance.now();
-    // The deadline cannot fire inside `onChunk`, and time after it is spent
-    // shutting down, which a helper holding stdout open can stretch.
+    // The deadline cannot fire inside `onChunk`, so the read can end later.
     let deadlineAt = 0;
-    deadline.addEventListener(
-      'abort',
-      () => {
-        deadlineAt = performance.now();
-      },
-      { once: true }
-    );
     // Whether a failed read leaves content unscanned is the caller's call:
-    // staging replays, line remaps and base-material probes tolerate one.
-    // The hook reports a failure where it declares the scan unavailable;
-    // `args` and `cwd` never reach telemetry from this security path.
+    // line remaps and base-material probes tolerate one. The review reports
+    // a failure where it declares the scan unavailable; `args` and `cwd`
+    // never reach telemetry from this security path.
     const exec = (outcome?: unknown) =>
       failedGitExec(args[0], outcome, performance.now() - startedAt, timeoutMs);
-    const child = spawn('git', [...gitArgs, ...args], {
+    // The request names the repository from inside the command's sandbox, so
+    // its config must not run a program outside it.
+    const child = spawn('git', [...SAFE_GIT_READ_GLOBAL_OPTIONS, ...args], {
       cwd,
       env,
-      signal: deadline,
+      signal: AbortSignal.any([deadline, stop]),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    // A process that inherited the pipes (a Git helper, or the real Git
+    // behind a launcher) can outlive the killed child and hold them open, so
+    // neither the read nor `close` may wait for the pipes to end.
+    const releasePipes = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const onDeadline = () => {
+      deadlineAt = performance.now();
+      releasePipes();
+    };
+    deadline.addEventListener('abort', onDeadline, { once: true });
+    let drainTimer: NodeJS.Timeout | undefined;
     // stderr can name private paths: it stays in this function and only its
     // failure class leaves it, never the text.
     let stderrTail = '';
@@ -128,10 +127,23 @@ const gitStreamExecutor =
     child.stderr.on('data', (chunk: string) => {
       stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_LENGTH);
     });
+    const succeeded = (code: number | null) =>
+      code === 0 || (code !== null && okExitCodes?.includes(code) === true);
+    // Git's exit comes before `close` when another process holds the pipes.
+    child.once('exit', (code) => {
+      if (succeeded(code)) {
+        // Only stdout matters now, and it ends when its writers are done.
+        child.stderr.destroy();
+      } else {
+        // A failed or stopped Git has written all it will; what is still in
+        // the pipes gets this long to arrive before they are released.
+        drainTimer = setTimeout(releasePipes, FAILED_EXIT_DRAIN_MS).unref();
+      }
+    });
     const exited = new Promise<void>((resolve, reject) => {
       child.once('error', reject);
       child.once('close', (code, signal) => {
-        if (code === 0 || (code !== null && okExitCodes?.includes(code))) {
+        if (succeeded(code)) {
           resolve();
         } else {
           reject(Object.assign(new Error('git failed'), { code, signal }));
@@ -143,6 +155,7 @@ const gitStreamExecutor =
     try {
       child.stdout.setEncoding('utf8');
       for await (const chunk of child.stdout) {
+        stop.throwIfAborted();
         deadline.throwIfAborted();
         const scanStartedAt = performance.now();
         onChunk(chunk as string);
@@ -151,6 +164,7 @@ const gitStreamExecutor =
       }
       await exited;
     } catch (error) {
+      stop.throwIfAborted();
       if (error instanceof ScanLimitExceededError) {
         throw new ScanUnavailableError(
           `Droid-Shield stopped reading \`git ${args.join(' ')}\` at its size limit.`,
@@ -169,14 +183,24 @@ const gitStreamExecutor =
           }
         );
       }
+      // Released pipes end the read before Git's own failure is known.
+      child.kill();
+      releasePipes();
+      const outcome = await exited.then(
+        () => error,
+        (reason: unknown) => reason
+      );
       throw new ScanUnavailableError(
         `Droid-Shield could not read the Git content for \`git ${args[0]}\`.`,
         'gitFailure',
-        { ...exec(error), failureClass: classifyGitFailure(stderrTail) }
+        { ...exec(outcome), failureClass: classifyGitFailure(stderrTail) }
       );
     } finally {
       child.kill();
+      releasePipes();
       await exited.catch(() => {});
+      clearTimeout(drainTimer);
+      deadline.removeEventListener('abort', onDeadline);
     }
   };
 
@@ -192,100 +216,6 @@ const gitExecutor =
     });
     return output;
   };
-
-const REPLAY_DIR_PREFIX = 'droid-shield-index-';
-// A replay takes well under a second; an older directory was orphaned by a
-// process that died before its cleanup ran.
-const STALE_REPLAY_DIR_MS = 10 * 60 * 1000;
-
-async function removeStaleReplayDirs(root: string): Promise<void> {
-  const names = await readdir(root).catch(() => []);
-  await Promise.all(
-    names
-      .filter((name) => name.startsWith(REPLAY_DIR_PREFIX))
-      .map(async (name) => {
-        const dir = path.join(root, name);
-        const info = await stat(dir).catch(() => undefined);
-        if (info && Date.now() - info.mtimeMs > STALE_REPLAY_DIR_MS) {
-          await rm(dir, { recursive: true, force: true }).catch(() => {});
-        }
-      })
-  );
-}
-
-function replayUnavailable(): never {
-  throw new ScanUnavailableError(
-    'Droid-Shield could not prepare a scratch copy of the Git index to scan.',
-    'gitFailure'
-  );
-}
-
-/**
- * Runs `read` against a scratch copy of the repository index after replaying
- * the command's staging on it. New objects go to a scratch object directory,
- * so the real index and object store are never written.
- */
-async function withReplayedIndex<T>(
-  { cwd, gitArgs }: Pick<ScopedGitCommand, 'cwd' | 'gitArgs'>,
-  operation: Extract<GitScanOperation, { kind: 'commit' }>,
-  read: (git: GitExecutor, streamGit: GitStreamExecutor) => Promise<T>
-): Promise<T> {
-  const execGit = gitExecutor(gitStreamExecutor(process.env, gitArgs));
-  const root = tmpdir();
-  await removeStaleReplayDirs(root);
-  const [indexPath, objectsPath] = (
-    await execGit({
-      args: ['rev-parse', '--git-path', 'index', '--git-path', 'objects'],
-      cwd,
-    })
-  )
-    .trim()
-    .split(/\r?\n/)
-    .map((gitPath) => path.resolve(cwd, gitPath));
-  const dir = await mkdtemp(path.join(root, REPLAY_DIR_PREFIX)).catch(
-    replayUnavailable
-  );
-  try {
-    const index = path.join(dir, 'index');
-    const objects = path.join(dir, 'objects');
-    await mkdir(objects).catch(replayUnavailable);
-    const indexStat = await stat(indexPath).catch((error: unknown) => {
-      // A repository that has never staged anything has no index yet.
-      if (
-        !(error instanceof Error && 'code' in error && error.code === 'ENOENT')
-      ) {
-        replayUnavailable();
-      }
-    });
-    if (indexStat) {
-      await copyFile(indexPath, index).catch(replayUnavailable);
-      // Git re-reads entries modified no earlier than the index file itself
-      // (racy-git). A fresh mtime would make `git add` trust stale stat data
-      // and miss same-size edits, so the copy keeps the original timestamps.
-      await utimes(index, indexStat.atime, indexStat.mtime).catch(
-        replayUnavailable
-      );
-    }
-    const streamGit = gitStreamExecutor(
-      {
-        ...process.env,
-        GIT_INDEX_FILE: index,
-        GIT_OBJECT_DIRECTORY: objects,
-        // Quoted so a path containing the list separator stays one entry.
-        GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(objectsPath),
-      },
-      gitArgs
-    );
-    const git = gitExecutor(streamGit);
-    // A failed index-only operation leaves the snapshot as it was.
-    for (const step of operation.stage) await git(step).catch(() => {});
-    return await read(git, streamGit);
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(
-      () => {}
-    );
-  }
-}
 
 async function loadGitleaksAllowlistPathPatterns(
   cwd: string,
@@ -313,101 +243,46 @@ async function loadGitleaksAllowlistPathPatterns(
   }
 }
 
-async function indexIdentity(
-  cwd: string,
-  paths: string[] | undefined,
-  git: GitExecutor
-): Promise<string> {
-  return await git({
-    args: paths
-      ? ['ls-files', '--stage', '-z', '--', ...paths]
-      : ['write-tree'],
-    cwd,
-  });
-}
-
-/**
- * Scan a resolved git operation for secrets using the shared implementation.
- * A commit with staging also reports an opaque index identity for rechecks:
- * a tree hash for the full index or staged-entry listing for selected paths.
- */
-export async function scanGitCommandForSecretContexts({
-  operation: requestedOperation,
-  cwd,
-  gitArgs,
-}: ScopedGitCommand): Promise<
-  SecretScanWithContextsResult & { indexIdentity: string | undefined }
-> {
-  const streamGit = gitStreamExecutor(process.env, gitArgs);
+/** Scan a Git operation for secrets using the shared implementation. */
+export async function scanGitCommandForSecretContexts(
+  { operation, cwd, env }: ScopedGitCommand,
+  stop: AbortSignal
+): Promise<SecretScanWithContextsResult> {
+  // A partial clone can fetch during a read. The empty protocol allowlist
+  // takes precedence over even the repository's protocol-specific settings.
+  const streamGit = gitStreamExecutor({ ...env, GIT_ALLOW_PROTOCOL: '' }, stop);
   const execGit = gitExecutor(streamGit);
-  let operation = requestedOperation;
-  if (
-    operation.kind === 'push' &&
-    operation.sourceRef === 'HEAD' &&
-    !(
-      await execGit({
-        args: ['rev-parse', '--verify', '--quiet', 'HEAD'],
-        cwd,
-        okExitCodes: [1],
-      })
-    ).trim() &&
-    (
-      await execGit({
-        args: ['symbolic-ref', '--quiet', 'HEAD'],
-        cwd,
-        okExitCodes: [1],
-      })
-    )
-      .trim()
-      .startsWith('refs/heads/')
-  ) {
-    // An unborn branch has no history yet, not unreadable history. Scan what
-    // is staged now; preflight does not predict later writes or hook changes.
-    operation = { kind: 'commit', stage: [] };
-  }
   const options = {
     gitleaksAllowlistPathPatterns: await loadGitleaksAllowlistPathPatterns(
       cwd,
       execGit
     ),
     excludeSkippedPaths:
-      process.env.GIT_LITERAL_PATHSPECS === undefined &&
-      process.env.GIT_ICASE_PATHSPECS === undefined,
+      env.GIT_LITERAL_PATHSPECS === undefined &&
+      env.GIT_ICASE_PATHSPECS === undefined,
   };
-  if (operation.kind === 'push' || operation.stage.length === 0) {
-    return {
-      ...(await scanGitCommandForSecretContextsShared(
-        operation,
-        cwd,
-        execGit,
-        streamGit,
-        options
-      )),
-      indexIdentity: undefined,
-    };
-  }
-  return await withReplayedIndex(
-    { cwd, gitArgs },
-    operation,
-    async (git, stream) => ({
-      ...(await scanGitCommandForSecretContextsShared(
-        operation,
-        cwd,
-        git,
-        stream,
-        options
-      )),
-      indexIdentity: await indexIdentity(cwd, operation.paths, git),
-    })
-  );
-}
-
-/** Recompute the opaque identity of selected index content after staging. */
-export async function replayedIndexIdentity(
-  scope: Pick<ScopedGitCommand, 'cwd' | 'gitArgs'>,
-  operation: Extract<GitScanOperation, { kind: 'commit' }>
-): Promise<string> {
-  return await withReplayedIndex(scope, operation, (git) =>
-    indexIdentity(scope.cwd, operation.paths, git)
-  );
+  const scan = (target: GitScanOperation) =>
+    scanGitCommandForSecretContextsShared(
+      target,
+      cwd,
+      execGit,
+      streamGit,
+      options
+    );
+  return await scan(operation).catch(async (error: unknown) => {
+    if (
+      operation.kind !== 'push' ||
+      !(error instanceof ScanUnavailableError) ||
+      error.reason !== 'gitFailure' ||
+      error.exec?.command !== 'log' ||
+      error.exec.code !== 128 ||
+      error.exec.failureClass !== GitFailureClass.BadRevision
+    ) {
+      throw error;
+    }
+    // A dangling tracking ref can break --not --remotes without affecting
+    // the push. Retry from scratch without exclusions; the same source must
+    // still resolve and its complete reachable history must be read.
+    return await scan({ ...operation, includePublishedHistory: true });
+  });
 }

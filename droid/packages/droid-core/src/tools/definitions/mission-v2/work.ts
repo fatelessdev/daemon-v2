@@ -21,7 +21,7 @@ export const listSessionsTool = createTool({
   replaces: ['list-work', TOOL_LLM_ID_LIST_WORK],
   description: `List the user's own sessions, workstreams and workstream agents on every machine, most recently updated first: each one's session id, title, kind, status (idle, pending, or running), what it is waiting on, its workstream, its pull requests, and when it was created and last changed.
 
-\`kind\` is \`session\` for a plain session, \`workstream\` for a workstream orchestrator and \`agent\` for an agent a workstream started; an agent's \`workstreamId\` is its orchestrator's session id. \`waitingOn\` is \`permission\` when the session needs a tool approval, \`ask-user\` when it asked the user a question, null when it waits on neither, and \`unknown\` when that could not be read. Archived sessions, subagents and top-level sessions like this one are left out.
+\`kind\` is \`session\` for a plain session, \`workstream\` for a workstream orchestrator and \`agent\` for an agent a workstream started; an agent's \`workstreamId\` is its orchestrator's session id. \`waitingOn\` is \`permission\` when the session needs a tool approval, \`ask-user\` when it asked the user a question, null when it waits on neither, and \`unknown\` when that could not be read. Archived sessions, subagents and Personal Partner sessions like this one are left out.
 
 Set \`watching\` to list only the sessions you're watching. A page holds up to 25 items and can hold fewer, or none, while more remain; pass \`nextCursor\` back as \`cursor\` to read older work. Use ViewSession for one item's recent transcript.`,
   inputSchema: ListSessionsInputSchema,

@@ -468,6 +468,66 @@ function finalizeAnthropicHeaders(
   return { headers, config };
 }
 
+// Azure Foundry, the Claude API, and direct api.anthropic.com BYOK run the
+// preserved-thinking prefix check for models flagged with
+// `compactThroughLatestSignedThinking`: an edit before a signed thinking block
+// (a tool loaded mid-session, a re-rendered reminder, an evicted image)
+// rejects the whole request wherever enforcement applies, and Fable 5.2
+// enforces it on every account. `drop_block` discards only the stale blocks
+// instead. BYOK callers also set `forceThinkingBlockBinding` for routes that
+// already returned Anthropic's prefix-binding 400 (including unmapped custom
+// models and passthrough adaptive thinking).
+function shouldEnableThinkingBlockBinding({
+  apiProvider,
+  model,
+  directAnthropicEndpoint,
+  forceThinkingBlockBinding,
+}: {
+  apiProvider: ApiProvider | undefined;
+  model: ConfigureAnthropicRequestParams['model'];
+  directAnthropicEndpoint: boolean | undefined;
+  forceThinkingBlockBinding: boolean | undefined;
+}): boolean {
+  return (
+    forceThinkingBlockBinding === true ||
+    ((apiProvider === ApiProvider.AZURE_ANTHROPIC ||
+      apiProvider === ApiProvider.ANTHROPIC ||
+      directAnthropicEndpoint === true) &&
+      model?.compactThroughLatestSignedThinking === true)
+  );
+}
+
+function applyThinkingBlockBinding({
+  baseParams,
+  betaFlags,
+  config,
+}: {
+  baseParams: Record<string, unknown>;
+  betaFlags: string[];
+  config?: AnthropicRequestConfig;
+}): string[] {
+  const effectiveThinking =
+    typeof baseParams.thinking === 'object' && baseParams.thinking !== null
+      ? (baseParams.thinking as Record<string, unknown>)
+      : undefined;
+  if (effectiveThinking?.type !== 'adaptive') {
+    return betaFlags;
+  }
+  baseParams.thinking = {
+    ...effectiveThinking,
+    block_binding: { prefix_mismatch_behavior: 'drop_block' },
+  };
+  if (config?.thinking?.type === 'adaptive') {
+    config.thinking = {
+      ...config.thinking,
+      block_binding: { prefix_mismatch_behavior: 'drop_block' },
+    };
+  }
+  return betaFlags.includes(THINKING_BINDING_CONTROLS_BETA_FLAG)
+    ? betaFlags
+    : [...betaFlags, THINKING_BINDING_CONTROLS_BETA_FLAG];
+}
+
 /**
  * Configures Anthropic request with thinking/effort parameters and guards.
  *
@@ -493,6 +553,8 @@ export function configureAnthropicRequest(
     fallbackCreditToken,
     availableModelIds,
     thinkingDisplay,
+    directAnthropicEndpoint,
+    forceThinkingBlockBinding,
   } = params;
   const available = availableModelIds && new Set(availableModelIds);
   const refusalFallbackModels = (model?.refusalFallbackModels ?? []).filter(
@@ -526,11 +588,15 @@ export function configureAnthropicRequest(
     // Still merge extraBetaFlags: the request may carry beta-gated fields
     // (e.g. eager tool streaming) that require the header regardless of
     // thinking config.
-    return finalizeAnthropicHeaders(
-      baseHeaders,
-      { betaFlags: [] },
-      extraBetaFlags
-    );
+    const betaFlags = shouldEnableThinkingBlockBinding({
+      apiProvider,
+      model,
+      directAnthropicEndpoint,
+      forceThinkingBlockBinding,
+    })
+      ? applyThinkingBlockBinding({ baseParams, betaFlags: [] })
+      : [];
+    return finalizeAnthropicHeaders(baseHeaders, { betaFlags }, extraBetaFlags);
   } else {
     // Validate reasoning effort against model's supported efforts
     if (
@@ -538,9 +604,17 @@ export function configureAnthropicRequest(
       reasoningEffort !== ReasoningEffort.Off &&
       !model.reasoningEffort.supported.includes(reasoningEffort)
     ) {
+      const betaFlags = shouldEnableThinkingBlockBinding({
+        apiProvider,
+        model,
+        directAnthropicEndpoint,
+        forceThinkingBlockBinding,
+      })
+        ? applyThinkingBlockBinding({ baseParams, betaFlags: [] })
+        : [];
       return finalizeAnthropicHeaders(
         baseHeaders,
-        { betaFlags: [] },
+        { betaFlags },
         extraBetaFlags
       );
     }
@@ -607,29 +681,6 @@ export function configureAnthropicRequest(
     }
   }
 
-  // Azure Foundry and the Claude API run the preserved-thinking prefix check
-  // for these models: an edit before a signed thinking block (a tool loaded
-  // mid-session, a re-rendered reminder, an evicted image) rejects the whole
-  // request wherever enforcement applies, and Fable 5.2 enforces it on every
-  // account. `drop_block` discards only the stale blocks instead.
-  if (
-    (apiProvider === ApiProvider.AZURE_ANTHROPIC ||
-      apiProvider === ApiProvider.ANTHROPIC) &&
-    model?.compactThroughLatestSignedThinking &&
-    config.thinking?.type === 'adaptive'
-  ) {
-    config.thinking = {
-      ...config.thinking,
-      block_binding: { prefix_mismatch_behavior: 'drop_block' },
-    };
-    if (!config.betaFlags.includes(THINKING_BINDING_CONTROLS_BETA_FLAG)) {
-      config.betaFlags = [
-        ...config.betaFlags,
-        THINKING_BINDING_CONTROLS_BETA_FLAG,
-      ];
-    }
-  }
-
   // Custom output limits are ceilings, not replacements for smaller calls.
   if (customThinkingConfig?.maxOutputTokens != null) {
     baseParams.max_tokens = Math.min(
@@ -643,6 +694,24 @@ export function configureAnthropicRequest(
   // Apply config to base params
   if (config.thinking) {
     baseParams.thinking = config.thinking;
+  }
+
+  // Apply preserved-thinking block binding to the final effective thinking
+  // field so both model-generated and surviving passthrough adaptive configs
+  // share one wire shape and beta header.
+  if (
+    shouldEnableThinkingBlockBinding({
+      apiProvider,
+      model,
+      directAnthropicEndpoint,
+      forceThinkingBlockBinding,
+    })
+  ) {
+    config.betaFlags = applyThinkingBlockBinding({
+      baseParams,
+      betaFlags: config.betaFlags,
+      config,
+    });
   }
 
   // Anthropic requires `max_tokens > thinking.budget_tokens` for enabled

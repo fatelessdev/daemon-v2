@@ -33,12 +33,6 @@ export function isSideChatSession(tags?: readonly SessionTag[]): boolean {
   return isSideChatTurn(getSessionService().getCurrentSessionTags());
 }
 
-export function isReadOnlySession(): boolean {
-  return hasReadOnlySessionTag(
-    getSessionService().getCurrentSessionTags() ?? []
-  );
-}
-
 /**
  * {@link shouldAutoRejectPermissionRequest} for a session state captured
  * earlier, such as a durable Script's snapshot of the session that started it.
@@ -76,12 +70,9 @@ export function shouldAutoRejectPermissionRequestFor(state: {
  * their prompts to the connected parent/user.
  *
  * Autonomy-independent on purpose: the prompt is always cancelled here (never
- * left to hang against a missing approver). For ordinary delegated sessions,
- * `ToolExecutor` pairs the cancellation with a nudge at High so the session
- * keeps going, while below High the turn simply ends.
- *
- * Read-only cancellations are paired with a nudge at both Low and Off so the
- * session can recover while preserving its autonomy ceiling.
+ * left to hang against a missing approver), and `ToolExecutor` pairs the
+ * cancellation with a per-tool denial at every autonomy level so the session
+ * keeps going.
  *
  * Reads the session service on every call so the result reflects the session's
  * current flag/tags rather than a stale snapshot.

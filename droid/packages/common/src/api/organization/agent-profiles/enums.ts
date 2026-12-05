@@ -2,6 +2,7 @@
 export enum AgentProfileGroupSource {
   /** A WorkOS directory group synced from the organization's IdP. */
   Directory = 'directory',
+  Role = 'role',
 }
 
 /** Public `code` on agent profile errors, for clients to branch on. */

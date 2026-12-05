@@ -49,6 +49,7 @@ import {
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { BTW_FORK_REMINDER } from '@/services/btw/constants';
 import { getSettingsService } from '@/services/SettingsService';
+import { ENVIRONMENT_REFRESH_NOTICE } from '@/utils/constants';
 import { SessionPathRole } from '@/utils/enums';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import {
@@ -1060,8 +1061,8 @@ ${stateSection}`);
 
 /**
  * Whether a text block is a stand-alone reminder opening with `sentinel`,
- * meaning a newer block of the same family supersedes it and the transcript
- * may drop it. Family membership is the opening header alone
+ * meaning a snapshot block that code may drop or deduplicate without touching
+ * other content. Family membership is the opening header alone
  * ({@link isReminderWithSentinel}): a body may quote any header, since git
  * subjects and guideline files are repository bytes. Requiring exactly one
  * reminder wrapper that opens and closes the block excludes composite shapes
@@ -1198,21 +1199,20 @@ export function isStandaloneWorkspaceStateReminder(text: string): boolean {
 }
 
 /**
- * Families of stand-alone workspace reminders where a freshly collected
- * block supersedes every older one. Each family collapses independently: a
- * fresh environment block must not delete the newest workspace-state
- * snapshot, nor vice versa.
+ * Families of stand-alone workspace snapshot reminders. The refresh notice
+ * goes wherever the snapshot it introduces goes: left behind, it would claim
+ * a replacement that is no longer below it.
  */
-export const SUPERSEDABLE_REMINDER_FAMILIES: ReadonlyArray<
-  (text: string) => boolean
-> = Object.freeze([
-  isStandaloneSystemInfoReminder,
-  isStandaloneWorkspaceStateReminder,
-]);
+const SUPERSEDABLE_REMINDER_FAMILIES: ReadonlyArray<(text: string) => boolean> =
+  Object.freeze([
+    isStandaloneSystemInfoReminder,
+    isStandaloneWorkspaceStateReminder,
+    (text: string) => text === ENVIRONMENT_REFRESH_NOTICE,
+  ]);
 
 /**
  * Whether a text block belongs to any supersedable reminder family. Every
- * consumer that drops or deduplicates snapshot reminders (transcript
+ * consumer that drops or deduplicates snapshot reminders (summary
  * collapse, provider-switch serialization) must route through this so the
  * families cannot drift apart.
  */

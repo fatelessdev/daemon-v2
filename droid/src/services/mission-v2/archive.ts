@@ -30,6 +30,7 @@ import { locateRemoteSessions } from '@/services/machines/locate';
 import { isKnownStopped, isPausedDialFailure } from '@/services/machines/utils';
 import {
   listDaemonMissionV2Sessions,
+  readMissionStorageMode,
   resolveMissionAgentTarget,
 } from '@/services/mission-v2/agents';
 import {
@@ -40,7 +41,6 @@ import {
 } from '@/services/mission-v2/enums';
 import { MissionTargetError } from '@/services/mission-v2/errors';
 import { getMissionDelegationComputer } from '@/services/mission-v2/machines';
-import { getMissionStorageMode } from '@/services/mission-v2/mode';
 import { isListedMissionAgentInTurn } from '@/services/mission-v2/roster';
 import type {
   MissionAgentArchiveSync,
@@ -103,7 +103,7 @@ async function findArchivedMissionAgent(
     return undefined;
   }
   if (
-    getMissionStorageMode(identity) === MissionStorageMode.SyncOffSingleMachine
+    readMissionStorageMode(identity) === MissionStorageMode.SyncOffSingleMachine
   ) {
     return undefined;
   }
@@ -166,7 +166,7 @@ export async function syncMissionAgentArchive(
   { archived }: { archived: boolean }
 ): Promise<MissionAgentArchiveSync> {
   if (
-    getMissionStorageMode(identity) === MissionStorageMode.SyncOffSingleMachine
+    readMissionStorageMode(identity) === MissionStorageMode.SyncOffSingleMachine
   ) {
     return { synced: true };
   }

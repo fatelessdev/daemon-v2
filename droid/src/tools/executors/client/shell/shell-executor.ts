@@ -174,8 +174,6 @@ interface ExecuteResult {
   startToken?: string;
   /** For the owner of a background `pid`: its launch's release. */
   release?: () => void;
-  exitCode?: number | null;
-  signal?: string;
 }
 
 interface ProcessEvents {
@@ -790,34 +788,22 @@ export class ShellExecutor {
                 found: outputFileExists,
                 size: outputFileSize,
               });
-              return {
+            } else {
+              logWarn('[Tool] Background process exited during startup', {
                 pid: subprocess.pid,
-                isComplete: true,
-                isBackground: true,
-                outputFile,
-                startedAt,
-                exitCode,
-              };
+                exitCode: exitCode ?? undefined,
+                signal: exitSignal ?? undefined,
+                path: outputFile,
+                found: outputFileExists,
+                size: outputFileSize,
+              });
             }
-
-            // Non-zero exit - log diagnostics for debugging
-            logWarn('[Tool] Background process exited during startup', {
-              pid: subprocess.pid,
-              exitCode: exitCode ?? undefined,
-              signal: exitSignal ?? undefined,
-              path: outputFile,
-              found: outputFileExists,
-              size: outputFileSize,
-            });
-
             return {
               pid: subprocess.pid,
               isComplete: true,
               isBackground: true,
               outputFile,
               startedAt,
-              exitCode,
-              ...(exitSignal ? { signal: exitSignal } : {}),
             };
           }
         }

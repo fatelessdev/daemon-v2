@@ -221,7 +221,7 @@ export async function refreshGrant(
       reason === McpOAuthRefreshFailureReason.InvalidClient ||
       reason === McpOAuthRefreshFailureReason.InvalidGrant
     ) {
-      onGrantRejected?.(reason);
+      onGrantRejected?.(reason, error);
       await clearTokensIfCurrent(grantStore, currentSnapshot);
       return false;
     }

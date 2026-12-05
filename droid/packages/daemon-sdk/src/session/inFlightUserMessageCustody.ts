@@ -25,11 +25,17 @@ interface InFlightUserMessage {
   acknowledge(): void;
   /** The RPC resolved or failed, so this request is no longer in flight. */
   release(): void;
+  /**
+   * The RPC resolved but session state shows nothing of the prompt, so the
+   * request stays held until the daemon's notification answers it.
+   */
+  keepUntilSettled(): void;
 }
 
 interface HeldRequest extends HeldUserMessage {
   acknowledged: boolean;
   settled: boolean;
+  keptAfterResponse: boolean;
 }
 
 /**
@@ -46,10 +52,13 @@ interface HeldRequest extends HeldUserMessage {
  * what the request carried, so a hand-back that beats the response returns
  * it.
  *
- * A request is held only while its RPC is in flight. Once the RPC resolves,
+ * A request is held while its RPC is in flight. Once the RPC resolves,
  * the prompt is what session state shows of it, a queue entry or an idle
  * submit's optimistic message, which reloads, rollbacks and the user change
- * without telling this class.
+ * without telling this class. An idle submit with no optimistic message
+ * shows nowhere until its turn starts, so its request stays held until one
+ * of those notifications answers it, a load shows its turn, its session's
+ * process exits or its session closes.
  *
  * Only the notification's own session can settle a request, since request
  * ids are caller-supplied and a session may reuse another's.
@@ -73,6 +82,7 @@ export class InFlightUserMessageCustody {
       ...message,
       acknowledged: false,
       settled: false,
+      keptAfterResponse: false,
     };
     const requests = this.sessions.get(sessionId) ?? new Map();
     requests.set(requestId, held);
@@ -90,7 +100,27 @@ export class InFlightUserMessageCustody {
           this.release(sessionId, requestId);
         }
       },
+      keepUntilSettled: () => {
+        held.keptAfterResponse = true;
+      },
     };
+  }
+
+  /**
+   * Releases the requests held past their response, all of them or those
+   * whose turn is among `turnIds`: no notification will answer them.
+   */
+  releaseKept(sessionId: string, turnIds?: ReadonlySet<string>): void {
+    for (const [requestId, held] of this.sessions.get(sessionId) ?? []) {
+      if (held.keptAfterResponse && (!turnIds || turnIds.has(held.turnId))) {
+        this.release(sessionId, requestId);
+      }
+    }
+  }
+
+  /** The session closed, so nothing will answer what it still holds. */
+  forget(sessionId: string): void {
+    this.sessions.delete(sessionId);
   }
 
   /** The prompts this notification handed back unsent, whole. */
@@ -135,7 +165,10 @@ export class InFlightUserMessageCustody {
           ? named ||
             (drainedRequestIds
               ? drainedRequestIds.includes(requestId)
-              : drainsQueue && held.drainedByStop && held.acknowledged)
+              : drainsQueue &&
+                held.drainedByStop &&
+                held.acknowledged &&
+                !held.keptAfterResponse)
           : named || createdMessageId === held.turnId;
       if (!settled) {
         continue;

@@ -566,6 +566,19 @@ export function truncateEndByDisplayWidth(
   return displayWidth(slice) + 1 > targetWidth ? '…' : `${slice}…`;
 }
 
+/**
+ * The dashes a rule `width` columns wide draws on either side of `label`
+ * centered on it, a space apart from it.
+ */
+export function getCenteredRuleDashes(
+  width: number,
+  label: string
+): { before: number; after: number } {
+  const dashes = Math.max(0, width - displayWidth(label) - 2);
+  const before = Math.floor(dashes / 2);
+  return { before, after: dashes - before };
+}
+
 export function padEndByDisplayWidth(
   text: string,
   targetWidth: number,

@@ -13,6 +13,17 @@ export enum McpOAuthVaultConnectionStatus {
   Ineligible = 'ineligible',
 }
 
+/**
+ * Where a server in the member's catalog comes from. Readers treat a value
+ * they do not know as absent.
+ */
+export enum McpOAuthVaultServerOrigin {
+  /** The organization catalog. */
+  Org = 'org',
+  /** One of the member's user servers (cloud). */
+  Personal = 'personal',
+}
+
 export enum McpOAuthVaultPath {
   Token = '/api/mcp/vault/token',
   Servers = '/api/mcp/vault/servers',
@@ -55,10 +66,21 @@ export enum McpOAuthVaultErrorCode {
   /** The provider refused the client; a connect with `freshClient` registers a new one. */
   ClientRejected = 'client_rejected',
   /**
+   * The provider refused the organization OAuth client an admin set; an admin
+   * checks it. A connect with `freshClient` skips it until an admin saves it
+   * again.
+   */
+  OrgClientRejected = 'org_client_rejected',
+  /**
    * The authorization server is not the one the organization OAuth client
    * was first used with; an admin saves the client again.
    */
   ClientIssuerMismatch = 'client_issuer_mismatch',
+  /**
+   * An organization OAuth client write named a server URL that is no longer
+   * the catalog URL of that server name; the admin reloads and checks it.
+   */
+  ServerChanged = 'server_changed',
   ExchangeFailed = 'exchange_failed',
   RedirectUriNotAllowed = 'redirect_uri_not_allowed',
   /**
@@ -66,6 +88,12 @@ export enum McpOAuthVaultErrorCode {
    * the same callback can be sent again.
    */
   ProviderUnreachable = 'provider_unreachable',
+  /**
+   * The MCP server offers no client Factory can use (no organization OAuth
+   * client, no CIMD, and no or a refused DCR); an organization admin adds an
+   * OAuth client.
+   */
+  NeedsAdminSetup = 'needs_admin_setup',
 }
 
 /** Why Prem answers `Ineligible` for a server. */

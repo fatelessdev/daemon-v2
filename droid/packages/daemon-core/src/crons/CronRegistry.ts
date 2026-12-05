@@ -15,7 +15,7 @@ import { withFileLockSync } from '@factory/runtime/file-lock';
 import { sanitizePathToDirectoryName } from '@factory/runtime/session-paths';
 import { isRunnableCron, isUserVisibleCron } from '@factory/utils/crons';
 
-import type { CronRecordPatch } from './types';
+import type { CronLifetimeFacts, CronRecordPatch } from './types';
 
 interface CronRegistryOptions {
   cronsDir: string;
@@ -43,6 +43,14 @@ const CRON_DAEMON_METRIC = 'daemon_cron_operation_count';
 /** When a cron expires; one without a lifetime never does. */
 export function cronExpiryMs(cron: CronRecord): number {
   return cron.expiresAt === undefined ? Infinity : Date.parse(cron.expiresAt);
+}
+
+/**
+ * A recurring automation stands until its automation is cancelled, so no
+ * session lifetime bounds it the way it bounds a forgotten loop.
+ */
+export function isStandingCron(cron: CronLifetimeFacts): boolean {
+  return cron.schedule.recurring && cron.source === 'automation';
 }
 
 function createCronId(): string {
@@ -134,10 +142,15 @@ export class CronRegistry {
 
   /**
    * When a session cron created or touched by the user now expires. A
-   * one-shot ends with its only fire, so only recurring crons get a lifetime.
+   * one-shot ends with its only fire and a standing cron runs until it is
+   * cancelled, so only the other recurring crons get a lifetime.
    */
-  sessionCronExpiresAt(schedule: { recurring: boolean }): string | undefined {
-    if (this.sessionCronLifetimeMs === undefined || !schedule.recurring) {
+  sessionCronExpiresAt(cron: CronLifetimeFacts): string | undefined {
+    if (
+      this.sessionCronLifetimeMs === undefined ||
+      !cron.schedule.recurring ||
+      isStandingCron(cron)
+    ) {
       return undefined;
     }
     return new Date(Date.now() + this.sessionCronLifetimeMs).toISOString();
@@ -147,8 +160,17 @@ export class CronRegistry {
    * A loop written without an expiry (by a core with no lifetime, or by an
    * older daemon) still expires here, counted from its creation, because this
    * registry's daemon is the one that fires it and keeps the computer waking.
+   * A standing cron an older daemon gave a loop's lifetime loses it instead,
+   * unless it already ended: an expired or cancelled cron stays ended.
    */
   private boundLifetime(cron: CronRecord): CronRecord {
+    if (isStandingCron(cron)) {
+      if (cron.expiresAt === undefined || !isUserVisibleCron(cron)) {
+        return cron;
+      }
+      const { expiresAt: _lifetime, ...standing } = cron;
+      return standing;
+    }
     if (
       this.sessionCronLifetimeMs === undefined ||
       !cron.schedule.recurring ||
@@ -185,7 +207,7 @@ export class CronRegistry {
       },
       runPolicy: params.runPolicy ?? { whenSessionInactive: 'hold' },
       payload: params.payload,
-      expiresAt: this.sessionCronExpiresAt(params.schedule),
+      expiresAt: this.sessionCronExpiresAt(params),
     });
 
     this.withWriteLock(() => this.writeCron(cron));

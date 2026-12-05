@@ -13,17 +13,15 @@ import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { CollapsedToolGroupComponent } from '@/components/CollapsedToolGroup';
-import { NeverRunRowKind } from '@/components/enums';
+import { CallStopKind, NeverRunRowKind } from '@/components/enums';
 import { InlineImages } from '@/components/InlineImages';
-import {
-  getNeverRunReason,
-  isProposalToolName,
-} from '@/components/toolHeaderState';
+import { getCallStop, isProposalToolName } from '@/components/toolHeaderState';
 import { FileChangeToolDisplay } from '@/components/tools/file-change/FileChangeToolDisplay';
 import type { FileChangeDisplayInput } from '@/components/tools/file-change/types';
 import { getFileChangePresentation } from '@/components/tools/file-change/utils';
 import {
   describeToolCall,
+  getExecuteSearchOverrides,
   getToolComponent,
 } from '@/components/tools/registry';
 import { ToolHeaderRenderMode } from '@/components/tools/registry/enums';
@@ -100,6 +98,8 @@ interface UnifiedToolDisplayProps {
   listAllResults?: boolean;
   /** Under `hideHeader`, still draws the header's input, muted. */
   showHeaderInput?: boolean;
+  /** See ToolComponentProps.outputLineLimit. */
+  outputLineLimit?: number;
 }
 
 export function UnifiedToolDisplay({
@@ -128,6 +128,7 @@ export function UnifiedToolDisplay({
   isScriptOwned,
   listAllResults,
   showHeaderInput,
+  outputLineLimit,
 }: UnifiedToolDisplayProps) {
   const viewLevel = useTranscriptViewLevel();
   const shellSearchDialect = useTranscriptShellSearchDialect();
@@ -265,11 +266,11 @@ export function UnifiedToolDisplay({
     hideHeader,
     shellSearchDialect,
   };
-  const displayOverrides =
-    canResolveDisplayOverride &&
-    (toolName !== TOOL_LLM_ID_EXECUTE || searchDisplayEnabled)
-      ? baseToolComponent.getDisplayOverrides?.(displayOverrideProps)
-      : undefined;
+  const displayOverrides = canResolveDisplayOverride
+    ? toolName === TOOL_LLM_ID_EXECUTE
+      ? getExecuteSearchOverrides(displayOverrideProps)
+      : baseToolComponent.getDisplayOverrides?.(displayOverrideProps)
+    : undefined;
   const displayOverride =
     !searchDisplayEnabled && toolName === TOOL_LLM_ID_EXECUTE
       ? undefined
@@ -311,7 +312,7 @@ export function UnifiedToolDisplay({
   // and a settled chain that never ran keeps it so its rows claim no run.
   const neverRan =
     effectiveBaseResult === undefined &&
-    getNeverRunReason({ status, executionPhase, isError }) !== undefined;
+    getCallStop({ status, executionPhase, isError }) !== undefined;
   const searchRowOverrides =
     hideHeader || isAwaitingPermission || neverRan
       ? undefined
@@ -414,6 +415,15 @@ export function UnifiedToolDisplay({
       ? ToolHeaderRenderMode.Confirmation
       : ToolHeaderRenderMode.Standard;
 
+  const inputOnly = hideHeader && showHeaderInput;
+  const headerContext = {
+    headerWidth: getToolDisplayHeaderWidth(contentWidth),
+    renderMode: headerRenderMode,
+    isAwaitingPermission,
+    renderRegion,
+    viewLevel,
+    inputOnly,
+  };
   const presentation = describeToolCall(
     {
       toolName: displayToolName,
@@ -424,28 +434,48 @@ export function UnifiedToolDisplay({
       displayResult: effectiveResult,
       isError: effectiveIsError,
     },
-    {
-      headerWidth: getToolDisplayHeaderWidth(contentWidth),
-      renderMode: headerRenderMode,
-      isAwaitingPermission,
-      renderRegion,
-      viewLevel,
-      inputOnly: hideHeader && showHeaderInput,
-    }
+    headerContext
   );
+  // An opened shell search sits under a row that already names the search, so
+  // its input line shows the command it ran, as an opened command does.
+  const commandInput =
+    inputOnly && sanitizedDisplayOverride && toolName === TOOL_LLM_ID_EXECUTE
+      ? describeToolCall(
+          {
+            toolName,
+            input: sanitizedToolInput,
+            status,
+            executionPhase,
+            result,
+            displayResult: effectiveResult,
+            isError: effectiveIsError,
+          },
+          headerContext
+        )
+      : undefined;
+  const shellPresentation = commandInput
+    ? { ...presentation, label: commandInput.label, parts: commandInput.parts }
+    : presentation;
   // The shell draws the interruption notice itself; the tool's own row for a
   // call that never ran, or the host's answer, goes in its body. A hook's
   // reason can echo the call's own input, so it keeps no styling or links.
   const { neverRunRow } = presentation;
-  const ownRowReason =
-    neverRunRow?.kind === NeverRunRowKind.OwnRow
-      ? sanitizeTerminalDisplayText(neverRunRow.reason, { stripSgr: true })
-      : undefined;
+  const ownRowStop =
+    neverRunRow?.kind !== NeverRunRowKind.OwnRow
+      ? undefined
+      : neverRunRow.stop.kind === CallStopKind.Interrupted
+        ? neverRunRow.stop
+        : {
+            ...neverRunRow.stop,
+            reason: sanitizeTerminalDisplayText(neverRunRow.stop.reason, {
+              stripSgr: true,
+            }),
+          };
   const bodyResult = bodyAnswer(effectiveResult, effectiveIsError);
   const shouldRenderResult =
     effectiveResult !== undefined ||
     hasProgressUpdates ||
-    ownRowReason !== undefined ||
+    ownRowStop !== undefined ||
     (!defersEmptyPendingResult &&
       (status === ToolCallStatus.Pending ||
         status === ToolCallStatus.Executing));
@@ -474,7 +504,7 @@ export function UnifiedToolDisplay({
       contentWidth={contentWidth}
     >
       <ToolDisplayShell
-        presentation={presentation}
+        presentation={shellPresentation}
         isApprovalPreview={isApprovalPreview}
         hideHeader={hideHeader}
         showHeaderInput={showHeaderInput}
@@ -528,7 +558,8 @@ export function UnifiedToolDisplay({
                 showInputOnlyResult,
                 isScriptOwned,
                 listAllResults,
-                neverRunReason: ownRowReason,
+                callStop: ownRowStop,
+                outputLineLimit,
               })
             : toolComponent.renderResult({
                 toolUseId,
@@ -539,7 +570,7 @@ export function UnifiedToolDisplay({
                 progressUpdates: sanitizedProgressUpdates,
                 hideHeader,
                 isApprovalPreview,
-                neverRunReason: ownRowReason,
+                callStop: ownRowStop,
               }))
         )}
         {images && <InlineImages images={images} maxCols={resultWidth} />}

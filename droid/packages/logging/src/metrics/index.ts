@@ -5,8 +5,11 @@ import { LogOptions } from '../metadata/types';
 import { getRequestStore } from '../requestLocal';
 import { TelemetryClient } from '../telemetryClient';
 import { getExecutionEnvironment, getOtelCorrelationTags } from '../utils';
-import { AggregatedMetricKind } from './enums';
+import { AggregatedMetricKind, Metric } from './enums';
 import { AggregatedMetricsSink, MetricLabels } from './types';
+
+import type { DependencyMetricsOptions } from './types';
+import type { ExternalDependency } from '@factory/common/shared';
 
 export { METRICS_PREFIX } from '../constants';
 
@@ -143,5 +146,58 @@ export class Metrics {
     options?: LogOptions
   ): void {
     Metrics.emit(AggregatedMetricKind.Histogram, name, value, labels, options);
+  }
+}
+
+/** Shared HTTP/dependency status-code classification and latency recording. */
+function recordStatusMetrics(
+  metrics: { latency: Metric; error: Metric; success: Metric },
+  code: number,
+  latency: number,
+  metricLabels: MetricLabels = {},
+  recorder: Pick<typeof Metrics, 'recordHistogram' | 'addToCounter'> = Metrics
+): void {
+  const statusCode = code || 500;
+  const labels = {
+    status: statusCode.toString(),
+    error: statusCode > 399 ? 'true' : 'false',
+    ...metricLabels,
+  };
+  recorder.recordHistogram(metrics.latency, latency, labels);
+  if (statusCode >= 400) {
+    recorder.addToCounter(metrics.error, 1, labels);
+  } else if (statusCode >= 200 && statusCode <= 299) {
+    recorder.addToCounter(metrics.success, 1, labels);
+  }
+}
+
+/** Shared dependency timing owner; records metadata without reading response bodies. */
+export async function runWithDependencyMetrics<T>(
+  fn: () => Promise<T>,
+  dependency: ExternalDependency,
+  options?: DependencyMetricsOptions<T>
+): Promise<T> {
+  const startTime = performance.now();
+  const labels = { ...options?.labels, deps: dependency };
+  Metrics.addToCounter(Metric.DEPENDENCY_REQUEST_COUNT, 1, labels);
+  let statusCode = 500;
+  try {
+    const value = await fn();
+    statusCode = options?.responseStatus?.(value) ?? 200;
+    return value;
+  } catch (error) {
+    statusCode = options?.errorStatus?.(error) ?? 500;
+    throw error;
+  } finally {
+    recordStatusMetrics(
+      {
+        latency: Metric.DEPENDENCY_REQUEST_LATENCY,
+        error: Metric.DEPENDENCY_REQUEST_ERROR,
+        success: Metric.DEPENDENCY_REQUEST_SUCCESS,
+      },
+      statusCode,
+      performance.now() - startTime,
+      labels
+    );
   }
 }

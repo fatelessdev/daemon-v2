@@ -1,3 +1,4 @@
+import { EnvironmentError } from '@factory/environment';
 import {
   EnvironmentVariable,
   TEST_DEFAULTS,
@@ -137,19 +138,7 @@ function resolveAutoUpdateEnabled(
   return buildDefines.autoUpdateEnabled ?? true;
 }
 
-/**
- * Resolves airgap mode from build defines and the environment: a build-time
- * `__FACTORY_AIRGAP_ENABLED__` define wins; otherwise the
- * FACTORY_AIRGAP_ENABLED flag decides. Pure and cheap, so pre-render
- * surfaces (the Header snapshot) may call it directly; `environment.ts`
- * consumes the same resolution, keeping the two views identical by
- * construction.
- */
-export function resolveAirgapEnabled(
-  source: NodeJS.ProcessEnv,
-  buildDefines: Partial<typeof BUILD_DEFINES> = BUILD_DEFINES
-): boolean {
-  if (buildDefines.airgapEnabled === true) return true;
+function isAirgapRequested(source: NodeJS.ProcessEnv): boolean {
   return isEnvFlagEnabled(
     (
       resolveValue({
@@ -159,6 +148,42 @@ export function resolveAirgapEnabled(
       }) ?? ''
     ).toLowerCase()
   );
+}
+
+/**
+ * Resolves airgap mode. A build compiled with `--airgap`
+ * (`__FACTORY_AIRGAP_ENABLED__`) is the airgap distribution and is always
+ * airgapped. Every other release build reports usage to Factory, so the
+ * FACTORY_AIRGAP_ENABLED flag turns airgap on only in a source checkout (dev
+ * runs, tests). Pure and cheap, so pre-render surfaces (the Header snapshot)
+ * may call it directly; `environment.ts` consumes the same resolution,
+ * keeping the two views identical by construction.
+ */
+export function resolveAirgapEnabled(
+  source: NodeJS.ProcessEnv,
+  buildDefines: Partial<typeof BUILD_DEFINES> = BUILD_DEFINES
+): boolean {
+  if (buildDefines.airgapEnabled === true) return true;
+  return !isReleaseBuild(buildDefines) && isAirgapRequested(source);
+}
+
+/**
+ * Refuses FACTORY_AIRGAP_ENABLED on a build that cannot honor it: starting
+ * anyway would run with the usage reporting the operator asked to turn off.
+ * The process entry and the environment load both call this.
+ */
+export function assertAirgapSupported(
+  source: NodeJS.ProcessEnv,
+  buildDefines: Partial<typeof BUILD_DEFINES> = BUILD_DEFINES
+): void {
+  if (
+    isAirgapRequested(source) &&
+    !resolveAirgapEnabled(source, buildDefines)
+  ) {
+    throw new EnvironmentError(
+      'FACTORY_AIRGAP_ENABLED is set, but this build of Droid does not support Airgap Mode: standard builds always report usage to Factory. Unset FACTORY_AIRGAP_ENABLED, or install the Factory airgap distribution if your organization is licensed for airgap deployments.'
+    );
+  }
 }
 
 /**

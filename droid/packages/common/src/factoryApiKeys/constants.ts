@@ -1,12 +1,14 @@
 import { EVAL_RUN_MAX_AGE_MS } from '../api/evaluations/constants';
+import { AuditEventType } from '../api/organization/audit/enums';
 import { SESSION_METADATA_SESSIONS_PATH } from '../api/v0/reporting/constants';
 import { SESSION_METADATA_QUERY_KEYS } from '../api/v0/reporting/schema';
 import { OrgKeyRole, OrgKeyRolePermission, FactoryApiKeySource } from './enums';
 
 import type { OrgKeyRoleDefinition } from './types';
 
-export const ORG_KEY_ROLE_READ_AUDIT_EVENT = 'purpose_bound_api_key_read';
-export const ORG_KEY_ROLE_COMMAND_AUDIT_EVENT = 'org_key_role_command';
+export const ORG_KEY_ROLE_READ_AUDIT_EVENT = AuditEventType.OrgKeyRoleRead;
+export const ORG_KEY_ROLE_COMMAND_AUDIT_EVENT =
+  AuditEventType.OrgKeyRoleCommand;
 
 /** Fixed, credential-free denial text shared by issuers and safe UI error parsing. */
 export const API_KEY_DENIAL_MESSAGES = {
@@ -130,6 +132,28 @@ const AGENT_HUB_APPROVE_OPERATIONS = [
   AGENT_HUB_COMMAND_HANDSHAKE_OPERATION,
 ];
 
+/** The organization's user list, the one route Users read grants. */
+export const AGENT_HUB_USERS_READ_PATH = '/api/v0/organization/users';
+
+/** User list include flags a Users read key is refused, even when `false`. */
+export const AGENT_HUB_USERS_READ_REFUSED_QUERY_KEYS = [
+  'includeRole',
+  'includeStatus',
+  'includeGroups',
+] as const;
+
+/**
+ * The organization's user list, on top of Read. Its include flags are allowed
+ * here only so the route can refuse them with a specific 400.
+ */
+const AGENT_HUB_USERS_READ_OPERATIONS = [
+  {
+    methods: ['GET'],
+    path: AGENT_HUB_USERS_READ_PATH,
+    queryKeys: ['limit', 'cursor', ...AGENT_HUB_USERS_READ_REFUSED_QUERY_KEYS],
+  },
+];
+
 /** One org key role registry; the backend centrally enforces these policies. */
 export const ORG_KEY_ROLES: readonly OrgKeyRoleDefinition[] = [
   {
@@ -195,6 +219,13 @@ export const ORG_KEY_ROLES: readonly OrgKeyRoleDefinition[] = [
           flag: ORG_KEY_ROLE_FLAGS.AgentHubApprove,
           requires: [OrgKeyRolePermission.Read],
           operations: AGENT_HUB_APPROVE_OPERATIONS,
+        },
+        [OrgKeyRolePermission.UsersRead]: {
+          flag: ORG_KEY_ROLE_FLAGS.AgentHub,
+          requires: [OrgKeyRolePermission.Read],
+          operations: AGENT_HUB_USERS_READ_OPERATIONS,
+          // Its only route is root-only, so a sub-organization key could never use it.
+          rootOrgOnly: true,
         },
       },
       tier: 'paid',

@@ -21,6 +21,7 @@ export {
   mayContainJsonString,
   mergeAgentTurnOutcomeRecord,
   openTranscriptForRead,
+  openTranscriptForReadSync,
   parseAgentTurnOutcomeRecord,
   parseTranscriptMessageRecord,
   parseTranscriptMessageRecordBuffer,

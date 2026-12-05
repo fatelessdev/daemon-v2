@@ -14,10 +14,11 @@ import {
 import { getTaskInvocationRootSessionId } from '@/services/task-invocations/taskInvocationStore';
 
 const DROID_WHOLE_PROCESS_SANDBOX_ENV_PREFIX = 'DROID_WHOLE_PROCESS_SANDBOX_';
-/** Runtime-settings markers no tool child inherits, in upper case. */
+/** Runtime-settings markers removed from prepared command environments, in upper case. */
 export const TOOL_CHILD_RUNTIME_SETTINGS_ENV_KEYS: ReadonlySet<string> =
   new Set([
     EnvironmentVariable.FACTORY_RUNTIME_SETTINGS_PATH,
+    EnvironmentVariable.FACTORY_LAUNCH_TELEMETRY_OFF,
     ...RUNTIME_SETTINGS_AUTHORITY_ENV_KEYS,
   ]);
 

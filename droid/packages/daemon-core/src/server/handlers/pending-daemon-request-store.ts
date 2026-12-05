@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-import { DaemonDroidEvent } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  DaemonDroidEvent,
+  type DaemonLoadSessionResult,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   SessionNotificationType,
   ToolConfirmationType,
@@ -1100,6 +1103,52 @@ export class PendingDaemonRequestStore {
           bufferedAnswer: record.bufferedAnswer,
         }),
       }));
+  }
+
+  /**
+   * The prompts `sessionId` waits on, as a page lists them: every one held
+   * unanswered, of each kind. A kind with none is listed as undefined, so it
+   * clears the list of it the agent made at its cut.
+   */
+  getUnansweredPrompts(sessionId: string) {
+    const prompts: Pick<
+      DaemonLoadSessionResult,
+      | 'pendingAskUserRequests'
+      | 'pendingPermissions'
+      | 'pendingPickOptionsRequests'
+    > = {
+      pendingAskUserRequests: undefined,
+      pendingPermissions: undefined,
+      pendingPickOptionsRequests: undefined,
+    };
+    for (const requestId of this.bySessionId.get(sessionId) ?? []) {
+      const record = this.byRequestId.get(requestId);
+      if (!record || record.bufferedAnswer !== undefined) continue;
+      const { payload } = record;
+      switch (payload.method) {
+        case DaemonDroidEvent.ASK_USER:
+          (prompts.pendingAskUserRequests ??= []).push({
+            requestId,
+            ...payload.params,
+          });
+          break;
+        case DaemonDroidEvent.REQUEST_PERMISSION:
+          (prompts.pendingPermissions ??= []).push({
+            requestId,
+            ...payload.params,
+          });
+          break;
+        case DaemonDroidEvent.PICK_OPTIONS:
+          (prompts.pendingPickOptionsRequests ??= []).push({
+            requestId,
+            ...payload.params,
+          });
+          break;
+        default:
+          payload satisfies never;
+      }
+    }
+    return prompts;
   }
 
   private notifyTransition(

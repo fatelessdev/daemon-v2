@@ -1,15 +1,19 @@
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { sendCompletion } from '@factory/droid-core/llms/client/sendMessage';
 import {
-  LLMEmptyResponseError,
   isContentModerationError,
   isContextLimitError,
+  isFactoryManagedBillingOrAuthError,
   isRequestTooLargeError,
   LLMContentModerationError,
+  LLMEmptyResponseError,
   LLMOutputDegenerationError,
 } from '@factory/droid-core/llms/errors';
 import { LanguageModelFinishReason } from '@factory/droid-core/streaming/enums';
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  isCustomModelID,
+  ReasoningEffort,
+} from '@factory/droid-sdk-core/protocol/llm';
 import { serializeConversation } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
@@ -48,8 +52,12 @@ const CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP = 8000;
  */
 export function resolveSummaryModel(): {
   requestedModelId: string;
+  sessionModelId: string;
+  isRequestedCustomModel: boolean;
+  isSessionCustomModel: boolean;
   requestedReasoningEffort: ReasoningEffort;
   customModelMaxOutputTokens: number | undefined;
+  sessionCustomModelMaxOutputTokens: number | undefined;
 } {
   const settingsService = getSettingsService();
   const sessionService = getSessionService();
@@ -59,16 +67,22 @@ export function resolveSummaryModel(): {
   } = resolveTurnModelContext(sessionService);
   const requestedModelId =
     settingsService.resolveSummaryModelId(currentSessionModel);
-  const customModel = findCustomModel(
-    requestedModelId,
-    settingsService.getCustomModels()
-  );
+  const customModels = settingsService.getCustomModels();
+  const resolveCustomOutputCap = (modelId: string): number | undefined => {
+    const customModel = findCustomModel(modelId, customModels);
+    return customModel
+      ? customModel.maxOutputTokens || CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP
+      : undefined;
+  };
   return {
     requestedModelId,
+    sessionModelId: currentSessionModel,
+    isRequestedCustomModel: isCustomModelID(requestedModelId),
+    isSessionCustomModel: isCustomModelID(currentSessionModel),
     requestedReasoningEffort,
-    customModelMaxOutputTokens: customModel
-      ? customModel.maxOutputTokens || CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP
-      : undefined,
+    customModelMaxOutputTokens: resolveCustomOutputCap(requestedModelId),
+    sessionCustomModelMaxOutputTokens:
+      resolveCustomOutputCap(currentSessionModel),
   };
 }
 
@@ -202,8 +216,12 @@ Remember to wrap your final summary in <summary> tags.`;
     const sessionService = getSessionService();
     const {
       requestedModelId,
+      sessionModelId,
+      isRequestedCustomModel,
+      isSessionCustomModel,
       requestedReasoningEffort,
       customModelMaxOutputTokens,
+      sessionCustomModelMaxOutputTokens,
     } = resolveSummaryModel();
 
     // Resolve any custom-model max-output cap up-front so we don't blow past
@@ -224,15 +242,7 @@ Remember to wrap your final summary in <summary> tags.`;
     });
     const providerRoutingOperation = {};
 
-    // Neutral labels keep the transcript prompt from tripping the requested
-    // model's trajectory-format refusal classifier; harmless prose for any
-    // fallback model the attempt may rotate to.
-    const neutralLabels = usesNeutralTranscriptSerialization(
-      resolveEffectiveModelId(
-        requestedModelId,
-        settingsService.getCustomModels()
-      )
-    );
+    const customModels = settingsService.getCustomModels();
 
     // Build the ordered attempt ladder once. Two failure modes share one
     // root class and feed the same escalation:
@@ -253,18 +263,31 @@ Remember to wrap your final summary in <summary> tags.`;
       abbreviateTools?: boolean;
     };
 
-    const summaryAttempts: SummaryAttempt[] = [
-      { modelId: requestedModelId },
-      { modelId: requestedModelId, reasoningEffort: ReasoningEffort.None },
-      ...(fallbackModelId
-        ? [{ modelId: fallbackModelId, reasoningEffort: ReasoningEffort.None }]
+    const buildSummaryAttempts = (
+      primaryModelId: string,
+      escalationFallbackModelId?: string
+    ): SummaryAttempt[] => [
+      { modelId: primaryModelId },
+      { modelId: primaryModelId, reasoningEffort: ReasoningEffort.None },
+      ...(escalationFallbackModelId
+        ? [
+            {
+              modelId: escalationFallbackModelId,
+              reasoningEffort: ReasoningEffort.None,
+            },
+          ]
         : []),
       {
-        modelId: fallbackModelId ?? requestedModelId,
+        modelId: escalationFallbackModelId ?? primaryModelId,
         reasoningEffort: ReasoningEffort.None,
         abbreviateTools: true,
       },
     ];
+
+    const summaryAttempts: SummaryAttempt[] = buildSummaryAttempts(
+      requestedModelId,
+      fallbackModelId
+    );
     const finalAttemptModelId = fallbackModelId ?? requestedModelId;
 
     // Bound the transcript to what the model can take in one request before
@@ -311,6 +334,12 @@ Remember to wrap your final summary in <summary> tags.`;
         customInstructions,
         inputLimit,
       });
+      // Resolve neutral transcript serialization from the attempt's own
+      // effective model so BYOK fallback retains model-specific refusal
+      // compatibility (e.g., a custom Fable 5 model falling back from Sonnet).
+      const neutralLabels = usesNeutralTranscriptSerialization(
+        resolveEffectiveModelId(attempt.modelId, customModels)
+      );
       const prepared: PreparedInput = {
         userContent: buildUserContent({
           transcript: serializeConversation(input.messages, {
@@ -472,6 +501,37 @@ Remember to wrap your final summary in <summary> tags.`;
           // outer handler; anything else (auth, 5xx, invalid request) is
           // fatal. The rethrow sits in its own block so it never shares a
           // scope with a log call (factory/no-log-exception-with-throw).
+          // When a BYOK session uses a Factory-managed compactionModel setting
+          // and Factory rejects it with a 402/auth error (e.g. no active
+          // Factory subscription), fall back to the session's active BYOK
+          // model instead of crashing compaction.
+          if (
+            isSessionCustomModel &&
+            !isRequestedCustomModel &&
+            attempt.modelId !== sessionModelId &&
+            isFactoryManagedBillingOrAuthError(error)
+          ) {
+            if (sessionCustomModelMaxOutputTokens !== undefined) {
+              maxOutputTokens = Math.min(
+                summaryReserve || DEFAULT_MAX_OUTPUT_TOKENS,
+                sessionCustomModelMaxOutputTokens
+              );
+            }
+            summaryAttempts.splice(
+              index + 1,
+              summaryAttempts.length - (index + 1),
+              ...buildSummaryAttempts(sessionModelId)
+            );
+            logWarn(
+              '[Compaction] Managed compaction model unavailable on Factory billing/auth; falling back to session BYOK model',
+              {
+                modelId: attempt.modelId,
+                fallbackModelId: sessionModelId,
+                cause: error,
+              }
+            );
+            continue;
+          }
           const isBudgetBurnEmpty =
             error instanceof LLMEmptyResponseError &&
             (error.stopReason === LanguageModelFinishReason.Length ||
@@ -588,10 +648,28 @@ Remember to wrap your final summary in <summary> tags.`;
               { modelId: moderationFallbackModelId }
             );
           } catch (fallbackError) {
-            // Pass through fatal errors; let the empty-text guard pick up a
-            // still-empty result on a context-limit failure (which the caller
-            // will surface as a workflow-level context error).
+            const crossedFromByokToManaged =
+              isCustomModelID(refusedModelId) &&
+              !isCustomModelID(moderationFallbackModelId);
             if (
+              crossedFromByokToManaged &&
+              isFactoryManagedBillingOrAuthError(fallbackError)
+            ) {
+              // Do not replace a BYOK refusal with a Factory 402/auth error
+              // from a Factory-managed fallback model; surface the original
+              // BYOK moderation refusal instead.
+              logWarn(
+                '[Compaction] Managed moderation fallback unavailable on Factory billing/auth; surfacing original BYOK refusal',
+                {
+                  modelId: refusedModelId,
+                  fallbackModelId: moderationFallbackModelId,
+                  cause: fallbackError,
+                }
+              );
+            } else if (
+              // Pass through fatal errors; let the empty-text guard pick up a
+              // still-empty result on a context-limit failure (which the caller
+              // will surface as a workflow-level context error).
               !isContextLimitError(fallbackError) &&
               !isRequestTooLargeError(fallbackError) &&
               !(fallbackError instanceof LLMEmptyResponseError)

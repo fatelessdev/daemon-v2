@@ -346,6 +346,7 @@ const LOCAL_CONTROLLER_AGGREGATED_EVENTS: readonly AggregatableDroidEvent[] = [
 const START_METHODS: ReadonlySet<string> = new Set([
   DaemonDroidMethod.INITIALIZE_SESSION,
   DaemonDroidMethod.LOAD_SESSION,
+  DaemonDroidMethod.LOAD_SESSION_PAGE,
   DaemonDroidMethod.ADD_USER_MESSAGE,
   DaemonDroidMethod.ADMIT_SESSION_EVENT,
   DaemonDroidMethod.RESOLVE_QUEUED_USER_MESSAGE,
@@ -2507,10 +2508,11 @@ export class TuiDaemonAdapter {
   /**
    * Send a user message to a session. A `beforeDispatch` that returns false
    * withdraws it and rejects with `OperationCanceledError`; see
-   * {@link DispatchAdmission}.
+   * {@link DispatchAdmission}. `onDispatch` runs as the message is sent.
    */
   async addUserMessage(
     params: DispatchAdmission & {
+      onDispatch?: () => void;
       sessionId: string;
       messageId?: string;
       requestId?: string;
@@ -3543,6 +3545,8 @@ export class TuiDaemonAdapter {
    */
   async sendTuiMessage(
     params: DispatchAdmission & {
+      /** Runs as the message is sent, before the daemon answers. */
+      onDispatch?: () => void;
       sessionId: string;
       messageId?: string;
       text: string;
@@ -3600,12 +3604,17 @@ export class TuiDaemonAdapter {
       ...(params.author && { author: params.author }),
     };
 
-    if (params.beforeDispatch) {
+    if (params.beforeDispatch || params.onDispatch) {
       await controller.addUserMessage(
         params.sessionId,
         addUserMessageParams,
         params.requestId,
-        { beforeDispatch: params.beforeDispatch }
+        {
+          ...(params.beforeDispatch && {
+            beforeDispatch: params.beforeDispatch,
+          }),
+          ...(params.onDispatch && { onDispatch: params.onDispatch }),
+        }
       );
     } else if (params.requestId) {
       await controller.addUserMessage(
@@ -3616,7 +3625,8 @@ export class TuiDaemonAdapter {
     } else {
       await controller.addUserMessage(params.sessionId, addUserMessageParams);
     }
-    this.acceptDroid(params.sessionId, params.text);
+    // A message that runs no turn, as a bash-mode result is, names no droid.
+    this.acceptDroid(params.sessionId, params.skipAgentLoop ? '' : params.text);
   }
 
   /**

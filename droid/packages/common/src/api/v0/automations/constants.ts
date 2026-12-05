@@ -75,7 +75,9 @@ export const AUTOMATION_EVENT_REASONS: readonly string[] = [
  * except the daemon's per-poll `dispatch_skipped`. Each records one decision
  * not to start a run: a chained start the chain dispatcher declined, written
  * at most once per (source run, target), or a run of any trigger skipped
- * because its self-hosted computer was offline. See
+ * because its self-hosted computer was offline. The sync's
+ * `owned_by_another_host` warning instead keeps one event per other machine
+ * that reports a local automation, refreshed at most daily. See
  * {@link AUTOMATION_RUN_ALERT_EVENT_TYPES}.
  */
 export const AUTOMATION_OWNER_FACING_SKIPPED_REASONS: readonly AutomationOwnerFacingSkippedReason[] =

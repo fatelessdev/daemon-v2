@@ -3,8 +3,6 @@ import fsSync, { type Stats } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
-import { z } from 'zod';
-
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import {
@@ -14,6 +12,13 @@ import {
 } from '@factory/utils/errors/errorCode';
 import { sleep } from '@factory/utils/time';
 
+import {
+  holdBeacon,
+  isHostProcessAlive,
+  isProcessAlive,
+  readHostProcess,
+} from '../../host/src/hostProcess';
+import { DEFAULT_LOCK_STALE_MS, DEFAULT_LOCK_WAIT_MS } from './constants';
 import { PublishingRename } from './enums';
 import { FileLockAbortedError, FileLockTimeoutError } from './errors';
 import {
@@ -24,21 +29,18 @@ import {
   renameOrConfirm,
   renameOrConfirmSync,
 } from './fs';
+import { LockOwnerSchema } from './schema';
 
+import type { HostProcess } from '../../host/src/types';
+import type { LockOwner } from './schema';
 import type {
+  FileLockInspection,
   FileLockOptions,
   FileLockSectionOptions,
   HeldFileLock,
   SyncFileLockOptions,
 } from './types';
 
-const DEFAULT_LOCK_STALE_MS = 10_000;
-// The async default budget must outlive the stale horizon: an ownerless or
-// corrupt lock is only reclaimable once it is staleMs old, so a waiter with
-// waitMs < staleMs can never win it, and a live holder's >2s critical section
-// (credential writes on a loaded CI host) becomes a spurious
-// FileLockTimeoutError.
-const DEFAULT_LOCK_WAIT_MS = DEFAULT_LOCK_STALE_MS + 2_000;
 // The sync path parks the thread with Atomics.wait, so it keeps the short
 // historical budget: freezing an interactive process for the full stale
 // horizon on a wedged live holder is worse than surfacing the timeout.
@@ -52,18 +54,6 @@ const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 // larger at the owner path is one this module wrote.
 const MAX_LOCK_OWNER_BYTES = 4096;
 
-const LockOwnerSchema = z.object({
-  token: z.string(),
-  pid: z.number().int().positive(),
-  // Set on every record this version writes. Without it the record predates
-  // claims, so its generation has none to take; with it, `owner.json` only
-  // mirrors the claim for older versions, and once the claim is gone it
-  // stands for no generation.
-  claimable: z.literal(true).optional(),
-});
-
-type LockOwner = z.infer<typeof LockOwnerSchema>;
-
 /**
  * Blocking the event loop here is deliberate: the sync acquire path exists for
  * callers that are already synchronous (e.g. process-exit persistence) and
@@ -75,9 +65,29 @@ export function sleepSync(ms: number): void {
   Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
 }
 
-function buildLockOwnerPayload(token: string): string {
+/**
+ * A lock's record: its token and its holder's pid. A labeled lock is one
+ * other hosts contest by name (a session's host, the machine's Remote
+ * Control owner), read by every process of the host, so its record names
+ * the holder as they all know it: inside a seal that is the seal holder,
+ * which none of the seal's processes outlives, with the holder's own name
+ * in the seal, which the rest of the seal checks it by. Its holder keeps
+ * the beacon a sealed reader tells that it ended by.
+ */
+function buildLockOwnerPayload(token: string, label?: string): string {
+  if (label === undefined) {
+    return JSON.stringify(
+      LockOwnerSchema.parse({ token, pid: process.pid, claimable: true })
+    );
+  }
+  holdBeacon();
   return JSON.stringify(
-    LockOwnerSchema.parse({ token, pid: process.pid, claimable: true })
+    LockOwnerSchema.parse({
+      token,
+      ...readHostProcess(),
+      claimable: true,
+      label,
+    })
   );
 }
 
@@ -369,54 +379,67 @@ export async function readFileLockOwner(
   return mirror?.claimable ? null : mirror;
 }
 
-/** Synchronous {@link readFileLockOwner}. */
-export function readFileLockOwnerSync(lockPath: string): LockOwner | null {
+/**
+ * What a lock path holds, as one look finds it: the owner
+ * {@link readFileLockOwner} reads, or `unreadable` for a lock with a claim
+ * none of whose records reads as its generation's. Its owner may run, so
+ * the look decides nothing.
+ */
+export function inspectFileLockSync(lockPath: string): FileLockInspection {
   let entries: string[];
   try {
     entries = fsSync.readdirSync(lockPath);
   } catch (error) {
     const code = getErrorCode(error);
     if (code === 'ENOENT') {
-      return null;
+      return { state: 'absent' };
     }
     if (code === 'ENOTDIR') {
-      return readOwnerRecordAtSync(lockPath);
+      const owner = readOwnerRecordAtSync(lockPath);
+      return owner ? { state: 'held', owner } : { state: 'unreadable' };
     }
     throw error;
   }
-  for (const claim of entries.filter(isLockClaimName)) {
+  const claims = entries.filter(isLockClaimName);
+  for (const claim of claims) {
     const owner = readOwnerRecordAtSync(path.join(lockPath, claim));
-    if (isClaimOwner(claim, owner)) {
-      return owner;
+    if (owner && isClaimOwner(claim, owner)) {
+      return { state: 'held', owner };
     }
   }
   const mirror = readOwnerRecordAtSync(
     path.join(lockPath, LOCK_OWNER_FILE_NAME)
   );
-  return mirror?.claimable ? null : mirror;
+  if (mirror && !mirror.claimable) {
+    return { state: 'held', owner: mirror };
+  }
+  return { state: claims.length > 0 ? 'unreadable' : 'absent' };
+}
+
+/** Synchronous {@link readFileLockOwner}. */
+export function readFileLockOwnerSync(lockPath: string): LockOwner | null {
+  const lock = inspectFileLockSync(lockPath);
+  return lock.state === 'held' ? lock.owner : null;
+}
+
+/** Every process a lock record stands behind: its holder, then each dependent it recorded. */
+export function fileLockOwnerProcesses(
+  owner: Pick<LockOwner, 'pid' | 'identity' | 'dependents'>
+): HostProcess[] {
+  return [owner, ...(owner.dependents ?? [])];
 }
 
 /**
- * Whether a process with this pid exists. `kill` with signal 0 only checks.
- * Shared by every lock in the runtime whose owner records a pid, so a lock
- * left by a process that is gone can be reclaimed without waiting out its
- * staleness window.
+ * Whether the owner a lock records still stands behind it. A labeled
+ * record's holder runs, or a dependent it recorded does, each by
+ * `isHostProcessAlive`; any other record's pid is held by a process.
  */
-export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (getErrorCode(error) === 'ESRCH') {
-      return false;
-    }
-    // EPERM and other failures are treated as alive; the staleness window
-    // still bounds how long such a lock can block writers.
-    logWarn('Could not verify whether a lock-holding process is alive', {
-      cause: error,
-    });
-    return true;
-  }
+export function isFileLockOwnerAlive(
+  owner: Pick<LockOwner, 'pid' | 'identity' | 'dependents' | 'label'>
+): boolean {
+  return owner.label === undefined
+    ? isProcessAlive(owner.pid)
+    : fileLockOwnerProcesses(owner).some(isHostProcessAlive);
 }
 
 /** Whether two owner records identify the same lock acquisition. */
@@ -446,7 +469,7 @@ function isGuardReclaimable(
 ): boolean {
   return (
     (stats !== null && lockAgeMs(stats) >= staleMs) ||
-    (owner !== null && !isProcessAlive(owner.pid))
+    (owner !== null && !isFileLockOwnerAlive(owner))
   );
 }
 
@@ -460,7 +483,7 @@ function isLockReclaimable(
   options: Pick<Required<FileLockOptions>, 'staleMs' | 'reclaimStaleWhileAlive'>
 ): boolean {
   const isStale = lockAgeMs(stats) >= options.staleMs;
-  const ownerIsDead = owner !== null && !isProcessAlive(owner.pid);
+  const ownerIsDead = owner !== null && !isFileLockOwnerAlive(owner);
   const isReclaimableStale =
     isStale && (owner === null || options.reclaimStaleWhileAlive);
   return isReclaimableStale || ownerIsDead;
@@ -468,9 +491,9 @@ function isLockReclaimable(
 
 /** Lock options with every timing field defaulted; `signal` stays optional. */
 type ResolvedFileLockOptions = Required<
-  Omit<FileLockOptions, 'signal' | 'refuseBlocked'>
+  Omit<FileLockOptions, 'signal' | 'refuseBlocked' | 'label'>
 > &
-  Pick<FileLockOptions, 'signal'>;
+  Pick<FileLockOptions, 'signal' | 'label'>;
 
 /**
  * What reclamation needs from the resolved options. The caller's lifetime is
@@ -493,6 +516,7 @@ function resolveOptions(
     pollMs: options.pollMs ?? DEFAULT_LOCK_POLL_MS,
     reclaimStaleWhileAlive: options.reclaimStaleWhileAlive ?? false,
     ...(options.signal && { signal: options.signal }),
+    ...(options.label !== undefined && { label: options.label }),
   };
 }
 
@@ -614,7 +638,8 @@ function inspectLockSync(
 async function createLockCandidate(
   lockPath: string,
   token: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  label?: string
 ): Promise<string | null> {
   const candidatePath = getLockCandidatePath(lockPath, token);
   await fs.mkdir(candidatePath, { mode: 0o700 });
@@ -623,7 +648,7 @@ async function createLockCandidate(
     if (signal?.aborted) {
       return null;
     }
-    const owner = buildLockOwnerPayload(token);
+    const owner = buildLockOwnerPayload(token, label);
     for (const record of [
       getLockClaimPath(candidatePath, token),
       path.join(candidatePath, LOCK_OWNER_FILE_NAME),
@@ -639,11 +664,15 @@ async function createLockCandidate(
   }
 }
 
-function createLockCandidateSync(lockPath: string, token: string): string {
+function createLockCandidateSync(
+  lockPath: string,
+  token: string,
+  label?: string
+): string {
   const candidatePath = getLockCandidatePath(lockPath, token);
   fsSync.mkdirSync(candidatePath, { mode: 0o700 });
   try {
-    const owner = buildLockOwnerPayload(token);
+    const owner = buildLockOwnerPayload(token, label);
     for (const record of [
       getLockClaimPath(candidatePath, token),
       path.join(candidatePath, LOCK_OWNER_FILE_NAME),
@@ -999,6 +1028,48 @@ export async function releaseFileLock(
 export function releaseFileLockSync(lockPath: string, token: string): void {
   if (claimLockSync(lockPath, token)) {
     removeLockDirectorySync(lockPath);
+  }
+}
+
+/**
+ * Replace the dependents the holder of the generation `token` records
+ * beside its identity. Written to its claim record, then the `owner.json`
+ * mirror. Each is written beside the lock and renamed into it, so a reader
+ * finds the old record or the new one, and a writer that exits midway
+ * leaves nothing inside the lock directory to keep it from being removed.
+ * Resolves once both renames have landed. The caller holds the generation
+ * for the whole call: a release that overlaps it could leave a record in a
+ * successor's directory.
+ */
+export async function setFileLockRecord(
+  lockPath: string,
+  token: string,
+  dependents: readonly HostProcess[]
+): Promise<void> {
+  const claimPath = getLockClaimPath(lockPath, token);
+  const owner = await readOwnerRecordAt(claimPath);
+  if (owner?.token !== token) {
+    throw new MetaError('File lock is not held', {
+      reason: 'file_lock_lost',
+      path: lockPath,
+    });
+  }
+  const { dependents: _dependents, ...holder } = owner;
+  const payload = JSON.stringify(
+    LockOwnerSchema.parse({
+      ...holder,
+      ...(dependents.length > 0 && { dependents }),
+    })
+  );
+  for (const record of [claimPath, path.join(lockPath, LOCK_OWNER_FILE_NAME)]) {
+    const staged = getLockCandidatePath(lockPath, randomUUID());
+    try {
+      await fs.writeFile(staged, payload, { flag: 'wx', mode: 0o600 });
+      await removeRetryingOpenHandles(() => fs.rename(staged, record));
+    } catch (error) {
+      await fs.rm(staged, { force: true });
+      throw error;
+    }
   }
 }
 
@@ -1386,7 +1457,12 @@ export async function acquireFileLock(
   // aborted branch: awaiting on the live path would yield, letting an abort
   // land after the check but before the next operation starts.
   const { signal } = resolvedOptions;
-  const candidatePath = await createLockCandidate(lockPath, token, signal);
+  const candidatePath = await createLockCandidate(
+    lockPath,
+    token,
+    signal,
+    resolvedOptions.label
+  );
   if (candidatePath === null) {
     throw new FileLockAbortedError(lockPath);
   }
@@ -1482,7 +1558,11 @@ function acquireFileLockSync(
   ensureDirectoryExistsSync(path.dirname(lockPath));
   const deadline = Date.now() + resolvedOptions.waitMs;
   const token = randomUUID();
-  const candidatePath = createLockCandidateSync(lockPath, token);
+  const candidatePath = createLockCandidateSync(
+    lockPath,
+    token,
+    resolvedOptions.label
+  );
   const guardPath = `${lockPath}${RECLAIM_GUARD_SUFFIX}`;
 
   try {

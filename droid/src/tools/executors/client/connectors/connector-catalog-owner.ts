@@ -14,6 +14,7 @@ import {
   CONNECTOR_CATALOG_REQUEST_HOLD_VERSION,
   CONNECTOR_CATALOG_SNAPSHOT_MAX_BYTES,
   CONNECTOR_CATALOG_SNAPSHOT_VERSION,
+  CONNECTOR_TOOLS_REQUEST_TIMEOUT_MS,
 } from '@/tools/executors/client/connectors/constants';
 import {
   ConnectorCatalogCacheStatus,
@@ -37,10 +38,6 @@ import type {
 } from '@factory/common/api/connectors';
 import type { InitialLoad, InitialLoadPrincipal } from '@factory/utils/api';
 
-// Production catalog listings for a cold identity routinely take 10-16 s (the
-// backend provisions connector tool packs on first use); a tighter abort
-// turns that latency into a failure a cooldown then pins for a minute.
-const REQUEST_TIMEOUT_MS = 30_000;
 const REVISION_TIMEOUT_MS = 2_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CACHE_MAX_STALE_MS = 8 * 24 * 60 * 60 * 1000;
@@ -96,6 +93,18 @@ interface InternalCatalogResolution extends ConnectorCatalogResolution {
 }
 
 const snapshotMutations = new Map<string, Promise<void>>();
+
+let catalogClock = 0;
+
+/**
+ * Orders catalog work across every agent in this process: each catalog
+ * resolution an owner starts, each request it sends, and each mark, reset,
+ * and claim of an agent's catalog selection, reads it afresh.
+ */
+export function readConnectorCatalogClock(): number {
+  catalogClock += 1;
+  return catalogClock;
+}
 
 function isMissingFileError(error: unknown): boolean {
   return (
@@ -438,7 +447,8 @@ export class ConnectorCatalogOwner {
     const resolution = this.validate(
       generation,
       abortController.signal,
-      initial
+      initial,
+      readConnectorCatalogClock()
     ).finally(() => {
       if (this.inFlightResolution === resolution) {
         this.inFlightResolution = null;
@@ -793,7 +803,10 @@ export class ConnectorCatalogOwner {
     let outcome: 'success' | 'error' | 'withdrawn' = 'error';
     try {
       const answer = await initial.claim(
-        AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+        AbortSignal.any([
+          signal,
+          AbortSignal.timeout(CONNECTOR_TOOLS_REQUEST_TIMEOUT_MS),
+        ]),
         this.principal
       );
       outcome = answer === undefined ? 'withdrawn' : 'success';
@@ -823,7 +836,8 @@ export class ConnectorCatalogOwner {
     generation: number,
     signal: AbortSignal,
     initial: InitialLoad<ListConnectorToolsResponse> | undefined,
-    claim: Promise<ListConnectorToolsResponse | undefined> | undefined
+    claim: Promise<ListConnectorToolsResponse | undefined> | undefined,
+    startedAt: number
   ): Promise<InternalCatalogResolution> {
     // The answer stands only while its authority does: this owner's current
     // generation and, for an offered answer, the offer's validity. Nothing an
@@ -840,9 +854,15 @@ export class ConnectorCatalogOwner {
       // to list the catalog itself; a failed one fails it.
       const offered = claim ? await claim : undefined;
       const sentAt = offered ? undefined : Date.now();
+      // A startup root requested an offered catalog before any session could
+      // list, so it is ordered as of when this resolution claimed it.
+      const confirmedAt = offered ? startedAt : readConnectorCatalogClock();
       const catalog =
         offered ??
-        (await this.fetchCatalog({ timeoutMs: REQUEST_TIMEOUT_MS, signal }));
+        (await this.fetchCatalog({
+          timeoutMs: CONNECTOR_TOOLS_REQUEST_TIMEOUT_MS,
+          signal,
+        }));
       const releasing = this.releaseRequestHold(sentAt);
       if (releasing) await releasing;
       if (!standing()) return superseded;
@@ -873,7 +893,11 @@ export class ConnectorCatalogOwner {
         this.verifiedTools = tools;
         this.unstableListedAt = null;
         this.forceRefresh = false;
-        return { cacheStatus: ConnectorCatalogCacheStatus.Refreshed, tools };
+        return {
+          cacheStatus: ConnectorCatalogCacheStatus.Refreshed,
+          tools,
+          confirmedAt,
+        };
       }
       this.verifiedTools = tools;
       this.unstableListedAt = catalog.cacheable === false ? Date.now() : null;
@@ -883,6 +907,7 @@ export class ConnectorCatalogOwner {
             ? ConnectorCatalogCacheStatus.Unstable
             : ConnectorCatalogCacheStatus.Refreshed,
         tools,
+        ...(catalog.cacheable !== false && { confirmedAt }),
       };
     } catch (error) {
       const holding = this.holdRequests(error);
@@ -918,10 +943,16 @@ export class ConnectorCatalogOwner {
     }
   }
 
+  /**
+   * `startedAt` is the {@link readConnectorCatalogClock} reading as this
+   * validation starts, which orders a catalog it claims from a startup offer.
+   * A catalog a request of its own confirms is ordered as of that request.
+   */
   private async validate(
     generation: number,
     signal: AbortSignal,
-    initial: InitialLoad<ListConnectorToolsResponse> | undefined
+    initial: InitialLoad<ListConnectorToolsResponse> | undefined,
+    startedAt: number
   ): Promise<InternalCatalogResolution> {
     // Settled long before in practice; joined so no request precedes it.
     if (this.holdRead) {
@@ -968,6 +999,7 @@ export class ConnectorCatalogOwner {
     }
 
     let revision;
+    let revisionSentAt: number | undefined;
     let probeOpenedHold = false;
     // An offered catalog is already in hand; probing the revision would add
     // a request ahead of an answer that supersedes it anyway.
@@ -979,6 +1011,7 @@ export class ConnectorCatalogOwner {
         const previousRevision = this.lastObservedRevision;
         const previousCacheable = this.lastObservedCacheable;
         const sentAt = Date.now();
+        revisionSentAt = readConnectorCatalogClock();
         revision = await this.fetchRevision({
           timeoutMs: REVISION_TIMEOUT_MS,
           signal,
@@ -1070,7 +1103,11 @@ export class ConnectorCatalogOwner {
           ? ConnectorCatalogCacheStatus.DiskHit
           : ConnectorCatalogCacheStatus.MemoryHit;
       this.cachedTools.source = 'memory';
-      return { cacheStatus, tools: this.cachedTools.tools };
+      return {
+        cacheStatus,
+        tools: this.cachedTools.tools,
+        ...(revisionSentAt !== undefined && { confirmedAt: revisionSentAt }),
+      };
     }
 
     const fallbackAllowed =
@@ -1094,7 +1131,13 @@ export class ConnectorCatalogOwner {
       });
     }
 
-    const refresh = await this.refresh(generation, signal, initial, claim);
+    const refresh = await this.refresh(
+      generation,
+      signal,
+      initial,
+      claim,
+      startedAt
+    );
     if (refresh.superseded) {
       return {
         cacheStatus: ConnectorCatalogCacheStatus.Unavailable,

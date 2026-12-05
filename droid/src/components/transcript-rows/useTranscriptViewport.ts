@@ -39,8 +39,9 @@ import type { KeyEvent } from '@/keyboard/types';
  * `newer` rows below them. A click opens or folds a unit, keeping the row
  * it clicked on its line.
  *
- * Its actions read the view they act on from React's queue, so a burst of
- * mouse reports handled before a render each act on the one before.
+ * Its actions act on the view the ones before them left, so a burst of
+ * mouse reports handled before a render each act on the one before, and
+ * `isScrolled` answers for the view they left.
  */
 export function useTranscriptViewport<Scroll>({
   view,
@@ -72,6 +73,16 @@ export function useTranscriptViewport<Scroll>({
   lines: number;
   /** Scrolled back from the newest rows. */
   scrolled: boolean;
+  /** Whether the view the actions since the last render left is scrolled back. */
+  isScrolled: () => boolean;
+  /**
+   * Queues a change of the view, acting on the one the actions since the
+   * last render left; the caller's own changes go through it, so those
+   * after them act on what they left.
+   */
+  update: (
+    next: (current: TranscriptView<Scroll>) => TranscriptView<Scroll>
+  ) => void;
   /** The oldest row is among `rows`. */
   atOldest: boolean;
   newer: number;
@@ -259,14 +270,43 @@ export function useTranscriptViewport<Scroll>({
         shown.clickRows,
         shown.clickWindow,
         window.lines,
-        line
+        line,
+        rowsOf
       ),
       shown,
     };
   };
+  // The view the actions since the last render left. React's queue holds
+  // the truth: where it moved past that view, as with the render's own
+  // corrections, an action acts on what it holds instead.
+  const drawnRef = useRef(view);
+  const queuedRef = useRef<{
+    drawn: TranscriptView<Scroll>;
+    view: TranscriptView<Scroll>;
+  }>(undefined);
+  // A render drawing another view has taken in what was queued. Forgetting
+  // it then keeps a view object drawn again later, such as a reopened tab's
+  // empty view, from bringing back what was queued on it before.
+  if (drawnRef.current !== view) queuedRef.current = undefined;
+  drawnRef.current = view;
+  const getQueued = () =>
+    queuedRef.current?.drawn === drawnRef.current
+      ? queuedRef.current.view
+      : drawnRef.current;
+  const update = useCallback(
+    (next: (current: TranscriptView<Scroll>) => TranscriptView<Scroll>) => {
+      const drawn = drawnRef.current;
+      const base =
+        queuedRef.current?.drawn === drawn ? queuedRef.current.view : drawn;
+      const queued = next(base);
+      queuedRef.current = { drawn, view: queued };
+      setView((current) => (current === base ? queued : next(current)));
+    },
+    [setView]
+  );
   const followNewest = useCallback(() => {
-    setView(followTranscriptNewest);
-  }, [setView]);
+    update(followTranscriptNewest);
+  }, [update]);
   const getClicked = (
     current: TranscriptView<Scroll>,
     { hit, shown }: ReturnType<typeof getClickTarget>
@@ -302,6 +342,8 @@ export function useTranscriptViewport<Scroll>({
     rows: clickRows.slice(clickWindow.start, clickWindow.end),
     lines: window.lines,
     scrolled: visible.scrolled,
+    isScrolled: () => getShown(getQueued()).scrolled,
+    update,
     // Following, the rows built start at the oldest only where every unit fits.
     atOldest:
       window.start === 0 &&
@@ -312,7 +354,7 @@ export function useTranscriptViewport<Scroll>({
     getIndex,
     scroll: (delta) => {
       if (delta === 0) return;
-      setView((current) => {
+      update((current) => {
         const scroll = policy.scroll(
           getIndex(current.folds),
           rows,
@@ -325,7 +367,7 @@ export function useTranscriptViewport<Scroll>({
       });
     },
     scrollToOldest: () => {
-      setView((current) => {
+      update((current) => {
         const index = getIndex(current.folds);
         const rowKey = index.at(0);
         if (rowKey === undefined) return current;
@@ -338,7 +380,7 @@ export function useTranscriptViewport<Scroll>({
     },
     followNewest,
     refold: (change) => {
-      setView((current) => {
+      update((current) => {
         const folds = change(current.folds);
         const before = getIndex(current.folds);
         // A hidden chat has no rows to keep one of, so it keeps its scroll.
@@ -356,7 +398,7 @@ export function useTranscriptViewport<Scroll>({
       });
     },
     jumpTo: (find) => {
-      setView((current) => {
+      update((current) => {
         const index = getIndex(current.folds);
         const { start } = policy.getWindow(index, rows, current.scroll);
         const key = find(index, start);
@@ -390,7 +432,7 @@ export function useTranscriptViewport<Scroll>({
           open: new Map(open).set(hit.id, !wasOpen),
         };
       }
-      setView((current) => getClicked(current, queued));
+      update((current) => getClicked(current, queued));
       return true;
     },
     getClickId: (line) => {
@@ -405,7 +447,8 @@ export function useTranscriptViewport<Scroll>({
         shown.clickRows,
         shown.clickWindow,
         shown.window.lines,
-        hit.id
+        hit.id,
+        rowsOf
       );
     },
     linksWinAt: (line) => {
@@ -422,15 +465,32 @@ export function useTranscriptViewport<Scroll>({
 
 /**
  * The transcript keymap the fullscreen chat and Workstream Control share:
- * PgUp/PgDn move `page` rows, Alt+PgUp/PgDn jump between user messages, and
- * Alt+Shift+↑/↓ and Ctrl+Home/End reach either end. Ctrl+Home/End, with or
- * without Shift, go to the text field `ctrlHomeEndTaken` says has them; it
- * is asked as each key arrives, so a draft typed in the same burst counts.
+ * Alt+↑/↓ move one row, PgUp/PgDn move `page` rows, Alt+PgUp/PgDn jump
+ * between user messages, Alt+Shift+↑/↓ and Ctrl+Home/End reach either end,
+ * and End follows the newest. While `scrolledBack`, Shift+↓ follows the
+ * newest too, since iTerm2 sends it for Option+Shift+↓, as does a terminal
+ * that sends Option as an ESC prefix. Ctrl+Home/End, with or without Shift,
+ * go to the text field `ctrlHomeEndTaken` says has them, End without Ctrl to
+ * one `endTaken` says holds text, and Shift+↓ to whatever `shiftDownTaken`
+ * says has it, by default `endTaken`'s field. Each is asked as its key
+ * arrives, so a scroll or a draft earlier in the same burst counts.
  */
 export function handleTranscriptKey(
   event: KeyEvent,
   actions: TranscriptKeyActions,
-  { page, ctrlHomeEndTaken }: { page: number; ctrlHomeEndTaken: () => boolean }
+  {
+    page,
+    scrolledBack,
+    ctrlHomeEndTaken,
+    endTaken,
+    shiftDownTaken = endTaken,
+  }: {
+    page: number;
+    scrolledBack: () => boolean;
+    ctrlHomeEndTaken: () => boolean;
+    endTaken: () => boolean;
+    shiftDownTaken?: () => boolean;
+  }
 ): boolean {
   if (matchKeyboardChord(event, 'transcript-jump-newest')) {
     actions.followNewest();
@@ -448,6 +508,14 @@ export function handleTranscriptKey(
     actions.jumpUserMessage(true);
     return true;
   }
+  if (matchKeyboardChord(event, 'alt-arrow-up')) {
+    actions.scroll(1);
+    return true;
+  }
+  if (matchKeyboardChord(event, 'alt-arrow-down')) {
+    actions.scroll(-1);
+    return true;
+  }
   if (isKey(event, NamedKey.PageUp)) {
     actions.scroll(page);
     return true;
@@ -457,9 +525,24 @@ export function handleTranscriptKey(
     return true;
   }
   const home = isKey(event, NamedKey.Home, { ctrl: true });
-  if (!home && !isKey(event, NamedKey.End, { ctrl: true })) return false;
-  if (ctrlHomeEndTaken()) return false;
-  if (home) actions.scrollToOldest();
-  else actions.followNewest();
+  if (home || isKey(event, NamedKey.End, { ctrl: true })) {
+    if (ctrlHomeEndTaken()) return false;
+    if (home) actions.scrollToOldest();
+    else actions.followNewest();
+    return true;
+  }
+  if (isKey(event, NamedKey.End, { ctrl: false })) {
+    if (endTaken()) return false;
+    actions.followNewest();
+    return true;
+  }
+  const shiftDown = isKey(event, NamedKey.DownArrow, {
+    ctrl: false,
+    altFamily: false,
+    shift: true,
+  });
+  // A draft keeps it, since the composer moves its caret down on it.
+  if (!shiftDown || !scrolledBack() || shiftDownTaken()) return false;
+  actions.followNewest();
   return true;
 }

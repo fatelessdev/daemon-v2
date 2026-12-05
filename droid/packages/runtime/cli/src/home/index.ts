@@ -15,7 +15,10 @@ import type {
   WorkstreamSharedFolderQuery,
 } from './types';
 
-export { FACTORY_HOME_OPERATIONAL_SUBPATHS } from './constants';
+export {
+  FACTORY_HOME_OPERATIONAL_SUBPATHS,
+  SESSION_HOSTS_SUBPATH,
+} from './constants';
 export type {
   FactoryHomeOperationalSubpath,
   WorkstreamSharedFolder,

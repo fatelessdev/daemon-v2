@@ -353,7 +353,10 @@ export class HeartbeatService {
     void (async () => {
       try {
         await OtelTracing.trace(SpanName.DAEMON_IDLE_UPDATE, () =>
-          onIdleUpdate(() => this.isIdleForUpdate())
+          onIdleUpdate(
+            () => this.isIdleForUpdate(),
+            (sessionId) => this.droidRegistry.getSessionHostPid(sessionId)
+          )
         );
       } catch (error) {
         logException(

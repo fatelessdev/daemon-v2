@@ -93,7 +93,7 @@ export function readLiveMissionLeadIdentity(
         missionId: identity.missionId,
         reason: 'orchestrator_settings_unreadable',
       })
-    : new MetaError("The top-level session's settings can't be read", {
+    : new MetaError("The Personal Partner's settings can't be read", {
         missionId: identity.missionId,
         reason: 'top_level_settings_unreadable',
       });
@@ -133,9 +133,9 @@ export async function* runMissionTool<TName extends MissionV2ToolName, TResult>(
     yield errorFeedback(
       ToolExecutionErrorType.InvalidParameterLLMError,
       identity.kind === MissionV2SessionKind.TopLevel
-        ? 'This tool is not available in a top-level session.'
+        ? 'This tool is not available in a Personal Partner session.'
         : isTopLevelOnlyTool(options.toolName)
-          ? 'This tool is only available in a top-level session.'
+          ? 'This tool is only available in a Personal Partner session.'
           : isTopLevelSessionAgent(identity, tags)
             ? 'The Personal Partner that started you hears each turn you finish, so there is no SendMessage here. End your turn with a short summary of what changed, where, how it was verified and what remains.'
             : 'Only the workstream orchestrator can use this tool; report to the orchestrator with SendMessage instead.'

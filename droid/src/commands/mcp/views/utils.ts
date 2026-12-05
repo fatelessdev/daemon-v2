@@ -1,5 +1,9 @@
 import {
+  canChangeMcpServerTools,
   canMemberToggleMcpServer,
+  canRemoveMcpServer,
+  canSignInMcpServer,
+  isManagedMcpServer,
   McpServerType,
   type McpServerStatusInfo,
   type McpToolInfo,
@@ -8,6 +12,7 @@ import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { assertNever } from '@factory/utils/errors';
 import { getMcpServerUiState } from '@factory/utils/mcp';
 
+import { registryNameKey } from '@/commands/mcp/registry/catalog';
 import {
   AuthStatus,
   ServerListEntryKind,
@@ -21,6 +26,18 @@ import type {
 import { getI18n } from '@/i18n';
 
 import type { ConnectorListItem } from '@factory/common/api/connectors';
+
+/**
+ * Names an add refuses, in the key it compares. A local entry replaces a
+ * user server (cloud) with its name, so that name stays free.
+ */
+export function getAddTakenServerNames(
+  servers: readonly Pick<ServerWithStatus, 'name' | 'isUserCloud'>[]
+): string[] {
+  return servers
+    .filter((server) => !server.isUserCloud)
+    .map((server) => registryNameKey(server.name));
+}
 
 export function buildServerListFromDaemon(
   servers: McpServerStatusInfo[],
@@ -65,8 +82,13 @@ export function buildServerListFromDaemon(
       enabledToolCount: counts.enabled,
       authStatus,
       source: server.source,
-      isManaged: server.isManaged,
+      isManaged: isManagedMcpServer(server),
       memberCanToggle: canMemberToggleMcpServer(server),
+      memberCanRemove: canRemoveMcpServer(server),
+      memberCanChangeTools: canChangeMcpServerTools(server),
+      memberCanSignIn: canSignInMcpServer(server),
+      isUserCloud: server.isUserCloud === true,
+      overridesUserCloudServer: server.overridesUserCloudServer,
       blockedByPolicy: server.blockedByPolicy,
       hasAuthTokens: server.hasAuthTokens,
       requiresAuth: server.requiresAuth,

@@ -16,10 +16,12 @@ import {
   runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
-import { listMissionAgentTargets } from '@/services/mission-v2/agents';
+import {
+  listMissionAgentTargets,
+  readMissionStorageMode,
+} from '@/services/mission-v2/agents';
 import { MISSION_AGENT_RENAME_READ_TIMEOUT_MS } from '@/services/mission-v2/constants';
 import { MissionStorageMode } from '@/services/mission-v2/enums';
-import { getMissionStorageMode } from '@/services/mission-v2/mode';
 import type {
   MissionAgentRename,
   MissionAgentRenameCheck,
@@ -354,7 +356,7 @@ function readRenameReminder({
         // A single machine's mission is listed from its own daemon, which
         // has each rename as soon as it lands.
         listingLags:
-          getMissionStorageMode(identity) !==
+          readMissionStorageMode(identity) !==
           MissionStorageMode.SyncOffSingleMachine,
       }
     );

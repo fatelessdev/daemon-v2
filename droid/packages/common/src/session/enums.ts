@@ -13,6 +13,28 @@ export enum SessionNotificationPolicy {
   Silent = 'silent',
 }
 
+/**
+ * The kind of process that hosts a session on this machine. A refusal names
+ * it so the user knows where the session runs.
+ */
+export enum SessionHostKind {
+  /** A `droid daemon --remote-control`. */
+  Service = 'service',
+  /** The daemon Desktop starts for itself (`--listen ipc`). */
+  Desktop = 'desktop',
+  /** The TUI's own core, or a plain `droid daemon`. */
+  Terminal = 'terminal',
+  /** `droid exec`, or a stream-jsonrpc runner no daemon started. */
+  Exec = 'exec',
+  /** The core an editor reaches over ACP. */
+  Editor = 'editor',
+  /**
+   * A host the reader cannot name: a kind a later version added, or one
+   * whose record the reader could not read.
+   */
+  Unknown = 'unknown',
+}
+
 /** `metadata.mode` of the `ambient-mode` session tag. */
 export enum SessionAmbientMode {
   Off = 'off',

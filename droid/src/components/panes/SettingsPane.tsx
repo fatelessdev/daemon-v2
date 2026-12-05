@@ -58,6 +58,7 @@ export function SettingsPane({
       onRowCountChange={wiring.onSettingsRowCountChange}
       initialRow={wiring.settingsInitialRow ?? undefined}
       missionDefaults={wiring.missionDefaults}
+      scope={wiring.settingsScope}
     />
   );
 }

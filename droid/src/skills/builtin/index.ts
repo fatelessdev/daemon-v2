@@ -437,6 +437,9 @@ function classifySkillHierarchyLevel(
       return { bucket: SkillBucket.UserDir, sourceLabel: 'user (.agents)' };
     case SettingsOrigin.UserPlugin:
       return { bucket: SkillBucket.UserPlugin, sourceLabel: 'user plugin' };
+    case SettingsOrigin.UserCloud:
+      // Carries the member's MCP servers only.
+      return null;
     case SettingsOrigin.Dynamic:
       // Statsig dynamic config parses the managed schema; no skills array.
       return null;
@@ -603,10 +606,12 @@ export async function getEffectiveSkillsResolution(
   // registry and are NOT reflected in the Skill tool description to preserve
   // prompt caching — the model learns about them via system reminders.
   if (!excludeDynamic) {
+    const discovery = DynamicContextDiscovery.getInstance();
+    await discovery.waitForNestedRepositoryDiscovery();
     buckets.push({
       bucket: SkillBucket.Dynamic,
       sourceLabel: 'dynamically discovered',
-      skills: DynamicContextDiscovery.getInstance().getDynamicSkills(),
+      skills: discovery.getDynamicSkills(),
     });
   }
   if (builtinSkills.length > 0) {

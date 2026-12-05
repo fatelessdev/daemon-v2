@@ -75,6 +75,24 @@ export enum SharedUsageLimitsPath {
   V0Principals = '/api/v0/organization/usage/limits/shared',
 }
 
+/** Workstream FSC limit routes served by Prem. */
+export enum WorkstreamBudgetPath {
+  Budget = '/api/workstreams/:workstreamId/budget',
+}
+
+/** Whether a workstream may still spend: `reached` refuses model calls. */
+export enum WorkstreamBudgetState {
+  Active = 'active',
+  Reached = 'reached',
+}
+
+/** How often a workstream's FSC limit starts over. `total` never resets. */
+export enum WorkstreamLimitPeriod {
+  Month = 'month',
+  Week = 'week',
+  Total = 'total',
+}
+
 /** Internal user-preferences routes served by a Prem deployment. */
 export enum PremUserPreferencesPath {
   Current = '/api/internal/user-preferences',
@@ -200,6 +218,11 @@ export enum PremErrorCode {
    * succeeds on Factory's global API.
    */
   NotServedByPrem = 'not_served_by_prem',
+  /**
+   * 503: the request ran out of its time budget; sent with Retry-After 1. The
+   * audit listing answers its own code instead.
+   */
+  RequestDeadlineExceeded = 'request_deadline_exceeded',
 }
 
 /** Customer-authenticated usage and limit administration. */

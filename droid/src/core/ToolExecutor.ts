@@ -81,7 +81,6 @@ import {
   INVALID_TOOL_ARGUMENTS_REJECTION,
   MALFORMED_TOOL_ARGUMENTS_GUIDANCE,
   NON_OBJECT_TOOL_ARGUMENTS_GUIDANCE,
-  TOOL_CANCELLED_PREFIX,
 } from '@/constants/constants';
 import { getExecutionPolicy } from '@/core/executionPolicy';
 import type {
@@ -116,10 +115,7 @@ import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { requestToolSandboxAccess } from '@/sandbox/sandboxGuard';
 import { setSandboxDomainRequestFn } from '@/sandbox/SandboxPermissionPrompt';
 import { backgroundTaskManager } from '@/services/BackgroundTaskManager';
-import {
-  isReadOnlySession,
-  shouldAutoRejectPermissionRequest,
-} from '@/services/delegatedSession/detection';
+import { shouldAutoRejectPermissionRequest } from '@/services/delegatedSession/detection';
 import { buildDelegatedDenialMessage } from '@/services/delegatedSession/permissionGate';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { emitNotificationHook } from '@/services/hook-utils';
@@ -150,6 +146,7 @@ import { recordToolExecutionMetrics } from '@/telemetry/agentTurnMetrics';
 import { refuseScriptCallBeforePrompt } from '@/tools/executors/client/script-cli';
 import type { ShownToolConfirmation } from '@/tools/types';
 import type { BatchToolConfirmationDetails } from '@/types/types';
+import { hookStopResultText } from '@/utils/error-messages';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import { playCompletionSound } from '@/utils/soundPlayer';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
@@ -615,12 +612,7 @@ export class ToolExecutor {
           !denyInvalidToolInput(toolUse.name, toolUse.input, toolUse.tool)
       );
       if (hasExitSpecMode) {
-        // Exec leaves Spec as a change of mode only: a run does not enter
-        // Spec through the Auto-to-Spec effort carry, so there is none to
-        // return.
-        getSessionService().setInteractionMode(DroidInteractionMode.Auto, {
-          carryReasoningEffort: false,
-        });
+        getSessionService().setInteractionMode(DroidInteractionMode.Auto);
       }
     }
 
@@ -988,26 +980,16 @@ export class ToolExecutor {
 
         if (result.outcome === ToolConfirmationOutcome.Cancel) {
           if (shouldAutoRejectPermissionRequest()) {
-            if (
-              getSessionService().getAutonomyLevel() === AutonomyLevel.High ||
-              isReadOnlySession()
-            ) {
-              // High-autonomy delegated sessions have historically recovered
-              // from rejection. Read-only sessions recover from every
-              // auto-denied prompt so Explorer can try a permitted alternative.
-              confirmationBatch.toolUses.forEach((info) => {
-                if (approvedToolIds.includes(info.toolUseId)) {
-                  return;
-                }
+            // Auto-rejected sessions recover from refusal at every autonomy
+            // level by surfacing the per-tool denial so the turn can continue.
+            confirmationBatch.toolUses.forEach((info) => {
+              if (approvedToolIds.includes(info.toolUseId)) {
+                return;
+              }
 
-                this._delegatedAutoDeniedToolIds.add(info.toolUseId);
-                this._deniedConfirmationInfoByToolId.set(info.toolUseId, info);
-              });
-            } else {
-              // Preserve the existing below-High behavior for no-approver
-              // workers and automations that do not carry a subagent tag.
-              this._permissionRejectionEndedTurn = true;
-            }
+              this._delegatedAutoDeniedToolIds.add(info.toolUseId);
+              this._deniedConfirmationInfoByToolId.set(info.toolUseId, info);
+            });
           } else if (
             hasSubagentSessionTag(
               getSessionService().getCurrentSessionTags() ?? []
@@ -1652,17 +1634,12 @@ export class ToolExecutor {
 
     /**
      * What the model reads for a call the batch cut off: the hook's reason
-     * when a hook ended the turn, the turn's stop otherwise. The hook's text
-     * takes its cancel prefix here and not from a translation: tool displays
-     * match that prefix to show the call as cancelled instead of failed.
+     * when a hook ended the turn, the turn's stop otherwise.
      */
     const cancellationMessage = (): string =>
       hookTurnEnd === undefined
         ? this.stoppedCallText()
-        : `${TOOL_CANCELLED_PREFIX} ${getI18n().t(
-            'common:toolExecution.cancelledByHookStop',
-            { reason: hookTurnEnd.message }
-          )}`;
+        : hookStopResultText(hookTurnEnd.message);
 
     const filteredToolUses = toolUses;
     const approvedToolIds: string[] = [];

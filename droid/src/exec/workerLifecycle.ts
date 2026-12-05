@@ -31,6 +31,8 @@ export class WorkerLifecycle {
 
   private shouldInterruptActiveRequest = false;
 
+  private readonly stoppingController = new AbortController();
+
   private readonly ownerLossController = new AbortController();
 
   get isShuttingDown(): boolean {
@@ -39,6 +41,16 @@ export class WorkerLifecycle {
 
   get mustInterruptActiveRequest(): boolean {
     return this.shouldInterruptActiveRequest;
+  }
+
+  /**
+   * Aborts when a shutdown is requested, in either mode, and at owner loss
+   * ahead of that request. Closing or unloading the session, and the exit
+   * after a delegated turn, stop the worker without a shutdown and do not
+   * abort it.
+   */
+  get stoppingSignal(): AbortSignal {
+    return this.stoppingController.signal;
   }
 
   /** Aborts once the owning process is gone and no response can be read. */
@@ -94,10 +106,20 @@ export class WorkerLifecycle {
     return this.activeRequestTask;
   }
 
+  /**
+   * Every `requestShutdown` begins here. Owner loss calls it in the wire
+   * event's own run, ahead of the shutdown it requests once the turn's stop
+   * is recorded.
+   */
+  beginStopping(): void {
+    this.stoppingController.abort(new MetaError('Worker is stopping'));
+  }
+
   requestShutdown(
     mode: WorkerShutdownMode,
     performShutdown: () => Promise<void>
   ): Promise<void> {
+    this.beginStopping();
     if (mode === WorkerShutdownMode.OwnerLoss) {
       this.shouldInterruptActiveRequest = true;
       this.ownerLossController.abort(

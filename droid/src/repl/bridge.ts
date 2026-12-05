@@ -95,6 +95,7 @@ import {
   shouldAutoRejectPermissionRequest,
   shouldAutoRejectPermissionRequestFor,
 } from '@/services/delegatedSession/detection';
+import { buildDelegatedDenialMessage } from '@/services/delegatedSession/permissionGate';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { emitNotificationHook } from '@/services/hook-utils';
@@ -160,7 +161,7 @@ function isScriptSessionInSpecMode(
 ): boolean {
   const sessionService = getSessionService();
   const context = dependencies.sessionExecutionContext;
-  if (sessionService.getCurrentSessionId() !== dependencies.sessionId) {
+  if (!sessionService.isCurrentSession(dependencies.sessionId)) {
     return context?.isSpecMode ?? false;
   }
   const isSpecMode = sessionService.isSpecMode();
@@ -419,7 +420,7 @@ function shouldAutoRejectScriptPermissionRequest(
     });
     if (
       snapshotAutoRejects ||
-      getSessionService().getCurrentSessionId() !== dependencies.sessionId
+      !getSessionService().isCurrentSession(dependencies.sessionId)
     ) {
       return snapshotAutoRejects;
     }
@@ -706,19 +707,18 @@ async function approveReplTool(
 
   if (
     permission.outcome === ToolConfirmationOutcome.ProceedAlways &&
-    sessionExecutionContext
+    sessionExecutionContext &&
+    getSessionService().isCurrentSession(dependencies.sessionId)
   ) {
     const sessionService = getSessionService();
-    if (sessionService.getCurrentSessionId() === dependencies.sessionId) {
-      sessionExecutionContext.autonomyMode =
-        sessionService.getSessionAutonomyMode();
-      sessionExecutionContext.autonomyLevel =
-        sessionService.getSessionAutonomyLevel();
-      sessionExecutionContext.requestedAutonomyLevel =
-        sessionService.getRequestedAutonomyLevel();
-      sessionExecutionContext.autoApproveFileEdits =
-        sessionService.shouldAutoApproveFileEdits();
-    }
+    sessionExecutionContext.autonomyMode =
+      sessionService.getSessionAutonomyMode();
+    sessionExecutionContext.autonomyLevel =
+      sessionService.getSessionAutonomyLevel();
+    sessionExecutionContext.requestedAutonomyLevel =
+      sessionService.getRequestedAutonomyLevel();
+    sessionExecutionContext.autoApproveFileEdits =
+      sessionService.shouldAutoApproveFileEdits();
   }
 
   await persistMcpConfirmationOutcome({
@@ -733,9 +733,17 @@ async function approveReplTool(
     if (dependencies.requestPermissionFn && !sessionAutoRejects) {
       options.onUserDeclined?.();
     }
-    throw new ToolExecutionControlError('Tool execution cancelled by user', {
-      toolName: call.toolName,
-    });
+    throw new ToolExecutionControlError(
+      sessionAutoRejects
+        ? buildDelegatedDenialMessage({
+            autonomyLevel: confirmationAutonomyLevel,
+            toolUse: { name: call.toolName, input: toolInput },
+          })
+        : 'Tool execution cancelled by user',
+      {
+        toolName: call.toolName,
+      }
+    );
   }
   return {
     confirmationAutonomyLevel,

@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { MetaError } from '@factory/logging/errors';
+import { getSessionIndexPath } from '@factory/utils/session';
 
 import { bestEffort } from './driver';
 import { CacheOpenOutcome } from './enums';
@@ -36,7 +37,7 @@ import type { MigrationState, SessionIndexCache, SqliteDriver } from './types';
 
 /** Where this build's database lives. */
 export function defaultCachePath(factoryDir: string): string {
-  return path.join(factoryDir, 'cache', 'session-index', 'index.db');
+  return path.normalize(getSessionIndexPath(factoryDir));
 }
 
 /**

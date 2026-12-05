@@ -12,14 +12,13 @@ import {
   subscribeToEffectiveSettings,
 } from '@/services/SettingsService';
 import { padToWidth } from '@/utils/ansi-utils';
+import { DIFF_LINE_SIGNS } from '@/utils/constants';
 import { computeWordDiffs } from '@/utils/diff-utils';
 import { displayWidth } from '@/utils/displayWidth';
 import { generateStableKey } from '@/utils/generateStableKey';
 import { highlightLineToAnsi } from '@/utils/syntaxHighlighter/highlight';
 import { expandTabs, prepareDisplayLine } from '@/utils/truncate';
 import type { DiffLine, DiffLineSegment } from '@/utils/types';
-
-const LINE_NUMBER_COL_WIDTH = 11; // 10 chars + 1 margin
 
 // Get themed colors at runtime
 function getDiffColors() {
@@ -83,6 +82,8 @@ interface DiffRendererProps {
   // When set, long lines wrap onto continuation rows of this many content
   // columns (after the indent column) instead of truncating at maxWidth.
   wrapWidth?: number;
+  // Draws each line's sign in its indent column, as a unified diff does.
+  showSigns?: boolean;
 }
 
 /**
@@ -134,9 +135,12 @@ function groupChangesIntoBlocks(diffLines: DiffLine[]): DiffBlock[] {
 
     // Skip separator lines (they'll be handled differently)
     if (!line.lineNumber && line.content.includes('unchanged lines')) {
-      // If we have a current change block, add it
+      // If we have a current change or context block, add it
       if (currentBeforeLines.length > 0 || currentAfterLines.length > 0) {
         blocks.push(createBlock('change'));
+        resetCurrentBlock();
+      } else if (currentContextLines.length > 0) {
+        blocks.push(createBlock('context'));
         resetCurrentBlock();
       }
 
@@ -191,27 +195,50 @@ function groupChangesIntoBlocks(diffLines: DiffLine[]): DiffBlock[] {
   return blocks;
 }
 
+// Each number takes four columns at least, so the column keeps its width
+// until a diff reaches line 10000.
+const MIN_LINE_NUMBER_DIGITS = 4;
+
+/**
+ * The columns the line-number column of `diffLines` takes: two numbers as
+ * wide as the largest, the space between them, a space after and a margin.
+ */
+export function getDiffLineNumberColumnWidth(
+  diffLines: readonly DiffLine[]
+): number {
+  let largest = 0;
+  for (const line of diffLines) {
+    largest = Math.max(
+      largest,
+      line.lineNumber?.old ?? 0,
+      line.lineNumber?.new ?? 0
+    );
+  }
+  const digits = Math.max(MIN_LINE_NUMBER_DIGITS, String(largest).length);
+  return digits * 2 + 3;
+}
+
 /**
  * Renders a unified line number column with old and new line numbers
  */
 function LineNumberColumn({
   oldLine,
   newLine,
+  width,
 }: {
   oldLine?: number;
   newLine?: number;
+  /** See getDiffLineNumberColumnWidth. */
+  width: number;
 }) {
-  // Pad each column to 4 characters so the central divider `│` always
-  // lines up even when line numbers grow beyond two digits.
-  const oldLineStr =
-    oldLine !== undefined ? oldLine.toString().padStart(4, ' ') : '    ';
-  const newLineStr =
-    newLine !== undefined ? newLine.toString().padStart(4, ' ') : '    ';
+  // Each number is padded to the same width so the columns line up.
+  const digits = (width - 3) / 2;
+  const oldLineStr = (oldLine?.toString() ?? '').padStart(digits, ' ');
+  const newLineStr = (newLine?.toString() ?? '').padStart(digits, ' ');
 
-  // 4 chars old + space + space + 4 chars new = 10
-  // keep fixed width and disable shrinking so it never wraps
+  // Fixed width without shrinking, so the numbers never wrap.
   return (
-    <Box width={10} marginRight={1} flexShrink={0}>
+    <Box width={width - 1} marginRight={1} flexShrink={0}>
       <Text color={DIFF_COLORS.lineNumber}>
         {oldLineStr} {newLineStr}
       </Text>
@@ -316,6 +343,8 @@ function DiffLineRenderer({
   language,
   contentWidth,
   wrapWidth,
+  showSigns,
+  lineNumberWidth,
 }: {
   line: DiffLine;
   showLineNumbers?: boolean;
@@ -323,7 +352,10 @@ function DiffLineRenderer({
   language?: string;
   contentWidth?: number;
   wrapWidth?: number;
+  showSigns?: boolean;
+  lineNumberWidth: number;
 }) {
+  const indentText = showSigns ? DIFF_LINE_SIGNS[line.type] : ' ';
   let oldLine;
   let newLine;
 
@@ -364,12 +396,16 @@ function DiffLineRenderer({
 
   // Available width for the content area (after line numbers + 1 space indent)
   const availableWidth = contentWidth
-    ? contentWidth - (showLineNumbers ? LINE_NUMBER_COL_WIDTH : 0) - 1
+    ? contentWidth - (showLineNumbers ? lineNumberWidth : 0) - 1
     : undefined;
 
   const lineNumberColumn = showLineNumbers && (
     <Box flexShrink={0}>
-      <LineNumberColumn oldLine={oldLine} newLine={newLine} />
+      <LineNumberColumn
+        oldLine={oldLine}
+        newLine={newLine}
+        width={lineNumberWidth}
+      />
     </Box>
   );
 
@@ -413,7 +449,7 @@ function DiffLineRenderer({
         {lineNumberColumn}
         <Box flexGrow={1} backgroundColor={bgColor}>
           <Box flexShrink={0}>
-            <Text> </Text>
+            <Text color={textColor}>{indentText}</Text>
           </Box>
           <Box flexDirection="column">
             {wrapStyledTextToPhysicalRows(styledContent, wrapWidth).map(
@@ -441,7 +477,8 @@ function DiffLineRenderer({
     )) ?? truncated;
 
   if (contentStr !== undefined) {
-    const indent = bgColor ? chalk.bgHex(bgColor)(' ') : ' ';
+    const sign = showSigns ? chalk.hex(textColor)(indentText) : indentText;
+    const indent = bgColor ? chalk.bgHex(bgColor)(sign) : sign;
     const padded = padToWidth(
       indent + contentStr,
       availableWidth ?? 0,
@@ -468,7 +505,7 @@ function DiffLineRenderer({
       {lineNumberColumn}
       <Box flexGrow={1}>
         <Text color={textColor} backgroundColor={bgColor} wrap="truncate">
-          {' '}
+          {indentText}
           {plainContent}
           {trailingPad}
         </Text>
@@ -486,12 +523,16 @@ function ContextBlock({
   language,
   contentWidth,
   wrapWidth,
+  showSigns,
+  lineNumberWidth,
 }: {
   block: DiffBlock;
   showLineNumbers?: boolean;
   language?: string;
   contentWidth?: number;
   wrapWidth?: number;
+  showSigns?: boolean;
+  lineNumberWidth: number;
 }) {
   return (
     <Box flexDirection="column" paddingY={0}>
@@ -522,6 +563,8 @@ function ContextBlock({
             language={language}
             contentWidth={contentWidth}
             wrapWidth={wrapWidth}
+            showSigns={showSigns}
+            lineNumberWidth={lineNumberWidth}
           />
         );
       })}
@@ -538,12 +581,16 @@ function ChangeBlock({
   language,
   contentWidth,
   wrapWidth,
+  showSigns,
+  lineNumberWidth,
 }: {
   block: DiffBlock;
   showLineNumbers?: boolean;
   language?: string;
   contentWidth?: number;
   wrapWidth?: number;
+  showSigns?: boolean;
+  lineNumberWidth: number;
 }) {
   const wordDiffs = useMemo(
     () => computeWordDiffs(block.beforeLines, block.afterLines),
@@ -568,6 +615,8 @@ function ChangeBlock({
               language={language}
               contentWidth={contentWidth}
               wrapWidth={wrapWidth}
+              showSigns={showSigns}
+              lineNumberWidth={lineNumberWidth}
             />
           );
         })}
@@ -587,6 +636,8 @@ function ChangeBlock({
               language={language}
               contentWidth={contentWidth}
               wrapWidth={wrapWidth}
+              showSigns={showSigns}
+              lineNumberWidth={lineNumberWidth}
             />
           );
         })}
@@ -604,10 +655,15 @@ export function DiffRenderer({
   maxWidth,
   filePath,
   wrapWidth,
+  showSigns,
 }: DiffRendererProps) {
   const { t } = useTranslation();
   // Group the diff lines into blocks for better visualization
   const blocks = useMemo(() => groupChangesIntoBlocks(diffLines), [diffLines]);
+  const lineNumberWidth = useMemo(
+    () => getDiffLineNumberColumnWidth(diffLines),
+    [diffLines]
+  );
 
   // Detect language from file extension for syntax highlighting
   const language = useLanguageFromFilePath(filePath);
@@ -655,6 +711,8 @@ export function DiffRenderer({
               language={language}
               contentWidth={maxWidth}
               wrapWidth={wrapWidth}
+              showSigns={showSigns}
+              lineNumberWidth={lineNumberWidth}
             />
           );
         }
@@ -666,6 +724,8 @@ export function DiffRenderer({
             language={language}
             contentWidth={maxWidth}
             wrapWidth={wrapWidth}
+            showSigns={showSigns}
+            lineNumberWidth={lineNumberWidth}
           />
         );
       })}

@@ -136,13 +136,18 @@ export class AcpV1SessionUpdateEncoder {
         // echoed back unless the client did not send it; history replay
         // restores it.
         if (!event.replay && !this.echoLiveUserText) return [];
-        return event.texts.map((text) =>
-          validatedSessionUpdateFrame({
-            sessionUpdate: 'user_message_chunk',
-            content: { type: 'text', text },
-            messageId: event.messageId,
-          })
-        );
+        const frames: AcpV1SessionUpdateFrame[] = [];
+        for (const block of event.content) {
+          if (block.type !== 'text') continue;
+          frames.push(
+            validatedSessionUpdateFrame({
+              sessionUpdate: 'user_message_chunk',
+              content: { type: 'text', text: block.text },
+              messageId: event.messageId,
+            })
+          );
+        }
+        return frames;
       }
 
       case 'plan':

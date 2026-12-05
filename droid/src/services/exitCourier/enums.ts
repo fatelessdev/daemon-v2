@@ -47,6 +47,13 @@ export enum ExitSpoolOperation {
   DispatchOrphans = 'dispatch-orphans',
 }
 
+/** What a courier was still doing when its hard stop fired. */
+export enum ExitCourierPhase {
+  Delivery = 'delivery',
+  /** Delivery returned, and the courier had not started to exit. */
+  AfterDelivery = 'after-delivery',
+}
+
 /** What became of one spooled envelope, as a courier reports it. */
 export enum ExitDeliveryOutcome {
   Delivered = 'delivered',

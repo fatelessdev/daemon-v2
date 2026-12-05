@@ -51,7 +51,11 @@ import {
   createConfigPullStartup,
   discoverConfigInstructions,
 } from '@/services/config-sync/ConfigItemService';
-import { getDaemonAgentHostFactory } from '@/services/daemon/daemonAgentExecutionConfig';
+import {
+  getDaemonAgentHostFactory,
+  listSubagentSessionIds,
+} from '@/services/daemon/daemonAgentExecutionConfig';
+import { getSessionHostAdmission } from '@/services/daemon/sessionHostExclusion';
 import type {
   CreateSameProcessDaemonClientOptions,
   SameProcessDaemonClientHandle,
@@ -108,14 +112,21 @@ async function resolveInheritedDaemonUser(
     userId: user.userId,
     orgId,
     ...(snapshot.token.type === TokenSourceType.ApiKey
-      ? { apiKey: snapshot.token.token }
+      ? {
+          apiKey: snapshot.token.token,
+          // As a dialed daemon records it, so Workstream Access never checks
+          // a service account's own key as a person.
+          ...(user.principalKind && { principalKind: user.principalKind }),
+        }
       : { token: snapshot.token.token }),
   };
 }
 
 /**
  * Build a daemon core inside this process, authenticated as the logged-in
- * user, for surfaces that host their own daemon instead of dialing one.
+ * user, for surfaces that host their own daemon instead of dialing one. The
+ * core shares the admission of the process it is built in, which an exec or
+ * ACP process has named before this runs.
  */
 export async function buildSameProcessDaemonConnection(
   connectionLabel: string
@@ -150,6 +161,7 @@ export async function buildSameProcessDaemonConnection(
       getDaemonMachineType(env.extras) === MachineType.Computer
         ? getSessionHostLockDir(env.extras.homeDir)
         : undefined,
+    hostAdmission: getSessionHostAdmission(),
     shell: env.extras.shell,
     sessionTimeoutMsOverride: resolveEnvAsPositiveInt({
       name: EnvironmentVariable.OVERRIDE_DROID_SESSION_TIMEOUT_MS,
@@ -166,6 +178,7 @@ export async function buildSameProcessDaemonConnection(
         attachChildIpc: (params) => ipcServer?.attachChildProcess(params),
         prepareDroidChildLaunch: prepareWholeProcessDescendantLaunch,
         agentHostFactory: await getDaemonAgentHostFactory(),
+        listSubagentSessionIds,
       }),
       createSettingsCapability({
         startConfigPull,
@@ -209,6 +222,7 @@ export async function buildSameProcessDaemonConnection(
       onActivity: () => {},
     });
     ipcServer.start();
+    core.startCronRuntime();
   } catch (error) {
     stopIpcServer('rollback');
     await shutdownCore('rollback');

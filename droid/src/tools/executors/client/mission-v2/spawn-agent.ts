@@ -15,7 +15,6 @@ import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { TOOL_LLM_ID_SPAWN_AGENT } from '@factory/droid-sdk-core/protocol/tools';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { resolveAuthedUser } from '@factory/runtime/auth';
-import { resolveWorkstreamSharedFolder } from '@factory/runtime/cli/home';
 import { isPressureBand } from '@factory/runtime/host';
 import { CredentialAvailability } from '@factory/utils/api';
 import {
@@ -24,14 +23,16 @@ import {
 } from '@factory/utils/computers';
 import { findErrorCause } from '@factory/utils/errors';
 import { isCustomModelID } from '@factory/utils/llm';
-import { isMissionMachineElsewhere } from '@factory/utils/mission';
-import { isSharedFolderAllowed } from '@factory/utils/organization/compliance/utils';
+import {
+  isCustomModelOfferedToMissionAgents,
+  isMissionMachineElsewhere,
+} from '@factory/utils/mission';
+import { findCustomModel } from '@factory/utils/models';
 import {
   buildAutomationRunContextTag,
   buildProfileInstructionsMessage,
   getAmbientModeSessionTags,
   getMissionV2SessionTagMetadata,
-  getMissionV2SpaceId,
   isAmbientModeOffForSession,
   isMissionV2EvidenceOn,
   upsertMissionV2SessionTag,
@@ -51,6 +52,7 @@ import {
 } from '@/services/mission-v2/agentTitles';
 import {
   MissionAgentSpawnPhase,
+  MissionStorageMode,
   SpawnAgentTaskIdMode,
 } from '@/services/mission-v2/enums';
 import {
@@ -70,12 +72,13 @@ import {
   provisionMissionComputer,
   resolveSpawnAgentMachine,
 } from '@/services/mission-v2/machines';
-import { isLocalOnlyDeployment } from '@/services/mission-v2/mode';
-import { getMissionMachineRemovalEnforcer } from '@/services/mission-v2/removal';
 import {
-  isMultiMachineMission,
-  readMissionSessionPrivacyLevel,
-} from '@/services/mission-v2/session';
+  getMissionStorageMode,
+  isLocalOnlyDeployment,
+  listsMachineElsewhere,
+} from '@/services/mission-v2/mode';
+import { getMissionMachineRemovalEnforcer } from '@/services/mission-v2/removal';
+import { readMissionSessionPrivacyLevel } from '@/services/mission-v2/session';
 import {
   readCallerModel,
   readCallerRunSettings,
@@ -122,54 +125,6 @@ import type {
   MissionMachine,
   MissionV2LeadTagMetadata,
 } from '@factory/droid-sdk-core/protocol/session';
-
-/**
- * Whether every agent of the workstream runs on this machine: nothing beyond
- * it can be reached, or its shared folder is a directory here, or will be. A
- * folder the orchestrator's first turn hasn't set up yet is set up first, so
- * the answer doesn't depend on whether that turn got there before this call.
- */
-async function runsOnOneMachine(
-  orchestratorSessionId: string
-): Promise<boolean> {
-  if (isLocalOnlyDeployment()) return true;
-  /** Whether the folder is a directory here; undefined while it isn't set up. */
-  const isHere = async (): Promise<boolean | undefined> => {
-    // An attached Prem space can't move, whatever the organization allows
-    // now. The tag read below may not name it, because saving the space to
-    // the tag can fail after attaching it.
-    if (
-      await getSpaceSyncService().hasMissionAttachment(orchestratorSessionId)
-    ) {
-      return false;
-    }
-    const tags = getSessionService().getCurrentSessionTags();
-    // Only this workstream's orchestrator tag names its space.
-    const spaceId =
-      getMissionV2SessionTagMetadata(tags)?.missionId === orchestratorSessionId
-        ? getMissionV2SpaceId(tags)
-        : undefined;
-    const folder = await resolveWorkstreamSharedFolder({
-      orchestratorSessionId,
-      spaceId,
-    });
-    return folder.kind === 'none' ? undefined : folder.kind === 'local';
-  };
-  const before = await isHere();
-  if (before !== undefined) return before;
-  await getSpaceSyncService().prepareMissionSession(orchestratorSessionId, {
-    ignoreRetryDelay: true,
-  });
-  return (
-    (await isHere()) ??
-    // Setup failed, as when the directory couldn't be created. Where the
-    // folder will live is still the organization's call, so an org that
-    // keeps folders off Prem doesn't let the agent run elsewhere meanwhile.
-    !isSharedFolderAllowed(
-      await getSettingsService().getOrgSharedFolderPolicy()
-    )
-  );
-}
 
 /**
  * The custom instructions of the agent profile the workstream runs as, which
@@ -316,13 +271,23 @@ async function startMissionAgentSession({
   const isElsewhere = (candidate: MissionMachine | undefined) =>
     candidate !== undefined &&
     isMissionMachineElsewhere(candidate.target, localComputerId);
-  const hasOtherMachines = isMultiMachineMission(liveSettings);
+  // The agent attaches to the Mission's shared space from its own tag,
+  // which works on any machine, and the tag is never updated after spawn;
+  // finish creating the space first, even inside the retry delay. Placement
+  // waits for it, so whether the workstream runs on one machine doesn't
+  // depend on whether the orchestrator's first turn set the folder up first.
+  progress.enter(MissionAgentSpawnPhase.PrepareSpace);
+  const spaceSync = getSpaceSyncService();
+  const spaceId = await spaceSync.prepareMissionSession(identity.missionId, {
+    ignoreRetryDelay: true,
+  });
   // Machines saved before the folder existed don't make the workstream
-  // multi-machine: every agent runs here, so none needs a route back.
-  const oneMachine =
-    (hasOtherMachines || isElsewhere(machine)) &&
-    (await runsOnOneMachine(identity.missionId));
-  const isMultiMachine = hasOtherMachines && !oneMachine;
+  // multi-machine: every agent runs here.
+  const oneMachine = spaceSync.isOneMachineOrchestrator(
+    identity.missionId,
+    sessionService.getSessionTags(identity.missionId)
+  );
+  const isMultiMachine = listsMachineElsewhere(liveSettings) && !oneMachine;
   if (oneMachine && isElsewhere(machine)) {
     if (targetLabel !== undefined) {
       throw new MetaError(
@@ -349,13 +314,23 @@ async function startMissionAgentSession({
   progress.setTarget(
     runsElsewhere && target ? target.kind : MissionMachineTargetKind.Local
   );
-  // A custom model is configured per machine, so another machine usually
-  // lacks the orchestrator's; it then starts on its own defaults, effort
-  // included unless a pinned model needs one, since that effort was picked
-  // for the orchestrator's model.
+  // The Agents model picker's rule, for this agent's machine: a custom model
+  // only this machine's settings configure stays off other machines, and an
+  // agent there starts on its own defaults, effort included unless a pinned
+  // model needs one, since that effort was picked for the orchestrator's model.
+  const settings = getSettingsService();
   const inheritedModel =
     parentModel?.modelId !== undefined &&
-    (!runsElsewhere || !isCustomModelID(parentModel.modelId))
+    (!isCustomModelID(parentModel.modelId) ||
+      isCustomModelOfferedToMissionAgents({
+        model: findCustomModel(
+          parentModel.modelId,
+          settings.getCustomModels()
+        ) ?? { id: parentModel.modelId },
+        isOrganizationModel: settings.isOrganizationModel(parentModel.modelId),
+        machines: machine ? [machine] : [],
+        orchestratorComputerId: localComputerId,
+      }))
       ? parentModel
       : undefined;
   // TODO: Inherit spec mode's model and effort once missions support spec mode.
@@ -462,13 +437,6 @@ async function startMissionAgentSession({
   const systemReminder = isPressureBand(band)
     ? `Disk space is low on ${targetIdentity.description}.${placement}`
     : undefined;
-  // The agent attaches to the Mission's shared space from its own tag,
-  // which works on any machine, and the tag is never updated after spawn;
-  // finish creating the space first, even inside the retry delay.
-  progress.enter(MissionAgentSpawnPhase.PrepareSpace);
-  const spaceId = await getSpaceSyncService()
-    .prepareMissionSession(identity.missionId, { ignoreRetryDelay: true })
-    .catch(discardUnusedComputer);
   const runContext = getToolAutomationRunContext(dependencies);
   // Only a Remote Control computer is brought online by its owner; Factory
   // wakes a managed one, so the advice would not apply to it.
@@ -499,7 +467,14 @@ async function startMissionAgentSession({
           metadata: {
             kind: MissionV2SessionKind.Agent,
             missionId: identity.missionId,
-            ...(isMultiMachine && localComputerId
+            // The agent names its lead's computer, so the route back holds
+            // wherever it runs later. No stamp when the backend does not list
+            // the workstream, it runs on one machine, or this host has no
+            // computer record.
+            ...(localComputerId &&
+            !oneMachine &&
+            getMissionStorageMode(liveSettings, () => liveSettings) !==
+              MissionStorageMode.SyncOffSingleMachine
               ? { orchestratorComputerId: localComputerId }
               : {}),
             ...(target?.kind === MissionMachineTargetKind.Template

@@ -290,6 +290,7 @@ export class RequestDispatcher {
         this.pendingResponseHandler.handlePickOptionsResponse(response);
         break;
       case DaemonDroidEvent.SESSION_NOTIFICATION:
+      case DaemonDroidEvent.SESSION_PAGE:
         break;
       case undefined:
         logError('[Daemon] No pending request found for JSON-RPC response', {

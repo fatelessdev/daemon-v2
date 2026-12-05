@@ -83,6 +83,8 @@ export function formatMessageSenderHeader(sender: MessageSender): string {
  * sender kind. A top-level session keeps the header's earlier name there:
  * older readers recognise only that one, and would otherwise take the message
  * for a person's.
+ * TODO(DLG-796): Remove this special case once daemons below protocol 1.372.0
+ * age out and every reader recognises '[From Personal Partner]'.
  */
 function formatStoredMessageSenderHeader(sender: MessageSender): string {
   return sender.kind === MissionV2SessionKind.TopLevel

@@ -35,6 +35,7 @@ import { hasBtwForkSessionTag } from '@factory/utils/session';
 import { SessionInventoryFailure, SessionInventoryFinding } from './enums';
 import { SessionInventoryError } from './errors';
 import { InventorySummarySchema, SalvagedWorktreePathSchema } from './schemas';
+import { compareSessionListOrder } from './session-list-page';
 
 import type {
   InventoriedSession,
@@ -699,13 +700,12 @@ class SessionIndexCache {
       );
       this.indexedRead = {
         rows: indexed,
-        // Newest first, the order the session list sorts into. A client syncs
-        // page by page and each page sorts every entry, so sorting once here
-        // turns that per-page sort into a single pass over sorted entries.
+        // In list order, which the session listing pages without sorting:
+        // a client syncs page by page, and this sorts once for every page.
         entries: listable
           .filter((row) => !isEmpty(row))
           .map(toSessionIndexEntry)
-          .sort((a, b) => b.mtime - a.mtime),
+          .sort(compareSessionListOrder),
         emptyEntries: listable.filter(isEmpty).map(toSessionIndexEntry),
       };
     }

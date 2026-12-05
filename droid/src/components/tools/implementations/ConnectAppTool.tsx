@@ -3,6 +3,7 @@ import { Box, Text } from 'ink';
 import { getCachedPrincipalKind } from '@factory/runtime/auth';
 import {
   classifyConnectAppResult,
+  CONNECT_APP_RATE_LIMITED_USER_NOTICE,
   ConnectAppOutcome,
   connectorDisplayName,
   extractConnectorMagicLinkUrls,
@@ -10,6 +11,7 @@ import {
   normalizeConnectorMagicLinkUrl,
 } from '@factory/utils/connectors';
 import { toolResultDisplayText } from '@factory/utils/messages';
+import { stripErrorEnvelopes } from '@factory/utils/toolCallGrouping';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { isHostStoppedResult } from '@/components/toolHeaderState';
@@ -151,6 +153,10 @@ function getConnectAppLine({
       t('common:toolDisplay.connectApp.unavailable', {
         defaultValue: 'Connecting apps is unavailable in this session',
       }),
+    [ConnectAppOutcome.RateLimited]: () =>
+      t('common:toolDisplay.connectApp.rateLimited', {
+        defaultValue: CONNECT_APP_RATE_LIMITED_USER_NOTICE,
+      }),
     [ConnectAppOutcome.Failed]: () =>
       connector
         ? t('common:toolDisplay.connectApp.failedConnector', {
@@ -206,6 +212,23 @@ function createConnectAppTool(): ToolComponent {
           ) : null}
         </Box>
       );
+    },
+
+    /**
+     * The full result, except that a live call's rate-limit notice shows in
+     * this session's language rather than the English the worker wrote it in.
+     */
+    renderDetailedView(props: ToolComponentProps) {
+      const resultText = toolResultDisplayText(props.result);
+      const notice = stripErrorEnvelopes(resultText);
+      if (!props.isError || notice !== CONNECT_APP_RATE_LIMITED_USER_NOTICE) {
+        return DefaultTool.renderDetailedView?.(props);
+      }
+      const envelope = resultText.slice(0, resultText.length - notice.length);
+      return DefaultTool.renderDetailedView?.({
+        ...props,
+        result: `${envelope}${getI18n().t('common:toolDisplay.connectApp.rateLimited')}`,
+      });
     },
 
     getSummaryLine(

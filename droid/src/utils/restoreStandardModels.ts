@@ -167,9 +167,11 @@ export async function restoreStandardModels(args: {
         ? model
         : getSettingsService().getModel();
       try {
+        // A record with no level means the slot had none saved; a level set
+        // during the swap does not outlast it.
         sessionService.setModel(
           target,
-          target === model ? reasoningEffort : undefined
+          target === model ? (reasoningEffort ?? null) : undefined
         );
         sessionService.releaseStandardModelToRestore('main');
         restoredSessionModel = target;
@@ -193,7 +195,7 @@ export async function restoreStandardModels(args: {
         if (isRestorableModel(specModeModel)) {
           sessionService.setSpecModeModel(
             specModeModel,
-            specModeReasoningEffort
+            specModeReasoningEffort ?? null
           );
         } else {
           sessionService.clearSpecModeModel();

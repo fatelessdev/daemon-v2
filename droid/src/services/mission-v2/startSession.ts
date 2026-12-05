@@ -3,11 +3,7 @@ import {
   findConnectionFailureReason,
   JsonRpcRequestError,
 } from '@factory/daemon-sdk';
-import {
-  AutonomyLevel,
-  InternalErrorDataSchema,
-  JsonRpcInternalErrorReason,
-} from '@factory/droid-sdk-core/protocol/shared';
+import { AutonomyLevel } from '@factory/droid-sdk-core/protocol/shared';
 import { ToolAbortError } from '@factory/logging/errors';
 import { clampAutonomyLevelToMax } from '@factory/utils/autonomy';
 import { findErrorCause } from '@factory/utils/errors';
@@ -33,9 +29,7 @@ function isHostResourcesExhausted(error: unknown): boolean {
     (cause) => cause instanceof JsonRpcRequestError
   );
   return (
-    rpcError instanceof JsonRpcRequestError &&
-    InternalErrorDataSchema.safeParse(rpcError.error.data).data?.reason ===
-      JsonRpcInternalErrorReason.HostResourcesExhausted
+    rpcError instanceof JsonRpcRequestError && rpcError.isHostResourcesExhausted
   );
 }
 
@@ -64,8 +58,7 @@ export function readCallerRunSettings(
     autonomyLevel: clampAutonomyLevelToMax(
       unattended
         ? AutonomyLevel.High
-        : context &&
-            sessionService.getCurrentSessionId() !== dependencies.sessionId
+        : context && !sessionService.isCurrentSession(dependencies.sessionId)
           ? context.requestedAutonomyLevel
           : sessionService.getRequestedAutonomyLevel(),
       getSettingsService().getMaxAutonomyLevel()

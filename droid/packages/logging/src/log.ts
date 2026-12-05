@@ -105,6 +105,11 @@ export function redactMetadata(metadata: LogMetadata = {}): LogMetadata {
     'payload',
     // Third-party error bodies can quote the credential they rejected
     'bodyPreview',
+    // Process output can quote a credential: git echoes remote URLs, and a
+    // failing filter or hook prints what it was handed
+    'stderr',
+    'stderrTail',
+    'stdout',
   ]);
 
   // Keys that must be FULLY dropped (not merely secret-scrubbed) because their

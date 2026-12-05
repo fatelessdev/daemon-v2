@@ -29,6 +29,7 @@ export function useReviewManager(): UseReviewManager {
   const [remoteTarget, setRemoteTarget] = useState<ReviewRemoteTarget | null>(
     null
   );
+  const [skipRootReviewMd, setSkipRootReviewMd] = useState(false);
   const [targetCommit, setTargetCommit] = useState<CommitInfo | null>(null);
   const [customInstructions, setCustomInstructions] = useState<string | null>(
     null
@@ -54,7 +55,8 @@ export function useReviewManager(): UseReviewManager {
         fullMessage: string,
         queuePlacement?: QueuePlacement
       ) => void,
-      target?: ReviewRemoteTarget
+      target?: ReviewRemoteTarget,
+      options?: { skipRootReviewMd?: boolean }
     ) => {
       // Fetch current branch fresh each time the overlay is opened. A remote
       // droid's branch arrives with the branch list the base-branch screen
@@ -74,6 +76,7 @@ export function useReviewManager(): UseReviewManager {
       }
 
       setRemoteTarget(target ?? null);
+      setSkipRootReviewMd(Boolean(options?.skipRootReviewMd));
       setShow(true);
       setStep(INITIAL_STEP);
       setPreset(null);
@@ -101,6 +104,7 @@ export function useReviewManager(): UseReviewManager {
       setError(null);
       setIsLoading(false);
       setOnReviewStart(null);
+      setSkipRootReviewMd(false);
     }, 200);
   }, []);
 
@@ -123,6 +127,7 @@ export function useReviewManager(): UseReviewManager {
     open,
     close,
     remoteTarget,
+    skipRootReviewMd,
     step,
     setStep,
     preset,

@@ -8,6 +8,7 @@ import {
   getFactoryDisplayable402Body,
   isMissingCredentialsError,
 } from '@factory/droid-core/llms/errors';
+import { isLeasedCredentialFailure } from '@factory/droid-core/llms/provider/index';
 import {
   logException,
   logWarnOnce,
@@ -48,10 +49,11 @@ function refusedSaveErrorType(refusal: unknown): string {
  * detected separately. Marked LLM-request errors, raw provider SDK errors and
  * displayable Factory 402s use the shared taxonomy; such a 402 is a billing
  * denial even when no model request was made, as when the BYOK usage check
- * refuses the turn. A save the transcript refused is named by what it refused
- * the save with, never by its words. Other errors (such as a tool or GitHub
- * 401, whose status says nothing about the model provider) are
- * `uncategorized`.
+ * refuses the turn. A connected-account credential Factory refused to lease
+ * is no `LLMError`, so it gets the reason its turn is recorded with. A save
+ * the transcript refused is named by what it refused the save with, never by
+ * its words. Other errors (such as a tool or GitHub 401, whose status says
+ * nothing about the model provider) are `uncategorized`.
  */
 export function extractAgentErrorType(error: unknown): string {
   for (
@@ -75,6 +77,9 @@ export function extractAgentErrorType(error: unknown): string {
     // abort.
     if (current instanceof HookStopError) {
       return 'uncategorized';
+    }
+    if (isLeasedCredentialFailure(current)) {
+      return classifyLlmFailureReason(current);
     }
     // Raised before any request, so it carries no LLM request mark.
     if (isMissingCredentialsError(current)) {

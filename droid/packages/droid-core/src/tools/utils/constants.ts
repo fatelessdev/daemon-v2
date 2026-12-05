@@ -1,16 +1,25 @@
-export const PATCH_START_MARKER = '*** Begin Patch\n';
-export const PATCH_END_MARKER = '\n*** End Patch';
+import {
+  APPLY_PATCH_ADD_FILE_MARKER,
+  APPLY_PATCH_BEGIN_MARKER,
+  APPLY_PATCH_DELETE_FILE_MARKER,
+  APPLY_PATCH_END_MARKER,
+  APPLY_PATCH_MOVE_TO_MARKER,
+  APPLY_PATCH_UPDATE_FILE_MARKER,
+} from '@factory/droid-sdk-core/protocol/tools';
+
+export const PATCH_START_MARKER = `${APPLY_PATCH_BEGIN_MARKER}\n`;
+export const PATCH_END_MARKER = `\n${APPLY_PATCH_END_MARKER}`;
 /** File-operation header: patch an existing file in place (or move it). */
-export const UPDATE_FILE_MARKER = '*** Update File: ';
+export const UPDATE_FILE_MARKER = APPLY_PATCH_UPDATE_FILE_MARKER;
 /** File-operation header: create a new file from the `+` lines that follow. */
-export const ADD_FILE_MARKER = '*** Add File: ';
+export const ADD_FILE_MARKER = APPLY_PATCH_ADD_FILE_MARKER;
 /** File-operation header: remove an existing file; nothing follows. */
-export const DELETE_FILE_MARKER = '*** Delete File: ';
+export const DELETE_FILE_MARKER = APPLY_PATCH_DELETE_FILE_MARKER;
 /**
  * Sub-header valid only on the line directly after an update header,
  * carrying the rename destination. Anywhere else it is hunk content.
  */
-export const MOVE_TO_MARKER = '*** Move to: ';
+export const MOVE_TO_MARKER = APPLY_PATCH_MOVE_TO_MARKER;
 export const END_OF_FILE_MARKER = '*** End of File';
 export const LINE_ADDITION_PREFIX = '+';
 export const LINE_DELETION_PREFIX = '-';

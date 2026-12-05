@@ -236,6 +236,7 @@ import {
   processAnthropicChunk,
   finalizeAnthropicStreamContent,
   processOpenAIChunk,
+  fireworksCachedPromptTokens,
   processOpenAIChatChunk,
   processGeminiSSEChunk,
   finalizeOpenAIChatStream,
@@ -344,7 +345,10 @@ import {
   withStreamCompletionGrace,
   withStreamIdleTimeout,
 } from './streaming-telemetry';
-import { createThinkingDisplayFallback } from './thinkingDisplayFallback';
+import {
+  createThinkingBlockBindingFallback,
+  createThinkingDisplayFallback,
+} from './thinkingRouteFallbacks';
 
 import type { LLMToolDescriptor } from '../../tools/types';
 import type { LlmSentModel } from '../errors/types';
@@ -360,6 +364,7 @@ import type {
   PrepareMessagesWithCachingOptions,
   PromptCacheBreakMonitorInput,
   ProviderMessageParams,
+  RecordedTokenUsage,
   SendApiProviderMessageResult,
   SendMessageClient,
   SendCompletionParams,
@@ -389,6 +394,7 @@ import type {
 import type { CustomModel } from '@factory/common/settings';
 import type { TokenUsage } from '@factory/common/usage';
 import type { DroidTraceContextCarrier } from '@factory/droid-sdk-core/observability';
+import type { RouterID } from '@factory/droid-sdk-core/protocol/llm';
 import type {
   HttpCustomModel,
   ModelAccessDecision,
@@ -427,6 +433,18 @@ function getByokOnlyCallKind(
       ? LLMOperation.MainTurn
       : LLMOperation.Other)
   );
+}
+
+/** `usage` with each negative or non-finite count as zero. */
+function floorTokenCounts(usage: RecordedTokenUsage): RecordedTokenUsage {
+  const floored = { ...usage };
+  for (const field of Object.keys(floored) as (keyof RecordedTokenUsage)[]) {
+    const count = floored[field];
+    if (count !== undefined && !(Number.isFinite(count) && count >= 0)) {
+      floored[field] = 0;
+    }
+  }
+  return floored;
 }
 
 /** Converts sanitized inclusive output to BYOK billing's disjoint counts. */
@@ -846,6 +864,22 @@ function captureUpstreamRequestIdFromHeaders({
   return upstreamRequestId;
 }
 
+/** What a BYOK usage report says about its request, besides the usage. */
+interface CustomModelUsageReport {
+  customModel: CustomModel;
+  /** The model the request named: the session prices it, the report names it. */
+  model: string;
+  sessionId: string;
+  assistantMessageId: string;
+  routerId?: RouterID;
+  /** One per provider request, so the backend counts a repeated report once. */
+  usageEventID: string;
+  reasoningEffort: ReasoningEffort | undefined;
+  /** Sent request object that `customModel.extraArgs` merged into. */
+  sentFields: unknown;
+  effortFields: readonly RequestEffortField[];
+}
+
 /**
  * One provider attempt's streaming state, registered by the attempt so
  * {@link withSendMessageRetry} can commit the usage it was billed for even
@@ -859,6 +893,11 @@ interface AttemptUsage {
    * terminal event for the usage reported before the cut.
    */
   endedWithProviderErrorEvent: boolean;
+  /**
+   * Set by an attempt sent to a custom model's own endpoint: the usage
+   * committed for it is also reported for BYOK billing.
+   */
+  customModelReport?: CustomModelUsageReport;
 }
 
 function buildProviderResultFromState({
@@ -1158,9 +1197,20 @@ async function resolveTurnTools(
   };
 }
 
+function isContentFilterResult(result: {
+  wasAborted: boolean;
+  stopReason?: LanguageModelFinishReason;
+}): boolean {
+  return (
+    !result.wasAborted &&
+    result.stopReason === LanguageModelFinishReason.ContentFilter
+  );
+}
+
 function recordToolSearchMetrics({
   metadata,
   usage,
+  recordCacheHitSample,
   modelCtx,
   usedApiProvider,
   sessionId,
@@ -1169,6 +1219,7 @@ function recordToolSearchMetrics({
 }: {
   metadata?: ToolSearchMetricsMetadata;
   usage: StreamingResult['usage'];
+  recordCacheHitSample: boolean;
   modelCtx: ModelContext;
   usedApiProvider?: ApiProvider;
   sessionId?: string | null;
@@ -1236,11 +1287,13 @@ function recordToolSearchMetrics({
     usage.inputTokens +
     usage.cacheCreationInputTokens +
     usage.cacheReadInputTokens;
-  Metrics.recordHistogram(
-    Metric.MCP_TOOL_SEARCH_CACHE_HIT_RATE,
-    cacheDenominator > 0 ? usage.cacheReadInputTokens / cacheDenominator : 0,
-    labels
-  );
+  if (recordCacheHitSample) {
+    Metrics.recordHistogram(
+      Metric.MCP_TOOL_SEARCH_CACHE_HIT_RATE,
+      cacheDenominator > 0 ? usage.cacheReadInputTokens / cacheDenominator : 0,
+      labels
+    );
+  }
 }
 
 /**
@@ -1296,7 +1349,7 @@ export function buildHeadlessHostDeps(
 // Public factory
 // ---------------------------------------------------------------------------
 
-function getPromptCacheRequestModelId(
+function getRequestModelId(
   request: { model?: unknown },
   fallbackModelId: string
 ): string {
@@ -1468,43 +1521,23 @@ export function createSendMessageClient(
     | undefined;
 
   const cliChunkProcessingOptions = {
+    // No chunk processor floors what an endpoint reports, and a negative or
+    // non-finite count would shrink the session's context snapshot.
     onTokenUsage: (usage, isStreaming) =>
-      deps.session.addTokenUsage(usage, isStreaming),
+      deps.session.addTokenUsage(floorTokenCounts(usage), isStreaming),
   } satisfies Partial<ChunkProcessingOptions>;
 
-  const maybeRecordCustomModelUsage = ({
-    customModel,
-    model,
-    state,
-    sessionId,
-    assistantMessageId,
-    usageEventID,
-    reasoningEffort,
-    sentFields,
-    effortFields,
-  }: {
-    customModel: CustomModel | null;
-    model: string;
-    state: ReturnType<typeof createInitialStreamingState>;
-    sessionId: string;
-    assistantMessageId: string;
-    usageEventID: string;
-    reasoningEffort: ReasoningEffort | undefined;
-    /** Sent request object that `customModel.extraArgs` merged into. */
-    sentFields: unknown;
-    effortFields: readonly RequestEffortField[];
-  }): void => {
-    if (!customModel) return;
-    // Shared path from streamed turns to BYOK billing for providers that
-    // currently report usage. Gemini-native does not report BYOK usage.
-    // No chunk processor floors what the endpoint reports, so a gateway
-    // returning a negative or non-finite count would otherwise bill as negative
-    // credits.
-    // BYOK pricing does not depend on cache TTL, so the report omits the split.
-    const { cacheCreationOneHourInputTokens: _oneHour, ...reportedUsage } =
-      state.usage;
+  /**
+   * Floors the counts a custom model's own endpoint reported. No chunk
+   * processor does, so a gateway returning a negative or non-finite count
+   * would otherwise bill as negative credits and reach the session's totals.
+   */
+  const sanitizeCustomModelUsage = (
+    { model, sessionId }: CustomModelUsageReport,
+    reported: SendApiProviderMessageResult['usage']
+  ): SendApiProviderMessageResult['usage'] => {
     const { usage, invalidFields, invalidValues } =
-      sanitizeTokenUsage(reportedUsage);
+      sanitizeTokenUsage(reported);
     if (invalidFields.length > 0) {
       logError(
         '[LLM] Custom model reported invalid token usage, clamping to 0',
@@ -1516,6 +1549,32 @@ export function createSendMessageClient(
         }
       );
     }
+    return { ...reported, ...usage };
+  };
+
+  /**
+   * Reports the sanitized usage a custom model's own endpoint billed, for
+   * BYOK billing. `sendGeminiNativeMessage` has nothing to report: it only
+   * ever calls the managed proxy, which bills the request itself. A Gemini
+   * model on the user's own key is sent as generic chat completions and
+   * reported from there.
+   */
+  const recordCustomModelUsage = (
+    {
+      customModel,
+      model,
+      sessionId,
+      assistantMessageId,
+      routerId,
+      usageEventID,
+      reasoningEffort,
+      sentFields,
+      effortFields,
+    }: CustomModelUsageReport,
+    billedUsage: SendApiProviderMessageResult['usage']
+  ): void => {
+    // BYOK pricing does not depend on cache TTL, so the report omits the split.
+    const { cacheCreationOneHourInputTokens: _oneHour, ...usage } = billedUsage;
     void deps.platform.recordCustomModelUsage({
       usageEventID,
       model,
@@ -1523,6 +1582,7 @@ export function createSendMessageClient(
       usage: toBYOKTokenUsage(usage),
       sessionId,
       messageId: assistantMessageId,
+      ...(routerId && { routerId }),
       reasoningEffort: getReportedReasoningEffort({
         reasoningEffort,
         extraArgs: customModel.extraArgs,
@@ -2365,36 +2425,62 @@ export function createSendMessageClient(
   };
 
   /**
-   * Commits one attempt's usage the way the managed proxy bills it: a
-   * completed attempt always, and a retried, cut, resampled or aborted one
+   * Commits one attempt's usage the way it is billed. The managed proxy bills
+   * a completed attempt always, and a retried, cut, resampled or aborted one
    * once its stream reported prompt tokens or proxy credits, unless the
    * provider ended it with an SSE error event. The proxy zeroes the counts it
    * withholds and sends credits only with the terminal usage, so a withheld
    * attempt cut before then is not committed. Host-limit cuts are skipped by
-   * the caller, matching the proxy's
-   * `StreamDeadlineGuard.shouldBook` (a host also kills an older proxy before
-   * it records usage); a watchdog cut surfaces as a network error and is
-   * billed.
+   * the caller, matching the proxy's `StreamDeadlineGuard.shouldBook` (a host
+   * also kills an older proxy before it records usage); a watchdog cut
+   * surfaces as a network error and is billed. A custom model's own endpoint
+   * keeps the only record of what it billed, so every count it reported is
+   * committed, priced as the model the attempt sent, and reported for BYOK
+   * billing under that model: once per attempt, however the attempt ended.
    */
   const commitAttemptUsage = (
     attempt: AttemptUsage,
     result: SendApiProviderMessageResult | undefined,
-    modelId: string,
+    managedModelId: string,
     viaFactoryProxy: boolean
   ): void => {
-    if (result && !result.wasAborted) {
-      commitTokenUsage(result.usage, modelId, viaFactoryProxy);
+    const reported = result?.usage ?? attempt.state?.usage;
+    if (!reported) return;
+    const completed = result !== undefined && !result.wasAborted;
+    const report = attempt.customModelReport;
+    if (!report) {
+      const promptTokens =
+        reported.inputTokens +
+        reported.cacheReadInputTokens +
+        reported.cacheCreationInputTokens;
+      // A non-finite sum is not positive, so it stays out of the totals.
+      if (
+        completed ||
+        (!attempt.endedWithProviderErrorEvent &&
+          (promptTokens > 0 || (reported.factoryCredits ?? 0) > 0))
+      ) {
+        commitTokenUsage(reported, managedModelId, viaFactoryProxy);
+      }
       return;
     }
-    const usage = result?.usage ?? attempt.state?.usage;
-    if (!usage || attempt.endedWithProviderErrorEvent) return;
-    const promptTokens =
+    const sanitized = sanitizeCustomModelUsage(report, reported);
+    // Until the endpoint reports its thinking count, the count is an estimate
+    // made here from the thinking streamed, which the endpoint did not bill a
+    // cut attempt for. A completed attempt keeps it, as the only count there
+    // is of an endpoint that reports none.
+    const usage =
+      completed || attempt.state?.thinkingTokensReported
+        ? sanitized
+        : { ...sanitized, thinkingTokens: 0 };
+    const reportedTokens =
       usage.inputTokens +
+      usage.outputTokens +
       usage.cacheReadInputTokens +
-      usage.cacheCreationInputTokens;
-    if (promptTokens > 0 || (usage.factoryCredits ?? 0) > 0) {
-      commitTokenUsage(usage, modelId, viaFactoryProxy);
-    }
+      usage.cacheCreationInputTokens +
+      usage.thinkingTokens;
+    if (!completed && reportedTokens === 0) return;
+    commitTokenUsage(usage, report.model, viaFactoryProxy);
+    recordCustomModelUsage(report, usage);
   };
 
   async function withSendMessageRetry(
@@ -2418,7 +2504,10 @@ export function createSendMessageClient(
       onRequestAttempt?: () => DroidTraceContextCarrier | undefined;
       onRequestAttemptComplete?: (error?: unknown) => void;
       retries?: number;
-      /** Model whose pricing applies to every attempt's committed usage. */
+      /**
+       * Model whose pricing applies to the usage of every attempt the managed
+       * proxy bills.
+       */
       usageModelId: string;
       /** Whether the attempts' usage is billed by a Factory LLM proxy. */
       usageViaFactoryProxy: boolean;
@@ -2529,6 +2618,7 @@ export function createSendMessageClient(
       callbacks,
       sessionId,
       assistantMessageId,
+      routerId,
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
@@ -2638,6 +2728,17 @@ export function createSendMessageClient(
             ),
           }) ?? cachedConverseInput.inferenceConfig.maxTokens;
       }
+      attemptUsage.customModelReport = {
+        customModel,
+        model,
+        sessionId,
+        assistantMessageId,
+        routerId,
+        usageEventID,
+        reasoningEffort,
+        sentFields: cachedConverseInput.additionalModelRequestFields,
+        effortFields: ['reasoning_effort', 'output_config'],
+      };
 
       beginRequest();
       recordRequestDiagnostics(() => ({
@@ -2685,18 +2786,6 @@ export function createSendMessageClient(
       if (localAbortController.signal.aborted) {
         throw new DOMException('The operation was aborted', 'AbortError');
       }
-
-      maybeRecordCustomModelUsage({
-        customModel,
-        model,
-        state,
-        sessionId,
-        assistantMessageId,
-        usageEventID,
-        reasoningEffort,
-        sentFields: cachedConverseInput.additionalModelRequestFields,
-        effortFields: ['reasoning_effort', 'output_config'],
-      });
 
       logProviderResponseDiagnostics({
         state,
@@ -2760,6 +2849,7 @@ export function createSendMessageClient(
       callbacks,
       sessionId,
       assistantMessageId,
+      routerId,
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
@@ -2938,6 +3028,12 @@ export function createSendMessageClient(
       model,
       sessionId,
     });
+    const thinkingBlockBindingFallback = createThinkingBlockBindingFallback({
+      customModel,
+      model,
+      bedrockEnabled,
+      sessionId,
+    });
     let retryMaxTokens = preparedModelParams.max_tokens;
     let streamAttemptCount = 0;
     let lastStreamDiagnostics:
@@ -3017,6 +3113,23 @@ export function createSendMessageClient(
       let responseHeaders: Headers | undefined;
       const state = createInitialStreamingState(provider);
       attemptUsage.state = state;
+      if (customModel) {
+        attemptUsage.customModelReport = {
+          customModel,
+          // Bedrock names its model in the request URL, so an
+          // `extraArgs.model` never reaches it.
+          model: bedrockEnabled
+            ? model
+            : getRequestModelId(attemptModelParams, model),
+          sessionId,
+          assistantMessageId,
+          routerId,
+          usageEventID,
+          reasoningEffort,
+          sentFields: attemptModelParams,
+          effortFields: ['output_config'],
+        };
+      }
       const getStreamCompletion = (): ManagedStreamCompletion => ({
         sawTerminalEvent:
           lastStreamDiagnostics?.streamSawTerminalEvent === true,
@@ -3039,6 +3152,7 @@ export function createSendMessageClient(
         proxy: {
           sessionId,
           assistantMessageId,
+          routerId,
           proxyApiProvider: currentAnthropicProvider!,
           modelId: model,
         },
@@ -3086,6 +3200,10 @@ export function createSendMessageClient(
         thinkingDisplay: thinkingDisplayFallback.displayFor(
           currentAnthropicProvider
         ),
+        directAnthropicEndpoint:
+          thinkingBlockBindingFallback.isDirectAnthropicEndpoint(),
+        forceThinkingBlockBinding:
+          thinkingBlockBindingFallback.shouldForceBinding(),
         baseParams: attemptModelParams as unknown as Record<string, unknown>,
         baseHeaders,
         extraBetaFlags: [
@@ -3101,6 +3219,11 @@ export function createSendMessageClient(
       state.thinkingDisplayUpdates = thinkingDisplayFallback.recordAttempt(
         attemptModelParams.thinking as { display?: string } | undefined,
         currentAnthropicProvider
+      );
+      thinkingBlockBindingFallback.recordAttempt(
+        attemptModelParams.thinking as
+          | { type?: string; block_binding?: unknown }
+          | undefined
       );
       // Passthrough thinking must obey the same ceiling as generated config.
       if (
@@ -3190,7 +3313,7 @@ export function createSendMessageClient(
               sessionId,
               assistantMessageId,
               providerPath: 'anthropic',
-              modelId: getPromptCacheRequestModelId(
+              modelId: getRequestModelId(
                 anthropicRequestParams,
                 resolvedModelId
               ),
@@ -3237,10 +3360,7 @@ export function createSendMessageClient(
               sessionId,
               assistantMessageId,
               providerPath: 'anthropic',
-              modelId: getPromptCacheRequestModelId(
-                anthropicRequestParams,
-                model
-              ),
+              modelId: getRequestModelId(anthropicRequestParams, model),
               apiProvider: currentAnthropicProvider,
               request: anthropicRequestParams,
             }
@@ -3387,18 +3507,6 @@ export function createSendMessageClient(
         anthropicChunkProcessingOptions
       );
 
-      maybeRecordCustomModelUsage({
-        customModel,
-        model,
-        state,
-        sessionId,
-        assistantMessageId,
-        usageEventID,
-        reasoningEffort,
-        sentFields: attemptModelParams,
-        effortFields: ['output_config'],
-      });
-
       logProviderResponseDiagnostics({
         state,
         model,
@@ -3486,10 +3594,15 @@ export function createSendMessageClient(
         }
       );
 
-    const result = await thinkingDisplayFallback.send(
-      sendWithRetry,
-      localAbortController.signal
-    );
+    const result = await (customModel
+      ? thinkingBlockBindingFallback.send(
+          sendWithRetry,
+          localAbortController.signal
+        )
+      : thinkingDisplayFallback.send(
+          sendWithRetry,
+          localAbortController.signal
+        ));
 
     // Persist on every successful turn, not only after a rotation. The backend
     // reassigns the provider ordering on every feature-flags fetch, so the
@@ -3603,6 +3716,18 @@ export function createSendMessageClient(
 
       const state = createInitialStreamingState(provider);
       attemptUsage.state = state;
+      if (customModel) {
+        attemptUsage.customModelReport = {
+          customModel,
+          model,
+          sessionId,
+          assistantMessageId,
+          usageEventID: randomUUID(),
+          reasoningEffort: undefined,
+          sentFields: rawRequest,
+          effortFields: [],
+        };
+      }
       const mediaType = getImagesApiOutputMediaType(response.output_format);
       (response.data ?? []).forEach((imageData, index) => {
         if (!imageData.b64_json) return;
@@ -3627,19 +3752,10 @@ export function createSendMessageClient(
       });
       state.stopReason = LanguageModelFinishReason.Stop;
 
-      maybeRecordCustomModelUsage({
-        customModel,
-        model,
-        state,
-        sessionId,
-        assistantMessageId,
-        usageEventID: randomUUID(),
-        reasoningEffort: undefined,
-        sentFields: rawRequest,
-        effortFields: [],
-      });
       // Direct Images calls bypass proxy settlement. Attribute the author to
-      // the requested model, never a provider-supplied response model.
+      // the requested model, never a provider-supplied response model. The
+      // author's usage is no part of the attempt's own, which the session
+      // commits, so it is reported here.
       if (
         customModel &&
         'svg' in rawRequest &&
@@ -3648,17 +3764,20 @@ export function createSendMessageClient(
       ) {
         const authorState = createInitialStreamingState(provider);
         applyOpenAIResponseUsage(response.svg_usage, authorState);
-        maybeRecordCustomModelUsage({
+        const authorReport: CustomModelUsageReport = {
           customModel,
           model: rawRequest.svg.model,
-          state: authorState,
           sessionId,
           assistantMessageId,
           usageEventID: randomUUID(),
           reasoningEffort: undefined,
           sentFields: rawRequest,
           effortFields: [],
-        });
+        };
+        recordCustomModelUsage(
+          authorReport,
+          sanitizeCustomModelUsage(authorReport, authorState.usage)
+        );
       }
 
       callbacks.onMessageComplete?.();
@@ -3721,6 +3840,7 @@ export function createSendMessageClient(
       callbacks,
       sessionId,
       assistantMessageId,
+      routerId,
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
@@ -4007,6 +4127,7 @@ export function createSendMessageClient(
         proxy: {
           sessionId,
           assistantMessageId,
+          routerId,
           proxyApiProvider: currentResponsesProvider,
           modelId: model,
         },
@@ -4056,7 +4177,10 @@ export function createSendMessageClient(
       // Proxy requests use the session API-provider lock. Custom models route
       // directly and only use currentResponsesProvider for telemetry/request
       // shaping.
-      const usageAttribution = deps.platform.getUsageAttribution();
+      const usageAttribution = {
+        ...deps.platform.getUsageAttribution(),
+        ...(routerId && { router_id: routerId }),
+      };
       let wsSession = await resolveResponsesWsSession();
       if (wsSession) {
         requestMode = 'ws_full';
@@ -4246,10 +4370,7 @@ export function createSendMessageClient(
         sessionId,
         assistantMessageId,
         providerPath: 'openai_responses',
-        modelId: getPromptCacheRequestModelId(
-          responsesRequestParams,
-          requestModel
-        ),
+        modelId: getRequestModelId(responsesRequestParams, requestModel),
         apiProvider: currentResponsesProvider,
         request: responsesRequestParams,
       };
@@ -4261,6 +4382,21 @@ export function createSendMessageClient(
       let responseHeaders: Headers | undefined;
       const state = createInitialStreamingState(provider);
       attemptUsage.state = state;
+      if (customModel) {
+        const sentModel = getRequestModelId(responsesRequestParams, model);
+        attemptUsage.customModelReport = {
+          customModel,
+          // A Bedrock request names the id `model` resolved to.
+          model: sentModel === requestModel ? model : sentModel,
+          sessionId,
+          assistantMessageId,
+          routerId,
+          usageEventID,
+          reasoningEffort,
+          sentFields: responsesRequestParams,
+          effortFields: ['reasoning'],
+        };
+      }
       const getStreamCompletion = (): ManagedStreamCompletion => ({
         sawTerminalEvent: state.stopReason !== undefined,
         isCustomModel: Boolean(customModel),
@@ -4429,18 +4565,6 @@ export function createSendMessageClient(
         );
       }
 
-      maybeRecordCustomModelUsage({
-        customModel,
-        model,
-        state,
-        sessionId,
-        assistantMessageId,
-        usageEventID,
-        reasoningEffort,
-        sentFields: responsesRequestParams,
-        effortFields: ['reasoning'],
-      });
-
       logProviderResponseDiagnostics({
         state,
         model,
@@ -4556,6 +4680,7 @@ export function createSendMessageClient(
       callbacks,
       sessionId,
       assistantMessageId,
+      routerId,
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
@@ -4877,6 +5002,7 @@ export function createSendMessageClient(
         proxy: {
           sessionId,
           assistantMessageId,
+          routerId,
           proxyApiProvider: chatCompletionsApiProvider,
           modelId: model,
         },
@@ -4886,158 +5012,188 @@ export function createSendMessageClient(
         },
       });
       const createParams = buildCreateParams();
-      const traceHeaders = beginRequest();
-      recordRequestDiagnostics(() => ({
-        transport: 'http',
-        ...getRequestMediaDiagnostics(createParams, ProviderRoute.OpenAIChat),
-      }));
-      const guard = guardChatStream(deps, customModel);
-      const { data: stream, response } =
-        await recordPromptCacheRequestAfterSend(
-          openaiClient.chat.completions
-            .create(
-              createParams as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming,
-              {
-                signal: localAbortController.signal,
-                headers: { ...headers, ...(customModel ? {} : traceHeaders) },
-              }
-            )
-            .withResponse(),
-          {
-            sessionId,
-            assistantMessageId,
-            providerPath: 'openai_chat',
-            modelId: getPromptCacheRequestModelId(createParams, model),
-            apiProvider: customModel ? undefined : chatCompletionsApiProvider,
-            request: createParams,
-          }
-        ).then(guard.attach);
-      const getStreamCompletion = (): ManagedStreamCompletion => ({
-        isCustomModel: Boolean(customModel),
-        hostDeadlineMs: resolveHostDeadlineMs(
-          managedProxyHasHostDurationLimit,
-          response.headers
-        ),
-        wasAborted: localAbortController.signal.aborted,
-        state,
-        modelId: model,
-        modelProvider: provider,
-        apiProvider: chatCompletionsApiProvider,
-        attemptStartedAt,
-        retryState: streamTruncationRetryState,
-        ...guard.completion(),
-      });
-      upstreamRequestId = captureUpstreamRequestIdFromHeaders({
-        headers: response.headers,
-        apiProvider: chatCompletionsApiProvider,
-        customModel: httpCustomModel,
-        provider,
-      });
-
+      if (customModel) {
+        attemptUsage.customModelReport = {
+          customModel,
+          model: getRequestModelId(createParams, model),
+          sessionId,
+          assistantMessageId,
+          routerId,
+          usageEventID,
+          reasoningEffort: activeReasoningEffort,
+          sentFields: createParams,
+          effortFields: getChatCompletionsEffortFields(customModel?.extraArgs),
+        };
+      }
+      let requestDispatched = false;
+      let attemptCompleted = false;
       try {
-        for await (const chunk of guard.watch(stream, getStreamCompletion)) {
-          if (localAbortController.signal.aborted) {
-            break;
-          }
-          // Record TTFT on first content (text, tool calls, or reasoning)
-          if (chunk.choices) {
-            for (const choice of chunk.choices) {
-              if (hasOpenAIChatTimeToFirstTokenDelta(choice)) {
-                recordTimeToFirstToken();
-                break;
-              }
+        const traceHeaders = beginRequest();
+        requestDispatched = true;
+        recordRequestDiagnostics(() => ({
+          transport: 'http',
+          ...getRequestMediaDiagnostics(createParams, ProviderRoute.OpenAIChat),
+        }));
+        const guard = guardChatStream(deps, customModel);
+        const { data: stream, response } =
+          await recordPromptCacheRequestAfterSend(
+            openaiClient.chat.completions
+              .create(
+                createParams as unknown as OpenAI.Chat.ChatCompletionCreateParamsStreaming,
+                {
+                  signal: localAbortController.signal,
+                  headers: { ...headers, ...(customModel ? {} : traceHeaders) },
+                }
+              )
+              .withResponse(),
+            {
+              sessionId,
+              assistantMessageId,
+              providerPath: 'openai_chat',
+              modelId: getRequestModelId(createParams, model),
+              apiProvider: customModel ? undefined : chatCompletionsApiProvider,
+              request: createParams,
             }
-          }
-
-          processOpenAIChatChunk(
-            chunk,
-            state,
-            toolCalls,
-            attemptCallbacks,
-            response.headers,
-            attemptChunkProcessingOptions
+          ).then(guard.attach);
+        // The header is the only count the user's own Fireworks endpoint leaves
+        // for a stream cut before its usage chunk. The managed proxy bills
+        // nothing for such a stream.
+        if (customModel) {
+          state.usage.cacheReadInputTokens = fireworksCachedPromptTokens(
+            response.headers
           );
         }
-      } catch (streamError) {
-        if (isAbortError(streamError) || localAbortController.signal.aborted) {
-          throw streamError;
+        const getStreamCompletion = (): ManagedStreamCompletion => ({
+          isCustomModel: Boolean(customModel),
+          hostDeadlineMs: resolveHostDeadlineMs(
+            managedProxyHasHostDurationLimit,
+            response.headers
+          ),
+          wasAborted: localAbortController.signal.aborted,
+          state,
+          modelId: model,
+          modelProvider: provider,
+          apiProvider: chatCompletionsApiProvider,
+          attemptStartedAt,
+          retryState: streamTruncationRetryState,
+          ...guard.completion(),
+        });
+        upstreamRequestId = captureUpstreamRequestIdFromHeaders({
+          headers: response.headers,
+          apiProvider: chatCompletionsApiProvider,
+          customModel: httpCustomModel,
+          provider,
+        });
+
+        try {
+          for await (const chunk of guard.watch(stream, getStreamCompletion)) {
+            if (localAbortController.signal.aborted) {
+              break;
+            }
+            // Record TTFT on first content (text, tool calls, or reasoning)
+            if (chunk.choices) {
+              for (const choice of chunk.choices) {
+                if (hasOpenAIChatTimeToFirstTokenDelta(choice)) {
+                  recordTimeToFirstToken();
+                  break;
+                }
+              }
+            }
+
+            processOpenAIChatChunk(
+              chunk,
+              state,
+              toolCalls,
+              attemptCallbacks,
+              response.headers,
+              attemptChunkProcessingOptions
+            );
+          }
+        } catch (streamError) {
+          if (
+            isAbortError(streamError) ||
+            localAbortController.signal.aborted
+          ) {
+            throw streamError;
+          }
+          throw classifyStreamErrorAtHostLimit(
+            mapOpenAIReaderError(streamError),
+            getStreamCompletion()
+          );
         }
-        throw classifyStreamErrorAtHostLimit(
-          mapOpenAIReaderError(streamError),
-          getStreamCompletion()
+
+        if (localAbortController.signal.aborted) {
+          throw new DOMException('The operation was aborted', 'AbortError');
+        }
+
+        // Defensive: recover any native tool-call envelope still withheld as
+        // text for a stream that ended without a `finish_reason`. Idempotent —
+        // a `finish_reason` chunk already flushed it during the loop (CL-564).
+        finalizeOpenAIChatStream(
+          state,
+          toolCalls,
+          attemptCallbacks,
+          chatChunkProcessingOptions
         );
-      }
 
-      if (localAbortController.signal.aborted) {
-        throw new DOMException('The operation was aborted', 'AbortError');
-      }
+        logProviderResponseDiagnostics({
+          state,
+          model,
+          providerName: provider,
+          wasAborted: localAbortController.signal.aborted,
+        });
 
-      // Defensive: recover any native tool-call envelope still withheld as
-      // text for a stream that ended without a `finish_reason`. Idempotent —
-      // a `finish_reason` chunk already flushed it during the loop (CL-564).
-      finalizeOpenAIChatStream(
-        state,
-        toolCalls,
-        attemptCallbacks,
-        chatChunkProcessingOptions
-      );
+        // A managed stream that omitted its terminal marker is a truncated
+        // transport response. Empty no-finish streams below the host limit keep
+        // the shared empty-response policy.
+        const streamCompletion = getStreamCompletion();
+        assertManagedStreamWithinHostLimit(streamCompletion);
 
-      maybeRecordCustomModelUsage({
-        customModel,
-        model,
-        state,
-        sessionId,
-        assistantMessageId,
-        usageEventID,
-        reasoningEffort: activeReasoningEffort,
-        sentFields: createParams,
-        effortFields: getChatCompletionsEffortFields(customModel?.extraArgs),
-      });
+        assertNonEmptyLLMResponse({
+          state,
+          wasAborted: localAbortController.signal.aborted,
+          expectsText,
+          expectsProgress,
+          retryStrategy,
+          responseHeaders: response.headers,
+          customModel,
+          modelId: model,
+          providerName: provider,
+          retryState: emptyResponseRetryState,
+        });
 
-      logProviderResponseDiagnostics({
-        state,
-        model,
-        providerName: provider,
-        wasAborted: localAbortController.signal.aborted,
-      });
+        assertManagedStreamTerminated(streamCompletion);
 
-      // A managed stream that omitted its terminal marker is a truncated
-      // transport response. Empty no-finish streams below the host limit keep
-      // the shared empty-response policy.
-      const streamCompletion = getStreamCompletion();
-      assertManagedStreamWithinHostLimit(streamCompletion);
-
-      assertNonEmptyLLMResponse({
-        state,
-        wasAborted: localAbortController.signal.aborted,
-        expectsText,
-        expectsProgress,
-        retryStrategy,
-        responseHeaders: response.headers,
-        customModel,
-        modelId: model,
-        providerName: provider,
-        retryState: emptyResponseRetryState,
-      });
-
-      assertManagedStreamTerminated(streamCompletion);
-
-      return {
-        ...buildProviderResultFromState({
+        const baseResult = buildProviderResultFromState({
           state,
           wasAborted: localAbortController.signal.aborted,
           usedApiProvider: customModel ? undefined : chatCompletionsApiProvider,
           ttftMs: firstTokenMs,
           upstreamRequestId,
-        }),
-        openaiMessageId: state.openaiMessageId,
-        openaiPhase: state.openaiPhase,
-        openaiEncryptedContent: undefined,
-        openaiReasoningId: undefined,
-        toolCallSignatures: state.toolCallSignatures,
-        chatCompletionReasoningField: state.chatCompletionReasoningField,
-        chatCompletionReasoningContent: state.chatCompletionReasoningContent,
-      };
+        });
+        attemptCompleted =
+          !baseResult.wasAborted && !isContentFilterResult(baseResult);
+
+        return {
+          ...baseResult,
+          chatCacheSampleEligible:
+            attemptCompleted && state.chatUsageObservation === 'comparable',
+          openaiMessageId: state.openaiMessageId,
+          openaiPhase: state.openaiPhase,
+          openaiEncryptedContent: undefined,
+          openaiReasoningId: undefined,
+          toolCallSignatures: state.toolCallSignatures,
+          chatCompletionReasoningField: state.chatCompletionReasoningField,
+          chatCompletionReasoningContent: state.chatCompletionReasoningContent,
+        };
+      } finally {
+        if (requestDispatched && turnTools.toolSearchMetrics) {
+          logInfo('[LLM] Chat Completions usage observation', {
+            state: attemptCompleted ? 'completed' : 'incomplete',
+            reason: state.chatUsageObservation ?? 'usage_unreported',
+          });
+        }
+      }
     };
 
     const result = await withSendMessageRetry(
@@ -5099,6 +5255,7 @@ export function createSendMessageClient(
       callbacks,
       sessionId,
       assistantMessageId,
+      routerId,
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
@@ -5234,6 +5391,7 @@ export function createSendMessageClient(
       const headers = await deps.platform.createProxyHeaders({
         sessionId,
         assistantMessageId,
+        routerId,
         proxyApiProvider: ApiProvider.GOOGLE,
         modelId: model,
       });
@@ -5271,7 +5429,7 @@ export function createSendMessageClient(
             sessionId,
             assistantMessageId,
             providerPath: 'gemini',
-            modelId: getPromptCacheRequestModelId(requestBody, model),
+            modelId: getRequestModelId(requestBody, model),
             apiProvider: ApiProvider.GOOGLE,
             request: requestBody,
           }
@@ -6044,6 +6202,7 @@ export function createSendMessageClient(
     callbacks,
     sessionId,
     assistantMessageId,
+    routerId,
     maxTokensOverride,
     expectsText,
     expectsProgress,
@@ -6280,6 +6439,7 @@ export function createSendMessageClient(
         callbacks,
         sessionId,
         assistantMessageId,
+        routerId,
         recordProviderAttempt,
         recordUpstreamRequestId,
         recordRequestDiagnostics: (getDiagnostics) =>
@@ -6298,10 +6458,18 @@ export function createSendMessageClient(
       };
       const dispatchTurn = (
         req: ProviderMessageParams
-      ): Promise<SendApiProviderMessageResult> =>
-        runWithLimiter(deps.requestLimiter, () =>
+      ): Promise<SendApiProviderMessageResult> => {
+        const sent = runWithLimiter(deps.requestLimiter, () =>
           execution.send(req, turnTools)
         );
+        // Each attempt reports its usage only as it ends, so a host that
+        // waits for the reports before it exits or closes the session has to
+        // wait for the send itself, queued or between attempts included.
+        if (req.customModel) {
+          deps.platform.trackCustomModelUsage?.(sent, req.sessionId);
+        }
+        return sent;
+      };
       const leasedCredentialProvider = getLeasedCredentialProvider(
         modelCtx.customModel
       );
@@ -6325,6 +6493,7 @@ export function createSendMessageClient(
         thinkingContent,
         thinkingSignature,
         usedApiProvider,
+        chatCacheSampleEligible,
         requestTransport,
         requestMode,
         usedTransportFallback,
@@ -6382,6 +6551,9 @@ export function createSendMessageClient(
       recordToolSearchMetrics({
         metadata: turnTools.toolSearchMetrics,
         usage,
+        recordCacheHitSample:
+          route !== ProviderRoute.OpenAIChat ||
+          chatCacheSampleEligible === true,
         modelCtx,
         usedApiProvider,
         sessionId,
@@ -6393,10 +6565,7 @@ export function createSendMessageClient(
       // otherwise-successful stream (e.g. Anthropic `refusal`) rather than
       // an error payload; surface it as the same typed error so consumers
       // don't treat the turn as a successful (typically empty) response.
-      if (
-        !wasAborted &&
-        stopReason === LanguageModelFinishReason.ContentFilter
-      ) {
+      if (isContentFilterResult({ wasAborted, stopReason })) {
         const refusalCategory = stopDetails?.category;
         const refusalExplanation = stopDetails?.explanation;
         // Tag the failure metric/Sentry tag so refusal dashboards group by

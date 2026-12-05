@@ -1471,18 +1471,29 @@ export function getTaskInvocationsForParent(
 /**
  * A parent's Task invocations whose child it launched last, in ledger order:
  * a child resumed from another parent belongs to that parent now. One ledger
- * read, so a roster can list a parent's subagents on every redraw.
+ * read, so a roster can list a parent's subagents on every redraw. Runs
+ * outside the writer lock (the roster, the daemon's subagent listing), so it
+ * never repairs the ledger it reads.
  */
 export function getLatestTaskInvocationsForParent(
   parentSessionId: string
 ): TaskInvocationState[] {
-  const { byParent, latestByChild } = indexInvocations(loadStore().invocations);
+  const { byParent, latestByChild } = indexInvocations(
+    loadStore({ readOnly: true }).invocations
+  );
   return (byParent.get(parentSessionId) ?? [])
     .filter(
       (invocation) =>
         latestByChild.get(invocation.childSessionId) === invocation
     )
     .map(toTaskInvocationState);
+}
+
+/** The sessions whose latest Task invocation is the parent's, in ledger order. */
+export function getTaskSubagentSessionIds(parentSessionId: string): string[] {
+  return getLatestTaskInvocationsForParent(parentSessionId).map(
+    ({ childSessionId }) => childSessionId
+  );
 }
 
 /**

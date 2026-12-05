@@ -8,10 +8,14 @@ import {
 import { SupportedLocale } from '@factory/i18n';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { getDroidsViewHintKey } from '@/components/droids-view/utils';
+import { HelpCtrlO } from '@/components/enums';
 import { areMissionsHidden } from '@/feature-flags/service';
 import {
   formatChordLabelForHelp,
+  formatChordPairLabelForHelp,
   getKeyboardChords,
+  terminalSendsTranscriptPagingKeys,
 } from '@/keyboard/keyboardChords';
 import { isDroidsViewEnabled } from '@/services/droids-view/droidState';
 import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
@@ -26,16 +30,30 @@ interface HelpPopupProps {
   width?: number;
   /** Whether the composer behind the popup binds Ctrl+S to the stash */
   canStashDraft?: boolean;
+  /** What Ctrl+O does where Help opened. */
+  ctrlO?: HelpCtrlO;
   /**
-   * Opened where Ctrl+O cycles tool output folds, such as the fullscreen chat
-   * or a Workstream Control tab with the mouse.
+   * The transcript behind the popup takes the shared transcript keys of
+   * `handleTranscriptKey`, Ctrl+Home/End among them.
    */
-  fullscreen?: boolean;
-  /** The transcript behind the popup takes Ctrl+Home/End while the input is empty. */
-  ctrlHomeEnd?: boolean;
+  transcriptKeys?: boolean;
+  /** Opened from Workstream Control, where Tab and Shift+Tab walk its tabs. */
+  workstreamControl?: boolean;
 }
 
 const isWindows = isWindowsLike();
+
+const CTRL_O_ROW = {
+  [HelpCtrlO.ChatLevels]: 'keybindings.expandedView',
+  [HelpCtrlO.Folds]: 'keybindings.fullscreenToolOutput',
+  [HelpCtrlO.Detailed]: 'keybindings.toggleDetailedView',
+} as const satisfies Record<HelpCtrlO, string>;
+
+const CTRL_O_TIP = {
+  [HelpCtrlO.ChatLevels]: 'gettingStarted.tip4TwoLevel',
+  [HelpCtrlO.Folds]: 'gettingStarted.tip4Fullscreen',
+  [HelpCtrlO.Detailed]: 'gettingStarted.tip4',
+} as const satisfies Record<HelpCtrlO, string>;
 
 // Preferred width of the keyboard-shortcuts column. In the single-column
 // (narrow) layout it is clamped to the available terminal width so the
@@ -228,10 +246,16 @@ function AutonomyBox({ autonomyLevel }: { autonomyLevel: AutonomyLevel }) {
 
 function GettingStartedGuide({
   width,
-  fullscreen,
+  ctrlO,
+  workstreamControl,
 }: {
   width?: number;
-  fullscreen: boolean;
+  ctrlO: HelpCtrlO;
+  /**
+   * Workstream sessions have no Spec mode, and Workstream Control takes Tab
+   * and Shift+Tab: the guide skips picking a mode and names no Tab key.
+   */
+  workstreamControl: boolean;
 }) {
   const { t } = useTranslation('common');
 
@@ -258,24 +282,30 @@ function GettingStartedGuide({
           <Text color={COLORS.text.muted}>{t('gettingStarted.step1Desc')}</Text>
         </Box>
 
-        <Box paddingLeft={1} flexDirection="column">
-          <Text bold color={COLORS.highlight}>
-            {t('gettingStarted.step2Title')}
-          </Text>
-          <Text color={COLORS.text.muted}>
-            {t('gettingStarted.step2Line1')}
-          </Text>
-          <Text color={COLORS.text.muted}>
-            {t('gettingStarted.step2Line2')}
-          </Text>
-          <Text bold color={COLORS.spec}>
-            {t('gettingStarted.step2Hint')}
-          </Text>
-        </Box>
+        {workstreamControl ? null : (
+          <Box paddingLeft={1} flexDirection="column">
+            <Text bold color={COLORS.highlight}>
+              {t('gettingStarted.step2Title')}
+            </Text>
+            <Text color={COLORS.text.muted}>
+              {t('gettingStarted.step2Line1')}
+            </Text>
+            <Text color={COLORS.text.muted}>
+              {t('gettingStarted.step2Line2')}
+            </Text>
+            <Text bold color={COLORS.spec}>
+              {t('gettingStarted.step2Hint')}
+            </Text>
+          </Box>
+        )}
 
         <Box paddingLeft={1} flexDirection="column">
           <Text bold color={COLORS.highlight}>
-            {t('gettingStarted.step3Title')}
+            {t(
+              workstreamControl
+                ? 'gettingStarted.workstreamStep2Title'
+                : 'gettingStarted.step3Title'
+            )}
           </Text>
           <Text color={COLORS.text.muted}>
             {t('gettingStarted.step3Line1')}
@@ -290,14 +320,22 @@ function GettingStartedGuide({
 
         <Box paddingLeft={1} flexDirection="column">
           <Text bold color={COLORS.highlight}>
-            {t('gettingStarted.step4Title')}
+            {t(
+              workstreamControl
+                ? 'gettingStarted.workstreamStep3Title'
+                : 'gettingStarted.step4Title'
+            )}
           </Text>
           <Text color={COLORS.text.muted}>{t('gettingStarted.step4Desc')}</Text>
         </Box>
 
         <Box paddingLeft={1} flexDirection="column">
           <Text bold color={COLORS.highlight}>
-            {t('gettingStarted.step5Title')}
+            {t(
+              workstreamControl
+                ? 'gettingStarted.workstreamStep4Title'
+                : 'gettingStarted.step5Title'
+            )}
           </Text>
           <Text color={COLORS.text.muted}>
             {t('gettingStarted.step5Line1')}
@@ -329,32 +367,28 @@ function GettingStartedGuide({
             value={t('gettingStarted.workflowQuickValue')}
             labelColor={COLORS.highlight}
           />
-          <RecommendedWorkflowRow
-            label={t('gettingStarted.workflowBudgetLabel')}
-            value={t('gettingStarted.workflowBudgetValue')}
-            labelColor={COLORS.highlight}
-          />
+          {workstreamControl ? null : (
+            <RecommendedWorkflowRow
+              label={t('gettingStarted.workflowBudgetLabel')}
+              value={t('gettingStarted.workflowBudgetValue')}
+              labelColor={COLORS.highlight}
+            />
+          )}
         </Box>
-        <Box paddingLeft={1} marginTop={1} flexDirection="column">
-          <Text color={COLORS.text.muted}>
-            {t('gettingStarted.workflowHint')}
-          </Text>
-        </Box>
+        {workstreamControl ? null : (
+          <Box paddingLeft={1} marginTop={1} flexDirection="column">
+            <Text color={COLORS.text.muted}>
+              {t('gettingStarted.workflowHint')}
+            </Text>
+          </Box>
+        )}
       </Box>
 
       <HelpSection title={t('gettingStarted.tipsTitle')}>
         <NoteRow text={t('gettingStarted.tip1')} />
         <NoteRow text={t('gettingStarted.tip2')} />
         <NoteRow text={t('gettingStarted.tip3')} />
-        <NoteRow
-          text={t(
-            fullscreen
-              ? 'gettingStarted.tip4Fullscreen'
-              : isTwoLevelTranscriptEnabled()
-                ? 'gettingStarted.tip4TwoLevel'
-                : 'gettingStarted.tip4'
-          )}
-        />
+        <NoteRow text={t(CTRL_O_TIP[ctrlO])} />
         <NoteRow text={t('gettingStarted.tip5')} />
       </HelpSection>
     </Box>
@@ -367,21 +401,48 @@ function ShortcutsPanel({
   isJapanese,
   width,
   canStashDraft,
-  fullscreen,
-  ctrlHomeEnd,
+  ctrlO,
+  transcriptKeys,
+  workstreamControl,
 }: {
   interactionMode: DroidInteractionMode;
   autonomyLevel: AutonomyLevel;
   isJapanese: boolean;
   width: number;
   canStashDraft: boolean;
-  fullscreen: boolean;
-  ctrlHomeEnd: boolean;
+  ctrlO: HelpCtrlO;
+  transcriptKeys: boolean;
+  workstreamControl: boolean;
 }) {
   const { t } = useTranslation('common');
+  const pagingKeys = transcriptKeys && terminalSendsTranscriptPagingKeys();
 
   return (
     <Box flexDirection="column" width={width}>
+      {workstreamControl ? (
+        <HelpSection title={t('helpSections.workstreamControl')}>
+          <KeyBindingRow
+            description={t('keybindings.workstreamTabWalk')}
+            keys="Tab / Shift + Tab"
+          />
+          <KeyBindingRow
+            description={t('keybindings.workstreamSidebar')}
+            keys={formatChordLabelForHelp(
+              getKeyboardChords().workstreamSidebarToggle.label
+            )}
+          />
+          <KeyBindingRow
+            description={t('keybindings.workstreamCloseTab')}
+            keys="Ctrl + W"
+          />
+          {isDroidsViewEnabled() ? (
+            <KeyBindingRow
+              description={t('keybindings.workstreamDroidsView')}
+              keys={getDroidsViewHintKey(true, formatChordLabelForHelp)}
+            />
+          ) : null}
+        </HelpSection>
+      ) : null}
       <HelpSection title={t('helpSections.basics')}>
         <KeyBindingRow description={t('keybindings.sendSteer')} keys="Enter" />
         <KeyBindingRow
@@ -421,28 +482,23 @@ function ShortcutsPanel({
         <KeyBindingRow description={t('keybindings.filePaths')} keys="@" />
         <KeyBindingRow description={t('keybindings.commandsMenu')} keys="/" />
         <KeyBindingRow description={t('keybindings.toggleBash')} keys="!" />
-        <KeyBindingRow
-          description={t('keybindings.changeModes')}
-          keys={isWindows ? 'Ctrl + T' : 'Shift + Tab'}
-        />
-        <KeyBindingRow
-          description={t('keybindings.cycleReasoning')}
-          keys="Tab"
-        />
+        {workstreamControl ? null : (
+          <>
+            <KeyBindingRow
+              description={t('keybindings.changeModes')}
+              keys={isWindows ? 'Ctrl + T' : 'Shift + Tab'}
+            />
+            <KeyBindingRow
+              description={t('keybindings.cycleReasoning')}
+              keys="Tab"
+            />
+          </>
+        )}
         <KeyBindingRow
           description={t('keybindings.cycleModel')}
           keys="Ctrl + N"
         />
-        <KeyBindingRow
-          description={t(
-            fullscreen
-              ? 'keybindings.fullscreenToolOutput'
-              : isTwoLevelTranscriptEnabled()
-                ? 'keybindings.expandedView'
-                : 'keybindings.toggleDetailedView'
-          )}
-          keys="Ctrl + O"
-        />
+        <KeyBindingRow description={t(CTRL_O_ROW[ctrlO])} keys="Ctrl + O" />
         <KeyBindingRow
           description={t('keybindings.togglePlanScreen')}
           keys="Alt/Option + P"
@@ -468,17 +524,42 @@ function ShortcutsPanel({
           keys="Alt/Option + X"
         />
         <KeyBindingRow
-          description={t('keybindings.transcriptHistoryPage')}
+          description={t(
+            transcriptKeys
+              ? 'keybindings.transcriptScrollLine'
+              : 'keybindings.transcriptHistoryPage'
+          )}
           keys="Alt/Option + ↑/↓"
         />
+        {pagingKeys ? (
+          <KeyBindingRow
+            description={t('keybindings.transcriptScrollPage')}
+            keys="PgUp/PgDn"
+          />
+        ) : null}
         <KeyBindingRow
           description={t('keybindings.transcriptScrollUserTurn')}
           keys="Alt + PgUp/PgDn"
         />
-        {ctrlHomeEnd ? (
+        {pagingKeys ? (
+          <KeyBindingRow
+            description={t('keybindings.transcriptJumpEnds')}
+            keys={formatChordPairLabelForHelp(
+              getKeyboardChords().transcriptJumpOldest.label,
+              getKeyboardChords().transcriptJumpNewest.label
+            )}
+          />
+        ) : null}
+        {transcriptKeys ? (
           <KeyBindingRow
             description={t('keybindings.transcriptJumpOldestNewest')}
             keys="Ctrl + Home/End"
+          />
+        ) : null}
+        {pagingKeys ? (
+          <KeyBindingRow
+            description={t('keybindings.transcriptJumpNewest')}
+            keys="End"
           />
         ) : null}
       </HelpSection>
@@ -498,7 +579,9 @@ function ShortcutsPanel({
         />
       </HelpSection>
 
-      <ModesBox interactionMode={interactionMode} />
+      {workstreamControl ? null : (
+        <ModesBox interactionMode={interactionMode} />
+      )}
       <AutonomyBox autonomyLevel={autonomyLevel} />
 
       {/* JIS Keyboard & IME Notes — shown only for Japanese locale */}
@@ -530,10 +613,16 @@ export function HelpPopup({
   autonomyLevel = AutonomyLevel.Off,
   width,
   canStashDraft = false,
-  fullscreen = false,
-  ctrlHomeEnd = fullscreen,
+  ctrlO = HelpCtrlO.ChatLevels,
+  transcriptKeys = ctrlO === HelpCtrlO.Folds,
+  workstreamControl = false,
 }: HelpPopupProps) {
   const { i18n } = useTranslation('common');
+  // Without the two-level transcript, the chat's Ctrl+O opens the detailed one at once.
+  const shownCtrlO =
+    ctrlO === HelpCtrlO.ChatLevels && !isTwoLevelTranscriptEnabled()
+      ? HelpCtrlO.Detailed
+      : ctrlO;
   const isJapanese = i18n.language === SupportedLocale.Japanese;
 
   const isWide = (width ?? 0) >= WIDE_THRESHOLD;
@@ -551,12 +640,16 @@ export function HelpPopup({
             isJapanese={isJapanese}
             width={SHORTCUTS_PANEL_WIDTH}
             canStashDraft={canStashDraft}
-            fullscreen={fullscreen}
-            ctrlHomeEnd={ctrlHomeEnd}
+            ctrlO={shownCtrlO}
+            transcriptKeys={transcriptKeys}
+            workstreamControl={workstreamControl}
           />
         </Box>
         <Box flexGrow={1} marginLeft={1}>
-          <GettingStartedGuide fullscreen={fullscreen} />
+          <GettingStartedGuide
+            ctrlO={shownCtrlO}
+            workstreamControl={workstreamControl}
+          />
         </Box>
       </Box>
     );
@@ -576,10 +669,15 @@ export function HelpPopup({
         isJapanese={isJapanese}
         width={panelWidth}
         canStashDraft={canStashDraft}
-        fullscreen={fullscreen}
-        ctrlHomeEnd={ctrlHomeEnd}
+        ctrlO={shownCtrlO}
+        transcriptKeys={transcriptKeys}
+        workstreamControl={workstreamControl}
       />
-      <GettingStartedGuide width={width} fullscreen={fullscreen} />
+      <GettingStartedGuide
+        width={width}
+        ctrlO={shownCtrlO}
+        workstreamControl={workstreamControl}
+      />
     </Box>
   );
 }

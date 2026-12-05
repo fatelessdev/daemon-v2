@@ -13,6 +13,7 @@ export enum OrgKeyRolePermission {
   Read = 'read',
   Respond = 'respond',
   Approve = 'approve',
+  UsersRead = 'usersRead',
 }
 
 /** Origin of a Factory API key, recorded so we can attribute every key. */

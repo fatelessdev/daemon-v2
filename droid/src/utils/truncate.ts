@@ -1,5 +1,7 @@
+import fs from 'fs';
 import path from 'path';
 
+import { DEFAULT_READ_LIMIT } from '@factory/droid-core/tools/definitions/cli/constants';
 import { MODEL_TEXT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
@@ -19,7 +21,7 @@ import type { FileLinesResult, TruncateCommandResult } from '@/utils/types';
 export function truncateFileLines(
   content: string,
   offset: number = 0,
-  limit: number = 2400,
+  limit: number = DEFAULT_READ_LIMIT,
   {
     includeLineNumbers = false,
     programmaticExecution = false,
@@ -135,9 +137,11 @@ export function outlineFileLines(
     : { text, note };
 }
 
-/** `filePath` relative to the working directory, or undefined for a path outside it. */
-export function pathInWorkingDirectory(filePath: string): string | undefined {
-  const cwd = getAgentWorkingDirectory();
+/** `filePath` relative to `cwd`, or undefined for a path outside it. */
+export function pathInWorkingDirectory(
+  filePath: string,
+  cwd: string = getAgentWorkingDirectory()
+): string | undefined {
   const isSeparator = (character: string | undefined) =>
     character === '/' || character === '\\';
 
@@ -158,15 +162,74 @@ export function pathInWorkingDirectory(filePath: string): string | undefined {
     : relativePath;
 }
 
+const resolvedFolders = new Map<string, string>();
+
+/** `folder` with its links resolved on this machine, or as given. */
+function resolveFolder(folder: string): string {
+  let resolved = resolvedFolders.get(folder);
+  if (resolved === undefined) {
+    try {
+      resolved = fs.realpathSync.native(folder);
+    } catch {
+      // Another machine's folder need not exist here.
+      resolved = folder;
+    }
+    resolvedFolders.set(folder, resolved);
+  }
+  return resolved;
+}
+
 /**
- * Truncates file paths by removing the working directory prefix.
- * Shows relative paths when possible for cleaner tool headers.
+ * `filePath` from `cwd`, climbing out of it with `..` to the folder they
+ * share, or undefined when they share only the root or either is relative.
  */
-export function truncateFilePath(filePath: string): string {
+function pathFromFolder(filePath: string, cwd: string): string | undefined {
+  const separator =
+    !filePath.includes('/') && filePath.includes('\\') ? '\\' : '/';
+  const paths = separator === '\\' ? path.win32 : path.posix;
+  // A relative path is already the session's own; resolving it would use
+  // this process's folder instead.
+  if (!paths.isAbsolute(filePath) || !paths.isAbsolute(cwd)) return undefined;
+  const relativePath = paths.relative(cwd, filePath);
+  // Another drive leaves no relative path.
+  if (paths.isAbsolute(relativePath)) return undefined;
+  const parts = relativePath.split(separator);
+  const climbs = parts.findIndex((part) => part !== '..');
+  const depth = cwd
+    .slice(paths.parse(cwd).root.length)
+    .split(separator)
+    .filter(Boolean).length;
+  return (climbs === -1 ? parts.length : climbs) >= depth
+    ? undefined
+    : relativePath;
+}
+
+/**
+ * Truncates file paths by removing the working directory prefix: `cwd`'s
+ * when given, else the agent's. Shows relative paths when possible for
+ * cleaner tool headers.
+ */
+export function truncateFilePath(filePath: string, cwd?: string): string {
   if (!filePath || typeof filePath !== 'string') {
     return filePath || '';
   }
 
+  // Every path is named from `cwd` alone, so two files never share a name.
+  // The agent's folder counts only when `cwd` is a link to it, whose tools'
+  // paths name it resolved. An empty `cwd` stands for an unknown folder.
+  if (cwd) {
+    const agentCwd = getAgentWorkingDirectory();
+    const linksToAgentFolder =
+      cwd !== agentCwd && resolveFolder(cwd) === resolveFolder(agentCwd);
+    return (
+      pathInWorkingDirectory(filePath, cwd) ??
+      (linksToAgentFolder
+        ? pathInWorkingDirectory(filePath, agentCwd)
+        : undefined) ??
+      pathFromFolder(filePath, cwd) ??
+      filePath
+    );
+  }
   const relativePath = pathInWorkingDirectory(filePath);
   if (relativePath !== undefined) return relativePath;
 

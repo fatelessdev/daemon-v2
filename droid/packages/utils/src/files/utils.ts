@@ -252,17 +252,31 @@ async function readFileAsBase64(file: File): Promise<string> {
 }
 
 /**
+ * Extracts text content from PDF bytes using unpdf, verifying the `%PDF-`
+ * magic signature first. Lazy-loaded so callers that do not process PDFs
+ * never initialize pdfjs.
+ */
+export async function extractPdfTextFromBytes(
+  bytes: Uint8Array
+): Promise<string> {
+  if (!hasPdfHeader(bytes)) {
+    throw new MetaError('Invalid PDF header');
+  }
+  const { extractText, getDocumentProxy } = await import('unpdf');
+  const pdf = await getDocumentProxy(bytes);
+  const result = await extractText(pdf, { mergePages: true });
+  return result.text;
+}
+
+/**
  * Extracts text content from a PDF file using unpdf.
  * unpdf is lazy-loaded so a failure to initialize the lib does not prevent
  * the PDF from being attached as a Base64PDFSource (the model and daemon
  * can still consume the raw base64 data).
  */
 async function extractTextFromPdf(file: File): Promise<string> {
-  const { extractText, getDocumentProxy } = await import('unpdf');
   const arrayBuffer = await file.arrayBuffer();
-  const pdf = await getDocumentProxy(new Uint8Array(arrayBuffer));
-  const result = await extractText(pdf, { mergePages: true });
-  return result.text;
+  return extractPdfTextFromBytes(new Uint8Array(arrayBuffer));
 }
 
 /**

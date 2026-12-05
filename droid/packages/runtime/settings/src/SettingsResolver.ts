@@ -1018,9 +1018,11 @@ function applyStrictEnabledPlugins(
 }
 
 /**
- * A member turns an organization MCP server off with a user-level name list
- * rather than an `mcp.json` copy, so the org row stays the only definition
- * and a later change to the organization server still reaches the member.
+ * A member turns an organization MCP server or one of their user servers
+ * (cloud) off with a user-level name list rather than an `mcp.json` copy, so
+ * the Factory-delivered row stays the only definition and a later change to
+ * it still reaches the member. Both kinds share the list, keyed so case does
+ * not matter.
  */
 function applyOrgMcpServerTurnOff(
   levels: HierarchyLevelWithAttribution[]
@@ -1035,7 +1037,13 @@ function applyOrgMcpServerTurnOff(
 
   return levels.map((level) => {
     const mcp = level.settings.mcp;
-    if (level.origin !== SettingsOrigin.OrgRemote || !mcp) return level;
+    if (
+      (level.origin !== SettingsOrigin.OrgRemote &&
+        level.origin !== SettingsOrigin.UserCloud) ||
+      !mcp
+    ) {
+      return level;
+    }
     const mcpServers = createNullPrototypeRecord<McpServerConfig>();
     for (const [name, config] of Object.entries(mcp.mcpServers)) {
       mcpServers[name] = turnedOff.has(toOrgMcpServerNameKey(name))

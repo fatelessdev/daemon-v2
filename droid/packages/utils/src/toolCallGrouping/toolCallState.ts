@@ -47,6 +47,22 @@ export function stripErrorEnvelope(resultText: string): string {
     : resultText;
 }
 
+/**
+ * A result's text, trimmed, without every error envelope it carries: a
+ * failure relayed through another tool arrives wrapped more than once.
+ */
+export function stripErrorEnvelopes(resultText: string): string {
+  let text = resultText.trim();
+  for (
+    let bare = stripErrorEnvelope(text);
+    bare !== text;
+    bare = stripErrorEnvelope(text)
+  ) {
+    text = bare.trimStart();
+  }
+  return text;
+}
+
 const HOST_STOP_TEXTS: ReadonlySet<string> = new Set([
   TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT,
   TOOL_EXECUTION_BATCH_CANCELLED_RESULT_TEXT,

@@ -15,6 +15,7 @@ import {
   OPENAI_PLATFORM_HEADER,
   PROVIDER_ROUTING_SOURCE_HEADER,
   ProviderRoutingSource,
+  ROUTER_ID_HEADER,
   SOURCE_TOOL_CALL_ID_HEADER,
   WORKSTREAM_ID_HEADER,
 } from '@factory/common/llm';
@@ -43,6 +44,7 @@ import {
   resolveCliApiBaseUrl,
   getCustomerPremOrigin,
   getTokenWithSource,
+  hasConfiguredTokenSourceSync,
   TokenRefreshError,
 } from '@factory/runtime/auth';
 import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
@@ -64,6 +66,7 @@ import {
 } from '@/api/config';
 import { LLM_PROXY_SESSION_ID_HEADER } from '@/constants/constants';
 import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
+import { trackCustomModelUsage } from '@/llm-proxy/customModelUsage';
 import {
   getProviderRoutingAttributionForModel,
   isRoutingSessionActive,
@@ -79,8 +82,10 @@ import type { RecordCustomModelUsageParams } from '@factory/common/usage';
 import type {
   LeasedCredentialSources,
   ManagedLlmProxyUrls,
+  ProxyHeaderRequest,
   RecordCustomModelUsageRequest,
 } from '@factory/droid-core/llms/client/types';
+import type { RouterID } from '@factory/droid-sdk-core/protocol/llm';
 import type { FetchLike } from '@factory/utils/api/types';
 
 const backendClient = new BackendClient();
@@ -212,14 +217,11 @@ interface LLMProxyHeaders {
   [SOURCE_TOOL_CALL_ID_HEADER]?: string;
   [PROVIDER_ROUTING_SOURCE_HEADER]: ProviderRoutingSource;
   [WORKSTREAM_ID_HEADER]?: string;
+  [ROUTER_ID_HEADER]?: RouterID;
 }
 
-interface CreateProxyHeadersParams {
-  sessionId: string;
+interface CreateProxyHeadersParams extends ProxyHeaderRequest {
   routingSession?: ProviderRoutingSession;
-  assistantMessageId?: string;
-  proxyApiProvider?: ApiProvider;
-  modelId?: string;
   /**
    * Billing call type forwarded via `x-message-call-type` so background callers
    * (e.g. the localSignals classifier) isolate their spend. Omit for standard
@@ -289,6 +291,7 @@ export async function createProxyHeaders({
   providerRoutingSource,
   routingSession,
   workstreamId: explicitWorkstreamId,
+  routerId,
 }: CreateProxyHeadersParams): Promise<Record<string, string>> {
   const routing = providerRoutingSource
     ? { source: providerRoutingSource }
@@ -336,6 +339,7 @@ export async function createProxyHeaders({
       : {}),
     [PROVIDER_ROUTING_SOURCE_HEADER]: routing.source,
     ...(workstreamId ? { [WORKSTREAM_ID_HEADER]: workstreamId } : {}),
+    ...(routerId ? { [ROUTER_ID_HEADER]: routerId } : {}),
   };
   return {
     ...authHeaders,
@@ -350,13 +354,10 @@ export async function createProxyHeaders({
   };
 }
 
-/**
- * Records custom-model token usage with the active backend so that
- * BYOK consumption shows up in the usage dashboards.
- */
-export async function recordCustomModelUsage(
-  params: RecordCustomModelUsageRequest
-): Promise<void> {
+async function sendCustomModelUsage({
+  routerId,
+  ...params
+}: RecordCustomModelUsageRequest): Promise<void> {
   // Callers do not wait for this report, so the turn that made the request
   // can end, and another open, while the credential check below is pending.
   const usageTurnAttributionHeaders = getUsageTurnAttributionHeaders();
@@ -379,6 +380,7 @@ export async function recordCustomModelUsage(
         headers: {
           'Content-Type': 'application/json',
           ...usageTurnAttributionHeaders,
+          ...(routerId ? { [ROUTER_ID_HEADER]: routerId } : {}),
         },
         body: JSON.stringify(params satisfies RecordCustomModelUsageParams),
       },
@@ -386,6 +388,18 @@ export async function recordCustomModelUsage(
   } catch (error) {
     logWarn('[LLM] Failed to record custom model usage', { error });
   }
+}
+
+/**
+ * Records custom-model token usage with the active backend so that
+ * BYOK consumption shows up in the usage dashboards. Callers do not wait for
+ * the report; a process's exit and a session's close do, through
+ * {@link flushCustomModelUsage}.
+ */
+export function recordCustomModelUsage(
+  params: RecordCustomModelUsageRequest
+): Promise<void> {
+  return trackCustomModelUsage(sendCustomModelUsage(params), params.sessionId);
 }
 
 function modelProviderUnavailable(
@@ -467,6 +481,12 @@ export async function requestModelProviderCredentialLease(
  * also asks for the models each account can use, which costs the backend a
  * request to each provider.
  */
+/**
+ * Default timeout for listing connected model providers (independent from the
+ * longer lease refresh budget so startup/bootstrap listings stay bounded).
+ */
+const CONNECTED_MODEL_PROVIDERS_LIST_TIMEOUT_MS = 5_000;
+
 export async function requestConnectedModelProviders(options?: {
   signal?: AbortSignal;
   useCachedFlags?: boolean;
@@ -494,7 +514,7 @@ export async function requestConnectedModelProviders(options?: {
     init: {
       signal:
         options?.signal ??
-        AbortSignal.timeout(LEASED_CREDENTIAL_LEASE_TIMEOUT_MS),
+        AbortSignal.timeout(CONNECTED_MODEL_PROVIDERS_LIST_TIMEOUT_MS),
     },
   });
   const { connections, canLease } = ConnectedModelProvidersResponseSchema.parse(
@@ -572,18 +592,32 @@ export async function assertCustomModelUsageAllowed(): Promise<void> {
   // fails open by design, so skip the doomed prem-host, flag, and usage
   // lookups before they reach the airgap fetch gate and warn per turn.
   if (isAirgapEnabled()) return;
+  const authConfig = getRuntimeAuthConfig();
+  // A BYOK session with no configured Factory credential has no account to
+  // check usage against; check synchronously before prem/flag lookups or
+  // WorkOS token refresh so logged-out BYOK turns never touch Factory auth.
+  if (!hasConfiguredTokenSourceSync(authConfig)) return;
   try {
     // Resolve the target before the provider call. Usage settlement is
     // fire-and-forget after streaming, so it must not defer target discovery
     // and allow the next provider request to overtake the usage POST.
     await backendClient.resolvePremBaseHost();
     // Customer deployments cannot fetch hosted flags. Prem owns their policy.
-    if (!getCustomerPremOrigin(getRuntimeAuthConfig())) {
+    if (!getCustomerPremOrigin(authConfig)) {
       // The startup feature-flag warm-up is fire-and-forget, so on a cold start
       // getFlag() can still read the compiled default. Prime the cache (cheap:
       // returns the cached/in-flight result) before gating the turn.
       await fetchFeatureFlags();
       if (!getFlag(FactoryFeatureFlags.ReportBYOKUsageToOrb)) return;
+    }
+    // Verify credential availability only after enrollment is confirmed so an
+    // expired stored login with BYOK reporting disabled never blocks a turn on
+    // WorkOS refresh retries.
+    if (
+      (await getFactoryApiConfig().getCredentialAvailability?.()) ===
+      CredentialAvailability.Absent
+    ) {
+      return;
     }
     await backendClient.request({
       route: BackendRoute.CheckCustomModelUsage,

@@ -61,6 +61,8 @@ export enum PreTurnStep {
   OrgPolicyJoin = 'org_policy_join',
   /** That join's bounded wait on the cloud session defaults pull. */
   CloudDefaults = 'cloud_defaults',
+  /** That join's bounded wait on the first user servers (cloud) list. */
+  UserCloudMcpServers = 'user_cloud_mcp_servers',
   /** The exec runner's complete MCP readiness gate before the agent loop. */
   McpReadiness = 'mcp_readiness',
   /** First automation turn joining the hosting daemon's configuration Pull. */
@@ -126,6 +128,8 @@ export enum AgentTurnEnding {
   EmptyAfterTodoReminder = 'empty_after_todo_reminder',
   /** No reply to the follow-up a settled tool catalog earned. */
   CatalogFollowUpSilent = 'catalog_follow_up_silent',
+  /** No reply to a watch-note wake when the update needed no report. */
+  WatchNoteSilent = 'watch_note_silent',
   NoOutputCap = 'no_output_cap',
   /** The no-output cap, reached by truncated responses. */
   IncompleteNoOutputCap = 'incomplete_no_output_cap',

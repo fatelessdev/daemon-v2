@@ -204,16 +204,17 @@ export const LOCAL_ONLY_SESSION_SETTINGS_KEYS = {
 } as const;
 
 /**
- * Settings excluded from the backend settings projection. System prompts are
- * accepted at creation but remain local because they may contain sensitive
- * user instructions. Artifacts sync through their own lane onto the session
- * record's top-level `artifacts` field, so they never ride along inside the
- * remote `sessionSettings` blob.
+ * Settings excluded from the backend settings projection. System prompts (and
+ * the subagent inheritance toggle paired with them) remain local because
+ * prompts may contain sensitive user instructions. Artifacts sync through their
+ * own lane onto the session record's top-level `artifacts` field, so they never
+ * ride along inside the remote `sessionSettings` blob.
  */
 export const CLOUD_SYNC_OMITTED_SESSION_SETTINGS_KEYS = {
   ...LOCAL_ONLY_SESSION_SETTINGS_KEYS,
   providerRoutingClaim: true,
   systemPrompt: true,
+  subagentsInheritSystemPrompt: true,
   artifacts: true,
 } as const;
 
@@ -366,6 +367,8 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
 
   /** Custom system prompt configuration for this session. */
   systemPrompt: SystemPromptConfigSchema.optional(),
+  /** Opt-in toggle for replacement systemPrompt inheritance by Task subagents. */
+  subagentsInheritSystemPrompt: z.boolean().optional(),
 
   compactionModel: z.string().optional().catch(undefined),
   /** Whether threshold-based automatic compaction is enabled for this session */

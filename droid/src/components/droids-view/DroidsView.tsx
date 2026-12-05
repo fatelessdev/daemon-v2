@@ -200,6 +200,11 @@ interface DroidsViewProps {
    * names, the AskUser call `toolCallId`.
    */
   onAnswerDroid: (toolCallId: string) => DroidsViewProps['onOpenDroid'];
+  /**
+   * As `onOpenDroid`, for a switch that stopping or archiving makes rather
+   * than a pick, which must not land anywhere a pick would.
+   */
+  onShowDroid: DroidsViewProps['onOpenDroid'];
   onBack: () => void;
   onQuit: () => Promise<void>;
   onOpenHelp: () => void;
@@ -526,6 +531,7 @@ export function DroidsView({
   exitArmed,
   onOpenDroid,
   onAnswerDroid,
+  onShowDroid,
   onBack,
   onQuit,
   onOpenHelp,
@@ -1110,7 +1116,7 @@ export function DroidsView({
       // A paused droid is listed as running only through its subagents, and
       // stopping it interrupts it first.
       if (!(await view.connectDroidMachine(target.machineId))) return;
-      await stopDroid(target, { showSession: onOpenDroid });
+      await stopDroid(target, { showSession: onShowDroid });
       if (target.placement.elsewhere) view.refreshElsewhereDroids();
     } catch (error) {
       view.setFeedback(
@@ -1140,7 +1146,7 @@ export function DroidsView({
         const node = view.readDroidNode(target.sessionId);
         computer = await archiveDroid(target, {
           running: node !== undefined && isDroidRunning(node),
-          showSession: onOpenDroid,
+          showSession: onShowDroid,
         });
       }
       if (target.placement.elsewhere) view.refreshElsewhereDroids();

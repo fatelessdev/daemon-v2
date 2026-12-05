@@ -42,14 +42,16 @@ import {
   listMissionAgentTargets,
   listRemoteMissionV2Leads,
 } from '@/services/mission-v2/agents';
-import { canListMissionSessionsElsewhere } from '@/services/mission-v2/mode';
+import {
+  canListMissionSessionsElsewhere,
+  listsMachineElsewhere,
+} from '@/services/mission-v2/mode';
 import {
   getListedMissionStatus,
   isListedMissionAgentActive,
   isListedMissionAgentInTurn,
   pickMissionSessionTitle,
 } from '@/services/mission-v2/roster';
-import { isMultiMachineMission } from '@/services/mission-v2/session';
 import type {
   ListedMissionV2Session,
   MissionAgentRosterEntry,
@@ -294,6 +296,11 @@ interface MissionV2Listing extends ListedMissionV2Leads {
    * leads arrive, adding them.
    */
   archived?: Promise<ListedMissionV2Leads>;
+  /**
+   * The leads listed again once the computers the computer list lacks are
+   * looked up, placing those on them; undefined when it lacked none.
+   */
+  lookedUp?: Promise<ListedMissionV2Leads | undefined>[];
 }
 
 const NO_COUNTED_LEADS: ReadonlyMap<string, MissionV2SessionMetadata> =
@@ -301,12 +308,13 @@ const NO_COUNTED_LEADS: ReadonlyMap<string, MissionV2SessionMetadata> =
 const NO_REMOTE_LEADS: RemoteMissionV2Leads = { leads: [] };
 
 function toListedLead(
-  { entry, archivedAt }: ListedMissionV2Session,
+  { entry, archivedAt, row }: ListedMissionV2Session,
   agents: readonly MissionAgentRosterEntry[] | undefined
 ): MissionV2SessionMetadata {
   return {
     sessionId: entry.sessionId,
     ...(entry.computerId ? { machineId: entry.computerId } : {}),
+    ...(row ? { row } : {}),
     ...(archivedAt ? { archivedAt: new Date(archivedAt) } : {}),
     title: entry.title ?? '',
     ...(entry.cwd ? { workingDirectory: entry.cwd } : {}),
@@ -430,7 +438,7 @@ async function listMissionV2Sessions(): Promise<MissionV2Listing> {
         const { identity, entry, archivedAt } = lead;
         if (
           identity?.kind !== MissionV2SessionKind.Orchestrator ||
-          (!isMultiMachineMission(identity) && !entry.computerId)
+          (!listsMachineElsewhere(identity) && !entry.computerId)
         ) {
           return [];
         }
@@ -462,6 +470,13 @@ async function listMissionV2Sessions(): Promise<MissionV2Listing> {
     ...listLeads(remote.leads),
     ...(remote.placed ? { placed: remote.placed.then(listLeads) } : {}),
     ...(remote.archived ? { archived: remote.archived.then(listLeads) } : {}),
+    ...(remote.lookedUp
+      ? {
+          lookedUp: remote.lookedUp.map((placed) =>
+            placed.then((leads) => leads && listLeads(leads))
+          ),
+        }
+      : {}),
   };
 }
 function fromEpochSeconds(seconds: number | undefined): Date | null {
@@ -589,7 +604,15 @@ export const missionsCommand: SlashCommand = {
           : await missionsV2Listing;
         let listedLeads = missionsV2.leads;
         let countedLeads = NO_COUNTED_LEADS;
-        const placedLeads = missionsV2.placed?.then(({ leads }) => leads);
+        // The lookup for the live leads comes first, then the one for the
+        // archived leads. Each can add a lead to its tab from when that
+        // tab's own leads are listed until it settles.
+        const [liveLookedUp, archivedLookedUp] = missionsV2.lookedUp ?? [];
+        const lookingUp = {
+          live: liveLookedUp !== undefined,
+          archived: archivedLookedUp !== undefined,
+        };
+        let archivedListed = false;
         const pickerState = () => ({
           currentMissionId,
           currentMissionV2Id,
@@ -597,7 +620,10 @@ export const missionsCommand: SlashCommand = {
             (lead) => countedLeads.get(lead.sessionId) ?? lead
           ),
           missionsV2Availability,
-          ...(placedLeads ? { missionsV2Placed: placedLeads } : {}),
+          searchingElsewhere: {
+            live: lookingUp.live,
+            archived: archivedListed && lookingUp.archived,
+          },
           ...(remote ? { remote } : {}),
         });
         const pickerRequestId = showMissionsPicker(missions, pickerState());
@@ -621,7 +647,7 @@ export const missionsCommand: SlashCommand = {
         };
         showCounts(missionsV2);
         // Each listing again holds every lead known when it settles, so the
-        // later of the two is complete.
+        // latest is complete.
         const relist = (listing: ListedMissionV2Leads) => {
           listedLeads = listing.leads;
           // Counted rows name the computers, and the archives, of the listing
@@ -630,8 +656,20 @@ export const missionsCommand: SlashCommand = {
           updatePicker();
           showCounts(listing);
         };
+        const lookedUp =
+          (leads: keyof typeof lookingUp) =>
+          (listing: ListedMissionV2Leads | undefined) => {
+            lookingUp[leads] = false;
+            if (listing) relist(listing);
+            else updatePicker();
+          };
         void missionsV2.placed?.then(relist);
-        void missionsV2.archived?.then(relist);
+        void missionsV2.archived?.then((listing) => {
+          archivedListed = true;
+          relist(listing);
+        });
+        void liveLookedUp?.then(lookedUp('live'));
+        void archivedLookedUp?.then(lookedUp('archived'));
         return { handled: true };
       }
 

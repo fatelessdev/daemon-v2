@@ -5,6 +5,7 @@ import { PeerProtocolTooOldError } from '@factory/droid-sdk-core/errors';
 import {
   ConnectionState,
   DaemonAskUserSchema,
+  type DaemonPickOptions,
   DaemonPickOptionsSchema,
   DaemonDroidEvent,
   DaemonLoadSessionSpawnOptionsSchema,
@@ -124,6 +125,8 @@ import {
   type DaemonExecuteRewindResult,
   type DaemonGetContextBreakdownResult,
   type DaemonGetContextStatsResult,
+  type DaemonGetSessionTurnOutcomeRequestParams,
+  type DaemonGetSessionTurnOutcomeResult,
   type DaemonListToolsRequestParams,
   type DaemonListToolsResult,
   type DaemonCheckSessionCopyRequestParams,
@@ -208,6 +211,7 @@ import {
   type PickOptionsResult,
   type InitializeSessionResult,
   type LoadSessionResult,
+  type SessionPage,
   type AddUserMessageParams as AddUserMessageRequestParams,
   type AddUserMessageResult,
   type ResolveQueuedUserMessageParams,
@@ -317,7 +321,10 @@ import {
 } from './handlers/PermissionRequestHandler';
 import { InFlightUserMessageCustody } from './inFlightUserMessageCustody';
 import { ConnectionLivenessMonitor } from './liveness-probe';
-import { reconcileQueuedMessagesAfterLoad } from './queueLoadReconciliation';
+import {
+  reconcileQueuedMessagesAfterLoad,
+  resubmitQueuedMessages,
+} from './queueLoadReconciliation';
 import { SessionStateEvent } from './state/enums';
 import { MultiMissionStateManager } from './state/MultiMissionStateManager';
 import { MultiSessionStateManager } from './state/MultiSessionStateManager';
@@ -337,11 +344,13 @@ import type {
   PendingAskUserRequest,
   PendingPickOptionsRequest,
   PendingPermission,
+  PromptIntakeContext,
   PromptResolutionContext,
   StoredPermissionAction,
 } from './handlers/types';
 import type { SessionStateManager } from './state/SessionStateManager';
 import type {
+  QueuedUserMessageState,
   SharedAskUserRequests,
   SharedPickOptionsRequests,
   SharedPendingUserActions,
@@ -405,6 +414,7 @@ function resolveStructuredOutputFormat(
 export const SKIP_ENSURE_LOADED: ReadonlySet<string> = new Set<string>([
   // Lifecycle: these RPCs themselves transition the session into Loaded.
   DaemonDroidMethod.LOAD_SESSION,
+  DaemonDroidMethod.LOAD_SESSION_PAGE,
   DaemonDroidMethod.INITIALIZE_SESSION,
   // Closing: loading a session in order to close it is incoherent.
   DaemonDroidMethod.CLOSE_SESSION,
@@ -423,6 +433,10 @@ export const SKIP_ENSURE_LOADED: ReadonlySet<string> = new Set<string>([
   // may load the orchestrator.
   DaemonDroidMethod.GET_MISSION_AGENT_ROSTER,
   DaemonDroidMethod.RECORD_MISSION_AGENT_TITLE,
+  // The Task ledger is read on disk, and observing must neither load the
+  // session nor start a worker for it: it follows only one already running.
+  DaemonDroidMethod.LIST_SUBAGENT_SESSION_IDS,
+  DaemonDroidMethod.OBSERVE_SESSION,
   // Durable turn evidence is read from the transcript on disk. Loading the
   // session to read it would resurrect the worker the caller is trying to
   // avoid touching, and would make the read report on a live session instead
@@ -574,10 +588,14 @@ interface LoadDispatch {
 // What this client learns about a session's prompts since its load began; it
 // can be newer than the worker's snapshot, so every snapshot write checks it.
 interface LoadPromptEvidence {
-  // Request ids PERMISSION_RESOLVED, ASK_USER_RESOLVED or an answer sent
-  // from here ended. An answer buffered while the session is inactive does
-  // not count: the load must still restore its prompt and replay it.
+  // Request ids PERMISSION_RESOLVED or an answer sent from here ended. An
+  // answer buffered while the session is inactive does not count: the load
+  // must still restore its prompt and replay it.
   endedRequestIds: Set<string>;
+  // Request ids ASK_USER_RESOLVED reported since the load asked for a reply,
+  // which yields to them. A page read after the report lists a request that
+  // is pending again, so a load that asks for no reply keeps none.
+  reportedResolvedRequestIds?: Set<string>;
   // The tool uses of those, and the ones a TOOL_RESULT ended.
   endedTools: PromptTool[];
   // Queued sets whose answer or dismissal this client sent. A live request
@@ -622,6 +640,45 @@ type SessionSettingsUpdateParams =
       >,
       SessionSettingsUpdateField | 'tags' | 'tagPatch'
     >;
+
+type ReloadedPermission = NonNullable<
+  LoadSessionResult['pendingPermissions']
+>[number];
+type ReloadedAskUserRequest = NonNullable<
+  LoadSessionResult['pendingAskUserRequests']
+>[number];
+
+/**
+ * What a load read before it sent `load_session`. The reply can arrive after
+ * notifications the agent sent later, so each entry keeps one field of a late
+ * reply from replacing newer state.
+ */
+type LoadReplyGuards = {
+  workingStateRevision: number;
+  // Of the manager the load held, when it held one.
+  idleActivityRevision: number | undefined;
+  agentTurnCompletionRevision: number | undefined;
+  backgroundProcessesRevision: number;
+  queueSnapshotRevision: number;
+  attentionRequestsRevision: number;
+  messageReactionsRevision: number;
+  availableModelsRevision: number;
+  cachedMessageIds: ReadonlySet<string>;
+};
+
+/**
+ * How a load's result reached this client. A page was read from the
+ * session's notification stream, so it is newer than everything that stream
+ * sent before it and its fields apply as read, all but the Task records,
+ * which the stream announces ahead of. A reply needs its guards.
+ */
+type LoadArrival =
+  | { page: SessionPage }
+  | { reply: LoadSessionResult; guards: LoadReplyGuards };
+
+type SubagentSummaryRevision = ReturnType<
+  MultiSessionStateManager['captureSubagentInvocationSummaryRevision']
+>;
 
 /**
  * DaemonSessionController is the main client for WebSocket JSON-RPC communication
@@ -733,6 +790,12 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
 
   // Overlapping loads and self-resume loops each keep their own lifetime.
   private loadPromptEvidence = new Map<string, Set<LoadPromptEvidence>>();
+
+  /**
+   * The loads waiting for their page, by the request id the page names. Each
+   * takes its page in the step that reads it from the notification stream.
+   */
+  private readonly pageTakers = new Map<string, (page: SessionPage) => void>();
 
   /**
    * Tracks the initial message-window commit phase of an in-flight
@@ -1942,7 +2005,10 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         this.sessionStateManager
           .getSessionManager(sessionId)
           ?.getStore()
-          .setAgentTurnCompletionReason(notification.reason);
+          .setAgentTurnCompletionReason(
+            notification.reason,
+            notification.usageLimit
+          );
         // The agent sends SPEC_HANDOFF_SESSION_CREATED before completing the
         // turn, and handling it clears the entry synchronously, so an entry
         // still here means the turn ended without creating the session.
@@ -2353,6 +2419,49 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     this.reconnectSnapshotOmittedPromptIds.get(sessionId)?.delete(requestId);
   }
 
+  /**
+   * Takes in a picker the daemon sent as a request or listed in a load's
+   * result, and returns whether it is now pending here.
+   *
+   * A client with no picker UI (web, desktop) must answer rather than leave
+   * the agent's tool call parked forever; the TUI subscribes to this event
+   * before any session can issue a picker. It answers with a failure, not a
+   * cancel: a cancel reads as the user's Esc and stops the turn, while a
+   * failure lets the tool carry on without the picker. The failure ends the
+   * picker like an answer, so a result read later in the same load, cut
+   * before the agent had the failure, does not list it to be failed again.
+   */
+  private takePickOptions(
+    request: DaemonPickOptions,
+    sessionId: string,
+    context?: Pick<PromptIntakeContext, 'isRestored'>
+  ): boolean {
+    if (this.listenerCount(DroidEvent.PickOptionsRequested) === 0) {
+      logWarn('[Daemon] No picker UI attached; failing pick-options request', {
+        sessionId,
+        requestId: request.id,
+      });
+      this.daemonClient.sendPickOptionsFailure(request.id, {
+        code: JsonRpcErrorCode.METHOD_NOT_FOUND,
+        message: 'No picker UI attached',
+      });
+      this.recordPromptEnded(
+        [sessionId],
+        sessionId,
+        [request.params.toolCallId],
+        request.id
+      );
+      return false;
+    }
+    this.pickOptionsHandler.handlePickOptionsRequest(
+      request,
+      request.id,
+      sessionId,
+      { ...context, machineId: this.config.machineId }
+    );
+    return true;
+  }
+
   // An omitted prompt answered during the grace window is already gone from
   // its store; only one still pending is cleared.
   private clearOmittedReconnectPrompt(requestId: string): void {
@@ -2442,6 +2551,8 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       case DaemonSpecificNotificationType.SESSION_PROCESS_EXITED: {
         // Keep prompts visible; responses are buffered until reload succeeds.
         this.sessionStateManager.markSessionInactive(sessionId);
+        // The process that would start or refuse a held prompt's turn is gone.
+        this.inFlightUserMessages.releaseKept(sessionId);
 
         const pendingPermissionCount = this.permissionHandler
           .getPendingPermissions()
@@ -2481,6 +2592,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
 
       case DaemonSpecificNotificationType.SESSION_CLOSED: {
         this.cancelLoadPromptEvidence(sessionId);
+        this.inFlightUserMessages.forget(sessionId);
         this.transportInterruptedPromptSessions.delete(sessionId);
         this.reconnectSnapshotOmittedPromptIds.delete(sessionId);
         this.trackedChildSessionIds.delete(sessionId);
@@ -2533,7 +2645,10 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         this.sessionStateManager
           .getSessionManager(sessionId)
           ?.getStore()
-          .setAgentTurnCompletionReason(notification.reason);
+          .setAgentTurnCompletionReason(
+            notification.reason,
+            notification.usageLimit
+          );
         // When a subagent wraps up a turn, refresh its invocation summary in
         // the SSM so the parent's Task renderer reflects the latest tool-use
         // count/duration without waiting for a reload.
@@ -2677,7 +2792,9 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         // flight may know them only from its snapshot. A worker ends only
         // the prompts its own session asked.
         for (const requestId of notification.requestIds) {
-          this.recordPromptEnded([sessionId], sessionId, [], requestId);
+          for (const evidence of this.loadPromptEvidence.get(sessionId) ?? []) {
+            evidence.reportedResolvedRequestIds?.add(requestId);
+          }
           if (
             this.askUserHandler.getPendingAskUserRequest(requestId)
               ?.sessionId === sessionId
@@ -2878,10 +2995,10 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
   }
 
   /** Replay a buffered permission response matched by tool use and worker. */
-  private async tryReplayBufferedPermission(
+  private tryReplayBufferedPermission(
     sessionId: string,
     requestId: string
-  ): Promise<void> {
+  ): void {
     const pending = this.permissionHandler.getPendingPermission(requestId);
     if (!pending) return;
     const toolUseId = pending.toolUses[0]?.toolUse.id;
@@ -2916,7 +3033,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     }
 
     try {
-      await this.sendBufferedPermission(stored, sessionId, requestId);
+      this.sendBufferedPermission(stored, sessionId, requestId);
       this.recordPromptEnded(
         pending.associatedSessionIds,
         pending.workerSessionId,
@@ -2955,7 +3072,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
    * every reload (self-resume plus a manual open) keeps suppressing the
    * already-answered prompt instead of re-rendering it.
    */
-  private async replayBufferedPermissionOnLoad({
+  private replayBufferedPermissionOnLoad({
     sessionId,
     workerSessionId,
     requestId,
@@ -2967,7 +3084,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     requestId: string;
     toolUseId: string;
     options: ReadonlyArray<{ value: ToolConfirmationOutcome }>;
-  }): Promise<number | undefined> {
+  }): number | undefined {
     const stored = this.pendingUserActionStore.getForToolUse(
       toolUseId,
       workerSessionId
@@ -2996,7 +3113,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     }
 
     try {
-      await this.sendBufferedPermission(stored, sessionId, requestId);
+      this.sendBufferedPermission(stored, sessionId, requestId);
       logInfo('[Daemon] Replayed buffered permission response on load', {
         sessionId,
         requestId,
@@ -3017,10 +3134,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
   }
 
   /** Replay a buffered AskUser response matched by toolCallId. */
-  private async tryReplayBufferedAskUser(
-    sessionId: string,
-    requestId: string
-  ): Promise<void> {
+  private tryReplayBufferedAskUser(sessionId: string, requestId: string): void {
     const pending = this.askUserHandler.getPendingAskUserRequest(requestId);
     if (!pending) return;
 
@@ -3041,7 +3155,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     }
 
     try {
-      await this.daemonClient.sendAskUserResponse(
+      this.daemonClient.sendAskUserResponse(
         requestId,
         {
           sessionId,
@@ -3074,41 +3188,6 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       );
       this.pendingUserActionStore.saveAskUser(stored);
     }
-  }
-
-  /** Replay buffered permission responses returned by loadSession. */
-  private async replayBufferedPermissionResponses(
-    sessionId: string,
-    pendingPermissions: ReadonlyArray<{ requestId: string }>
-  ): Promise<void> {
-    if (
-      this.pendingUserActionStore.getPermissionsForSession(sessionId).length ===
-      0
-    ) {
-      return;
-    }
-    await Promise.allSettled(
-      pendingPermissions.map((p) =>
-        this.tryReplayBufferedPermission(sessionId, p.requestId)
-      )
-    );
-  }
-
-  /** Replay buffered AskUser responses returned by loadSession. */
-  private async replayBufferedAskUserResponses(
-    sessionId: string,
-    pendingAskUserRequests: ReadonlyArray<{ requestId: string }>
-  ): Promise<void> {
-    if (
-      this.pendingUserActionStore.getAskUsersForSession(sessionId).length === 0
-    ) {
-      return;
-    }
-    await Promise.allSettled(
-      pendingAskUserRequests.map((r) =>
-        this.tryReplayBufferedAskUser(sessionId, r.requestId)
-      )
-    );
   }
 
   private setupEventHandlers(): void {
@@ -3146,9 +3225,37 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       }
     });
 
+    // A load's result arrives in order with the notifications around it, and
+    // its load applies it in this step.
+    this.messageRouter.on('sessionPage', ({ requestId, page }) => {
+      const take = this.pageTakers.get(requestId);
+      if (!take) {
+        logInfo('[Daemon] No load is waiting for this session page', {
+          requestId,
+        });
+        return;
+      }
+      take(page);
+    });
+
     this.messageRouter.on('notification', (received) => {
       if (isHandBackCopyForOlderClients(received.notification)) return;
       const { sessionId } = received;
+      // An observed copy is for this connection's observer of the session,
+      // which drives nothing: applied below it could hydrate a child, settle
+      // prompts or unload the session. It reaches raw listeners with its
+      // marker, which tells it from a frame of a session this connection
+      // loaded. Queued prompts it discards were never an observer's to get
+      // back.
+      if (received.observed) {
+        if (
+          received.notification.type !==
+          SessionNotificationType.QUEUED_MESSAGES_DISCARDED
+        ) {
+          this.emit(DroidEvent.SessionNotification, received);
+        }
+        return;
+      }
       this.settleInFlightAddUserMessage(received.notification, sessionId);
       const sessionManager =
         this.sessionStateManager.getSessionManager(sessionId);
@@ -3360,7 +3467,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           request.params.toolUses.map((toolUse) => toolUse.toolUse.id)
         );
 
-        void this.tryReplayBufferedPermission(sessionId, requestId);
+        this.tryReplayBufferedPermission(sessionId, requestId);
       }
     );
 
@@ -3395,7 +3502,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           request.params.toolCallId,
         ]);
 
-        void this.tryReplayBufferedAskUser(sessionId, requestId);
+        this.tryReplayBufferedAskUser(sessionId, requestId);
       }
     );
 
@@ -3410,32 +3517,11 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           return;
         }
 
-        // A client with no picker UI (web, desktop) must answer rather than
-        // leave the agent's tool call parked forever; the TUI subscribes to
-        // this event before any session can issue a picker. It answers with a
-        // failure, not a cancel: a cancel reads as the user's Esc and stops
-        // the turn, while a failure lets the tool carry on without the picker.
-        if (this.listenerCount(DroidEvent.PickOptionsRequested) === 0) {
-          logWarn(
-            '[Daemon] No picker UI attached; failing pick-options request',
-            { sessionId, requestId }
-          );
-          this.daemonClient.sendPickOptionsFailure(requestId, {
-            code: JsonRpcErrorCode.METHOD_NOT_FOUND,
-            message: 'No picker UI attached',
-          });
-          return;
+        if (this.takePickOptions(request, sessionId)) {
+          this.recordPromptIssued(sessionId, sessionId, requestId, [
+            request.params.toolCallId,
+          ]);
         }
-
-        this.pickOptionsHandler.handlePickOptionsRequest(
-          request,
-          requestId,
-          sessionId,
-          { machineId: this.config.machineId }
-        );
-        this.recordPromptIssued(sessionId, sessionId, requestId, [
-          request.params.toolCallId,
-        ]);
       }
     );
 
@@ -4356,31 +4442,32 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           connectAttempt: this.connectAttemptContext,
         })
       )
-      .then((result) => {
-        // Checked before the flag is set, so a daemon under the floor is never
-        // usable: every connection and reconnect becomes usable only through
-        // here. Part of the promise every concurrent caller waits on, so a
-        // refusal reaches them all.
-        const minimum = this.config.minimumPeerProtocolVersion;
-        const peer = this.daemonClient.peerProtocolVersion;
-        if (minimum !== undefined && !isProtocolVersionAtLeast(peer, minimum)) {
-          // Permanent for this daemon: only updating it clears the failure.
-          throw new ConnectionFailureError(
-            ConnectionFailureReason.ProtocolMismatch,
-            {
-              retryable: false,
-              cause: new PeerProtocolTooOldError(peer, minimum),
-              message: `The daemon reports protocol ${peer ?? 'unknown'}; this client needs ${minimum} or newer.`,
-            }
-          );
+      .then(
+        (result) => {
+          // Checked before the flag is set, so a daemon under the floor is
+          // never usable: every connection and reconnect becomes usable only
+          // through here. Part of the promise every concurrent caller waits
+          // on, so a refusal reaches them all.
+          this.refuseBelowMinimum(this.daemonClient.peerProtocolVersion);
+          this._isAuthenticated = true;
+          logInfo('[Daemon] Daemon connection authenticated', {
+            machineId: this.config.machineId,
+            userId: result?.userId,
+            orgId: result?.orgId,
+          });
+        },
+        (error: unknown) => {
+          // A daemon under the floor that also refuses the credential is
+          // refused for its version: no credential would make it usable.
+          if (
+            error instanceof DaemonClientJsonRpcRequestError &&
+            error.peerProtocolVersion !== undefined
+          ) {
+            this.refuseBelowMinimum(error.peerProtocolVersion);
+          }
+          throw error;
         }
-        this._isAuthenticated = true;
-        logInfo('[Daemon] Daemon connection authenticated', {
-          machineId: this.config.machineId,
-          userId: result?.userId,
-          orgId: result?.orgId,
-        });
-      });
+      );
 
     try {
       await this.authenticationPromise;
@@ -4388,6 +4475,23 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       // Clear the promise whether success or failure
       this.authenticationPromise = null;
     }
+  }
+
+  /**
+   * Refuses a daemon that reports a protocol below
+   * `config.minimumPeerProtocolVersion`, or none. Permanent for this daemon:
+   * only updating it clears the failure.
+   */
+  private refuseBelowMinimum(peer: string | undefined): void {
+    const minimum = this.config.minimumPeerProtocolVersion;
+    if (minimum === undefined || isProtocolVersionAtLeast(peer, minimum)) {
+      return;
+    }
+    throw new ConnectionFailureError(ConnectionFailureReason.ProtocolMismatch, {
+      retryable: false,
+      cause: new PeerProtocolTooOldError(peer, minimum),
+      message: `The daemon reports protocol ${peer ?? 'unknown'}; this client needs ${minimum} or newer.`,
+    });
   }
 
   /**
@@ -4575,7 +4679,10 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         // other attempt would answer it, whatever error a listener threw.
         const isTimeout =
           !reply.answered && error instanceof DaemonClientRequestTimeoutError;
-        const willRetry = isTimeout && attempt < maxAttempts;
+        // A closed session's caller is gone: a retry landing after the daemon
+        // finished and closed this attempt would open a worker nothing closes.
+        const willRetry =
+          isTimeout && attempt < maxAttempts && !lifetime?.cancelled;
         if (!willRetry) {
           throw error;
         }
@@ -5131,69 +5238,42 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       this.sessionStateManager
         .getSessionManager(params.sessionId)
         ?.getMachineId() === this.config.machineId;
-    this.sessionStateManager.discardQueuedNotificationsCoveredByLoad(
-      params.sessionId
-    );
-    const workingStateRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getWorkingStateRevision() ?? 0;
     const subagentSummaryRevisionBeforeLoad =
       this.sessionStateManager.captureSubagentInvocationSummaryRevision();
-    const backgroundProcessesRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getStore()
-        .getBackgroundProcessesRevision() ?? 0;
-    const queueSnapshotRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getStore()
-        .getQueueSnapshotRevision() ?? 0;
-    const attentionRequestsRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getStore()
-        .getAttentionRequestsRevision() ?? 0;
-    const messageReactionsRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getStore()
-        .getMessageReactionsRevision() ?? 0;
-    const availableModelsRevisionBeforeLoad =
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getStore()
-        .getAvailableModelsRevision() ?? 0;
-    const cachedMessageIdsAtRequest = new Set(
-      this.sessionStateManager
-        .getSessionManager(params.sessionId)
-        ?.getMessages()
-        .map((message) => message.id)
-    );
     // Held before the first await, to keep the manager's streaming oracle rows.
     const sessionLoad = this.holdSessionManager(params.sessionId);
-    const loadManager = sessionLoad?.manager;
-    const idleActivityRevisionBeforeLoad =
-      loadManager?.getIdleActivityRevision();
 
-    // The not-found handling below covers the request and the install as far
-    // as the reply's rows. A failure after them is the install's own, whatever
-    // error a listener threw.
-    let rowsInstalled = false;
-    // The load's first stage: what the reply says the session is. It commits
-    // in the pass that matches the reply, so a notification or another answer
-    // read behind the reply lands on top of it and not under it.
-    const applyReply = (result: LoadSessionResult) => {
+    // Read when the result arrives: the load may have ended, or another
+    // connection may have taken the session over, while it was in flight.
+    const arrivalRefusal = (): Error | undefined => {
+      if (evidence.cancelled || evidence.supersededBy) {
+        return new OperationCanceledError('loadSession');
+      }
       const boundMachineId = this.sessionStateManager
         .getSessionManager(params.sessionId)
         ?.getMachineId();
-      if (
-        isBoundHereAtLoadStart &&
+      return isBoundHereAtLoadStart &&
         boundMachineId &&
         boundMachineId !== this.config.machineId
-      ) {
-        throw createTakenOverLoadError(params.sessionId, boundMachineId);
+        ? createTakenOverLoadError(params.sessionId, boundMachineId)
+        : undefined;
+    };
+    // The not-found handling below covers the request and the install as far
+    // as the result's rows. A failure after them is the install's own, or the
+    // answer to a load whose page already loaded the session, whatever its
+    // error says.
+    let rowsInstalled = false;
+    // The queued messages the applied result found the daemon no longer
+    // holds: the load that applied it owes their resend, whether or not its
+    // call then resolves.
+    let queuedMessagesToResubmit: QueuedUserMessageState[] | undefined;
+    // The result is applied in the step that reads it, whichever way it
+    // arrived, so a notification or another answer read behind it lands on
+    // top of it and not under it.
+    const apply = (arrival: LoadArrival): Error | undefined => {
+      const error = arrivalRefusal();
+      if (error) {
+        return error;
       }
       // The machine admits only a live session, so its answer outranks an
       // archive report recorded before the load was issued, as a refusal is
@@ -5209,7 +5289,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
             .getArchiveReportsSince(params.sessionId, issuedAt)
             .has(this.config.machineId)
         ) {
-          throw new SessionArchivedError();
+          return new SessionArchivedError();
         }
         this.sessionStateManager.reportSessionArchiveState(
           params.sessionId,
@@ -5218,357 +5298,25 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         );
       }
       supersedeEarlierLoads(sent);
-      // The reply answers interruptions recorded before it, not later closes.
-      const connectionGenerationAtResult = this.connectionGeneration;
-      const transportInterruptedRequestIdsAtResult =
-        this.sessionStateManager
-          .getSessionManager(params.sessionId)
-          ?.getTransportInterruptedQueuedRequestIds() ?? new Set();
-      const reportedWorkingState = decodeWorkingState(
-        result.workingState !== undefined &&
-          result.workingState !== DroidWorkingState.Idle
-          ? result.workingState
-          : result.isAgentLoopInProgress
-            ? DroidWorkingState.StreamingAssistantMessage
-            : DroidWorkingState.Idle,
-        result.activity
-      );
-      const sessionManagerBeforeReply =
-        this.sessionStateManager.getSessionManager(params.sessionId);
-      const turnStateStands =
-        sessionManagerBeforeReply?.getWorkingStateRevision() ===
-        workingStateRevisionBeforeLoad;
-      // Only turns ended since the load began: nothing has written the idle
-      // refinement, so a sample of a worker at rest, over a session at rest,
-      // still says what the worker owes. The revisions are one manager's, so
-      // this holds only on the manager the load began on.
-      const restingSampleStands =
-        !turnStateStands &&
-        sessionManagerBeforeReply !== null &&
-        sessionManagerBeforeReply === loadManager &&
-        sessionManagerBeforeReply.getIdleActivityRevision() ===
-          idleActivityRevisionBeforeLoad &&
-        reportedWorkingState === DroidWorkingState.Idle &&
-        sessionManagerBeforeReply.getDroidWorkingState() ===
-          DroidWorkingState.Idle;
-      const shouldHydrateReportedWorkingState =
-        turnStateStands || restingSampleStands;
-      // The manager is stable across this synchronous window, so whether the
-      // hydration below changes what the session shows is computable here.
-      const didHydrateReportedWorkingState =
-        shouldHydrateReportedWorkingState &&
-        sessionManagerBeforeReply?.getDisplayState() !==
-          decodeDisplayState(reportedWorkingState, result.activity);
-      // A process notification that landed during the load is newer than the
-      // snapshot the response captured.
-      const shouldApplyLoadedBackgroundProcesses =
-        (sessionManagerBeforeReply
-          ?.getStore()
-          .getBackgroundProcessesRevision() ?? 0) ===
-        backgroundProcessesRevisionBeforeLoad;
-      const shouldApplyLoadedQueueSnapshot =
-        (sessionManagerBeforeReply?.getStore().getQueueSnapshotRevision() ??
-          0) === queueSnapshotRevisionBeforeLoad;
-      const shouldApplyLoadedAttentionRequests =
-        (sessionManagerBeforeReply?.getStore().getAttentionRequestsRevision() ??
-          0) === attentionRequestsRevisionBeforeLoad;
-      // Read before the hydrate, so an unload that lands inside it, from a
-      // replayed notification or a subscriber, is later than this.
-      const loadStateRevisionBeforeHydrate =
-        sessionManagerBeforeReply?.getLoadStateRevision() ?? 0;
-      // inactiveSessions flag is cleared after replay below (see try/finally).
-      this.sessionStateManager.loadSession(
-        params.sessionId,
-        this.config.machineId,
-        result.session.messages,
-        {
-          cwd: result.cwd ?? null,
-          hasOlderMessages: result.hasOlderMessages ?? false,
-          newestPage: { cachedMessageIdsAtRequest },
-          restoresTerminals:
-            this.config.supportsTerminalRestoreOnLoad !== false,
-          ...(shouldHydrateReportedWorkingState
-            ? {
-                workingState: reportedWorkingState,
-                activity: result.activity,
-              }
-            : {}),
-        }
-      );
-      onMessagesCommitted();
-      // A not-found load elsewhere unbinds a child from that computer; this
-      // load proves this computer hosts it.
-      if (
-        sessionManagerBeforeReply?.getMachineId() === '' &&
-        sessionManagerBeforeReply.getStore().getCallingSessionId() !== null
-      ) {
-        this.sessionStateManager.setMachineId(
-          params.sessionId,
-          this.config.machineId
-        );
-      }
-      // Hydrate persisted subagent tool-use summaries so the Task renderer can
-      // show real counts for subagents whose child sessions are no longer live.
-      if (result.subagentInvocations && result.subagentInvocations.length > 0) {
-        this.sessionStateManager.hydrateSubagentInvocationSummaries(
-          result.subagentInvocations,
-          subagentSummaryRevisionBeforeLoad,
-          params.sessionId
-        );
-      }
-      // A Task child's own record settles it when this client attached only
-      // after its completion was broadcast. It names no parent: the session
-      // is that record's child, not its parent. Its status reads as absent
-      // when a newer daemon recorded one this client does not know; that
-      // record says nothing this client can act on.
-      const ownInvocation = result.taskInvocation;
-      if (ownInvocation?.status !== undefined) {
-        this.sessionStateManager.hydrateSubagentInvocationSummaries(
-          [{ ...ownInvocation, status: ownInvocation.status }],
-          subagentSummaryRevisionBeforeLoad
-        );
-      }
-      // The oracle's rows for Scripts still streaming, so a client that
-      // reconnects mid-stream shows the same preview as a live one.
-      sessionLoad?.manager.hydrateScriptOracles(
-        result.scriptOracles,
-        sessionLoad.load
-      );
-      rowsInstalled = true;
-
-      const sessionManager = this.sessionStateManager.getSessionManager(
-        params.sessionId
-      );
-      // A turn ended during the load, so the stage that publishes the load's
-      // working state skips it; the refinement the hydrate changed is published
-      // here, in the hydrate's own synchronous run. A subscriber of the
-      // session's state has run in between, and after an unload nothing is
-      // published, here as at that stage.
-      if (
-        sessionManager &&
-        restingSampleStands &&
-        didHydrateReportedWorkingState &&
-        sessionManager.getNotLoadedRevision() <= loadStateRevisionBeforeHydrate
-      ) {
-        const report = sessionManager.getWorkingStateReport();
-        this.emit(DroidEvent.DroidWorkingStateChanged, {
-          sessionId: params.sessionId,
-          newState: report.workingState,
-          activity: report.activity,
-        });
-      }
-      // Store settings in the session store
-      if (sessionManager && result.settings) {
-        if (result.settings.modelId !== undefined) {
-          sessionManager.getStore().setModelId(result.settings.modelId);
-        }
-        if (result.settings.reasoningEffort !== undefined) {
-          sessionManager
-            .getStore()
-            .setReasoningEffort(result.settings.reasoningEffort);
-        }
-        // Absent = active slot is not routed, so clear.
-        sessionManager
-          .getStore()
-          .setRoutedModelId(result.settings.routedModelId ?? null);
-        sessionManager
-          .getStore()
-          .setRoutedReasoningEffort(
-            result.settings.routedReasoningEffort ?? null
-          );
-        sessionManager.applyInteractionSettings(result.settings);
-        if (result.settings.specModeModelId !== undefined) {
-          sessionManager
-            .getStore()
-            .setSpecModeModelId(result.settings.specModeModelId);
-        }
-        if (result.settings.specModeReasoningEffort !== undefined) {
-          sessionManager
-            .getStore()
-            .setSpecModeReasoningEffort(
-              result.settings.specModeReasoningEffort
-            );
-        }
-        sessionManager
-          .getStore()
-          .setMissionSettings(result.settings.missionSettings ?? null);
-        sessionManager.getStore().setFusion(result.settings.fusion);
-        if (result.settings.tags !== undefined) {
-          sessionManager.getStore().setTags(result.settings.tags);
-          this.reassociatePermissionsThrough(params.sessionId);
-        }
-        if (result.settings.artifacts !== undefined) {
-          sessionManager.getStore().setArtifacts(result.settings.artifacts);
-        }
-        sessionManager
-          .getStore()
-          .setMigrationActive(
-            result.settings.migrationActive ?? false,
-            result.settings.migrationDirectory
-          );
-        // The folder's creation is announced once, and a load that started
-        // before it answers without the path; the path is kept, since a
-        // folder never moves once made.
-        if (result.settings.sharedFolderPath !== undefined) {
-          sessionManager
-            .getStore()
-            .setSharedFolderPath(result.settings.sharedFolderPath);
-        }
-        sessionManager
-          .getStore()
-          .setContentsCloudSync(result.settings.contentsCloudSync === true);
-        sessionManager
-          .getStore()
-          .setHasPendingStandardRestore(
-            result.settings.hasPendingStandardRestore ?? false
-          );
-        if (result.settings.compactionThresholdCheckEnabled !== undefined) {
-          sessionManager
-            .getStore()
-            .setCompactionThresholdCheckEnabled(
-              result.settings.compactionThresholdCheckEnabled
-            );
-        }
-        if (result.settings.sandbox !== undefined) {
-          sessionManager.getStore().setSandbox(result.settings.sandbox);
-        }
-      }
-
-      if (
-        sessionManager &&
-        result.backgroundProcesses &&
-        shouldApplyLoadedBackgroundProcesses
-      ) {
-        sessionManager
-          .getStore()
-          .setBackgroundProcesses(result.backgroundProcesses);
-      }
-
-      if (sessionManager && shouldApplyLoadedQueueSnapshot) {
-        sessionManager
-          .getStore()
-          .setQueueSnapshot(result.queuedMessagesSnapshot ?? null);
-      }
-      if (sessionManager && shouldApplyLoadedAttentionRequests) {
-        sessionManager
-          .getStore()
-          .setAttentionRequests(result.pendingAttentionRequests ?? []);
-      }
-      sessionManager
-        ?.getStore()
-        .applyLoadedMessageReactions(
-          result.messageReactions ?? [],
-          messageReactionsRevisionBeforeLoad
-        );
-
-      // Store token usage from load response (ensures it's available even without notification)
-      if (sessionManager && result.tokenUsage) {
-        sessionManager
-          .getStore()
-          .setTokenUsage(result.tokenUsage, result.inclusiveTokenUsage);
-      }
-
-      // Seed the context/compaction meter from the load response so a resumed
-      // session shows context usage before its first turn (CLI-1143). Mirrors the
-      // cumulative tokenUsage seeding above and avoids relying on a token-usage
-      // notification that can race session registration during load.
-      if (
-        sessionManager &&
-        (result.lastCallTokenUsage || result.contextUsageRatio !== undefined)
-      ) {
-        sessionManager
-          .getStore()
-          .setLastCallTokenUsage(
-            result.lastCallTokenUsage ?? null,
-            result.contextUsageRatio ?? null
-          );
-      }
-
-      // A model list the session pushed during the load is newer than the
-      // reply's and stays. The report carries the list the store keeps, so a
-      // subscriber that registers the session from it starts from that list.
-      const store = sessionManager?.getStore();
-      const pushedDuringLoad =
-        (store?.getAvailableModelsRevision() ?? 0) !==
-        availableModelsRevisionBeforeLoad;
-      if (store && result.availableModels && !pushedDuringLoad) {
-        store.setAvailableModels(result.availableModels);
-      }
-      const availableModels = pushedDuringLoad
-        ? (store?.getAvailableModels() ?? undefined)
-        : result.availableModels;
-      this.emit(DroidEvent.SessionSettingsUpdated, {
-        sessionId: params.sessionId,
-        settings: { ...result.settings, availableModels },
+      return this.applyLoadResult(params.sessionId, arrival, {
+        evidence,
+        summaryRevisionAtRequest: subagentSummaryRevisionBeforeLoad,
+        held: sessionLoad,
+        onMessagesCommitted: () => {
+          rowsInstalled = true;
+          onMessagesCommitted();
+        },
+        onQueueReconciled: (queuedMessages) => {
+          queuedMessagesToResubmit = queuedMessages;
+        },
       });
-
-      const stage = {
-        sessionManager,
-        reportedWorkingState,
-        didHydrateReportedWorkingState,
-        loadStateRevisionBeforeHydrate,
-        connectionGenerationAtResult,
-        transportInterruptedRequestIdsAtResult,
-      };
-      // A subscriber of the events above can have closed the session, and
-      // the reply's title, type and mission are for one still loading.
-      if (evidence.cancelled || evidence.supersededBy) {
-        return stage;
-      }
-
-      if (sessionManager && result.session.title) {
-        sessionManager.getStore().setTitle(result.session.title);
-      }
-
-      // Store decomposition session type if provided
-      if (sessionManager && result.decompSessionType) {
-        sessionManager
-          .getStore()
-          .setDecompSessionType(result.decompSessionType);
-      }
-
-      // Populate mission store if this session has mission state
-      if (result.mission) {
-        const missionStore = this.getMissionStoreForSession(params.sessionId);
-        if (missionStore) {
-          missionStore.setTitle?.(result.mission.title ?? null);
-          missionStore.setState(result.mission.state);
-          missionStore.setFeatures(result.mission.features);
-          missionStore.setProgressLog(result.mission.progressLog);
-          missionStore.setTokenUsageBySessionId(
-            result.mission.tokenUsageBySessionId ?? {}
-          );
-
-          // Populate workers with their completion status from workerStates
-          const workerStates = result.mission.workerStates;
-          for (const workerSessionId of result.mission.workerSessionIds) {
-            const workerState = workerStates?.[workerSessionId];
-            if (workerState) {
-              missionStore.addWorkerWithState(workerSessionId, workerState);
-            } else {
-              missionStore.addWorker(workerSessionId);
-            }
-          }
-        }
-      }
-
-      // Keep mission association bookkeeping consistent across consumers.
-      if (this.missionStateManager && result.mission) {
-        this.missionStateManager.associateSessionWithMission(
-          params.sessionId,
-          params.sessionId
-        );
-        for (const workerSessionId of result.mission.workerSessionIds) {
-          this.missionStateManager.associateSessionWithMission(
-            workerSessionId,
-            params.sessionId
-          );
-        }
-      }
-
-      return stage;
     };
-    const committed: { stage?: ReturnType<typeof applyReply> } = {};
+    const dispatches = () => {
+      if (!live(beforeDispatch?.() !== false)) return false;
+      // Held through a reconnect, it reads the connection it goes out on.
+      sent = this.loadDispatchNow();
+      return true;
+    };
     let result: LoadSessionResult;
     try {
       const credential = live(
@@ -5627,39 +5375,97 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         ...this.getDisplayReadParams(),
       };
 
-      // Share the in-flight load with in-process transports.
       if (beforeDispatch?.() === false) {
         throw new OperationCanceledError('loadSession');
       }
-      const loadPromise = this.daemonClient.loadSession(resolvedParams, {
-        beforeDispatch: () => {
-          if (!live(beforeDispatch?.() !== false)) return false;
-          // Held through a reconnect, it reads the connection it goes out on.
-          sent = this.loadDispatchNow();
-          return true;
-        },
-        onResponse: (reply) => {
-          // Kept once the daemon takes the load, a superseded one too, over
-          // what the loads it took before kept: a refused load leaves
-          // nothing, and a load answered later never puts back an option
-          // an earlier answer replaced.
-          if (!evidence.cancelled) {
-            const kept = loadOptionsOver(
-              this.sessionStateManager.getSessionLoadOptions(params.sessionId)
-            );
-            this.sessionStateManager.setSessionLoadOptions(params.sessionId, {
-              ...DaemonLoadSessionSpawnOptionsSchema.parse(kept),
-              mcpOAuthCallbackUri: kept.mcpOAuthCallbackUri,
-              mcpServers: kept.mcpServers,
-              autoRejectPermissionRequests: kept.autoRejectPermissionRequests,
-              clientCapabilities: kept.clientCapabilities,
-            });
-          }
-          committed.stage = applyReply(live(reply));
-        },
-      });
-      this.daemonClient.setPendingSessionReady?.(params.sessionId, loadPromise);
-      result = live(await loadPromise);
+      const keepLoadOptions = () => {
+        // Kept once the daemon takes the load, a superseded one too, over
+        // what the loads it took before kept: a refused load leaves
+        // nothing, and a load answered later never puts back an option
+        // an earlier answer replaced.
+        if (!evidence.cancelled) {
+          const kept = loadOptionsOver(
+            this.sessionStateManager.getSessionLoadOptions(params.sessionId)
+          );
+          this.sessionStateManager.setSessionLoadOptions(params.sessionId, {
+            ...DaemonLoadSessionSpawnOptionsSchema.parse(kept),
+            mcpOAuthCallbackUri: kept.mcpOAuthCallbackUri,
+            mcpServers: kept.mcpServers,
+            autoRejectPermissionRequests: kept.autoRejectPermissionRequests,
+            clientCapabilities: kept.clientCapabilities,
+          });
+        }
+      };
+
+      const paged = live(
+        await this.loadByPage(resolvedParams, {
+          beforeDispatch: dispatches,
+          take: (page) => {
+            keepLoadOptions();
+            return apply({ page });
+          },
+        })
+      );
+      if (paged) {
+        result = paged;
+      } else {
+        // TODO(CLI-4915): delete this arrival, `LoadReplyGuards` and the
+        // other reply-only records once nothing calls `load_session`.
+        // A daemon from before `load_session_page`: its reply carries the
+        // result, applied in the pass that matches the reply. Share the
+        // in-flight load with in-process transports.
+        // The reply can arrive after notifications the agent sent later, so
+        // what the session holds as the request leaves is read here.
+        this.sessionStateManager.discardQueuedNotificationsCoveredByLoad(
+          params.sessionId
+        );
+        evidence.reportedResolvedRequestIds = new Set();
+        const requested = this.sessionStateManager.getSessionManager(
+          params.sessionId
+        );
+        const requestedStore = requested?.getStore();
+        const guards: LoadReplyGuards = {
+          workingStateRevision: requested?.getWorkingStateRevision() ?? 0,
+          idleActivityRevision: sessionLoad?.manager.getIdleActivityRevision(),
+          agentTurnCompletionRevision: sessionLoad?.manager
+            .getStore()
+            .getAgentTurnCompletionRevision(),
+          backgroundProcessesRevision:
+            requestedStore?.getBackgroundProcessesRevision() ?? 0,
+          queueSnapshotRevision:
+            requestedStore?.getQueueSnapshotRevision() ?? 0,
+          attentionRequestsRevision:
+            requestedStore?.getAttentionRequestsRevision() ?? 0,
+          messageReactionsRevision:
+            requestedStore?.getMessageReactionsRevision() ?? 0,
+          availableModelsRevision:
+            requestedStore?.getAvailableModelsRevision() ?? 0,
+          cachedMessageIds: new Set(
+            requested?.getMessages().map((message) => message.id)
+          ),
+        };
+        const loadPromise = this.daemonClient.loadSession(resolvedParams, {
+          beforeDispatch: dispatches,
+          onResponse: (reply) => {
+            keepLoadOptions();
+            const refusal = apply({ reply, guards });
+            if (refusal) {
+              throw refusal;
+            }
+          },
+        });
+        this.daemonClient.setPendingSessionReady?.(
+          params.sessionId,
+          loadPromise
+        );
+        result = live(await loadPromise);
+      }
+      if (!queuedMessagesToResubmit) {
+        throw new MetaError(
+          'loadSession resolved without applying its result',
+          { sessionId: params.sessionId }
+        );
+      }
     } catch (error) {
       // Check if this is a "Session not found" error using JSON-RPC error code.
       // Note: DaemonClient throws its own JsonRpcRequestError (from ../errors)
@@ -5677,7 +5483,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         !rowsInstalled && errorCode === JsonRpcErrorCode.ENTITY_NOT_FOUND;
       let refusal: SessionNotFoundError | undefined;
       if (error instanceof SessionArchivedError) {
-        // `applyReply` turned the reply down: the report is already recorded.
+        // The archive check turned the load down: the report is already recorded.
         refusal = error;
       } else if (
         isSessionNotFound &&
@@ -5692,7 +5498,25 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         refusal = new SessionNotFoundError();
       }
       live(undefined);
-      if (!refusal) throw error;
+      if (!refusal) {
+        const sessionManager = this.sessionStateManager.getSessionManager(
+          params.sessionId
+        );
+        if (sessionManager && queuedMessagesToResubmit?.length) {
+          // A close marks these interrupted, and the next load drops an
+          // interrupted entry its daemon does not admit: they cannot wait
+          // for it.
+          const queueStage = resubmitQueuedMessages({
+            daemonClient: this.daemonClient,
+            sessionId: params.sessionId,
+            sessionManager,
+            queuedMessages: queuedMessagesToResubmit,
+            live,
+          });
+          live(await queueStage);
+        }
+        throw error;
+      }
       // Marking the session not found removes its pending spec handoff
       // start, so report the handoff first.
       this.failPendingSpecHandoff(params.sessionId, refusal);
@@ -5703,46 +5527,636 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     } finally {
       sessionLoad?.release();
     }
-    const { stage } = committed;
-    if (!stage) {
-      throw new MetaError('loadSession resolved without committing its reply', {
+
+    await this.runLoadFollowUps(params.sessionId, {
+      result,
+      queuedMessagesToResubmit,
+      live,
+    });
+    return result;
+  }
+
+  /**
+   * Loads with `load_session_page`. The result arrives as a page in the
+   * session's notification stream, and `take` applies it in the step that
+   * reads it, before the acknowledgement this waits for; an error `take`
+   * returns instead fails the load. Resolves undefined, with nothing
+   * applied, when the daemon is from before the method, and with the page
+   * otherwise.
+   *
+   * An applied page loads the session. A load that fails after its page
+   * rejects and leaves the session loaded, whatever the failure says: the
+   * daemon admitted this connection in the step that sent the page, so the
+   * session holds that page and every notification since.
+   */
+  private async loadByPage(
+    params: DaemonLoadSessionRequestParams,
+    {
+      beforeDispatch,
+      take,
+    }: DispatchAdmission & {
+      take: (page: SessionPage) => Error | undefined;
+    }
+  ): Promise<SessionPage | undefined> {
+    const requestId = uuidv4();
+    const load: { taken?: { page: SessionPage } | { error: unknown } } = {};
+    this.pageTakers.set(requestId, (page) => {
+      try {
+        const refusal = take(page);
+        load.taken = refusal ? { error: refusal } : { page };
+      } catch (error) {
+        load.taken = { error };
+        throw error;
+      }
+    });
+    try {
+      const acknowledged = this.daemonClient.loadSessionPage(params, {
+        requestId,
+        beforeDispatch,
+      });
+      this.daemonClient.setPendingSessionReady?.(
+        params.sessionId,
+        acknowledged
+      );
+      await acknowledged;
+    } catch (error) {
+      const refused = error instanceof DaemonMethodUnsupportedError;
+      if (load.taken === undefined) {
+        if (refused) return undefined;
+        throw error;
+      }
+      // A daemon that sent the page has the method: this is the failure.
+      if (refused) throw error.cause;
+      throw error;
+    } finally {
+      this.pageTakers.delete(requestId);
+    }
+    if (load.taken === undefined) {
+      throw new MetaError('Load acknowledged before its page', {
         sessionId: params.sessionId,
+        requestId,
       });
     }
+    if ('error' in load.taken) {
+      throw load.taken.error;
+    }
+    return load.taken.page;
+  }
 
-    const {
-      sessionManager,
-      reportedWorkingState,
-      didHydrateReportedWorkingState,
-      loadStateRevisionBeforeHydrate,
-      connectionGenerationAtResult,
-      transportInterruptedRequestIdsAtResult,
-    } = stage;
+  /**
+   * Applies a load's result to the session in one synchronous step: every
+   * field, with no await between two of them, so no notification is handled
+   * against a half-applied result. Returns the cancellation when a subscriber
+   * or sending a buffered answer ended the load.
+   *
+   * `load` is what the load kept since its request: what this client learned
+   * about the session's prompts meanwhile, the summary revision read then,
+   * and the manager it held.
+   */
+  private applyLoadResult(
+    sessionId: string,
+    arrival: LoadArrival,
+    load: {
+      evidence: LoadPromptEvidence;
+      summaryRevisionAtRequest: SubagentSummaryRevision;
+      held: ReturnType<DaemonSessionController['holdSessionManager']>;
+      onMessagesCommitted: () => void;
+      /**
+       * Takes the queued messages the daemon no longer holds, for the load
+       * to send again, before anything the step still announces can throw.
+       */
+      onQueueReconciled: (queuedMessages: QueuedUserMessageState[]) => void;
+    }
+  ): Error | undefined {
+    const result = 'page' in arrival ? arrival.page : arrival.reply;
+    const guards = 'page' in arrival ? undefined : arrival.guards;
+    const { evidence } = load;
+    // The result answers interruptions recorded before it, not later closes.
+    const connectionGenerationAtResult = this.connectionGeneration;
+    const transportInterruptedRequestIdsAtResult =
+      this.sessionStateManager
+        .getSessionManager(sessionId)
+        ?.getTransportInterruptedQueuedRequestIds() ?? new Set();
+    const reportedWorkingState = decodeWorkingState(
+      result.workingState !== undefined &&
+        result.workingState !== DroidWorkingState.Idle
+        ? result.workingState
+        : result.isAgentLoopInProgress
+          ? DroidWorkingState.StreamingAssistantMessage
+          : DroidWorkingState.Idle,
+      result.activity
+    );
+    const managerAtResult =
+      this.sessionStateManager.getSessionManager(sessionId);
+    const turnStateStands =
+      guards === undefined ||
+      managerAtResult?.getWorkingStateRevision() ===
+        guards.workingStateRevision;
+    // The reports a page is newer than are the ones up to this step. The
+    // hydrate below is not one, and a session with no manager has had none.
+    const workingStateRevisionAtResult =
+      managerAtResult?.getWorkingStateRevision() ?? 0;
+    // Only turns ended since the load began: nothing has written the idle
+    // refinement, so a sample of a worker at rest, over a session at rest,
+    // still says what the worker owes. The revisions are one manager's, so
+    // this holds only on the manager the load began on.
+    const restingSampleStands =
+      !turnStateStands &&
+      managerAtResult !== null &&
+      managerAtResult === load.held?.manager &&
+      managerAtResult.getIdleActivityRevision() ===
+        guards?.idleActivityRevision &&
+      reportedWorkingState === DroidWorkingState.Idle &&
+      managerAtResult.getDroidWorkingState() === DroidWorkingState.Idle;
+    const shouldHydrateReportedWorkingState =
+      turnStateStands || restingSampleStands;
+    // The manager is stable across this synchronous window, so whether the
+    // hydration below changes what the session shows is computable here.
+    const didHydrateReportedWorkingState =
+      shouldHydrateReportedWorkingState &&
+      managerAtResult?.getDisplayState() !==
+        decodeDisplayState(reportedWorkingState, result.activity);
+    // A process notification that landed during the load is newer than the
+    // snapshot the response captured.
+    const shouldApplyLoadedBackgroundProcesses =
+      guards === undefined ||
+      (managerAtResult?.getStore().getBackgroundProcessesRevision() ?? 0) ===
+        guards.backgroundProcessesRevision;
+    // So is a queue notification.
+    const shouldApplyLoadedQueueSnapshot =
+      guards === undefined ||
+      (managerAtResult?.getStore().getQueueSnapshotRevision() ?? 0) ===
+        guards.queueSnapshotRevision;
+    const shouldApplyLoadedAttentionRequests =
+      guards === undefined ||
+      (managerAtResult?.getStore().getAttentionRequestsRevision() ?? 0) ===
+        guards.attentionRequestsRevision;
+    // The last turn ending on record, for a session at rest on the manager the
+    // load held. A page's is read at the worker's cut, so it is newer than
+    // every ending received before it; a reply's is older than one received
+    // during the load.
+    const latestAgentTurnOutcome = result.latestAgentTurnOutcome;
+    const agentTurnCompletionRevisionAtResult = managerAtResult
+      ?.getStore()
+      .getAgentTurnCompletionRevision();
+    const shouldHydrateLatestAgentTurnOutcome =
+      latestAgentTurnOutcome !== undefined &&
+      agentTurnCompletionRevisionAtResult !== undefined &&
+      managerAtResult === load.held?.manager &&
+      (guards === undefined ||
+        agentTurnCompletionRevisionAtResult ===
+          guards.agentTurnCompletionRevision) &&
+      this.getEffectiveWorkingState(reportedWorkingState, sessionId) ===
+        DroidWorkingState.Idle;
+    // Read before the hydrate, so an unload that lands inside it, from a
+    // replayed notification or a subscriber, is later than this.
+    const loadStateRevisionBeforeHydrate =
+      managerAtResult?.getLoadStateRevision() ?? 0;
+    // inactiveSessions flag is cleared after replay below (see try/finally).
+    this.sessionStateManager.loadSession(
+      sessionId,
+      this.config.machineId,
+      result.session.messages,
+      {
+        cwd: result.cwd ?? null,
+        hasOlderMessages: result.hasOlderMessages ?? false,
+        // The rows a reply can be older than are the ones received during
+        // the load; a page is newer than every row held when it is read.
+        newestPage: { cachedMessageIdsAtRequest: guards?.cachedMessageIds },
+        ...('page' in arrival ? { fromStream: arrival.page } : {}),
+        restoresTerminals: this.config.supportsTerminalRestoreOnLoad !== false,
+        ...(shouldHydrateReportedWorkingState
+          ? {
+              workingState: reportedWorkingState,
+              activity: result.activity,
+            }
+          : {}),
+        ...(shouldHydrateLatestAgentTurnOutcome && {
+          latestAgentTurnOutcome: {
+            outcome: latestAgentTurnOutcome,
+            liveRevision: agentTurnCompletionRevisionAtResult,
+          },
+        }),
+      }
+    );
+    load.onMessagesCommitted();
+    // A turn the transcript shows has started, though its CREATE_MESSAGE may
+    // have been lost with a dropped connection.
+    this.inFlightUserMessages.releaseKept(
+      sessionId,
+      new Set(result.session.messages.map((message) => message.id))
+    );
+    // A not-found load elsewhere unbinds a child from that computer; this
+    // load proves this computer hosts it.
+    if (
+      managerAtResult?.getMachineId() === '' &&
+      managerAtResult.getStore().getCallingSessionId() !== null
+    ) {
+      this.sessionStateManager.setMachineId(sessionId, this.config.machineId);
+    }
+    // Hydrate persisted subagent tool-use summaries so the Task renderer can
+    // show real counts for subagents whose child sessions are no longer live.
+    // A worker announces a child's ending before the ledger this list is read
+    // from records it, and a child's own stream is in no order with this one,
+    // so a child updated since the request keeps its live summary, however
+    // the result arrived.
+    if (result.subagentInvocations && result.subagentInvocations.length > 0) {
+      this.sessionStateManager.hydrateSubagentInvocationSummaries(
+        result.subagentInvocations,
+        load.summaryRevisionAtRequest,
+        sessionId
+      );
+    }
+    // A Task child's own record settles it when this client attached only
+    // after its completion was broadcast. It names no parent: the session
+    // is that record's child, not its parent. Its status reads as absent
+    // when a newer daemon recorded one this client does not know; that
+    // record says nothing this client can act on. The parent's stream writes
+    // the same summary and no order holds between two streams, so the record
+    // fills in only what the parent's stream has not updated since the load
+    // was requested, however the result arrived.
+    const ownInvocation = result.taskInvocation;
+    if (ownInvocation?.status !== undefined) {
+      this.sessionStateManager.hydrateSubagentInvocationSummaries(
+        [{ ...ownInvocation, status: ownInvocation.status }],
+        load.summaryRevisionAtRequest
+      );
+    }
+    // The oracle's rows for Scripts still streaming, so a client that
+    // reconnects mid-stream shows the same preview as a live one.
+    load.held?.manager.hydrateScriptOracles(
+      result.scriptOracles,
+      load.held.load
+    );
 
-    // Drain buffered responses before clearing inactiveSessions so user
-    // clicks during the restore+replay window can't race the replay.
-    // Published before the first replay yield so a prompt the worker reissues
-    // live during the replay is confirmed instead of cleared when the grace
-    // window ends.
+    const sessionManager =
+      this.sessionStateManager.getSessionManager(sessionId);
+    // A turn ended during the load, so the stage that publishes the load's
+    // working state skips it; the refinement the hydrate changed is published
+    // here, in the hydrate's own synchronous run. A subscriber of the
+    // session's state has run in between, and after an unload nothing is
+    // published, here as at that stage.
+    if (
+      sessionManager &&
+      restingSampleStands &&
+      didHydrateReportedWorkingState &&
+      sessionManager.getNotLoadedRevision() <= loadStateRevisionBeforeHydrate
+    ) {
+      const report = sessionManager.getWorkingStateReport();
+      this.emit(DroidEvent.DroidWorkingStateChanged, {
+        sessionId,
+        newState: report.workingState,
+        activity: report.activity,
+      });
+    }
+    // Store settings in the session store
+    if (sessionManager && result.settings) {
+      if (result.settings.modelId !== undefined) {
+        sessionManager.getStore().setModelId(result.settings.modelId);
+      }
+      if (result.settings.reasoningEffort !== undefined) {
+        sessionManager
+          .getStore()
+          .setReasoningEffort(result.settings.reasoningEffort);
+      }
+      // Absent = active slot is not routed, so clear.
+      sessionManager
+        .getStore()
+        .setRoutedModelId(result.settings.routedModelId ?? null);
+      sessionManager
+        .getStore()
+        .setRoutedReasoningEffort(
+          result.settings.routedReasoningEffort ?? null
+        );
+      sessionManager.applyInteractionSettings(result.settings);
+      if (result.settings.specModeModelId !== undefined) {
+        sessionManager
+          .getStore()
+          .setSpecModeModelId(result.settings.specModeModelId);
+      }
+      if (result.settings.specModeReasoningEffort !== undefined) {
+        sessionManager
+          .getStore()
+          .setSpecModeReasoningEffort(result.settings.specModeReasoningEffort);
+      }
+      sessionManager
+        .getStore()
+        .setMissionSettings(result.settings.missionSettings ?? null);
+      sessionManager.getStore().setFusion(result.settings.fusion);
+      if (result.settings.tags !== undefined) {
+        sessionManager.getStore().setTags(result.settings.tags);
+        this.reassociatePermissionsThrough(sessionId);
+      }
+      if (result.settings.artifacts !== undefined) {
+        sessionManager.getStore().setArtifacts(result.settings.artifacts);
+      }
+      sessionManager
+        .getStore()
+        .setMigrationActive(
+          result.settings.migrationActive ?? false,
+          result.settings.migrationDirectory
+        );
+      // The folder's creation is announced once, and a load that started
+      // before it answers without the path; the path is kept, since a
+      // folder never moves once made.
+      if (result.settings.sharedFolderPath !== undefined) {
+        sessionManager
+          .getStore()
+          .setSharedFolderPath(result.settings.sharedFolderPath);
+      }
+      sessionManager
+        .getStore()
+        .setContentsCloudSync(result.settings.contentsCloudSync === true);
+      sessionManager
+        .getStore()
+        .setHasPendingStandardRestore(
+          result.settings.hasPendingStandardRestore ?? false
+        );
+      if (result.settings.compactionThresholdCheckEnabled !== undefined) {
+        sessionManager
+          .getStore()
+          .setCompactionThresholdCheckEnabled(
+            result.settings.compactionThresholdCheckEnabled
+          );
+      }
+      if (result.settings.sandbox !== undefined) {
+        sessionManager.getStore().setSandbox(result.settings.sandbox);
+      }
+    }
+
+    if (
+      sessionManager &&
+      result.backgroundProcesses &&
+      shouldApplyLoadedBackgroundProcesses
+    ) {
+      sessionManager
+        .getStore()
+        .setBackgroundProcesses(result.backgroundProcesses);
+    }
+
+    if (sessionManager && shouldApplyLoadedQueueSnapshot) {
+      sessionManager
+        .getStore()
+        .setQueueSnapshot(result.queuedMessagesSnapshot ?? null);
+    }
+    if (sessionManager && shouldApplyLoadedAttentionRequests) {
+      sessionManager
+        .getStore()
+        .setAttentionRequests(result.pendingAttentionRequests ?? []);
+    }
+    // A page is newer than every reaction held when it is read.
+    sessionManager
+      ?.getStore()
+      .applyLoadedMessageReactions(
+        result.messageReactions ?? [],
+        guards?.messageReactionsRevision ??
+          sessionManager.getStore().getMessageReactionsRevision()
+      );
+
+    // A resumed session shows its token usage and context meter before its
+    // first turn, without relying on a token-usage notification, which can
+    // race session registration during load.
+    if (sessionManager && result.tokenUsage) {
+      sessionManager
+        .getStore()
+        .setTokenUsage(result.tokenUsage, result.inclusiveTokenUsage);
+    }
+    if (
+      sessionManager &&
+      (result.lastCallTokenUsage || result.contextUsageRatio !== undefined)
+    ) {
+      sessionManager
+        .getStore()
+        .setLastCallTokenUsage(
+          result.lastCallTokenUsage ?? null,
+          result.contextUsageRatio ?? null
+        );
+    }
+
+    // A page restates the MCP status the stream last reported, and it is
+    // taken in the way that report is.
+    if ('page' in arrival && arrival.page.mcpStatus) {
+      const notification = arrival.page.mcpStatus;
+      sessionManager?.handleNotification({ sessionId, notification });
+      this.emitDroidEventForNotification(notification, sessionId);
+    }
+
+    // A page restates each hook start published during its load with no end
+    // after it. One the session holds came on the stream and stays as it is;
+    // any other is taken in the way that start is, so its end finds the row.
+    if ('page' in arrival) {
+      const held = sessionManager?.getStore().getHookExecutions() ?? [];
+      for (const notification of arrival.page.runningHooks) {
+        if (!held.some(({ hookId }) => hookId === notification.hookId)) {
+          sessionManager?.handleNotification({ sessionId, notification });
+        }
+      }
+    }
+
+    // A model list the session pushed during the load is newer than the
+    // reply's and stays. The report carries the list the store keeps, so a
+    // subscriber that registers the session from it starts from that list.
+    const store = sessionManager?.getStore();
+    const shouldKeepLiveAvailableModels =
+      guards !== undefined &&
+      (store?.getAvailableModelsRevision() ?? 0) !==
+        guards.availableModelsRevision;
+    if (store && result.availableModels && !shouldKeepLiveAvailableModels) {
+      store.setAvailableModels(result.availableModels);
+    }
+    const availableModels = shouldKeepLiveAvailableModels
+      ? (store?.getAvailableModels() ?? undefined)
+      : result.availableModels;
+    this.emit(DroidEvent.SessionSettingsUpdated, {
+      sessionId,
+      settings: { ...result.settings, availableModels },
+    });
+
+    // A subscriber of the events above can have closed the session, and
+    // the result's title, type, mission and prompts are for one still
+    // loading.
+    if (evidence.cancelled || evidence.supersededBy) {
+      return new OperationCanceledError('loadSession');
+    }
+
+    if (sessionManager && result.session.title) {
+      sessionManager.getStore().setTitle(result.session.title);
+    }
+
+    // Store decomposition session type if provided
+    if (sessionManager && result.decompSessionType) {
+      sessionManager.getStore().setDecompSessionType(result.decompSessionType);
+    }
+
+    // Populate mission store if this session has mission state
+    if (result.mission) {
+      const missionStore = this.getMissionStoreForSession(sessionId);
+      if (missionStore) {
+        missionStore.setTitle?.(result.mission.title ?? null);
+        missionStore.setState(result.mission.state);
+        missionStore.setFeatures(result.mission.features);
+        missionStore.setProgressLog(result.mission.progressLog);
+        missionStore.setTokenUsageBySessionId(
+          result.mission.tokenUsageBySessionId ?? {}
+        );
+
+        // Populate workers with their completion status from workerStates
+        const workerStates = result.mission.workerStates;
+        for (const workerSessionId of result.mission.workerSessionIds) {
+          const workerState = workerStates?.[workerSessionId];
+          if (workerState) {
+            missionStore.addWorkerWithState(workerSessionId, workerState);
+          } else {
+            missionStore.addWorker(workerSessionId);
+          }
+        }
+      }
+    }
+
+    // Keep mission association bookkeeping consistent across consumers.
+    if (this.missionStateManager && result.mission) {
+      this.missionStateManager.associateSessionWithMission(
+        sessionId,
+        sessionId
+      );
+      for (const workerSessionId of result.mission.workerSessionIds) {
+        this.missionStateManager.associateSessionWithMission(
+          workerSessionId,
+          sessionId
+        );
+      }
+    }
+
+    // A subscriber of the title, type or mission can have closed the session
+    // as well, and the prompts are for one still loading.
+    if (evidence.cancelled || evidence.supersededBy) {
+      return new OperationCanceledError('loadSession');
+    }
+
+    // A reloaded prompt the user already answered is held back: its buffered
+    // answer is sent once every field of the result is applied.
+    const answeredPermissions: Array<{
+      permissionRequest: ReloadedPermission;
+      toolUseId: string;
+      workerSessionId: string | undefined;
+    }> = [];
+    const answeredAskUserRequests: ReloadedAskUserRequest[] = [];
+    const invalidPermissionIds: string[] = [];
+    // A mission agent's calling session is its orchestrator, which only
+    // observes the agent; the prompt stays with the agent's own surface
+    // on reload just as it does live.
+    const callerSessionId = isMissionV2AgentSession(result.settings?.tags)
+      ? undefined
+      : result.callingSessionId;
+    const permissionSurfaceSessionIds = [
+      ...(callerSessionId ? [callerSessionId] : []),
+      ...this.getAssociatedSessionIdsForPermission(sessionId),
+    ];
+    const surfacePermission = (
+      permissionRequest: ReloadedPermission
+    ): boolean => {
+      // Validate server data before constructing permission object
+      const request = DaemonRequestPermissionSchema.safeParse({
+        type: 'request' as const,
+        jsonrpc: JSONRPC_VERSION,
+        factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+        factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+        id: permissionRequest.requestId,
+        method: DaemonDroidEvent.REQUEST_PERMISSION,
+        params: {
+          sessionId,
+          associatedSessionIds: permissionRequest.associatedSessionIds,
+          workerSessionId: permissionRequest.workerSessionId,
+          options: permissionRequest.options,
+          toolUses: permissionRequest.toolUses,
+        },
+      });
+
+      if (!request.success) {
+        logError('[Daemon] Invalid permission data from server', {
+          sessionId,
+          requestId: permissionRequest.requestId,
+          error: request.error,
+        });
+
+        // Rejected once the result is applied.
+        invalidPermissionIds.push(permissionRequest.requestId);
+        return false;
+      }
+
+      // Reuse existing handler logic (sets up state, emits events)
+      this.permissionHandler.handlePermissionRequest(
+        request.data,
+        permissionRequest.requestId,
+        sessionId,
+        {
+          isRestored: true,
+          machineId: this.config.machineId,
+          associatedSessionIds: permissionSurfaceSessionIds,
+        }
+      );
+      return true;
+    };
+    const surfaceAskUserRequest = (
+      askUserRequest: ReloadedAskUserRequest
+    ): boolean => {
+      const request = DaemonAskUserSchema.safeParse({
+        type: 'request' as const,
+        jsonrpc: JSONRPC_VERSION,
+        factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+        factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+        id: askUserRequest.requestId,
+        method: DaemonDroidEvent.ASK_USER,
+        params: {
+          sessionId,
+          toolCallId: askUserRequest.toolCallId,
+          questions: askUserRequest.questions,
+          blocking: askUserRequest.blocking,
+        },
+      });
+
+      if (!request.success) {
+        logError('[Daemon] Invalid ask-user data from server', {
+          sessionId,
+          requestId: askUserRequest.requestId,
+          error: request.error,
+        });
+        return false;
+      }
+
+      this.askUserHandler.handleAskUserRequest(
+        request.data,
+        askUserRequest.requestId,
+        sessionId,
+        { isRestored: true, machineId: this.config.machineId }
+      );
+      return true;
+    };
+
+    // The session leaves the inactive response path only once its prompts
+    // are restored, so an answer given while they are restored is buffered.
     let omittedReconnectPromptIds: Set<string> | undefined;
     try {
       const isReconnectingPromptSession =
-        this.transportInterruptedPromptSessions.has(params.sessionId);
+        this.transportInterruptedPromptSessions.has(sessionId);
       const reconnectGraceAlreadyConsumed =
-        this.reconnectSnapshotOmittedPromptIds.has(params.sessionId);
+        this.reconnectSnapshotOmittedPromptIds.has(sessionId);
       const localPermissions = this.permissionHandler
         .getPendingPermissions()
-        .filter((permission) => permission.sessionId === params.sessionId);
+        .filter((permission) => permission.sessionId === sessionId);
       const localAskUserRequests =
-        this.askUserHandler.getPendingAskUserRequestsForSession(
-          params.sessionId
-        );
+        this.askUserHandler.getPendingAskUserRequestsForSession(sessionId);
       const localPickOptionsRequests =
         this.pickOptionsHandler.getPendingPickOptionsRequestsForSession(
-          params.sessionId
+          sessionId
         );
-      // Re-checked at each write, since the stages below yield: a snapshot
-      // prompt must not have ended or had its tool reissued under another id.
+      // What this client learned since the load began can be newer than the
+      // snapshot: a snapshot prompt must not have ended or had its tool
+      // reissued under another id. A reply cut before the agent reported a
+      // request resolved still lists it, and yields to the report; a page
+      // read after the report lists a request that is pending again. Read
+      // again at each write: a listener of the prompt written before it can
+      // have ended the load.
       const snapshotPromptPending = (
         requestId: string,
         workerSessionId: string | undefined,
@@ -5752,6 +6166,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         !evidence.cancelled &&
         !evidence.supersededBy &&
         !evidence.endedRequestIds.has(requestId) &&
+        !evidence.reportedResolvedRequestIds?.has(requestId) &&
         toolIds.every((toolId) => {
           const isThisTool = (tool: PromptTool) =>
             tool.toolId === toolId &&
@@ -5770,7 +6185,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       ) =>
         snapshotPromptPending(
           permission.requestId,
-          requestWorkerSessionId(params.sessionId, permission),
+          requestWorkerSessionId(sessionId, permission),
           (permission.toolUses ?? []).map((toolUse) => toolUse.toolUse.id)
         );
       // A queued AskUser set outlives its tool result; only its own request
@@ -5782,7 +6197,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       }) =>
         snapshotPromptPending(
           request.requestId,
-          params.sessionId,
+          sessionId,
           [request.toolCallId],
           { endedByToolResult: request.blocking !== false }
         );
@@ -5799,10 +6214,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         (permission) =>
           (permission.toolUses ?? []).map((toolUse) => ({
             toolId: toolUse.toolUse.id,
-            workerSessionId: requestWorkerSessionId(
-              params.sessionId,
-              permission
-            ),
+            workerSessionId: requestWorkerSessionId(sessionId, permission),
           }))
       );
       const reloadedAskUserToolCallIds = new Set(
@@ -5840,7 +6252,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         if (omitted.length > 0) {
           omittedReconnectPromptIds = new Set(omitted);
           this.reconnectSnapshotOmittedPromptIds.set(
-            params.sessionId,
+            sessionId,
             omittedReconnectPromptIds
           );
         }
@@ -5848,191 +6260,77 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
 
       // Restore any pending permissions from the loaded session
       // (Need to do this before setting working state)
-      // Counts only prompts actually surfaced to the UI. Permissions already
-      // answered (buffered by tool use and worker) are replayed silently
-      // below and must not leave the session in WaitingForToolConfirmation or
-      // flash a prompt.
-      const restorePermissions = async () => {
-        let surfacedPermissionCount = 0;
-
+      const restorePermissions = () => {
         if (reloadedPermissions.length === 0) {
           return;
         }
-        const invalidPermissions: Array<{
-          requestId: string;
-          toolUseId: string;
-          error: string;
-        }> = [];
-
+        let surfacedPermissionCount = 0;
         for (const permissionRequest of reloadedPermissions) {
           if (!permissionPending(permissionRequest)) {
             continue;
           }
-          // A mission agent's calling session is its orchestrator, which only
-          // observes the agent; the prompt stays with the agent's own surface
-          // on reload just as it does live.
-          const callerSessionId = isMissionV2AgentSession(result.settings?.tags)
-            ? undefined
-            : result.callingSessionId;
-          const associatedSessionIds = [
-            ...(callerSessionId ? [callerSessionId] : []),
-            ...this.getAssociatedSessionIdsForPermission(params.sessionId),
-          ];
-          const reloadedToolUseId =
-            permissionRequest.toolUses?.[0]?.toolUse?.id;
-          if (reloadedToolUseId) {
-            const workerSessionId = requestWorkerSessionId(
-              params.sessionId,
-              permissionRequest
-            );
-            const answeredAtMs = await this.replayBufferedPermissionOnLoad({
-              sessionId: params.sessionId,
+          const toolUseId = permissionRequest.toolUses?.[0]?.toolUse?.id;
+          const workerSessionId = requestWorkerSessionId(
+            sessionId,
+            permissionRequest
+          );
+          if (
+            toolUseId &&
+            this.pendingUserActionStore.getForToolUse(
+              toolUseId,
+              workerSessionId
+            )
+          ) {
+            answeredPermissions.push({
+              permissionRequest,
+              toolUseId,
               workerSessionId,
-              requestId: permissionRequest.requestId,
-              toolUseId: reloadedToolUseId,
-              options: permissionRequest.options,
             });
-            const replayed = answeredAtMs !== undefined;
-            if (replayed) {
-              // A relay names its worker only on the wire.
-              const promptSessionIds = [
-                ...associatedSessionIds,
-                ...(permissionRequest.associatedSessionIds ?? []),
-              ];
-              this.recordPromptEnded(
-                promptSessionIds,
-                workerSessionId,
-                [reloadedToolUseId],
-                permissionRequest.requestId
-              );
-              // The prompt is never taken in, so no resolution reports the
-              // answer this replay may be the first to deliver.
-              this.sessionStateManager.recordPromptAnswered({
-                sessionId: params.sessionId,
-                associatedSessionIds: promptSessionIds,
-                decidedToolUseIds: [reloadedToolUseId],
-                decidedAtMs: answeredAtMs,
-              });
-            }
-            if (replayed || !permissionPending(permissionRequest)) {
-              continue;
-            }
+          } else if (surfacePermission(permissionRequest)) {
+            surfacedPermissionCount += 1;
           }
-          // Validate server data before constructing permission object
-          const request = DaemonRequestPermissionSchema.safeParse({
-            type: 'request' as const,
-            jsonrpc: JSONRPC_VERSION,
-            factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-            factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-            id: permissionRequest.requestId,
-            method: DaemonDroidEvent.REQUEST_PERMISSION,
-            params: {
-              sessionId: params.sessionId,
-              associatedSessionIds: permissionRequest.associatedSessionIds,
-              workerSessionId: permissionRequest.workerSessionId,
-              options: permissionRequest.options,
-              toolUses: permissionRequest.toolUses,
-            },
-          });
-
-          if (!request.success) {
-            logError('[Daemon] Invalid permission data from server', {
-              sessionId: params.sessionId,
-              requestId: permissionRequest.requestId,
-              error: request.error,
-            });
-
-            // Track invalid permission for auto-rejection
-            invalidPermissions.push({
-              requestId: permissionRequest.requestId,
-              toolUseId:
-                permissionRequest.toolUses?.[0]?.toolUse?.id ?? 'unknown',
-              error: request.error.message,
-            });
-            continue;
-          }
-
-          // Reuse existing handler logic (sets up state, emits events)
-          this.permissionHandler.handlePermissionRequest(
-            request.data,
-            permissionRequest.requestId,
-            params.sessionId,
-            {
-              isRestored: true,
-              machineId: this.config.machineId,
-              associatedSessionIds,
-            }
-          );
-          surfacedPermissionCount += 1;
-        }
-
-        // Auto-reject invalid permissions to prevent session from hanging
-        // If auto-rejection fails, daemon will timeout on its own
-        if (invalidPermissions.length > 0) {
-          await Promise.allSettled(
-            invalidPermissions.map(async (invalid) => {
-              try {
-                await this.daemonClient.sendPermissionResponse(
-                  invalid.requestId,
-                  {
-                    sessionId: params.sessionId,
-                    selectedOption: ToolConfirmationOutcome.Cancel,
-                  }
-                );
-              } catch (error) {
-                // Auto-rejection failed - daemon will timeout
-                logException(
-                  error,
-                  '[Daemon] Failed to auto-reject invalid permission - daemon will timeout',
-                  {
-                    sessionId: params.sessionId,
-                    requestId: invalid.requestId,
-                  }
-                );
-              }
-            })
-          );
         }
 
         logInfo('[Daemon] Restored pending permissions on load', {
-          sessionId: params.sessionId,
+          sessionId,
           totalCount: reloadedPermissions.length,
           succeeded: surfacedPermissionCount,
-          errorCount: invalidPermissions.length,
+          errorCount: invalidPermissionIds.length,
         });
-
-        // Defensive: drain any buffered responses not consumed above (e.g. a
-        // surfaced prompt whose buffered answer arrived during this load).
-        await this.replayBufferedPermissionResponses(
-          params.sessionId,
-          reloadedPermissions.filter(permissionPending)
-        );
       };
 
-      // A normal load reconciles prompts older than itself to the snapshot and
-      // keeps live reissues; the first reconnect snapshot gets one grace load
-      // for omitted prompts. The handler publishes only the restored snapshot.
-      const permissionStage = shouldPreserveLocalPrompts
-        ? restorePermissions()
-        : this.permissionHandler.reconcileSessionPermissions(
-            params.sessionId,
-            restorePermissions,
-            evidence.issuedRequestIds
-          );
-      live(await permissionStage);
+      if (shouldPreserveLocalPrompts) {
+        restorePermissions();
+      } else {
+        // A normal load reconciles prompts older than itself to the snapshot
+        // and keeps live reissues; the first reconnect snapshot gets one
+        // grace load for omitted prompts. The handler publishes only the
+        // restored snapshot.
+        this.permissionHandler.reconcileSessionPermissions(
+          sessionId,
+          restorePermissions,
+          evidence.issuedRequestIds
+        );
+      }
+      // A listener of a prompt restored above can have closed the session:
+      // the load is over, and applies no field after the one it was on.
+      if (evidence.cancelled || evidence.supersededBy) {
+        return new OperationCanceledError('loadSession');
+      }
       // Recorded only once the snapshot has reconciled the session's prompts.
-      // A caller known when the reply's tags arrived would route a prompt the
-      // snapshot omits on to the parent, and the reconcile keeps a prompt that
-      // spans two sessions. It precedes the awaits below, which can evict the
-      // session: an eviction keeps the pair the store holds.
-      this.sessionStateManager.recordCallingInvocation(params.sessionId, {
+      // A caller known when the result's tags arrived would route a prompt
+      // the snapshot omits on to the parent, and the reconcile keeps a prompt
+      // that spans two sessions. It precedes the load's follow-up requests,
+      // which can evict the session: an eviction keeps the pair the store
+      // holds.
+      this.sessionStateManager.recordCallingInvocation(sessionId, {
         machineId: this.config.machineId,
         callingSessionId: result.callingSessionId,
         callingToolUseId: result.callingToolUseId,
       });
 
       // Restore any pending ask-user requests from the loaded session
-      const restoreAskUserRequests = async () => {
+      const restoreAskUserRequests = () => {
         if (reloadedAskUserRequests.length === 0) {
           return;
         }
@@ -6042,68 +6340,47 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           }
           if (evidence.answeredToolCallIds.has(askUserRequest.toolCallId)) {
             logInfo('[Daemon] Skipped ask-user request resolved during load', {
-              sessionId: params.sessionId,
+              sessionId,
               requestId: askUserRequest.requestId,
               toolCallId: askUserRequest.toolCallId,
             });
             continue;
           }
-          const request = DaemonAskUserSchema.safeParse({
-            type: 'request' as const,
-            jsonrpc: JSONRPC_VERSION,
-            factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-            factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-            id: askUserRequest.requestId,
-            method: DaemonDroidEvent.ASK_USER,
-            params: {
-              sessionId: params.sessionId,
-              toolCallId: askUserRequest.toolCallId,
-              questions: askUserRequest.questions,
-              blocking: askUserRequest.blocking,
-            },
-          });
-
-          if (!request.success) {
-            logError('[Daemon] Invalid ask-user data from server', {
-              sessionId: params.sessionId,
-              requestId: askUserRequest.requestId,
-              error: request.error,
-            });
-            continue;
+          if (
+            this.pendingUserActionStore.getForToolCall(
+              sessionId,
+              askUserRequest.toolCallId
+            )
+          ) {
+            answeredAskUserRequests.push(askUserRequest);
+          } else {
+            surfaceAskUserRequest(askUserRequest);
           }
-
-          this.askUserHandler.handleAskUserRequest(
-            request.data,
-            askUserRequest.requestId,
-            params.sessionId,
-            { isRestored: true, machineId: this.config.machineId }
-          );
         }
 
         logInfo('[Daemon] Restored pending ask-user requests on load', {
-          sessionId: params.sessionId,
+          sessionId,
           count: reloadedAskUserRequests.length,
         });
-
-        await this.replayBufferedAskUserResponses(
-          params.sessionId,
-          reloadedAskUserRequests.filter(toolPromptPending)
-        );
       };
 
-      // Reconnects reconcile AskUser ids in place, keeping the placeholders.
-      const askUserStage = shouldPreserveLocalPrompts
-        ? restoreAskUserRequests()
-        : this.askUserHandler.reconcileSessionAskUserRequests(
-            params.sessionId,
-            restoreAskUserRequests,
-            evidence.issuedRequestIds
-          );
-      live(await askUserStage);
+      if (shouldPreserveLocalPrompts) {
+        restoreAskUserRequests();
+      } else {
+        // Reconnects reconcile AskUser ids in place, keeping the placeholders.
+        this.askUserHandler.reconcileSessionAskUserRequests(
+          sessionId,
+          restoreAskUserRequests,
+          evidence.issuedRequestIds
+        );
+      }
+      if (evidence.cancelled || evidence.supersededBy) {
+        return new OperationCanceledError('loadSession');
+      }
 
       // Pending pickers restore like questionnaires: the rows travel in the
       // params, so a reload can re-render the same list.
-      const restorePickOptionsRequests = async () => {
+      const restorePickOptionsRequests = () => {
         for (const pickRequest of reloadedPickOptionsRequests) {
           if (!toolPromptPending(pickRequest)) {
             continue;
@@ -6116,81 +6393,85 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
             factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
             id: requestId,
             method: DaemonDroidEvent.PICK_OPTIONS,
-            params: { sessionId: params.sessionId, ...pickParams },
+            params: { sessionId, ...pickParams },
           });
           if (!request.success) {
             logError('[Daemon] Invalid pick-options data from server', {
-              sessionId: params.sessionId,
+              sessionId,
               requestId,
               error: request.error,
             });
             continue;
           }
-          this.pickOptionsHandler.handlePickOptionsRequest(
-            request.data,
-            requestId,
-            params.sessionId,
-            { isRestored: true, machineId: this.config.machineId }
-          );
+          this.takePickOptions(request.data, sessionId, { isRestored: true });
         }
       };
 
-      const pickOptionsStage = shouldPreserveLocalPrompts
-        ? restorePickOptionsRequests()
-        : this.pickOptionsHandler.reconcileSessionPickOptionsRequests(
-            params.sessionId,
-            restorePickOptionsRequests,
-            evidence.issuedRequestIds
-          );
-      live(await pickOptionsStage);
+      if (shouldPreserveLocalPrompts) {
+        restorePickOptionsRequests();
+      } else {
+        this.pickOptionsHandler.reconcileSessionPickOptionsRequests(
+          sessionId,
+          restorePickOptionsRequests,
+          evidence.issuedRequestIds
+        );
+      }
+      if (evidence.cancelled || evidence.supersededBy) {
+        return new OperationCanceledError('loadSession');
+      }
     } finally {
-      // The session stays in the inactive response path only while this
-      // load's omitted prompts are still the ones awaited; a live reissue of
-      // each, the worker's first live state, or a session close retires them.
-      // A superseded load leaves this to the newer load, which owns the grace.
+      // The session stays in the inactive response path while this load's
+      // omitted prompts are the ones awaited; a live reissue of each, the
+      // worker's first live state, or a session close retires them. A load
+      // that ended in this step leaves the path to what ended it: the close,
+      // or the newer load, which owns the grace.
       if (
         !evidence.cancelled &&
         !evidence.supersededBy &&
-        (!omittedReconnectPromptIds?.size ||
-          this.reconnectSnapshotOmittedPromptIds.get(params.sessionId) !==
-            omittedReconnectPromptIds)
+        !omittedReconnectPromptIds
       ) {
-        this.sessionStateManager.markSessionActive(params.sessionId);
-        this.transportInterruptedPromptSessions.delete(params.sessionId);
-        this.reconnectSnapshotOmittedPromptIds.delete(params.sessionId);
+        this.sessionStateManager.markSessionActive(sessionId);
+        this.transportInterruptedPromptSessions.delete(sessionId);
+        this.reconnectSnapshotOmittedPromptIds.delete(sessionId);
       }
     }
 
-    if (sessionManager) {
-      const queueStage = reconcileQueuedMessagesAfterLoad({
-        daemonClient: this.daemonClient,
-        result,
-        sessionId: params.sessionId,
-        sessionManager,
-        transportInterruptedRequestIds: transportInterruptedRequestIdsAtResult,
-        transportClosedSinceResult:
-          this.connectionGeneration !== connectionGenerationAtResult,
-        live,
-      });
-      live(await queueStage);
+    load.onQueueReconciled(
+      sessionManager
+        ? reconcileQueuedMessagesAfterLoad({
+            result,
+            sessionId,
+            sessionManager,
+            transportInterruptedRequestIds:
+              transportInterruptedRequestIdsAtResult,
+            transportClosedSinceResult:
+              this.connectionGeneration !== connectionGenerationAtResult,
+          })
+        : []
+    );
+    if (evidence.cancelled || evidence.supersededBy) {
+      return new OperationCanceledError('loadSession');
     }
 
     const loadedWorkingState = this.getEffectiveWorkingState(
       reportedWorkingState,
-      params.sessionId
+      sessionId
     );
     if (
       sessionManager &&
       (this.connectionGeneration !== connectionGenerationAtResult ||
+        // A report or a settled turn since the result's cut is newer than
+        // the result: since a reply's request, or, for a page, written by a
+        // subscriber while this step applied it.
         sessionManager.getWorkingStateRevision() !==
-          workingStateRevisionBeforeLoad ||
+          (guards?.workingStateRevision ?? workingStateRevisionAtResult) ||
         // A NotLoaded write, later than the capture before the hydrate, on
         // the manager this stage holds: the session shows what that unload
         // left, also once something has loaded it again.
         sessionManager.getNotLoadedRevision() > loadStateRevisionBeforeHydrate)
     ) {
       logInfo('[Daemon] Skipping stale working state from load', {
-        sessionId: params.sessionId,
+        sessionId,
         value: loadedWorkingState,
         state: sessionManager.getDroidWorkingState(),
       });
@@ -6208,22 +6489,143 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         didChangeLoadedDisplayState
       ) {
         this.emit(DroidEvent.DroidWorkingStateChanged, {
-          sessionId: params.sessionId,
+          sessionId,
           newState: loadedWorkingState,
           activity: result.activity,
         });
         logInfo('[Daemon] Restored working state on load', {
-          sessionId: params.sessionId,
+          sessionId,
           value: loadedWorkingState,
         });
       }
+    }
+
+    // Buffered answers go out once every field of the result is applied: a
+    // send can close the transport, and what runs on a close reads this
+    // session. It can also close the session or destroy this controller, so
+    // the load's end is read after each send, before the step does anything
+    // more. A prompt whose answer could not be sent is surfaced here.
+    for (const {
+      permissionRequest,
+      toolUseId,
+      workerSessionId,
+    } of answeredPermissions) {
+      if (evidence.cancelled) {
+        break;
+      }
+      const { requestId } = permissionRequest;
+      if (this.permissionHandler.getPendingPermission(requestId)) {
+        // Kept showing since before the load: its answer also closes it.
+        this.tryReplayBufferedPermission(sessionId, requestId);
+        continue;
+      }
+      const answeredAtMs = this.replayBufferedPermissionOnLoad({
+        sessionId,
+        workerSessionId,
+        requestId,
+        toolUseId,
+        options: permissionRequest.options,
+      });
+      if (answeredAtMs !== undefined) {
+        // A relay names its worker only on the wire.
+        const promptSessionIds = [
+          ...permissionSurfaceSessionIds,
+          ...(permissionRequest.associatedSessionIds ?? []),
+        ];
+        this.recordPromptEnded(
+          promptSessionIds,
+          workerSessionId,
+          [toolUseId],
+          requestId
+        );
+        // The prompt is never taken in, so no resolution reports the
+        // answer this replay may be the first to deliver.
+        this.sessionStateManager.recordPromptAnswered({
+          sessionId,
+          associatedSessionIds: promptSessionIds,
+          decidedToolUseIds: [toolUseId],
+          decidedAtMs: answeredAtMs,
+        });
+      } else if (!evidence.cancelled) {
+        surfacePermission(permissionRequest);
+      }
+    }
+    // An answered question set is surfaced and answered as when the agent
+    // asks it live. A listener of the set can have ended the load, and an
+    // ended load sends nothing: the answer stays buffered.
+    for (const askUserRequest of answeredAskUserRequests) {
+      if (evidence.cancelled) {
+        break;
+      }
+      if (
+        surfaceAskUserRequest(askUserRequest) &&
+        !evidence.cancelled &&
+        !evidence.supersededBy
+      ) {
+        this.tryReplayBufferedAskUser(sessionId, askUserRequest.requestId);
+      }
+    }
+    // Auto-reject invalid permissions to prevent session from hanging
+    // If auto-rejection fails, daemon will timeout on its own
+    for (const requestId of invalidPermissionIds) {
+      if (evidence.cancelled) {
+        break;
+      }
+      try {
+        this.daemonClient.sendPermissionResponse(requestId, {
+          sessionId,
+          selectedOption: ToolConfirmationOutcome.Cancel,
+        });
+      } catch (error) {
+        // Auto-rejection failed - daemon will timeout
+        logException(
+          error,
+          '[Daemon] Failed to auto-reject invalid permission - daemon will timeout',
+          { sessionId, requestId }
+        );
+      }
+    }
+    if (evidence.cancelled) {
+      return new OperationCanceledError('loadSession');
+    }
+    return undefined;
+  }
+
+  /**
+   * What a load still owes once its result is applied: its requests to the
+   * daemon, then the announcement that the session loaded. Listeners read the
+   * session's terminals when they hear it, so it follows their listing.
+   */
+  private async runLoadFollowUps(
+    sessionId: string,
+    {
+      result,
+      queuedMessagesToResubmit,
+      live,
+    }: {
+      result: LoadSessionResult;
+      queuedMessagesToResubmit: QueuedUserMessageState[];
+      live: <T>(value: T) => T;
+    }
+  ): Promise<void> {
+    const sessionManager =
+      this.sessionStateManager.getSessionManager(sessionId);
+    if (sessionManager) {
+      const queueStage = resubmitQueuedMessages({
+        daemonClient: this.daemonClient,
+        sessionId,
+        sessionManager,
+        queuedMessages: queuedMessagesToResubmit,
+        live,
+      });
+      live(await queueStage);
     }
 
     // Load any existing terminals for the session when the current transport
     // supports terminal restoration on load.
     if (this.config.supportsTerminalRestoreOnLoad !== false) {
       try {
-        await this.loadTerminals(params.sessionId, live);
+        await this.loadTerminals(sessionId, live);
       } catch (error) {
         // Daemons from before member terminals refuse terminal.list on a
         // member connection, and every daemon refuses it to a viewer; the
@@ -6236,7 +6638,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
           throw error;
         }
         logWarn('[Daemon] Failed to restore shared-session terminals', {
-          sessionId: params.sessionId,
+          sessionId,
           cause: error,
         });
       }
@@ -6244,12 +6646,12 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       // Left set when the load fails: a reconnect reloads, and clearing it
       // here would pass the unlisted terminals off as ended in the meantime.
       this.sessionStateManager
-        .getSessionManager(params.sessionId)
+        .getSessionManager(sessionId)
         ?.setRestoringTerminals(false);
     }
 
     // A worker's mission is its caller's, which another session's load can
-    // have named since the reply.
+    // have named since the result.
     if (
       this.missionStateManager &&
       !result.mission &&
@@ -6257,24 +6659,22 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     ) {
       this.missionStateManager.associateWorkerWithParentMission(
         result.callingSessionId,
-        params.sessionId
+        sessionId
       );
     }
 
     // The load's awaits are behind this, and notifications applied during
-    // them are newer than the reply: what a store holds is read from it. The
+    // them are newer than the result: what a store holds is read from it. The
     // store is the resident manager's, as the caller is: the session can have
     // been evicted and resumed meanwhile. A session no manager holds any more
-    // is reported as the reply described it, with the message count of the
-    // manager the load held.
+    // is reported as the result described it, with the message count of the
+    // manager these follow-ups began on.
     const store = this.sessionStateManager
-      .getSessionManager(params.sessionId)
+      .getSessionManager(sessionId)
       ?.getStore();
-    const caller = this.sessionStateManager.getCallingRelationship(
-      params.sessionId
-    );
+    const caller = this.sessionStateManager.getCallingRelationship(sessionId);
     this.emit(DroidEvent.SessionLoaded, {
-      sessionId: params.sessionId,
+      sessionId,
       hostId: result.hostId,
       updatedAt: result.updatedAt,
       ...(store
@@ -6295,9 +6695,8 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       messagesCount: (store ?? sessionManager?.getStore())?.getMessageCount(),
     });
     logInfo('[Daemon] Session loaded', {
-      sessionId: params.sessionId,
+      sessionId,
     });
-    return result;
   }
 
   /**
@@ -6503,6 +6902,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         { ...options, onResponse: () => inFlight?.acknowledge() }
       );
     } catch (error) {
+      inFlight?.release();
       this.submittedPromptRequestIds.delete(requestId);
       // The session was archived on its machine after it loaded here, so it
       // is recorded as a refused load would be. Other failures keep their
@@ -6514,8 +6914,6 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
         throw new SessionArchivedError();
       }
       throw error;
-    } finally {
-      inFlight?.release();
     }
 
     // Compute idle state AFTER the await — beforeRequest may auto-load
@@ -6546,6 +6944,14 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       params.queuePlacement !== QueuePlacement.EndOfLoop &&
       (isDroidIdle || wasOptimisticallySubmittedWhileIdle)
     ) {
+      if (wasOptimisticallySubmittedWhileIdle) {
+        inFlight?.release();
+      } else {
+        // No optimistic message shows this prompt, as for a Workstream tab's
+        // send, so until its turn starts the held request is the only copy a
+        // hook refusing it can hand back whole.
+        inFlight?.keepUntilSettled();
+      }
       if (isDroidIdle) {
         // Droid was idle - message will be processed immediately
         // Skip queued state and go straight to streaming
@@ -6568,6 +6974,7 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       // Droid is busy - message is queued for UI display until the daemon
       // either processes it or discards it during an interrupt. Client-local
       // post-ESC deferrals use LocalDeferredAfterEsc and auto-drain separately.
+      inFlight?.release();
       this.sessionStateManager.queueUserMessages({
         sessionId,
         messages: [{ ...queueEntry, requestId, createdAt: Date.now() }],
@@ -6970,6 +7377,32 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
     });
   }
 
+  /** The sessions `parentSessionId` started with the Task tool and still owns. */
+  async listSubagentSessionIds(parentSessionId: string): Promise<string[]> {
+    const { sessionIds } = await this.daemonClient.listSubagentSessionIds({
+      sessionId: parentSessionId,
+    });
+    return sessionIds;
+  }
+
+  /**
+   * Starts or stops this connection observing the session's current worker,
+   * and resolves with whether it now does. Observed frames reach only the raw
+   * `DroidEvent.SessionNotification`; nothing else in this controller reads
+   * them.
+   */
+  async observeSession(
+    sessionId: string,
+    observe: boolean,
+    options?: DispatchAdmission
+  ): Promise<boolean> {
+    const { observing } = await this.daemonClient.observeSession(
+      { sessionId, observe },
+      options
+    );
+    return observing;
+  }
+
   /**
    * Tells the mission's orchestrator, if it runs on this daemon's machine,
    * the title a person gave one of its agents on another machine.
@@ -7349,6 +7782,16 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       // pending, so settling it again changes nothing.
       settle(accepted);
     }
+  }
+
+  /**
+   * Reads one prompt turn's stored outcome from the daemon's copy of the
+   * session's transcript, without loading the session.
+   */
+  async getSessionTurnOutcome(
+    params: DaemonGetSessionTurnOutcomeRequestParams
+  ): Promise<DaemonGetSessionTurnOutcomeResult> {
+    return this.daemonClient.getSessionTurnOutcome(params);
   }
 
   async getRewindInfo(
@@ -8660,6 +9103,8 @@ export class DaemonSessionController extends EventEmitter<FactoryDroidEvents> {
       return;
     }
 
+    // This answer replaces one buffered for the same question set.
+    this.pendingUserActionStore.takeForToolCall(sessionId, pending.toolCallId);
     await this.daemonClient.sendAskUserResponse(requestId, {
       sessionId,
       ...result,

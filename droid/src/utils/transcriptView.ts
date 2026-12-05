@@ -218,6 +218,7 @@ export function snapshotTranscriptView(
     messages: window.messages,
     level: getTranscriptViewEntryLevel(mode),
     windowHeader: getTranscriptViewHeader(window, hasEarlierHistory),
+    toolOutputMode: mode,
   };
 }
 
@@ -264,6 +265,18 @@ export function useTranscriptShellSearchDialect(): ShellSearchDialect {
     useContext(TranscriptShellSearchDialectContext) ??
     getExecuteShellSearchDialect()
   );
+}
+
+/**
+ * The folder the drawn session runs in, which its file paths are named from
+ * and which can be another machine's. Unset reads as this agent's.
+ */
+export const TranscriptWorkingDirectoryContext = createContext<
+  string | undefined
+>(undefined);
+
+export function useTranscriptWorkingDirectory(): string | undefined {
+  return useContext(TranscriptWorkingDirectoryContext);
 }
 
 export function useIsPrintedDetailedTranscript(): boolean {

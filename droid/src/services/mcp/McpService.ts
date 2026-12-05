@@ -63,6 +63,7 @@ import type { McpTool } from '@/mcp/schema';
 import type {
   McpReloadResult,
   McpReloadServerSettleEvent,
+  McpSelector,
   McpSubserver,
   McpToolCallAuthFailure,
   McpServerRegistration,
@@ -75,8 +76,10 @@ import {
   buildServerToolSegmentResolver,
   planServerRegistrations,
   createMcpLogger,
+  foldServerName,
   getMcpClientInfo,
   getMcpToolListRejection,
+  mcpServerMatcher,
   settleUnlessAborted,
   toInputJsonSchema,
 } from '@/mcp/utils';
@@ -88,13 +91,28 @@ import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import {
+  connectionIdentitiesOf,
+  connectionIdentityOf,
+  isSameConnectionIdentity,
+  isSameMcpServerConfig,
+} from '@/services/mcp/connectionIdentity';
+import {
+  MCP_VAULT_GUIDANCE_MESSAGES,
   MCP_VAULT_GUIDANCE_REASONS,
+  MCP_VAULT_RECONNECT_IN_ACCOUNT_MESSAGE,
   MCP_VAULT_RECONNECT_ON_WEB_MESSAGE,
 } from '@/services/mcp/credentials/constants';
-import { McpVaultCacheState } from '@/services/mcp/credentials/enums';
-import { premVaultSource } from '@/services/mcp/credentials/PremVaultSource';
+import {
+  McpCredentialMode,
+  McpVaultCacheState,
+} from '@/services/mcp/credentials/enums';
+import {
+  connectInAccountGuidance,
+  premVaultSource,
+} from '@/services/mcp/credentials/PremVaultSource';
 import type {
   McpVaultBinding,
+  McpVaultServer,
   McpVaultSource,
 } from '@/services/mcp/credentials/types';
 import {
@@ -112,6 +130,7 @@ import { getUrlOrigin } from '@/services/mcp/oauth/url';
 import type {
   McpAuthCompletedInfo,
   McpAuthRequiredInfo,
+  McpConnectionIdentity,
   McpServiceEventMap,
 } from '@/services/mcp/types';
 import { getSandboxService } from '@/services/SandboxService';
@@ -131,7 +150,10 @@ import type {
   ToolImplementation,
 } from '@factory/droid-core/tools/types';
 import type { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
-import type { SettingsChangedEvent } from '@factory/runtime/settings';
+import type {
+  McpServerOwner,
+  SettingsChangedEvent,
+} from '@factory/runtime/settings';
 import type { OAuthClientInformationMixed } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 /**
@@ -216,7 +238,8 @@ interface ConfiguredOAuthOptions {
 
 interface CreateOAuthDriverParams {
   serverName: string;
-  config: Extract<McpServerConfig, { type: 'http' | 'sse' }>;
+  /** The identity of the connection the driver serves. */
+  identity: McpConnectionIdentity;
   showNotifications?: boolean;
   discovery?: OAuthDiscoveryResult;
   configuredOAuth: ConfiguredOAuthOptions;
@@ -260,42 +283,106 @@ function hasConfiguredAuthorizationHeader(
   );
 }
 
-/** Config origins whose MCP servers the Prem vault serves. */
+/**
+ * Config origins whose MCP servers the Prem vault serves: the organization
+ * catalog and the member's user servers (cloud). A local entry with the same
+ * name owns it instead and keeps local sign-in.
+ */
 const VAULT_CONFIG_ORIGINS: ReadonlySet<SettingsOrigin> = new Set([
   SettingsOrigin.OrgRemote,
+  SettingsOrigin.UserCloud,
 ]);
 
 /**
- * The vault for one remote server, or none when its config sets an
- * Authorization header. The vault serves only a row from an origin in
- * VAULT_CONFIG_ORIGINS that owns this exact name; the owner is read on each
- * answer, so an ownership change applies to the next request.
+ * Ends the connect of a server whose credential mode is not known, as an
+ * outage: no settings snapshot named it, so neither a device grant nor a
+ * vault token is safe to send.
+ */
+function credentialModeUnknown(serverName: string): McpOAuthGuidanceError {
+  const errorMessage =
+    MCP_VAULT_GUIDANCE_MESSAGES[McpVaultCacheState.Unavailable];
+  return new McpOAuthGuidanceError(errorMessage, {
+    name: serverName,
+    reason: MCP_VAULT_GUIDANCE_REASONS[McpVaultCacheState.Unavailable],
+    errorMessage,
+  });
+}
+
+/** The credential mode the row that owns `serverName` gives it. */
+export function credentialModeOf(
+  serverName: string,
+  owner: McpServerOwner | undefined
+): McpCredentialMode {
+  if (owner?.name !== serverName || !VAULT_CONFIG_ORIGINS.has(owner.origin)) {
+    return McpCredentialMode.Device;
+  }
+  return owner.origin === SettingsOrigin.UserCloud
+    ? McpCredentialMode.AccountVault
+    : McpCredentialMode.OrganizationVault;
+}
+
+/**
+ * Whether only the vault may hold credentials under `mode`, so a vault
+ * binding refuses every device sign-in and grant.
+ */
+function isVaultOnlyCredentialMode(mode: McpCredentialMode): boolean {
+  return mode === McpCredentialMode.AccountVault;
+}
+
+/**
+ * The vault for one remote server connection, or none when its config sets
+ * an Authorization header or its mode takes only the device grant. The mode
+ * is the one the connection was built under, so the credential source never
+ * changes for the connection. A user server (cloud) is vault-only: no answer
+ * leads to a sign-in on this device. With no grant its requests go without a
+ * token, and a sign-in that its server asks for ends at `checkLocalSignIn`
+ * with the guidance.
  *
  * `onReconnect` runs when the vault ends a request with the Reconnect
  * guidance. That guidance offers a sign-in here, but it ends the request
  * before any 401 that would mark the server as needing one. While
  * `isConnected` says the server is connected, its /mcp menu offers no
- * sign-in, so the guidance names only the reconnect on the web.
+ * sign-in, so the guidance names only the reconnect on the web. A
+ * vault-only server offers no sign-in here at all.
  */
 function bindVault({
   serverName,
   config,
-  owners,
+  mode,
   vault,
+  assertLive,
   onReconnect,
   isConnected,
 }: {
   serverName: string;
   config: Extract<McpServerConfig, { type: 'http' | 'sse' }>;
-  owners: Pick<McpSettingsManager, 'getMcpServerOwner'>;
+  mode: McpCredentialMode;
   vault: McpVaultSource;
+  assertLive?: () => void;
   onReconnect?: () => void;
   isConnected?: () => boolean;
 }): McpVaultBinding | undefined {
-  if (hasConfiguredAuthorizationHeader(config)) return undefined;
-  const server = { serverName, serverUrl: config.url };
+  if (
+    mode === McpCredentialMode.Device ||
+    hasConfiguredAuthorizationHeader(config)
+  ) {
+    return undefined;
+  }
+  const vaultOnly = isVaultOnlyCredentialMode(mode);
+  const server: McpVaultServer = {
+    serverName,
+    serverUrl: config.url,
+    vaultOnly,
+  };
   const reconnectReason =
     MCP_VAULT_GUIDANCE_REASONS[McpVaultCacheState.Reconnect];
+  const reconnectGuidance = (message: string, cause: unknown) =>
+    new McpOAuthGuidanceError(message, {
+      name: serverName,
+      reason: reconnectReason,
+      errorMessage: message,
+      cause,
+    });
   const toGuidance = (error: unknown): unknown => {
     if (
       !(error instanceof McpOAuthGuidanceError) ||
@@ -303,34 +390,18 @@ function bindVault({
     ) {
       return error;
     }
+    if (vaultOnly) {
+      return reconnectGuidance(MCP_VAULT_RECONNECT_IN_ACCOUNT_MESSAGE, error);
+    }
     onReconnect?.();
     return isConnected?.()
-      ? new McpOAuthGuidanceError(MCP_VAULT_RECONNECT_ON_WEB_MESSAGE, {
-          name: serverName,
-          reason: reconnectReason,
-          errorMessage: MCP_VAULT_RECONNECT_ON_WEB_MESSAGE,
-          cause: error,
-        })
+      ? reconnectGuidance(MCP_VAULT_RECONNECT_ON_WEB_MESSAGE, error)
       : error;
   };
   return {
+    vaultOnly,
     answer: async () => {
-      const owner = await owners
-        .getMcpServerOwner(serverName)
-        .catch((error: unknown) => {
-          // Local sign-in, as for a server the vault does not serve.
-          logWarn('[McpService] Could not read the owner of an MCP server', {
-            name: serverName,
-            errorName: error instanceof Error ? error.name : 'NonError',
-          });
-          return undefined;
-        });
-      if (
-        owner?.name !== serverName ||
-        !VAULT_CONFIG_ORIGINS.has(owner.origin)
-      ) {
-        return undefined;
-      }
+      assertLive?.();
       try {
         return await vault.answer(server);
       } catch (error) {
@@ -338,15 +409,18 @@ function bindVault({
       }
     },
     refused: async (sent) => {
+      assertLive?.();
       try {
         return await vault.refused(server, sent);
       } catch (error) {
         throw toGuidance(error);
       }
     },
+    checkLocalSignIn: () => {
+      vault.checkLocalSignIn(server);
+    },
   };
 }
-
 function getOAuthOptions(
   config: Extract<McpServerConfig, { type: 'http' | 'sse' }>
 ): Exclude<typeof config.oauth, false> {
@@ -428,10 +502,12 @@ function configuredOAuthDriverOptions(configuredOAuth: ConfiguredOAuthOptions) {
 export function createNonInteractiveOAuthDriver({
   serverName,
   config,
+  mode,
   storage,
 }: {
   serverName: string;
   config: McpServerConfig;
+  mode: McpCredentialMode;
   storage: McpOAuthCredentialStore;
 }): McpOAuthDriver | undefined {
   if (!isOAuthEnabledRemoteMcpServer(config)) {
@@ -449,7 +525,7 @@ export function createNonInteractiveOAuthDriver({
     vault: bindVault({
       serverName,
       config,
-      owners: McpSettingsManager.getInstance(),
+      mode,
       vault: premVaultSource,
     }),
   });
@@ -567,6 +643,23 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    * straight to dynamic registration instead of repeating the dead end.
    */
   private readonly cimdRejectedServers = new Set<string>();
+
+  /**
+   * The identity each server's connections are built under now, by
+   * normalized name, from the settings snapshot the hub's configs came
+   * from. Replacing or deleting an entry retires every driver built under
+   * the old one: they read, refresh and send no credential again.
+   */
+  private connectionIdentities = new Map<string, McpConnectionIdentity>();
+
+  /** Bumped each time identities are recorded. */
+  private identityRecords = 0;
+
+  /** The identity each cached OAuth driver was built under. */
+  private readonly driverIdentities = new WeakMap<
+    McpOAuthDriver,
+    McpConnectionIdentity
+  >();
 
   private oauthSupportCache: Map<string, OAuthDiscoveryResult> = new Map();
 
@@ -969,7 +1062,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
     return Array.from(allServerNames).filter(
       (serverName) =>
-        !isDeepStrictEqual(
+        !isSameMcpServerConfig(
           enabledCurrentServers[serverName],
           updatedServers[serverName]
         )
@@ -1105,18 +1198,50 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Update mcpHub config from settings without reloading servers. The map is
-   * the one a full reload applies, so client-supplied servers stay in it.
+   * Bring one server's hub config and credential mode in line with settings
+   * without reloading. Only that server changes: a settings change for
+   * another server deferred during a targeted operation must still differ
+   * from the hub when the deferred reload compares them, or that reload
+   * would find nothing to start. Returns whether the server's connection
+   * identity changed, which retires the drivers of its running connection.
    */
-  private async syncConfigWithoutReload(): Promise<
-    Record<string, McpServerConfig>
-  > {
-    const { effectiveServers: configs } =
-      await this.resolveEffectiveMcpConfigs();
-    this.mcpHub?.setUserMcpConfigsWithoutReload(configs);
+  private async syncConfigWithoutReload(serverName: string): Promise<boolean> {
+    // A resolution that began before a settings change still answers with
+    // the older settings, possibly after a reload recorded the newer ones,
+    // so one that saw identities recorded meanwhile reads them again.
+    let records = this.identityRecords;
+    let snapshot = await this.resolveEffectiveMcpConfigs();
+    while (records !== this.identityRecords) {
+      records = this.identityRecords;
+      snapshot = await this.resolveEffectiveMcpConfigs();
+    }
+    const { effectiveServers: configs, modes } = snapshot;
+    const key = normalizeServerName(serverName);
+    const previous = this.connectionIdentities.get(key);
+    if (this.mcpHub) {
+      const hubConfigs: Record<string, McpServerConfig> = {};
+      const identities: Record<string, McpConnectionIdentity> = {};
+      for (const [name, config] of Object.entries(
+        this.mcpHub.getUserMcpConfigs()
+      )) {
+        if (name === serverName) continue;
+        hubConfigs[name] = config;
+        identities[name] =
+          this.connectionIdentities.get(normalizeServerName(name)) ??
+          connectionIdentityOf(config, undefined);
+      }
+      if (Object.hasOwn(configs, serverName)) {
+        hubConfigs[serverName] = configs[serverName];
+        identities[serverName] = connectionIdentityOf(
+          configs[serverName],
+          modes[serverName]
+        );
+      }
+      this.applyConnectionIdentities(this.mcpHub, hubConfigs, identities);
+    }
     this.scheduleOAuthCredentialSync();
     void this.persistPluginServerNamesForStartup();
-    return configs;
+    return this.connectionIdentities.get(key) !== previous;
   }
 
   private closeOAuthCredentialWatcher(): void {
@@ -1220,6 +1345,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       const nextFingerprints = new Map<string, string>();
       for (const [serverName, config] of oauthServers) {
         const normalizedName = normalizeServerName(serverName);
+        // A vault-only connection never reads the device grant, so a grant
+        // left at its URL says nothing about it.
+        if (this.canSignInOnDevice(normalizedName) === false) continue;
         const fingerprint =
           await this.getValidOAuthCredentialFingerprintForConfig(
             normalizedName,
@@ -1262,6 +1390,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         this.emitOAuthSupportUpdated(serverName);
         const previousFingerprint = previousFingerprints.get(serverName);
         const fingerprint = this.oauthCredentialFingerprints.get(serverName);
+        if (this.canSignInOnDevice(serverName) === false) continue;
 
         if (runningServers.has(serverName)) {
           // Credentials were externally removed/invalidated while this process
@@ -1512,9 +1641,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         this.settingsChangedDuringStart = true;
         return;
       }
+      // The user servers (cloud) come from the Factory account like the
+      // organization's, so a client's merged configs do not cover them.
       if (
         this.reloadsOnlyOrgSettingsChanges &&
-        event.level !== SettingsLevel.Org
+        event.level !== SettingsLevel.Org &&
+        !event.fromFactoryAccount
       ) {
         return;
       }
@@ -1527,12 +1659,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     this.settingsChangeListener = stopListening;
 
     try {
-      const [enabledServers, catalogScope] = await Promise.all([
-        this.mcpSettingsManager.getEnabledMcpServers(),
-        resolveMcpCatalogScope(),
-      ]);
-      const servers = canonicalizeMcpServerNameMap(enabledServers);
+      const [{ effectiveServers: servers, modes }, catalogScope] =
+        await Promise.all([
+          this.resolveEffectiveMcpConfigs(),
+          resolveMcpCatalogScope(),
+        ]);
       if (this.disposed) return;
+      const identities = this.recordConnectionIdentities(
+        connectionIdentitiesOf(servers, modes)
+      );
       void this.persistPluginServerNamesForStartup();
 
       this.configureOAuthCallbackPort(servers);
@@ -1542,6 +1677,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
       this.mcpHub = new McpHub({
         userMcpConfigs: servers,
+        userConnectionIdentities: identities,
         ...(this.workingDirectory ? { cwd: this.workingDirectory } : {}),
         ...(catalogScope
           ? { catalog: { store: this.catalogStore, scope: catalogScope } }
@@ -1698,44 +1834,113 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     });
   }
 
+  /**
+   * The servers to run and the credential mode of each, from one settings
+   * snapshot: the enabled, policy-allowed settings servers over the client
+   * configs whose names no organization row or user server (cloud) owns.
+   */
   private async resolveEffectiveMcpConfigs(
     clientConfigs = this.clientMcpConfigs
   ): Promise<{
     canonicalSettingsServers: Record<string, McpServerConfig>;
     effectiveServers: Record<string, McpServerConfig>;
+    modes: Record<string, McpCredentialMode>;
   }> {
     const clientEntries = Object.entries(clientConfigs ?? {});
-    const [allSettingsServers, mcpPolicy, clientNameOwners] = await Promise.all(
-      [
-        this.mcpSettingsManager.getMcpServers(),
-        this.mcpSettingsManager.getMcpPolicy(),
-        this.mcpSettingsManager.getMcpServerOwners(
-          clientEntries.map(([name]) => name)
-        ),
-      ]
-    );
-    const canonicalSettingsServers =
-      canonicalizeMcpServerNameMap(allSettingsServers);
+    const { servers, mcpPolicy, owners } =
+      await this.mcpSettingsManager.getMcpServerIdentities(
+        clientEntries.map(([name]) => name)
+      );
+    const ownerOf = (name: string) => owners.get(normalizeServerName(name));
+    const canonicalSettingsServers = canonicalizeMcpServerNameMap(servers);
     const enabledSettingsServers =
       McpService.getEnabledServerConfigsAllowedByPolicy(
         canonicalSettingsServers,
         mcpPolicy
       );
-    // An organization row keeps its name when the member turns it off or
-    // policy blocks it, so a client config cannot start under that name.
+    // An organization row or a user server (cloud) keeps its name when the
+    // member turns it off or policy blocks it, so a client config cannot
+    // start under that name, where the vault would answer for it as that row.
     const allowedClientConfigs = Object.fromEntries(
-      clientEntries.filter(
-        (_, index) => clientNameOwners[index]?.source !== SettingsLevel.Org
-      )
+      clientEntries.filter(([name]) => {
+        const owner = ownerOf(name);
+        return (
+          !owner ||
+          (owner.source !== SettingsLevel.Org &&
+            !VAULT_CONFIG_ORIGINS.has(owner.origin))
+        );
+      })
     );
+    const effectiveServers = canonicalizeMcpServerNameMap({
+      ...allowedClientConfigs,
+      ...enabledSettingsServers,
+    });
 
     return {
       canonicalSettingsServers,
-      effectiveServers: canonicalizeMcpServerNameMap({
-        ...allowedClientConfigs,
-        ...enabledSettingsServers,
-      }),
+      effectiveServers,
+      modes: Object.fromEntries(
+        Object.keys(effectiveServers).map((name) => [
+          name,
+          credentialModeOf(name, ownerOf(name)),
+        ])
+      ),
     };
+  }
+
+  /**
+   * Records `next`, keeping the recorded identity of a server where `next`
+   * builds the same one. Any other server's identity is replaced, or dropped
+   * when the server is gone, which retires every driver built under the old
+   * one. Callers run it before the hub gets the same configs, so a
+   * connection being replaced is handed no credential while the hub stops
+   * it. Returns the identities recorded, by the names in `next`.
+   */
+  private recordConnectionIdentities(
+    next: Record<string, McpConnectionIdentity>
+  ): Record<string, McpConnectionIdentity> {
+    this.identityRecords += 1;
+    const recorded = new Map<string, McpConnectionIdentity>();
+    const identities: Record<string, McpConnectionIdentity> = {};
+    for (const [name, identity] of Object.entries(next)) {
+      const key = normalizeServerName(name);
+      const current = this.connectionIdentities.get(key);
+      const kept =
+        current && isSameConnectionIdentity(current, identity)
+          ? current
+          : identity;
+      recorded.set(key, kept);
+      identities[name] = kept;
+    }
+    this.connectionIdentities = recorded;
+    return identities;
+  }
+
+  /** Records the identities of `servers` and hands both to the hub. */
+  private applyConnectionIdentities(
+    hub: McpHub,
+    servers: Record<string, McpServerConfig>,
+    next: Record<string, McpConnectionIdentity>
+  ): void {
+    hub.setUserMcpConfigsWithoutReload(
+      servers,
+      this.recordConnectionIdentities(next)
+    );
+  }
+
+  /**
+   * Whether a device sign-in may start for the server's connection: false
+   * exactly when the vault binding of its mode refuses one. That is the
+   * running connection, else the one the hub builds next. Undefined when no
+   * settings snapshot named the server.
+   */
+  public canSignInOnDevice(serverName: string): boolean | undefined {
+    const key = normalizeServerName(serverName);
+    const mode = (
+      this.mcpHub?.getServers()[key]?.identity ??
+      this.connectionIdentities.get(key)
+    )?.mode;
+    return mode ? !isVaultOnlyCredentialMode(mode) : undefined;
   }
 
   private async reloadServersFromSettings(opts?: {
@@ -1787,7 +1992,13 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         this.emit(McpServiceEventType.SERVER_ROWS_MAY_HAVE_CHANGED);
         return;
       }
-      const { updatedServers, changedServerNames } = change;
+      const { updatedServers, modes, changedServerNames } = change;
+      const mcpHub = this.mcpHub;
+      this.applyConnectionIdentities(
+        mcpHub,
+        updatedServers,
+        connectionIdentitiesOf(updatedServers, modes)
+      );
       void this.persistPluginServerNamesForStartup();
 
       this.configureOAuthCallbackPort(updatedServers);
@@ -1817,13 +2028,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       }
       this.emit(McpServiceEventType.SERVERS_RELOADING);
 
-      const mcpHub = this.mcpHub;
-      mcpHub.setUserMcpConfigsWithoutReload(updatedServers);
       const reloadStart = performance.now();
       const result = await this.runReconnect(() =>
-        mcpHub.reloadServers({
-          onServerSettled: this.handleServerSettled,
-        })
+        mcpHub.reloadServers({ onServerSettled: this.handleServerSettled })
       );
       const reloadDurationMs = performance.now() - reloadStart;
       this.connectingServers.clear();
@@ -1850,13 +2057,14 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Compare the effective MCP configs against the hub's. Returns undefined
-   * when nothing changed; an unchanged comparison is memoized for its settings
-   * revision so the next caller skips it.
+   * Compare the effective MCP configs and credential modes against the
+   * hub's. Returns undefined when nothing changed; an unchanged comparison
+   * is memoized for its settings revision so the next caller skips it.
    */
   private async diffMcpConfigs(hub: McpHub): Promise<
     | {
         updatedServers: Record<string, McpServerConfig>;
+        modes: Record<string, McpCredentialMode>;
         changedServerNames: string[];
       }
     | undefined
@@ -1877,17 +2085,48 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       return undefined;
     }
 
-    const { canonicalSettingsServers, effectiveServers: updatedServers } =
-      await this.resolveEffectiveMcpConfigs();
+    const {
+      canonicalSettingsServers,
+      effectiveServers: updatedServers,
+      modes,
+    } = await this.resolveEffectiveMcpConfigs();
     if (this.disposed) return undefined;
     this.pruneOAuthSupportState(canonicalSettingsServers);
     const currentServers = hub.getUserMcpConfigs();
-    const changedServerNames = McpService.getChangedServerNames(
+    const configChangedNames = McpService.getChangedServerNames(
       currentServers,
       updatedServers
     );
+    // A server whose recorded identity this snapshot replaces is rebuilt:
+    // an owner change at the same config (a removed local override revealing
+    // a user server (cloud)) hands it to another mode. So is a running
+    // connection built under an identity no longer recorded: a targeted
+    // operation that read the change first recorded the new identity and
+    // retired the connection without rebuilding it. The reload records
+    // identities from these same configs and modes, so a rebuilt connection
+    // stays on the next pass.
+    const running = hub.getServers();
+    const identityChangedNames = [
+      ...new Set([...Object.keys(updatedServers), ...Object.keys(running)]),
+    ].filter((name) => {
+      if (configChangedNames.includes(name)) return false;
+      const recorded = this.connectionIdentities.get(normalizeServerName(name));
+      const built = running[name]?.identity;
+      if (built && built !== recorded) return true;
+      return (
+        Object.hasOwn(updatedServers, name) &&
+        !(
+          recorded &&
+          isSameConnectionIdentity(
+            recorded,
+            connectionIdentityOf(updatedServers[name], modes[name])
+          )
+        )
+      );
+    });
+    const changedServerNames = [...configChangedNames, ...identityChangedNames];
     if (changedServerNames.length > 0) {
-      return { updatedServers, changedServerNames };
+      return { updatedServers, modes, changedServerNames };
     }
     this.unchangedMcpConfigsAt = {
       settingsRevision,
@@ -1962,7 +2201,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    */
   private createOAuthDriver({
     serverName,
-    config,
+    identity,
     showNotifications = false,
     discovery,
     configuredOAuth,
@@ -1971,20 +2210,39 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     onAuthorizationRequired,
     onAuthorizationReceived,
   }: CreateOAuthDriverParams): McpOAuthDriver {
+    const { config } = identity;
+    if (!isRemoteMcpServer(config)) {
+      throw new MetaError('MCP OAuth applies only to a remote server', {
+        name: serverName,
+      });
+    }
     const serverUrl = config.url;
-    return new McpOAuthDriver({
+    const isLive = () =>
+      this.connectionIdentities.get(normalizeServerName(serverName)) ===
+      identity;
+    const assertLive = () => {
+      if (!isLive()) {
+        throw new MetaError(
+          'This MCP connection was replaced and no longer sends credentials',
+          { name: serverName }
+        );
+      }
+    };
+    const driver = new McpOAuthDriver({
       serverName,
       serverUrl,
       storage: this.oauthStorage,
       vault: bindVault({
         serverName,
         config,
-        owners: this.mcpSettingsManager,
+        mode: identity.mode,
         vault: this.vault,
+        assertLive,
         onReconnect: () =>
           this.markServerRequiresOAuth({ serverName, serverUrl }),
         isConnected: () => this.isServerConnected(serverName),
       }),
+      assertLive,
       callbackServer: this.callbackServer,
       replaceClientOnConnect,
       onAuthorizationReceived,
@@ -2022,11 +2280,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           info
         );
         this.emit(McpServiceEventType.AUTH_REQUIRED, info);
+        if (!isLive()) return;
         this.oauthDrivers.set(
           normalizeServerName(serverName),
           this.createOAuthDriver({
             serverName,
-            config,
+            identity,
             discovery,
             configuredOAuth,
             authorizationChallenge,
@@ -2045,6 +2304,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           }
         : undefined,
     });
+    this.driverIdentities.set(driver, identity);
+    return driver;
   }
 
   private clearOAuthDriverState(serverName: string): void {
@@ -2062,8 +2323,33 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       return undefined;
     }
 
+    // The connection takes the identity recorded for its server now: the
+    // hub builds a connection only from configs handed over with one.
+    const identity = this.connectionIdentities.get(
+      normalizeServerName(serverName)
+    );
+    if (!identity) {
+      throw credentialModeUnknown(serverName);
+    }
+    if (
+      !isSameConnectionIdentity(
+        identity,
+        connectionIdentityOf(config, identity.mode)
+      )
+    ) {
+      // No snapshot outage: the hub connects with a config other than the
+      // one this identity was recorded from.
+      logWarn(
+        '[McpService] MCP connection config does not match its recorded identity',
+        { name: serverName }
+      );
+      throw credentialModeUnknown(serverName);
+    }
     const existingDriver = this.oauthDrivers.get(serverName);
-    if (existingDriver) {
+    if (
+      existingDriver &&
+      this.driverIdentities.get(existingDriver) === identity
+    ) {
       return existingDriver;
     }
 
@@ -2077,7 +2363,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     );
     const driver = this.createOAuthDriver({
       serverName,
-      config,
+      identity,
       discovery: discovery?.requiresAuth ? discovery : undefined,
       configuredOAuth: resolveConfiguredOAuthOptions(serverName, config),
     });
@@ -2575,8 +2861,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       ) {
         return undefined;
       }
-      const configs = await this.syncConfigWithoutReload();
-      if (!configs[normalizedName]) {
+      await this.syncConfigWithoutReload(normalizedName);
+      if (!this.connectionIdentities.has(normalizedName)) {
         return new MetaError('Server configuration not found', {
           name: normalizedName,
         });
@@ -2762,7 +3048,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           value: { serverName: normalizedName, settingsLevel },
         });
       }
-      await this.syncConfigWithoutReload();
+      await this.syncConfigWithoutReload(normalizedName);
       this.oauthDrivers.delete(normalizedName);
 
       await this.startServerAndEmitResult(normalizedName);
@@ -2795,7 +3081,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           value: { serverName: normalizedName, settingsLevel },
         });
       }
-      await this.syncConfigWithoutReload();
+      await this.syncConfigWithoutReload(normalizedName);
 
       // Disabling is a connection-lifecycle action: drop the in-memory OAuth
       // driver but keep persisted credentials so re-enabling reconnects
@@ -2846,7 +3132,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         config,
         SettingsLevel.User
       );
-      await this.syncConfigWithoutReload();
+      await this.syncConfigWithoutReload(normalizedName);
       this.oauthDrivers.delete(normalizedName);
 
       if (isOAuthEnabledRemoteMcpServer(config)) {
@@ -2903,17 +3189,47 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           value: { serverName: normalizedName, settingsLevel },
         });
       }
-      await this.syncConfigWithoutReload();
-      // Under a name an organization row owns, the server that runs is the
-      // organization's: the entry that went was hidden and never ran.
-      const owner =
-        await this.mcpSettingsManager.getMcpServerOwner(normalizedName);
-      if (owner?.source === SettingsLevel.Org) return;
-      await this.stopServerAndEmitResult(normalizedName);
-      this.unregisterServerTools(normalizedName);
-      this.oauthDrivers.delete(normalizedName);
-      this.clearOAuthSupportState(normalizedName);
+      // An entry that never ran, such as one hidden under a name an
+      // organization row owns, leaves the running connection as it is.
+      const replaced = await this.syncConfigWithoutReload(normalizedName);
+      if (!replaced && this.connectionIdentities.has(normalizedName)) return;
+      // The entry may have replaced one below it, such as a user server
+      // (cloud). The hub now holds that config, and a later reload compares
+      // configs and finds nothing to start, so the rebuild starts it.
+      await this.rebuildServer(normalizedName);
     });
+  }
+
+  /**
+   * Stops the server and starts it again from the config and identity now
+   * recorded for it, or leaves it stopped when the settings no longer name
+   * it.
+   */
+  private async rebuildServer(serverName: string): Promise<void> {
+    await this.stopServerAndEmitResult(serverName);
+    this.unregisterServerTools(serverName);
+    this.oauthDrivers.delete(serverName);
+    this.clearOAuthSupportState(serverName);
+    if (this.connectionIdentities.has(serverName)) {
+      await this.startServerAndEmitResult(serverName);
+      await this.refreshServerToolsAfterStart(serverName);
+      void this.warmOAuthSupportForConfiguredServers([serverName]);
+    }
+  }
+
+  /**
+   * Whether the hub runs a connection of the server built under an identity
+   * no longer recorded for it, so its driver sends no credential. A
+   * targeted operation that reads a settings change records the new
+   * identity, and no reload may follow to rebuild the connection: with only
+   * organization changes reloading, a hand edit of the file sends none.
+   */
+  private runsRetiredConnection(serverName: string): boolean {
+    const identity = this.mcpHub?.getServers()[serverName]?.identity;
+    return (
+      identity !== undefined &&
+      identity !== this.connectionIdentities.get(serverName)
+    );
   }
 
   /**
@@ -2986,8 +3302,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     }
     if (failures.size < runs.length) {
       try {
-        await this.syncConfigWithoutReload();
-        await this.refreshServerTools([normalizedName]);
+        await this.syncConfigWithoutReload(normalizedName);
+        if (this.runsRetiredConnection(normalizedName)) {
+          await this.rebuildServer(normalizedName);
+        } else {
+          await this.refreshServerTools([normalizedName]);
+        }
       } catch (error) {
         for (const run of runs) {
           if (!failures.has(run)) {
@@ -3006,7 +3326,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   public async retryServer(name: string): Promise<void> {
     const normalizedName = normalizeServerName(name);
     await this.withToolRegistryUpdate(async () => {
-      await this.syncConfigWithoutReload();
+      await this.syncConfigWithoutReload(normalizedName);
       // A retry asks Prem again, for example after a reconnect on the web.
       this.dropOAuthDriverAndVaultAnswer(normalizedName);
 
@@ -3038,7 +3358,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         throw new MetaError('MCP service not initialized');
       }
       this.clientMcpConfigs = canonicalClientConfigs;
-      const { effectiveServers: canonicalConfigs } =
+      const { effectiveServers: canonicalConfigs, modes } =
         await this.resolveEffectiveMcpConfigs(canonicalClientConfigs);
       if (this.disposed) {
         throw new MetaError('MCP service not initialized');
@@ -3066,9 +3386,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       }
       this.emit(McpServiceEventType.SERVERS_RELOADING);
       const mcpHub = this.mcpHub;
+      const identities = this.recordConnectionIdentities(
+        connectionIdentitiesOf(canonicalConfigs, modes)
+      );
       const reloadStart = performance.now();
       const result = await this.runReconnect(() =>
-        mcpHub.setUserMcpConfigs(canonicalConfigs)
+        mcpHub.setUserMcpConfigs(canonicalConfigs, identities)
       );
       const reloadDurationMs = performance.now() - reloadStart;
       // Clear connecting servers and store errors
@@ -3239,6 +3562,74 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
+   * The live registered tools `selector` names, once every server it could
+   * name (any case variant of its server name) has its live list or none to
+   * come ({@link areLiveListsSettled}), or at `notAfter` or the startup
+   * deadline, whichever is first. Its server name means the servers with a
+   * live list that {@link mcpServerMatcher} picks, preferring an exact
+   * spelling only among servers that list tools, as `mcp:` selection does.
+   * Undefined when none of them has a live list. An abort of
+   * `signal` ends the wait at once.
+   */
+  public async liveToolsFor(
+    { serverName, toolName }: Required<McpSelector>,
+    { notAfter, signal }: { notAfter: number; signal?: AbortSignal }
+  ): Promise<FactoryTool[] | undefined> {
+    const folded = foldServerName(serverName.trim());
+    const createdAt = performance.now();
+    await this.waitForSettlement(
+      () => this.areLiveListsSettled((name) => foldServerName(name) === folded),
+      () => this.disposed,
+      () => Math.min(this.startupSettlementDeadlineAt(createdAt), notAfter),
+      signal
+    );
+    const live = [...this.registeredToolsByServer].filter(
+      ([, { seeded }]) => !seeded
+    );
+    // mcp: selection prefers an exact spelling only among servers with tools.
+    const withTools = new Set(
+      live.flatMap(([name, { tools }]) => (tools.length > 0 ? [name] : []))
+    );
+    const servers = live
+      .map(([name]) => name)
+      .filter(mcpServerMatcher(withTools, serverName));
+    return servers.length === 0
+      ? undefined
+      : servers.flatMap(
+          (name) => this.registeredToolFor({ serverName: name, toolName }) ?? []
+        );
+  }
+
+  /**
+   * Whether every server `matches` accepts has its live list or none to come:
+   * start has handed it to the hub, no reload, targeted operation or settings
+   * change from the start holds the registry, and it is neither connecting,
+   * listing after connect, nor standing on its persisted seed. Unlike
+   * {@link getStartupHoldReason}, a seed does not count as settled.
+   */
+  private areLiveListsSettled(
+    matches: (serverName: string) => boolean
+  ): boolean {
+    if (
+      !(this.initialized || this.startupReloadRequested) ||
+      this.postStartupReloadDepth !== 0 ||
+      this.settingsChangedDuringStart
+    ) {
+      return false;
+    }
+    for (const name of this.connectingServers) {
+      if (matches(name)) return false;
+    }
+    for (const name of this.pendingSettleRefreshes.keys()) {
+      if (matches(name)) return false;
+    }
+    for (const [name, { seeded }] of this.registeredToolsByServer) {
+      if (seeded && matches(name)) return false;
+    }
+    return true;
+  }
+
+  /**
    * When a startup waiter created at `createdAt` (`performance.now()` ms)
    * gives up on a startup still in flight. The budget is the hub's worst case
    * for the configured servers (per-server `connectTimeout` honoured, remote
@@ -3323,32 +3714,38 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    * whatever remains, so a deadline that moves after the waiter was created
    * (a startup waiter whose reload begins later, see
    * {@link startupSettlementDeadlineAt}) is honoured; the wait expires only
-   * when the deadline, as read then, has passed.
+   * when the deadline, as read then, has passed. An abort of `signal`
+   * abandons the wait at once.
    */
   private waitForSettlement(
     isReleased: () => boolean,
     isAbandoned: () => boolean,
-    deadlineAt: () => number
+    deadlineAt: () => number,
+    signal?: AbortSignal
   ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      if (isReleased() || isAbandoned()) {
+      const abandoned = () => isAbandoned() || signal?.aborted === true;
+      if (isReleased() || abandoned()) {
         resolve(isReleased());
         return;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const check = (deadlinePassed = false) => {
+      let expired = false;
+      const check = () => {
         const released = isReleased();
-        if (!released && !isAbandoned() && !deadlinePassed) {
+        if (!released && !abandoned() && !expired) {
           return;
         }
         clearTimeout(timer);
         this.off(McpServiceEventType.STARTUP_SETTLEMENT_CHANGED, check);
+        signal?.removeEventListener('abort', check);
         resolve(released);
       };
       const arm = () => {
         const remainingMs = deadlineAt() - performance.now();
         if (remainingMs <= 0) {
-          check(true);
+          expired = true;
+          check();
           return;
         }
         timer = setTimeout(arm, remainingMs);
@@ -3357,6 +3754,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       // and every releasing transition emits synchronously, so no wake can
       // be lost.
       this.on(McpServiceEventType.STARTUP_SETTLEMENT_CHANGED, check);
+      signal?.addEventListener('abort', check, { once: true });
       arm();
     });
   }
@@ -3399,24 +3797,17 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
   /**
    * {@link isStartupSettled} with no server still standing on its seed and
-   * no settings change from the start still waiting for its reload.
+   * no settings change from the start still waiting for its reload: every
+   * server has its live list or none to come.
    */
   private isLiveCatalogSettled(): boolean {
-    if (!this.isStartupSettled() || this.settingsChangedDuringStart) {
-      return false;
-    }
-    for (const { seeded } of this.registeredToolsByServer.values()) {
-      if (seeded) {
-        return false;
-      }
-    }
-    return true;
+    return !this.disposed && this.areLiveListsSettled(() => true);
   }
 
   private registeredToolFor({
     serverName,
     toolName,
-  }: NonNullable<FactoryTool['mcpIdentity']>): FactoryTool | undefined {
+  }: Required<McpSelector>): FactoryTool | undefined {
     const registration = this.registeredToolsByServer.get(serverName);
     const index =
       registration?.tools.findIndex((tool) => tool.name === toolName) ?? -1;
@@ -3651,6 +4042,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         if (!isOAuthEnabledRemoteMcpServer(config)) {
           continue;
         }
+        // A vault-only connection never signs in here, and Prem may refuse
+        // to serve it, so it gets no discovery request.
+        if (this.canSignInOnDevice(normalizedServerName) === false) continue;
 
         void this.discoverAndCacheOAuthSupport({
           serverName: normalizedServerName,
@@ -3883,7 +4277,19 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     // A previous attempt may have left an interactive driver behind; the
     // silent path must not be able to open a browser.
     this.oauthDrivers.delete(normalizedName);
+    return await this.reconnectWithoutBrowser(normalizedName);
+  }
 
+  /**
+   * Reconnects the server with a new non-interactive driver and reports the
+   * sign-in as done when it connects. False when the connect fails.
+   */
+  private async reconnectWithoutBrowser(
+    normalizedName: string
+  ): Promise<boolean> {
+    if (!this.mcpHub) {
+      return false;
+    }
     this.emit(McpServiceEventType.SERVERS_RELOADING);
     const reloadStart = performance.now();
     const mcpHub = this.mcpHub;
@@ -3893,10 +4299,10 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       try {
         await this.runReconnect(() => mcpHub.retryServer(normalizedName));
       } catch (error) {
-        logInfo(
-          '[McpService] Silent MCP reconnect failed; starting interactive authentication',
-          { name: normalizedName, cause: error }
-        );
+        logInfo('[McpService] MCP reconnect without a browser failed', {
+          name: normalizedName,
+          cause: error,
+        });
         return false;
       }
       const reloadDurationMs = performance.now() - reloadStart;
@@ -3965,6 +4371,18 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     this.inFlightAuthAttempts.set(normalizedName, attempt);
     try {
       return await attempt;
+    } catch (error) {
+      // A sign-in that failed before reconnecting, such as at discovery,
+      // may have retired the running connection when it read the settings.
+      if (this.runsRetiredConnection(normalizedName)) {
+        await this.rebuildServer(normalizedName).catch((rebuildError) => {
+          logWarn('[McpService] MCP rebuild after a failed sign-in failed', {
+            name: normalizedName,
+            cause: rebuildError,
+          });
+        });
+      }
+      throw error;
     } finally {
       if (this.inFlightAuthAttempts.get(normalizedName) === attempt) {
         this.inFlightAuthAttempts.delete(normalizedName);
@@ -4000,15 +4418,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     const configs = canonicalizeMcpServerNameMap(
       await this.mcpSettingsManager.getMcpServers()
     );
-    const config = configs[normalizedName];
+    const settingsConfig = configs[normalizedName];
 
-    if (!config) {
+    if (!settingsConfig) {
       throw new MetaError('Server not found');
     }
 
     // Check if server is blocked by organization's MCP policy
     const isAllowed =
-      await this.mcpSettingsManager.checkServerAgainstPolicy(config);
+      await this.mcpSettingsManager.checkServerAgainstPolicy(settingsConfig);
     if (!isAllowed) {
       throw new MetaError(
         "Server is not on your organization's allowlist. Contact your admin to allow it.",
@@ -4016,12 +4434,32 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       );
     }
 
-    if (!isRemoteMcpServer(config)) {
+    if (!isRemoteMcpServer(settingsConfig)) {
       throw new MetaError(getI18n().t('common:mcpAuth.httpOnly'));
     }
 
-    if (config.oauth === false) {
+    if (settingsConfig.oauth === false) {
       throw new MetaError('MCP OAuth is disabled for this server');
+    }
+
+    // The sign-in is for the connection the hub builds next, so it takes
+    // the config and credential mode that one settings snapshot gives it.
+    await this.syncConfigWithoutReload(normalizedName);
+    const identity = this.connectionIdentities.get(normalizedName);
+    if (!identity || !isOAuthEnabledRemoteMcpServer(identity.config)) {
+      throw new MetaError('Server configuration not found', {
+        name: normalizedName,
+      });
+    }
+    const config = identity.config;
+    // Only the vault may hold a user server (cloud) credential; a token
+    // stored here would outlive the server in the member's account. A
+    // connection made in the account since the last answer changes no
+    // config, so only asking the vault again here picks it up.
+    if (identity.mode === McpCredentialMode.AccountVault) {
+      this.dropOAuthDriverAndVaultAnswer(normalizedName);
+      if (await this.reconnectWithoutBrowser(normalizedName)) return;
+      throw connectInAccountGuidance(normalizedName);
     }
 
     if (await this.trySilentReconnect(normalizedName, config)) {
@@ -4109,7 +4547,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     let authorized = Promise.withResolvers<void>();
     const driver = this.createOAuthDriver({
       serverName: normalizedName,
-      config,
+      identity,
       showNotifications: true, // Show notifications for user-initiated authentication
       discovery: discovery.requiresAuth ? discovery : undefined,
       configuredOAuth: resolveConfiguredOAuthOptions(normalizedName, config),
@@ -4219,7 +4657,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
             normalizedName,
             this.createOAuthDriver({
               serverName: normalizedName,
-              config,
+              identity,
               discovery: discovery.requiresAuth ? discovery : undefined,
               configuredOAuth: resolveConfiguredOAuthOptions(
                 normalizedName,

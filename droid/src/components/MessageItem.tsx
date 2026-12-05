@@ -36,15 +36,16 @@ import { InlineImages } from '@/components/InlineImages';
 import { MarkdownText } from '@/components/MarkdownText';
 import { OverflowHintText } from '@/components/OverflowHintText';
 import { ParallelHooksDisplay } from '@/components/ParallelHooksDisplay';
-import { measureMarkdownRows } from '@/components/renderMarkdown';
 import {
   highlightSlashCommands,
   TerminalSetupNudgeRow,
 } from '@/components/TerminalSetupNudgeRow';
 import { ThinkingDisplay } from '@/components/ThinkingDisplay';
 import { withoutAgentProfileConnectLinks } from '@/components/tools/implementations/ConnectAppTool';
-import { getDetailedViewWindow } from '@/components/tools/implementations/DefaultTool';
-import { getMissionMessageHeading } from '@/components/tools/implementations/MissionAgentTools';
+import {
+  getMissionMessageBody,
+  getMissionMessageHeading,
+} from '@/components/tools/implementations/MissionAgentTools';
 import {
   HookEventName,
   HookExecutionStatus,
@@ -59,16 +60,13 @@ import { getSettingsService } from '@/services/SettingsService';
 import { getThemeEngine } from '@/theme/ThemeEngine';
 import { isBashResult } from '@/utils/bash-formatting';
 import {
+  MISSION_MESSAGE_PREVIEW_ROWS,
   SPEC_APPROVAL_NOTIFICATION_ID_SUFFIX,
   TOOL_RESULT_INDENT,
 } from '@/utils/constants';
 import { isScriptOutputImagesMessage } from '@/utils/deriveCliMessages';
-import { displayWidth } from '@/utils/displayWidth';
-import { parseMarkdown } from '@/utils/markdown/parser';
-import {
-  getCurrentDocsRoot,
-  getThemedMarkdownConfig,
-} from '@/utils/markdown/themedConfig';
+import { getCenteredRuleDashes } from '@/utils/displayWidth';
+import { getCurrentDocsRoot } from '@/utils/markdown/themedConfig';
 import { assistantMarkdownText } from '@/utils/mentionedImages';
 import {
   getCompactionNoticeLabel,
@@ -114,9 +112,6 @@ function OnboardingResponseRendered({ messageId }: { messageId: string }) {
 const APPROVAL_COMMENT_LABEL_KEY =
   'common:toolDisplay.permission.commentPrefix';
 
-/** A mission message shows this many rendered body rows until Ctrl+O. */
-const MISSION_MESSAGE_PREVIEW_ROWS = 8;
-
 interface MissionMessageBubbleProps {
   /** Who sent it: "From mission orchestrator" or "Received message from api". */
   heading: string;
@@ -135,18 +130,13 @@ function MissionMessageBubble({
   const docsRoot = getCurrentDocsRoot();
   // A peer's message has no length limit, and the preview clips rows only
   // after they are laid out, so both views keep to the Ctrl+O budget.
-  const body = useMemo(() => getDetailedViewWindow(content), [content]);
-  const bodyRows = useMemo(
-    () =>
-      measureMarkdownRows(parseMarkdown(body.displayText), {
-        ...getThemedMarkdownConfig(),
-        maxWidth: contentWidth,
-      }),
-    [activeThemeName, docsRoot, body, contentWidth]
+  const body = useMemo(
+    () => getMissionMessageBody(content, contentWidth),
+    [activeThemeName, docsRoot, content, contentWidth]
   );
   const hiddenRows = isDetailedView
     ? 0
-    : Math.max(0, bodyRows - MISSION_MESSAGE_PREVIEW_ROWS);
+    : Math.max(0, body.rows - MISSION_MESSAGE_PREVIEW_ROWS);
   // A fixed width (not flexGrow) keeps every row short of the last terminal
   // column, so narrowing the terminal never soft-wraps the tint into a
   // second row.
@@ -217,13 +207,12 @@ function CompactionNoticeRule({
   contentWidth: number;
 }) {
   const label = getCompactionNoticeLabel(compactedTokens);
-  const ruleWidth = Math.max(0, contentWidth - displayWidth(label) - 2);
-  const leftWidth = Math.floor(ruleWidth / 2);
+  const { before, after } = getCenteredRuleDashes(contentWidth, label);
   return (
     <Box flexDirection="row" width={contentWidth}>
-      <HorizontalLine width={leftWidth} />
+      <HorizontalLine width={before} />
       <Text color={COLORS.text.muted}> {label} </Text>
-      <HorizontalLine width={ruleWidth - leftWidth} />
+      <HorizontalLine width={after} />
     </Box>
   );
 }

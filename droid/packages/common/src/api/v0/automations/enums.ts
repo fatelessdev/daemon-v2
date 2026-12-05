@@ -163,6 +163,13 @@ export enum AutomationSkippedReason {
    * start also carries `sourceAutomationId` / `sourceRunId`.
    */
   ComputerOffline = 'computer_offline',
+  /**
+   * Another machine reported this local automation, which runs only on the
+   * machine that owns it, so the other machine does not run it. Recorded by
+   * the sync route, one event per other machine, refreshed at most daily
+   * while that machine keeps reporting the automation.
+   */
+  OwnedByAnotherHost = 'owned_by_another_host',
   // Chain dispatch skips (`nextAutomationIds`). Recorded on the *target*
   // automation, once per (source run, target), when the chain dispatcher
   // decided not to start it. None of these is a failed run of the target and

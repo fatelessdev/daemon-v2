@@ -3,6 +3,7 @@ import {
   SESSION_TAG_BTW_FORK,
 } from '@factory/common/session';
 import { DaemonClient, JsonRpcRequestError } from '@factory/daemon-sdk';
+import { ConnectionFailureError } from '@factory/daemon-sdk/session';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn, Metrics } from '@factory/logging';
@@ -58,6 +59,7 @@ import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { getUnclaimedTemplateLaunchSessionIds } from '@/services/machines/TemplateComputerLaunch';
 import type { MachineEntry } from '@/services/machines/types';
 import {
+  describeFailure,
   isTaskTemplateComputer,
   isTaskTemplateMachine,
 } from '@/services/machines/utils';
@@ -240,9 +242,10 @@ function hasOtherListedDroids(sessionId: string, machineId: string): boolean {
 
 /**
  * The droid's sessions on the machine's daemon, itself and its subagents, and
- * whether the daemon holds any other session, archived ones included. A
- * listing past one page counts as holding others, since the daemon's paging
- * can skip sessions.
+ * whether the daemon holds any other session, archived ones included. The
+ * page is strict, so the sessions checked stay within the limit even when many
+ * share its last instant; a listing past it counts as holding others, since
+ * the sessions past it are never read.
  */
 async function readComputerSessions(
   sessionId: string,
@@ -252,6 +255,7 @@ async function readComputerSessions(
   const { sessions, hasMore } = await controller.listAvailableSessions({
     includeArchived: true,
     limit: TEMPLATE_COMPUTER_SESSION_LIMIT,
+    strictPage: {},
   });
   const { own, other } = partitionByDroid(
     sessionId,
@@ -632,12 +636,18 @@ export async function connectRemoteMachine(
     await getMachineInventory().ensureReady(machineId);
     return undefined;
   } catch (error) {
+    const readiness =
+      error instanceof MachineReadinessError ? error : undefined;
+    const failure = readiness ? readiness.cause : error;
     logWarn('[DroidsView] Could not connect to a machine', {
       machineId,
-      cause: error,
+      reason: readiness?.reason,
+      failureReason:
+        failure instanceof ConnectionFailureError ? failure.reason : undefined,
+      ...(failure !== undefined && describeFailure(failure)),
     });
-    return error instanceof MachineReadinessError
-      ? getMachineReadinessErrorMessage(error, name)
+    return readiness
+      ? getMachineReadinessErrorMessage(readiness, name)
       : getMachineOfflineMessage(machine?.kind, name, error);
   }
 }

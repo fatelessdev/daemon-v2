@@ -16,6 +16,7 @@ import {
   LLMUnknownError,
   isContentModerationCode,
   isContentModerationMessage,
+  isNonRetryableClientStatus,
   isQuotaExhaustedError,
   mapStreamReaderError,
   extractUpstreamRequestIdFromError,
@@ -24,14 +25,8 @@ import { OpenAI } from '../../openai-reexport';
 import { getChatGptPlanApiErrorCode } from './chatgpt-plan/utils';
 import { throwMappedOpenAIChunkError } from './throwMappedOpenAIChunkError';
 
-/**
- * Code an OpenAI-compatible gateway streams when its own HTTP/2 connection to
- * the upstream provider resets mid-response.
- */
-const UPSTREAM_HTTP2_STREAM_ERROR_CODE = 'upstream_http2_stream_error';
-
 type OpenAIResponsesErrorDetails = {
-  message: string;
+  message?: string;
   code?: string;
   type?: string;
   param?: string | null;
@@ -39,45 +34,195 @@ type OpenAIResponsesErrorDetails = {
   requestId?: string;
 };
 
+type TransientResponsesErrorKind =
+  | 'throttling'
+  | 'overloaded'
+  | 'stream'
+  | 'gateway-stream-reset'
+  | 'internal';
+
+// Single lowercase lookup table for statusless transient stream/gateway codes.
+// `overloaded` (LLMOverloadedError, e.g. FAC-19787 `server_is_overloaded`) and
+// `internal` (LLMInternalError, e.g. CL-668 `server_error`) trigger managed
+// provider rotation via `isProviderCapacityError`; `stream` (LLMStreamError)
+// and `gateway-stream-reset` (LLMGatewayStreamResetError) retry on the default
+// budget without rotating; `throttling` (e.g. xAI `rate_limit_exceeded` and
+// gateway queue/concurrency limits) maps to `LLMThrottlingError`.
+const TRANSIENT_RESPONSES_CODE_KINDS = new Map<
+  string,
+  TransientResponsesErrorKind
+>([
+  // Throttling
+  ['rate_limit_exceeded', 'throttling'],
+  ['gateway_concurrency_limit', 'throttling'],
+  ['gateway_queue_full', 'throttling'],
+  ['queue_full', 'throttling'],
+  ['no_capacity', 'throttling'],
+  ['too_many_requests', 'throttling'],
+  ['model_cooldown', 'throttling'],
+  // Overloaded (rotates managed provider)
+  ['service_unavailable', 'overloaded'],
+  ['service_unavailable_error', 'overloaded'],
+  ['server_is_overloaded', 'overloaded'],
+  ['overloaded_error', 'overloaded'],
+  ['upstream_unavailable', 'overloaded'],
+  ['upstream_down', 'overloaded'],
+  // Gateway stream reset (mid-response upstream connection break; shares class and replay cap)
+  ['upstream_http2_stream_error', 'gateway-stream-reset'],
+  ['upstream_stream_read_error', 'gateway-stream-reset'],
+  // Stream (retries on default budget without rotating managed provider)
+  ['stream_timeout', 'stream'],
+  ['stream_incomplete', 'stream'],
+  ['stream_error', 'stream'],
+  ['upstream_error', 'stream'],
+  ['api_error', 'stream'],
+  // Internal (rotates managed provider)
+  ['internal_server_error', 'internal'],
+  ['internalservererror', 'internal'],
+  ['server_error', 'internal'],
+  ['bad_gateway', 'internal'],
+  ['gateway_timeout', 'internal'],
+  ['upstream_timeout', 'internal'],
+]);
+
+const PERMANENT_RESPONSES_CODES = new Set([
+  'invalid_request',
+  'invalid_request_error',
+  'invalid_prompt',
+  'previous_response_not_found',
+  'context_length_exceeded',
+]);
+
+function classifyTransientResponsesCode(
+  codeOrType: string | undefined
+): TransientResponsesErrorKind | undefined {
+  if (!codeOrType) return undefined;
+  return TRANSIENT_RESPONSES_CODE_KINDS.get(codeOrType.toLowerCase());
+}
+
+function isPermanentResponsesCode(code: string): boolean {
+  return (
+    PERMANENT_RESPONSES_CODES.has(code.toLowerCase()) ||
+    isQuotaExhaustedError({ code })
+  );
+}
+
+function mapTransientKindToLLMError({
+  kind,
+  errorMessage,
+  cause,
+}: {
+  kind: TransientResponsesErrorKind;
+  errorMessage: string;
+  cause: MetaError;
+}): LLMError {
+  switch (kind) {
+    case 'throttling':
+      return new LLMThrottlingError({
+        message: errorMessage,
+        cause,
+      });
+    case 'overloaded':
+      return new LLMOverloadedError({ cause });
+    case 'stream':
+      return new LLMStreamError({ cause });
+    case 'gateway-stream-reset':
+      return new LLMGatewayStreamResetError({ cause });
+    case 'internal':
+      return new LLMInternalError({ cause });
+    default: {
+      const unreachable: never = kind;
+      return unreachable;
+    }
+  }
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0
+    ? value
+    : undefined;
+}
+
+const OpenAIErrorEventDetailsSchema = z
+  .object({
+    message: z.string().optional().catch(undefined),
+    code: z.string().nullable().optional().catch(undefined),
+    type: z.string().optional().catch(undefined),
+    param: z.string().nullable().optional().catch(undefined),
+    status: z.number().optional().catch(undefined),
+  })
+  .passthrough();
+
+const OpenAIResponseFailedErrorFieldSchema = z
+  .union([OpenAIErrorEventDetailsSchema, z.string()])
+  .nullable()
+  .optional()
+  .catch(undefined);
+
+const OpenAIResponseFailedSchema = z
+  .object({
+    status: z.number().optional().catch(undefined),
+    error: OpenAIResponseFailedErrorFieldSchema,
+    response: z
+      .object({
+        error: OpenAIResponseFailedErrorFieldSchema,
+        incomplete_details: z
+          .object({
+            reason: z.string().nullable().optional().catch(undefined),
+          })
+          .passthrough()
+          .nullable()
+          .optional()
+          .catch(undefined),
+      })
+      .passthrough()
+      .nullable()
+      .optional()
+      .catch(undefined),
+  })
+  .passthrough();
+
+/**
+ * Parses a `response.failed` chunk (nested `response.error`, top-level
+ * `chunk.error` on WebSocket/direct transports, string error payloads, or
+ * `response.incomplete_details.reason`). Note: on SSE streams read through the
+ * OpenAI SDK, top-level `data.error` is intercepted by the SDK and reaches
+ * `mapOpenAIAPIErrorToLLMError` instead.
+ */
 function parseOpenAIResponseFailedError(
   chunk: unknown
 ): OpenAIResponsesErrorDetails {
-  if (typeof chunk !== 'object' || chunk === null) {
-    return { message: 'OpenAI response failed' };
+  const parsed = OpenAIResponseFailedSchema.safeParse(chunk);
+  if (!parsed.success) {
+    return {};
   }
 
-  const chunkObj = chunk as Record<string, unknown>;
-  const response =
-    typeof chunkObj.response === 'object' && chunkObj.response !== null
-      ? (chunkObj.response as Record<string, unknown>)
+  const { response, error: topLevelError, status: chunkStatus } = parsed.data;
+  const nestedErrorObj =
+    response?.error && typeof response.error === 'object'
+      ? response.error
       : undefined;
-  const responseError =
-    response && typeof response.error === 'object' && response.error !== null
-      ? (response.error as Record<string, unknown>)
+  const topLevelErrorObj =
+    topLevelError && typeof topLevelError === 'object'
+      ? topLevelError
       : undefined;
+  const responseError = nestedErrorObj ?? topLevelErrorObj;
 
   const message =
-    typeof responseError?.message === 'string'
-      ? responseError.message
-      : 'OpenAI response failed';
+    asNonEmptyString(responseError?.message) ??
+    asNonEmptyString(response?.error) ??
+    asNonEmptyString(topLevelError) ??
+    asNonEmptyString(response?.incomplete_details?.reason);
   const code =
     typeof responseError?.code === 'string' ? responseError.code : undefined;
   const type =
     typeof responseError?.type === 'string' ? responseError.type : undefined;
   const param =
     typeof responseError?.param === 'string' ? responseError.param : null;
+  const status = responseError?.status ?? chunkStatus;
 
-  return { message, code, type, param };
+  return { message, code, type, param, status };
 }
-
-const OpenAIErrorEventDetailsSchema = z
-  .object({
-    message: z.string().optional(),
-    code: z.string().nullable().optional(),
-    type: z.string().optional(),
-    param: z.string().nullable().optional(),
-  })
-  .passthrough();
 
 // Responses WebSocket frames nest the details under `error`; SSE frames from
 // Fireworks, xAI and OpenAI carry them flat on the event itself.
@@ -91,10 +236,9 @@ const OpenAIResponsesErrorEventSchema = OpenAIErrorEventDetailsSchema.extend({
 function parseOpenAIResponsesErrorEvent(
   chunk: unknown
 ): OpenAIResponsesErrorDetails {
-  const defaultMessage = 'OpenAI stream error event';
   const result = OpenAIResponsesErrorEventSchema.safeParse(chunk);
   if (!result.success) {
-    return { message: defaultMessage };
+    return {};
   }
 
   const { status } = result.data;
@@ -107,7 +251,7 @@ function parseOpenAIResponsesErrorEvent(
   const param = typeof error.param === 'string' ? error.param : null;
 
   return {
-    message: error.message ?? defaultMessage,
+    message: asNonEmptyString(error.message),
     code,
     type,
     param,
@@ -122,7 +266,7 @@ function parseOpenAIAPIError(
   error: InstanceType<typeof OpenAI.APIError>
 ): OpenAIResponsesErrorDetails {
   return {
-    message: error.message,
+    message: asNonEmptyString(error.message),
     code: typeof error.code === 'string' ? error.code : undefined,
     // The SDK throws flat SSE `event: error` frames with the event name as
     // `type`, which is not an error classification.
@@ -147,122 +291,108 @@ function mapResponsesErrorDetailsToLLMError({
 }): LLMError {
   const { message, code, type, param, status } = details;
 
-  if (isContentModerationCode(code) || isContentModerationMessage(message)) {
+  if (
+    isContentModerationCode(code) ||
+    (message !== undefined && isContentModerationMessage(message))
+  ) {
     return new LLMContentModerationError({ cause });
   }
 
   const providerCode = code;
-  // OpenAI-compatible endpoints can send transient failures inside a 200
-  // stream with no HTTP status. Only these explicit semantic codes qualify;
-  // an HTTP client rejection remains authoritative even if the body disagrees.
-  const transientCode = providerCode ?? type;
-  const isServiceUnavailable =
-    transientCode === 'service_unavailable' ||
-    transientCode === 'service_unavailable_error';
-  if (isServiceUnavailable || transientCode === 'internal_server_error') {
-    if (
-      status !== undefined &&
-      status >= 400 &&
-      status < 500 &&
-      status !== 429
-    ) {
-      return new LLMInvalidRequestError({
-        message: `${status} ${messagePrefix}`,
-        cause: new MetaError('OpenAI stream error'),
-      }).withLocalDiagnosticMessage(message);
-    }
-    if (status === undefined || status < 400) {
-      const safeCause = new MetaError('OpenAI stream error');
-      const mapped = isServiceUnavailable
-        ? new LLMOverloadedError({ cause: safeCause })
-        : new LLMInternalError({ cause: safeCause });
-      return mapped.withLocalDiagnosticMessage(message);
-    }
-  }
+  const attachLocalDiagnostic = <T extends LLMError>(err: T): T =>
+    message ? err.withLocalDiagnosticMessage(message) : err;
 
-  // OpenAI's Responses API returns semantic, non-numeric codes for
-  // provider-capacity and context-length conditions. Map them to the
-  // correct LLM error classes so retry/backoff and dashboards reflect
-  // the true failure mode (FAC-19787).
-  if (providerCode === 'server_is_overloaded') {
-    return new LLMOverloadedError({ cause });
-  }
   if (providerCode === 'context_length_exceeded') {
-    return new LLMContextLengthExceededError({ cause });
-  }
-  // xAI streams rate limits as a semantic code with no HTTP status.
-  if (providerCode === 'rate_limit_exceeded') {
-    return new LLMThrottlingError({
-      message: `${messagePrefix} (code: ${providerCode})`,
-      cause,
-    });
-  }
-  // Bedrock (and OpenAI) emit transient internal failures mid-stream as
-  // events whose non-numeric `server_error` code/type would otherwise
-  // fall through to the invalid-request branch below and be treated as
-  // deterministic, non-rotatable failures. Map to `LLMInternalError` so
-  // the turn is retried and the OpenAI proxy provider is rotated (CL-668).
-  if (providerCode === 'server_error' || type === 'server_error') {
-    return new LLMInternalError({ cause });
+    return attachLocalDiagnostic(new LLMContextLengthExceededError({ cause }));
   }
 
-  // The gateway's upstream connection broke; the request itself was valid.
-  // A frame that carries a status keeps the status handling below.
-  if (
-    providerCode === UPSTREAM_HTTP2_STREAM_ERROR_CODE &&
-    status === undefined
-  ) {
-    return new LLMGatewayStreamResetError({
-      cause: new MetaError('OpenAI stream error'),
-    }).withLocalDiagnosticMessage(message);
-  }
+  const hasExplicitHttpErrorStatus = status !== undefined && status >= 400;
 
-  if (
-    codelessErrorKind === 'stream' &&
-    !providerCode &&
-    !type &&
-    status === undefined
-  ) {
-    return new LLMStreamError({ cause });
+  // OpenAI-compatible endpoints and gateways send transient failures inside a
+  // 200 stream with no HTTP error status (e.g. `gateway_concurrency_limit`,
+  // `gateway_queue_full`, `upstream_stream_read_error`, `upstream_error`,
+  // `api_error`, `service_unavailable`). Explicit HTTP error statuses (>= 400)
+  // always take precedence below; otherwise classify `code` first and fall back
+  // to `type` when `code` is absent, or when `type === 'server_error'` (CL-668)
+  // alongside a non-numeric, non-permanent `code`.
+  if (!hasExplicitHttpErrorStatus) {
+    const codeTransientKind = classifyTransientResponsesCode(providerCode);
+    const fallbackToServerErrorType =
+      providerCode !== undefined &&
+      !/^\d+$/.test(providerCode) &&
+      !isPermanentResponsesCode(providerCode) &&
+      type?.toLowerCase() === 'server_error';
+    const transientSource: 'code' | 'type' = codeTransientKind
+      ? 'code'
+      : 'type';
+    const transientIdentifier = codeTransientKind
+      ? providerCode
+      : providerCode === undefined || fallbackToServerErrorType
+        ? type
+        : undefined;
+    const transientKind =
+      codeTransientKind ?? classifyTransientResponsesCode(transientIdentifier);
+
+    if (transientKind && transientIdentifier) {
+      const safeCause = new MetaError('OpenAI stream error');
+      const errorMessage =
+        transientSource === 'code'
+          ? `${messagePrefix} (code: ${transientIdentifier})`
+          : `${messagePrefix} (${transientIdentifier})`;
+      const mapped = mapTransientKindToLLMError({
+        kind: transientKind,
+        errorMessage,
+        cause: safeCause,
+      });
+      return message
+        ? mapped.withLocalDiagnosticMessage(`${errorMessage}: ${message}`)
+        : mapped;
+    }
+
+    if (codelessErrorKind === 'stream' && !providerCode && !type) {
+      return attachLocalDiagnostic(new LLMStreamError({ cause }));
+    }
   }
 
   const isSemanticInvalidRequest =
     type && !['server_error', 'error'].includes(type);
-  const statusCode = status === undefined ? undefined : String(status);
+  const statusCode = hasExplicitHttpErrorStatus ? String(status) : undefined;
   const numericProviderCode =
     providerCode !== undefined && /^\d+$/.test(providerCode)
       ? providerCode
       : undefined;
-  const numericClassificationCode = numericProviderCode ?? statusCode;
-  const errorMessage = isSemanticInvalidRequest
-    ? `${messagePrefix} (${type})`
-    : providerCode
-      ? numericProviderCode
-        ? `${providerCode} ${message}`
-        : `${messagePrefix} (code: ${providerCode})`
-      : statusCode
-        ? `${statusCode} ${message}`
-        : `${messagePrefix}: ${message}`;
-
-  // Recovery matchers read the provider's own words, which a semantic-code
-  // summary leaves out; they stay in the local diagnostic only.
-  const diagnosticMessage = errorMessage.includes(message)
-    ? errorMessage
-    : `${errorMessage}: ${message}`;
+  const numericClassificationCode = statusCode ?? numericProviderCode;
 
   if (!numericClassificationCode) {
-    return new LLMInvalidRequestError({
+    // Public `error.message` uses only fixed text and bounded facts (code/type)
+    // so raw provider text never leaks into telemetry labels; provider text
+    // stays in the local diagnostic message only.
+    const errorMessage = isSemanticInvalidRequest
+      ? `${messagePrefix} (${type})`
+      : providerCode
+        ? `${messagePrefix} (code: ${providerCode})`
+        : messagePrefix;
+    const diagnosticMessage = message
+      ? `${errorMessage}: ${message}`
+      : undefined;
+    const err = new LLMInvalidRequestError({
       message: errorMessage,
       cause,
-    }).withLocalDiagnosticMessage(diagnosticMessage);
+    });
+    return diagnosticMessage
+      ? err.withLocalDiagnosticMessage(diagnosticMessage)
+      : err;
   }
 
   const telemetrySafeMessage = `${numericClassificationCode} ${messagePrefix}`;
+  const diagnosticMessage = message
+    ? `${numericClassificationCode} ${message}`
+    : undefined;
   const quotaDetails = isQuotaExhaustedError({ code })
     ? { code }
     : isQuotaExhaustedError({ type })
       ? { type }
-      : isQuotaExhaustedError({ message })
+      : message && isQuotaExhaustedError({ message })
         ? { type: 'billing_error' }
         : undefined;
   const errorEvent: OpenAI.Responses.ResponseErrorEvent = {
@@ -274,11 +404,15 @@ function mapResponsesErrorDetailsToLLMError({
     ...(quotaDetails ? { error: quotaDetails } : {}),
   };
 
-  if (numericClassificationCode === '400') {
-    return new LLMInvalidRequestError({
+  const numericStatus = Number(numericClassificationCode);
+  if (isNonRetryableClientStatus(numericStatus)) {
+    const err = new LLMInvalidRequestError({
       message: telemetrySafeMessage,
       cause: errorEvent,
-    }).withLocalDiagnosticMessage(diagnosticMessage);
+    });
+    return diagnosticMessage
+      ? err.withLocalDiagnosticMessage(diagnosticMessage)
+      : err;
   }
 
   try {
@@ -288,7 +422,9 @@ function mapResponsesErrorDetailsToLLMError({
       logWarn('[LLM] Failed to map OpenAI error event to LLM error', { error });
       return new LLMUnknownError({ cause: error });
     }
-    return error.withLocalDiagnosticMessage(diagnosticMessage);
+    return diagnosticMessage
+      ? error.withLocalDiagnosticMessage(diagnosticMessage)
+      : error;
   }
 }
 

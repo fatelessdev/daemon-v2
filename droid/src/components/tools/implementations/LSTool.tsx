@@ -14,7 +14,7 @@ import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import type { TranscriptViewLevel } from '@/utils/enums';
 import { getToolErrorMessage } from '@/utils/error-messages';
-import { describeStoredSearchBody } from '@/utils/explorationResults';
+import { describeSearchResultBody } from '@/utils/explorationResults';
 import { getOverflowHintKey } from '@/utils/transcriptView';
 import { truncateFilePath } from '@/utils/truncate';
 
@@ -61,12 +61,11 @@ export const LSTool: ToolComponent = {
       result,
       isError,
       showResult: showInputOnlyResult,
-      describeResult: isScriptOwned
-        ? (text) =>
-            describeStoredSearchBody(TOOL_LLM_ID_LS, input, text, {
-              all: listAllResults,
-            })
-        : undefined,
+      describeResult: () =>
+        describeSearchResultBody(TOOL_LLM_ID_LS, input, result, {
+          isScriptOwned,
+          all: listAllResults,
+        }),
       contentWidth,
     });
   },

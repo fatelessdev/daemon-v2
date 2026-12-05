@@ -78,3 +78,15 @@ export function configureDaemonAgentHostFactory(
 export function getDaemonAgentHostFactory(): Promise<DroidAgentHostFactory> {
   return factory;
 }
+
+/**
+ * The Task subagents a session started, from this machine's Task ledger,
+ * which loads on first use rather than at daemon startup.
+ */
+export async function listSubagentSessionIds(
+  parentSessionId: string
+): Promise<string[]> {
+  const { getTaskSubagentSessionIds } =
+    await import('@/services/task-invocations/taskInvocationStore');
+  return getTaskSubagentSessionIds(parentSessionId);
+}

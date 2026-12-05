@@ -20,10 +20,64 @@ import { isPluginOrigin } from './SettingsParsing';
 
 import type {
   McpServerAttribution,
+  McpServerIdentities,
   McpServerOwner,
   McpSettingsProvider,
   PluginMcpServerNamesByLayer,
+  SettingsAttributionLevel,
 } from './types';
+
+interface McpServerRows {
+  rows: Record<string, McpServerAttribution>;
+  /** The organization MCP servers, by the key that ignores case. */
+  orgMcpServerNames: Map<string, string>;
+}
+
+const USER_CLOUD_MCP_SERVER_READ_ONLY_MESSAGE =
+  'A user server (cloud) can be changed only in your Factory account';
+
+/**
+ * Whether a member can remove the row from this device: only an entry of
+ * their own user settings. A user server (cloud) is removed in the account.
+ */
+export function canMemberRemoveMcpServer(row: McpServerAttribution): boolean {
+  return (
+    row.source === SettingsLevel.User &&
+    !row.isManaged &&
+    row.origin !== SettingsOrigin.UserCloud
+  );
+}
+
+/**
+ * Whether a member can turn the row's tools on or off. A change writes a
+ * user-level copy, which an organization row would hide and which would
+ * replace a user server (cloud) on this device.
+ */
+export function canMemberChangeMcpServerTools(
+  row: Pick<McpServerAttribution, 'source' | 'origin'>
+): boolean {
+  return (
+    row.source !== SettingsLevel.Org && row.origin !== SettingsOrigin.UserCloud
+  );
+}
+
+/**
+ * Throws for an owner whose tools a member cannot change, because callers
+ * such as McpService treat only a thrown error as a failed toggle. A
+ * user-level copy of an organization row would be shadowed by it; one of a
+ * user server (cloud) would replace it on this device and stop later changes
+ * in the account from reaching it.
+ */
+function assertMemberCanChangeMcpServerTools(
+  owner: McpServerOwner | undefined
+): void {
+  if (!owner || canMemberChangeMcpServerTools(owner)) return;
+  throw new MetaError(
+    owner.origin === SettingsOrigin.UserCloud
+      ? USER_CLOUD_MCP_SERVER_READ_ONLY_MESSAGE
+      : 'Organization MCP server tools cannot be changed'
+  );
+}
 
 function isPluginMcpLayer(
   level: SettingsLevel
@@ -120,9 +174,54 @@ export class McpSettingsManager {
     return updates;
   }
 
+  /**
+   * The servers this manager reports, out of every resolved one. Both
+   * `getMcpServers` and `getMcpServerIdentities` apply it, so a narrowed
+   * view holds for both.
+   */
+  protected selectMcpServers(
+    servers: Record<string, McpServerConfig>
+  ): Record<string, McpServerConfig> {
+    return servers;
+  }
+
   async getMcpServers(): Promise<Record<string, McpServerConfig>> {
     const resolved = await this.settingsProvider.getResolvedSettings();
-    return McpSettingsManager.canonicalizeServers(resolved.mcp?.mcpServers);
+    return this.selectMcpServers(
+      McpSettingsManager.canonicalizeServers(resolved.mcp?.mcpServers)
+    );
+  }
+
+  /**
+   * The servers, the MCP policy, and the owner of every server and of each
+   * of `names`, from one settings snapshot. The owner decides where a
+   * server's credentials come from, and separate reads can straddle a
+   * settings change, pairing a config with the owner of another version.
+   */
+  async getMcpServerIdentities(
+    names: readonly string[] = []
+  ): Promise<McpServerIdentities> {
+    const { snapshot, hierarchy } =
+      await this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy();
+    const servers = this.selectMcpServers(
+      McpSettingsManager.canonicalizeServers(snapshot.settings.mcp?.mcpServers)
+    );
+    const rows = McpSettingsManager.buildMcpServerRows(hierarchy);
+    const owners = new Map<string, McpServerOwner | undefined>();
+    for (const name of [...Object.keys(servers), ...names]) {
+      const normalizedName = normalizeServerName(name);
+      if (!owners.has(normalizedName)) {
+        owners.set(
+          normalizedName,
+          McpSettingsManager.findOwner(rows, normalizedName)
+        );
+      }
+    }
+    return {
+      servers,
+      mcpPolicy: snapshot.settings.general?.mcpPolicy,
+      owners,
+    };
   }
 
   private static filterEnabledServers(
@@ -218,17 +317,16 @@ export class McpSettingsManager {
     return resolved.general?.mcpPolicy;
   }
 
-  /**
-   * The MCP rows of the levels the resolver merged, and the organization MCP
-   * servers among them by the key that ignores case.
-   */
-  private async readMcpServerRows(): Promise<{
-    rows: Record<string, McpServerAttribution>;
-    orgMcpServerNames: Map<string, string>;
-  }> {
+  /** The MCP rows of the levels the resolver merged. */
+  private async readMcpServerRows(): Promise<McpServerRows> {
     const { hierarchy } =
       await this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy();
+    return McpSettingsManager.buildMcpServerRows(hierarchy);
+  }
 
+  private static buildMcpServerRows(
+    hierarchy: readonly SettingsAttributionLevel[]
+  ): McpServerRows {
     const sources = Object.create(null) as Record<
       string,
       { level: SettingsLevel; origin: SettingsOrigin }
@@ -236,6 +334,7 @@ export class McpSettingsManager {
     const folderPaths = Object.create(null) as Record<string, string>;
     const hasOrg = new Set<string>();
     const hasFolderOrProject = new Set<string>();
+    const hasUserCloud = new Set<string>();
     const orgMcpServerNames = new Map<string, string>();
 
     for (const { level, origin, settings, folderPath } of hierarchy) {
@@ -259,6 +358,10 @@ export class McpSettingsManager {
           hasFolderOrProject.add(normalizedName);
         }
 
+        if (origin === SettingsOrigin.UserCloud) {
+          hasUserCloud.add(normalizedName);
+        }
+
         if (origin === SettingsOrigin.OrgRemote) {
           orgMcpServerNames.set(
             toOrgMcpServerNameKey(normalizedName),
@@ -278,6 +381,13 @@ export class McpSettingsManager {
           memberCanToggle:
             source !== SettingsLevel.Org || orgMcpServers.has(name),
         };
+        if (
+          origin !== SettingsOrigin.UserCloud &&
+          source !== SettingsLevel.Org &&
+          hasUserCloud.has(name)
+        ) {
+          entry.overridesUserCloudServer = true;
+        }
 
         const folderPath = folderPaths[name];
         if (source === SettingsLevel.Folder && folderPath) {
@@ -303,25 +413,23 @@ export class McpSettingsManager {
    * an organization row owns would change nothing a member can see.
    */
   async getMcpServerOwner(name: string): Promise<McpServerOwner | undefined> {
-    const [owner] = await this.getMcpServerOwners([name]);
-    return owner;
+    return McpSettingsManager.findOwner(
+      await this.readMcpServerRows(),
+      normalizeServerName(name)
+    );
   }
 
-  /** `getMcpServerOwner` for each of `names`, from one read of the rows. */
-  async getMcpServerOwners(
-    names: readonly string[]
-  ): Promise<Array<McpServerOwner | undefined>> {
-    const { rows, orgMcpServerNames } = await this.readMcpServerRows();
-    return names.map((name) => {
-      const normalizedName = normalizeServerName(name);
-      const ownerName = Object.hasOwn(rows, normalizedName)
-        ? normalizedName
-        : orgMcpServerNames.get(toOrgMcpServerNameKey(normalizedName));
-      const row = ownerName === undefined ? undefined : rows[ownerName];
-      return row && ownerName !== undefined
-        ? { ...row, name: ownerName }
-        : undefined;
-    });
+  private static findOwner(
+    { rows, orgMcpServerNames }: McpServerRows,
+    normalizedName: string
+  ): McpServerOwner | undefined {
+    const ownerName = Object.hasOwn(rows, normalizedName)
+      ? normalizedName
+      : orgMcpServerNames.get(toOrgMcpServerNameKey(normalizedName));
+    const row = ownerName === undefined ? undefined : rows[ownerName];
+    return row && ownerName !== undefined
+      ? { ...row, name: ownerName }
+      : undefined;
   }
 
   async getMcpConfigSources(): Promise<Record<string, SettingsLevel>> {
@@ -417,6 +525,12 @@ export class McpSettingsManager {
       : getMcpServerNameAliases(normalizedName, currentServers);
 
     if (aliases.length === 0) {
+      // A client that predates user servers (cloud) sees one as a user row
+      // and offers Remove, so say why instead of reporting it missing.
+      const owner = await this.getMcpServerOwner(normalizedName);
+      if (owner?.origin === SettingsOrigin.UserCloud) {
+        throw new MetaError(USER_CLOUD_MCP_SERVER_READ_ONLY_MESSAGE);
+      }
       return false;
     }
 
@@ -466,11 +580,13 @@ export class McpSettingsManager {
       return false;
     }
 
-    const { source, memberCanToggle } = info;
+    const { source, origin, memberCanToggle } = info;
     if (!memberCanToggle) {
       throw new MetaError('Cannot modify MCP servers at org level');
     }
-    if (source === SettingsLevel.Org) {
+    // A user-level copy would replace the user server (cloud) on this device
+    // and stop later changes in the account from reaching it.
+    if (source === SettingsLevel.Org || origin === SettingsOrigin.UserCloud) {
       await this.setOrgMcpServerTurnedOff(normalizedName, disabled);
       return true;
     }
@@ -730,12 +846,7 @@ export class McpSettingsManager {
     normalizedServerName: string
   ): Promise<boolean> {
     const owner = await this.getMcpServerOwner(normalizedServerName);
-    // A user-level copy of an organization row would be shadowed by it, so
-    // tool changes have nowhere to go. Throw, because callers such as
-    // McpService treat only a thrown error as a failed toggle.
-    if (owner?.source === SettingsLevel.Org) {
-      throw new MetaError('Organization MCP server tools cannot be changed');
-    }
+    assertMemberCanChangeMcpServerTools(owner);
 
     const userSettings = await this.settingsProvider.getLevelSettings(
       SettingsLevel.User
@@ -758,6 +869,16 @@ export class McpSettingsManager {
     const serverConfig = allServers[normalizedServerName];
 
     if (!serverConfig) {
+      return false;
+    }
+
+    // A file edit while the settings above were read can remove the entry
+    // that owned the name and expose another row, such as a user server
+    // (cloud), whose config was then read. Only a config read under the
+    // checked owner is copied.
+    const current = await this.getMcpServerOwner(normalizedServerName);
+    assertMemberCanChangeMcpServerTools(current);
+    if (current?.source !== sourceLevel || current.origin !== owner?.origin) {
       return false;
     }
 

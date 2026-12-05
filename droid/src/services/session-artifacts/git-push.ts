@@ -13,7 +13,7 @@ import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import {
   git,
-  scopeGitPushes,
+  scopeGitSubcommand,
 } from '@/tools/executors/client/shell/git-scope-planner';
 import type { ScopedGitPush } from '@/tools/executors/client/shell/types';
 import { recordSessionGitBranch } from '@/tools/executors/client/trackGitOperations';
@@ -230,7 +230,7 @@ export async function recordGitPushes({
     if (!reports.some((report) => report.branches.length > 0)) {
       return;
     }
-    const pushes = await scopeGitPushes(command, cwd);
+    const pushes = await scopeGitSubcommand('push', command, cwd);
     const attributed = attributeReports(reports, pushes);
     for (const { report } of attributed) {
       const remote = parsePullRequestRemote(

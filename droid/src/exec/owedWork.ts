@@ -48,6 +48,7 @@ import { isWorkstreamWakeDeadlineArmed } from '@/services/ambient/workstreamWake
 import {
   buildBackgroundExecuteCompletionTurnId,
   buildBackgroundExecuteStillRunningReminder,
+  deliverBackgroundExecuteCompletion,
   describeBackgroundLifetime,
   formatWakeDuration,
   getBackgroundExecuteKeepAliveDeadlineMs,
@@ -61,6 +62,7 @@ import { getConversationStateManager } from '@/services/ConversationStateManager
 import { queueSessionTurn } from '@/services/daemon/sessionTurnDelivery';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import {
+  BackgroundExecuteStoppedBy,
   OwedCompletionReminderCause,
   OwedCompletionWakeState,
 } from '@/services/enums';
@@ -766,6 +768,41 @@ export function countOwedBackgroundWork(sessionId: string): number {
       childrenOweTurn(sessionId) ? 1 : 0
     ) +
     (isWorkstreamWakeDeadlineArmed(sessionId) ? 1 : 0)
+  );
+}
+
+/**
+ * Tells a session that was just loaded about each of its background Execute
+ * commands that was running when Droid stopped to restart on an update,
+ * through the completion turn the stopped process owed the session. The
+ * turn runs for no caller: whoever loads the session did not start the
+ * command.
+ */
+export function deliverUpdateStopExecuteCompletions(sessionId: string): void {
+  backgroundProcessTracker.deliverUpdateStopCompletions(
+    sessionId,
+    async ({ toolUseId }) => {
+      await deliverBackgroundExecuteCompletion({
+        client: getTuiDaemonAdapter(),
+        parentSessionId: sessionId,
+        toolCallId: toolUseId,
+        // The store is writable from inside an Execute sandbox, so a path
+        // read from it is not the host's to open.
+        outputFile: undefined,
+        // The process that would have read the exit is the one that stopped.
+        exitStatus: { kind: 'unknown' },
+        // Nor did it record whether its kill found the command still running.
+        stoppedBy: BackgroundExecuteStoppedBy.UnknownAtUpdateStop,
+        asSystemReminder: false,
+        admit: () =>
+          backgroundProcessTracker.isCompletionOwed(sessionId, toolUseId),
+        onAdmitted: () =>
+          backgroundProcessTracker.markOwedCompletionQueued({
+            sessionId,
+            toolUseId,
+          }),
+      });
+    }
   );
 }
 

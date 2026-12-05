@@ -1,9 +1,6 @@
 import { Text, Box } from 'ink';
 
-import {
-  toolResultDisplayText,
-  toolResultLineText,
-} from '@factory/utils/messages';
+import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { renderInputOnlyDetailedToolOutput } from '@/components/tools/InputOnlyDetailedToolOutput';
@@ -13,6 +10,7 @@ import {
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { countReadLines } from '@/utils/text-utils';
 import { truncateFilePath } from '@/utils/truncate';
 
 export const ReadTool: ToolComponent = {
@@ -75,7 +73,7 @@ export const ReadTool: ToolComponent = {
     });
   },
 
-  renderResult({ input: _input, result, isError }: ToolComponentProps) {
+  renderResult({ input, result, isError }: ToolComponentProps) {
     if (isError) {
       return (
         <Box flexDirection="column">
@@ -84,12 +82,12 @@ export const ReadTool: ToolComponent = {
       );
     }
 
-    const resultText = toolResultLineText(result);
+    const resultText = toolResultText(result);
     if (!resultText.trim()) {
       return null;
     }
 
-    const lines = resultText.split('\n').length;
+    const lines = countReadLines(resultText, input.limit, false);
 
     return (
       <Box flexDirection="column">
@@ -120,7 +118,7 @@ export const ReadTool: ToolComponent = {
       return errorStr;
     }
 
-    const text = toolResultLineText(result);
+    const text = toolResultText(result);
     // Check if output was truncated - now includes line count information
     const truncatedMatch = text.match(
       /\[Truncated\. Showing first \d+k characters out of (\d+) \((\d+) lines out of (\d+)\)\]/
@@ -142,7 +140,7 @@ export const ReadTool: ToolComponent = {
       });
     }
 
-    const lines = text.split('\n').length;
+    const lines = countReadLines(text, input.limit, false);
     return getI18n().t('common:toolDisplay.read.summaryLines', {
       count: lines,
     });

@@ -73,10 +73,7 @@ import {
   projectRequestHistory,
 } from '@/services/requestHistory';
 import { getSessionService } from '@/services/SessionService';
-import {
-  SUPERSEDABLE_REMINDER_FAMILIES,
-  isSupersedableReminder,
-} from '@/utils/systemInfo';
+import { isSupersedableReminder } from '@/utils/systemInfo';
 import { isTrustedReminderMessage } from '@/utils/systemReminderUtils';
 import { truncateToolResultStringPreview } from '@/utils/truncateToolResultPreview';
 import type { RequestSource } from '@/utils/types';
@@ -248,40 +245,6 @@ export class ConversationStateManager {
   }
 
   /**
-   * Collapse environment and workspace-state blocks so the transcript keeps
-   * only the newest of each family. Collapsing at the transcript layer keeps
-   * every subsequent request byte-stable; a request-time prune would
-   * re-shape already-cached prefix bytes on every send.
-   *
-   * Only stand-alone blocks participate ({@link SUPERSEDABLE_REMINDER_FAMILIES});
-   * composite shapes such as compaction summaries are never touched. Emptied
-   * messages are dropped, except protected messages (summary anchors), which
-   * keep their stale block as a positional landmark: dropping one would
-   * orphan the anchor id and force the fail-open keep-everything boundary,
-   * and the retained block is never part of a model-visible request.
-   */
-  private static collapseSupersededReminderBlocks(
-    messages: FactoryDroidMessage[],
-    protectedMessageIds: ReadonlySet<string>
-  ): FactoryDroidMessage[] {
-    const stalePositions: BlockPosition[] = [];
-    for (const matchesFamily of SUPERSEDABLE_REMINDER_FAMILIES) {
-      const positions = ConversationStateManager.findReminderBlockPositions(
-        messages,
-        matchesFamily
-      );
-      stalePositions.push(...positions.slice(0, -1));
-    }
-    if (stalePositions.length === 0) return messages;
-
-    return ConversationStateManager.removeContentBlocksAt(
-      messages,
-      stalePositions,
-      protectedMessageIds
-    );
-  }
-
-  /**
    * Every stand-alone reminder block matching `matchesReminder` in
    * `messages`, in transcript order, from the messages `includeMessage`
    * accepts. The guards here stand between the transcript and an
@@ -378,16 +341,11 @@ export class ConversationStateManager {
     );
   }
 
-  // Message ids the env-block collapse must never drop: the compaction
-  // summary anchors. Fed by the agent loop whenever summary metadata
-  // changes, and by session load before the load-time collapse runs.
+  // Message ids the summary collapse must never drop: the compaction
+  // summary anchors, set by installSummaries.
   private protectedMessageIds: ReadonlySet<string> = new Set();
 
-  /**
-   * Replace the set of messages protected from collapse deletion. Protection
-   * only prevents future drops; a message already collapsed away cannot be
-   * restored, so callers must set this before loading history.
-   */
+  /** Replace the set of messages protected from collapse deletion. */
   setProtectedMessageIds(ids: Iterable<string>): void {
     this.protectedMessageIds = new Set(ids);
   }
@@ -423,9 +381,8 @@ export class ConversationStateManager {
     toolExecutionMode: ToolExecutionMode
   ): RequestSource {
     const manager = new ConversationStateManager();
-    // In resume order: the anchors before the load-time collapse, then the
-    // summary's own collapse, which the agent loop repeats each turn start.
-    manager.installSummaries(summary);
+    // In resume order: the history, then the summary's own collapse, which
+    // the agent loop repeats each turn start.
     manager.loadConversationHistory([...messages]);
     manager.installSummaries(summary);
     return manager.requestSource(summary, toolExecutionMode);
@@ -475,21 +432,9 @@ export class ConversationStateManager {
           createdAt: now,
           updatedAt: now,
         });
-        // A freshly collected environment or workspace-state block
-        // supersedes every earlier one of its family.
-        if (
-          action.content.some(
-            (block) =>
-              block.type === MessageContentBlockType.Text &&
-              isSupersedableReminder(block.text)
-          )
-        ) {
-          this.conversationHistory =
-            ConversationStateManager.collapseSupersededReminderBlocks(
-              this.conversationHistory,
-              this.protectedMessageIds
-            );
-        }
+        // A fresh environment or workspace-state block follows the older
+        // ones rather than replacing them: deleting an earlier block would
+        // rewrite every cached message after it.
         break;
       }
 
@@ -726,17 +671,61 @@ export class ConversationStateManager {
       return;
     }
 
-    // Sort blocks by index and convert to ContentBlock format
-    const sortedBlocks = [...this.streamingContentBlocks.values()].sort(
-      (a, b) => a.index - b.index
-    );
-
     // Preserve existing tool_use blocks that were added via addToolCall
     const existingToolUseBlocks = lastMessage.content.filter(
       (b) => b.type === MessageContentBlockType.ToolUse
     );
 
-    const newContent: RuntimeContentBlock[] = [];
+    // Append existing tool_use blocks (they maintain their own order)
+    lastMessage.content = [
+      ...this.streamedContentBlocks().map((streamed) => streamed.block),
+      ...existingToolUseBlocks,
+    ];
+  }
+
+  /**
+   * The assistant message still being streamed, with the stream index of
+   * each block of its content, or undefined between messages. Null marks a
+   * block no delta continues: a tool call.
+   */
+  getStreamingAssistantMessage():
+    | { messageId: string; blockIndices: Array<number | null> }
+    | undefined {
+    const message =
+      this.conversationHistory[this.conversationHistory.length - 1];
+    if (
+      !message ||
+      message.id !== this.currentAssistantMessage?.id ||
+      !Array.isArray(message.content)
+    ) {
+      return undefined;
+    }
+    // The same list syncContentBlocksToMessage wrote the content from, so
+    // the k-th block that is not a tool call is its k-th entry.
+    const streamed = this.streamedContentBlocks();
+    let next = 0;
+    return {
+      messageId: message.id,
+      blockIndices: message.content.map((block) =>
+        block.type === MessageContentBlockType.ToolUse
+          ? null
+          : (streamed[next++]?.blockIndex ?? null)
+      ),
+    };
+  }
+
+  /** The streamed blocks that are message content, sorted by stream index. */
+  private streamedContentBlocks(): Array<{
+    blockIndex: number;
+    block: RuntimeContentBlock;
+  }> {
+    const streamed: Array<{
+      blockIndex: number;
+      block: RuntimeContentBlock;
+    }> = [];
+    const sortedBlocks = [...this.streamingContentBlocks.values()].sort(
+      (a, b) => a.index - b.index
+    );
 
     for (const block of sortedBlocks) {
       if (block.type === StreamingContentBlockType.Thinking) {
@@ -753,29 +742,31 @@ export class ConversationStateManager {
           }),
           ...(block.progressUpdate && { progressUpdate: true }),
         };
-        newContent.push(thinkingBlock);
+        streamed.push({ blockIndex: block.index, block: thinkingBlock });
       } else if (block.type === StreamingContentBlockType.Text) {
-        newContent.push({
-          type: MessageContentBlockType.Text,
-          text: block.content,
-          isStreaming: !block.isComplete,
+        streamed.push({
+          blockIndex: block.index,
+          block: {
+            type: MessageContentBlockType.Text,
+            text: block.content,
+            isStreaming: !block.isComplete,
+          },
         });
       } else if (
         block.type === StreamingContentBlockType.RedactedThinking &&
         block.data
       ) {
-        newContent.push({
-          type: MessageContentBlockType.RedactedThinking,
-          data: block.data,
-        } as RedactedThinkingBlock);
+        streamed.push({
+          blockIndex: block.index,
+          block: {
+            type: MessageContentBlockType.RedactedThinking,
+            data: block.data,
+          } as RedactedThinkingBlock,
+        });
       }
       // tool_use blocks are handled separately via addToolCall
     }
-
-    // Append existing tool_use blocks (they maintain their own order)
-    newContent.push(...existingToolUseBlocks);
-
-    lastMessage.content = newContent;
+    return streamed;
   }
 
   /**
@@ -1154,27 +1145,11 @@ export class ConversationStateManager {
   }
 
   // Load full conversation history (used when loading sessions)
-  loadConversationHistory(
-    messages: FactoryDroidMessage[],
-    options?: { protectedMessageIds?: Iterable<string> }
-  ): void {
-    // Install anchor protection atomically with the collapse below; a
-    // separate setProtectedMessageIds call leaves a window where this load
-    // drops an anchor before protection lands.
-    if (options?.protectedMessageIds !== undefined) {
-      this.setProtectedMessageIds(options.protectedMessageIds);
-    }
+  loadConversationHistory(messages: FactoryDroidMessage[]): void {
     // Clear current state
     this.clearHistory();
 
-    // The on-disk transcript is append-only, so sessions persisted before a
-    // /cwd change or provider switch still hold the superseded environment
-    // and workspace-state blocks; collapse each family to its newest on load.
-    const collapsed = ConversationStateManager.collapseSupersededReminderBlocks(
-      [...messages],
-      this.protectedMessageIds
-    );
-    this.conversationHistory = collapsed;
+    this.conversationHistory = [...messages];
 
     // Rebuild toolExecutions map from historical messages
     this.rebuildToolExecutionsFromHistory();

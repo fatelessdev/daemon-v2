@@ -57,6 +57,8 @@ interface SessionLoad<T> {
 }
 
 interface SessionDelivery {
+  /** Called after each wait, before the delivery looks again. */
+  afterWait?: () => void | Promise<void>;
   /** The caller's origin hint, read once no load is pending. */
   originHint: () => SessionOrigin | undefined;
   /** The worker that just failed the caller, which is never handed back. */
@@ -217,12 +219,13 @@ export class SessionLoadCoordinator {
   async clientForDelivery(
     context: IAuthedDaemonConnection,
     sessionId: string,
-    { originHint, failedClient, load }: SessionDelivery
+    { originHint, failedClient, load, afterWait }: SessionDelivery
   ): Promise<DroidClient> {
     let waitedForLoad = false;
     while (this.loads.has(sessionId)) {
       await this.settlePendingLoad(sessionId);
       waitedForLoad = true;
+      await afterWait?.();
       // Refuse sessions archived while waiting, like a load of an archived
       // session.
       this.deps.assertSessionNotArchived(sessionId);
@@ -265,6 +268,7 @@ export class SessionLoadCoordinator {
   async initialize(
     sessionId: string,
     initiator: ConnectionPrincipal,
+    preloadToolIds: ReadonlySet<string>,
     run: (
       claim: PendingInitializeOperation,
       opened: boolean,
@@ -276,6 +280,7 @@ export class SessionLoadCoordinator {
     return this.deps.withSessionLifetime(sessionId, async (lifetime) => {
       const claim: PendingInitializeOperation = {
         initiator,
+        preloadToolIds,
         lifetime,
         operation: this.afterPendingLoad(sessionId).then((opened) =>
           this.deps.withSessionLifetime(sessionId, (current) =>

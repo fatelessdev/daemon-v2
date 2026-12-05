@@ -4,6 +4,7 @@ import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { isTestEnvironment } from '@factory/environment';
 import { logInfo, logWarnOnce } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { SAFE_GIT_READ_GLOBAL_OPTIONS } from '@factory/utils/git';
 import {
   CommandPolicyEngine,
   CommandPolicyMode,
@@ -340,40 +341,6 @@ function segmentIsReadOnly(
     ? gitSegmentIsReadOnly(words, workingDirectory)
     : true;
 }
-
-/**
- * Global options that run a git read the way the daemon runs its own
- * (`git-diff-data-builder.ts`): no optional index writes, no fsmonitor, no
- * external diff. Repository config can also point the pager and signature
- * verification at a program, so those are off too, and hooks are off because
- * diff's index refresh fires `post-index-change`. No transport is allowed, so
- * a partial clone cannot lazily fetch a missing object, which would contact
- * the remote, run its configured programs, and write to the object store.
- * `-m` and `--diff-merges=on` take their format from `log.diffMerges`,
- * which repository config can set to `remerge`, running its merge drivers.
- */
-const SAFE_GIT_READ_GLOBAL_OPTIONS = [
-  '--no-pager',
-  '--no-optional-locks',
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'diff.external=',
-  '-c',
-  'log.showSignature=false',
-  '-c',
-  'gpg.program=false',
-  '-c',
-  'gpg.ssh.program=false',
-  '-c',
-  'gpg.x509.program=false',
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'protocol.allow=never',
-  '-c',
-  'log.diffMerges=separate',
-] as const;
 
 /** Per-subcommand options that turn off configured diff and textconv drivers. */
 const SAFE_GIT_READ_SUBCOMMAND_OPTIONS: ReadonlyMap<string, readonly string[]> =

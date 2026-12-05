@@ -1,8 +1,9 @@
 import { byRecency, toListedSession } from '@factory/runtime/session-index';
 
 import { findBackendSessions } from '@/api/sessions';
-import { locateRemoteSessions } from '@/services/machines/locate';
-import type { RemoteResume } from '@/services/machines/types';
+import type { BackendSessionRow } from '@/api/types';
+import { placeRemoteSessions } from '@/services/machines/locate';
+import type { RemoteResume, SessionPlacement } from '@/services/machines/types';
 import { getSessionService } from '@/services/SessionService';
 import type { SelectorSession, SessionMetadata } from '@/services/types';
 
@@ -37,27 +38,53 @@ function toSelectorSession(
 }
 
 /**
- * The caller's newest sessions that {@link locateRemoteSessions} places on
- * another machine, which this one opens them on; none when this client may
- * not read the backend's list. Pins are read once `pinned`, this open's
- * pinned sync, settles.
+ * Lists the caller's newest sessions, and their pinned ones however old,
+ * that {@link placeRemoteSessions} places on another machine, which this one
+ * opens them on; none when this client may not read the backend's list.
+ * Lists them again once the computers the computer list lacks for them are
+ * looked up. `pinned`, this open's pinned sync, resolves to the pinned
+ * sessions' records once it has cached their ids, which pins are read from.
+ * The newest sessions are placed while it is out; pinned ones older than
+ * them, once it settles.
  */
 export async function listSessionsElsewhere(
   signal: AbortSignal,
-  pinned: Promise<unknown>
-): Promise<SelectorSession[]> {
-  const placed = await locateRemoteSessions(await findBackendSessions(signal));
-  const resumes = placed.filter(
-    (placement): placement is RemoteResume =>
-      placement.kind === 'remote' &&
-      // Only a known zero is empty, as in the Droids view: a list may omit
-      // the count.
-      placement.row.messagesCount !== 0
-  );
-  if (resumes.length === 0) return [];
-  await pinned;
-  const favorites = getSessionService().loadFavoriteSessions();
-  return resumes.map((resume) => toSelectorSession(resume, favorites));
+  pinned: Promise<readonly BackendSessionRow[]>,
+  list: (sessions: SelectorSession[]) => void
+): Promise<void> {
+  const newest = findBackendSessions(signal);
+  const both = await Promise.all([
+    newest.then(placeRemoteSessions),
+    Promise.all([newest, pinned]).then(([rows, pinnedRows]) => {
+      const newestIds = new Set(rows.map(({ id }) => id));
+      return placeRemoteSessions(
+        pinnedRows.filter(({ id }) => !newestIds.has(id))
+      );
+    }),
+  ]);
+  const placed = both.flatMap((placement) => placement.placed);
+  const lookedUp = both.some((placement) => placement.lookedUp)
+    ? Promise.all(
+        both.map((placement) => placement.lookedUp ?? placement.placed)
+      ).then((each) => each.flat())
+    : undefined;
+  const toSessions = async (placements: readonly SessionPlacement[]) => {
+    const resumes = placements.filter(
+      (placement): placement is RemoteResume =>
+        placement.kind === 'remote' &&
+        // Only a known zero is empty, as in the Droids view: a list may omit
+        // the count.
+        placement.row.messagesCount !== 0
+    );
+    if (resumes.length === 0) return [];
+    const favorites = getSessionService().loadFavoriteSessions();
+    return resumes.map((resume) => toSelectorSession(resume, favorites));
+  };
+  const sessions = await toSessions(placed);
+  // An empty answer ends the picker's search, so it is given once, when no
+  // lookup is left that could list a session.
+  if (sessions.length > 0 || !lookedUp) list(sessions);
+  if (lookedUp) list(await toSessions(await lookedUp));
 }
 
 /**

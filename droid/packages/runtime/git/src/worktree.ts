@@ -15,6 +15,7 @@ import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import { formatShellCommand } from '@factory/utils/git';
 
 import { getProcessEnvironment } from '../../environment/src';
+import { withFileLock } from '../../file-lock/src';
 import {
   expandTilde,
   findGitRoot,
@@ -94,11 +95,14 @@ export function getErrorOutput(
 /** The failure of a git command, led by its stderr when it wrote any. */
 function toGitCommandError(args: string[], error: unknown): MetaError {
   const stderr = getErrorOutput(error, 'stderr').trim();
-  const errorMessage =
+  const reason =
     stderr || (error instanceof Error ? error.message : String(error));
-  return new MetaError(`git ${args.join(' ')} failed: ${errorMessage}`, {
+  return new MetaError(`git ${args.join(' ')} failed: ${reason}`, {
     args: args.join(' '),
-    errorMessage,
+    // Git's output quotes repository paths and can quote credentials; under
+    // this key the log drops it for orgs whose content must stay opaque and
+    // scans it for credentials for the rest.
+    stderr: stderr || undefined,
     cause: error,
   });
 }
@@ -270,7 +274,7 @@ async function executeStoppableGitCommand(
   args: string[],
   cwd: string,
   controls: WorktreeCheckoutControls
-): Promise<void> {
+): Promise<string> {
   let result: StoppableGitResult;
   try {
     result = await runStoppableGitCommand(args, cwd, controls);
@@ -278,7 +282,7 @@ async function executeStoppableGitCommand(
     if (controls.signal?.aborted) throw error;
     throw toGitCommandError(args, error);
   }
-  if (result.exitCode === 0) return;
+  if (result.exitCode === 0) return result.stdout.toString('utf8');
   const exitError = new MetaError('git exited with an error', {
     exitCode: result.exitCode,
     signal: result.exitSignal,
@@ -764,6 +768,126 @@ export function getWorktreePath(
 }
 
 /**
+ * Git for Windows refuses a path past MAX_PATH unless `core.longpaths` is on,
+ * and a checkout under the worktrees root sits deeper than its repository, so
+ * a path that fits there can pass the limit in the checkout: `git worktree
+ * add` fails with "Filename too long". The add gets the setting on its
+ * command line, which outranks every config file. Config keeps it on for
+ * every later git in the checkout, Factory's, the agent's and the user's
+ * own, since one without it reports such a file modified and fails
+ * `git add`. Each read names the one file it checks, so a global or system
+ * value, which another environment need not share, never stands in for the
+ * repository's.
+ */
+const LONG_PATHS_OVERRIDE = ['-c', 'core.longpaths=true'];
+const LONG_PATHS_LOCK = 'factory-longpaths.lock';
+
+/** Whether the one config file `scope` names sets `key` true. */
+async function readConfigFlag(
+  cwd: string,
+  scope: '--local' | '--worktree',
+  key: string,
+  signal: AbortSignal | undefined
+): Promise<boolean> {
+  const stdout = await executeStoppableGitCommand(
+    ['config', scope, '--type=bool', '--default=false', '--get', key],
+    cwd,
+    { signal }
+  );
+  return stdout.trim() === 'true';
+}
+
+/**
+ * Turns `core.longpaths` on in the file `scope` names unless it holds. The
+ * write is never stopped: Windows ends a stopped git with TerminateProcess,
+ * which leaves `config.lock` behind and fails every later config write,
+ * including the upstream a branch-creating `git worktree add` saves.
+ */
+async function writeLongPaths(
+  cwd: string,
+  scope: '--local' | '--worktree',
+  signal: AbortSignal | undefined
+): Promise<void> {
+  if (await readConfigFlag(cwd, scope, 'core.longpaths', signal)) return;
+  await executeGitCommand(['config', scope, 'core.longpaths', 'true'], cwd);
+}
+
+/**
+ * Turns `core.longpaths` on in the config every checkout of `repoRoot`
+ * shares. The write runs under a lock in the git directory and reads the
+ * value again inside it, so of the launches that find it off, in any
+ * process, one writes and the rest read it on: a second write could hold
+ * `config.lock` just as another launch's add saves its branch's upstream,
+ * and that add would fail.
+ *
+ * Resolves `true` instead when `extensions.worktreeConfig` is on: git then
+ * copies the repository's `config.worktree`, which outranks the shared
+ * config, into each new checkout, so the checkout takes its own value
+ * after the add.
+ */
+async function turnOnSharedLongPaths(
+  repoRoot: string,
+  signal: AbortSignal | undefined
+): Promise<boolean> {
+  const worktreeConfig = await readConfigFlag(
+    repoRoot,
+    '--local',
+    'extensions.worktreeConfig',
+    signal
+  );
+  if (worktreeConfig) return true;
+  if (await readConfigFlag(repoRoot, '--local', 'core.longpaths', signal)) {
+    return false;
+  }
+  const commonDir = await executeStoppableGitCommand(
+    ['rev-parse', '--git-common-dir'],
+    repoRoot,
+    { signal }
+  );
+  await withFileLock(
+    path.join(path.resolve(repoRoot, commonDir.trim()), LONG_PATHS_LOCK),
+    async () => await writeLongPaths(repoRoot, '--local', signal),
+    { signal }
+  );
+  return false;
+}
+
+/**
+ * Runs a long-paths step, warning when it fails: the add has the setting on
+ * its command line, so only later gits in the checkout go without it. A stop
+ * ends the wait, not the step: a config write already started runs to its
+ * end, and the lock the step holds goes only with it.
+ */
+async function keepLongPaths<T>(
+  step: () => Promise<T>,
+  signal: AbortSignal | undefined
+): Promise<T | undefined> {
+  const running = step();
+  let onAbort: (() => void) | undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([running, stopped]);
+  } catch (error) {
+    if (signal?.aborted) return undefined;
+    // No cause: a git error's message holds the repository's path, and a
+    // warning's cause reaches the log whatever the org.
+    logWarn('[Daemon] Worktree failed to turn on core.longpaths', {
+      errorName: getErrorName(error),
+    });
+    return undefined;
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
+    // A step left running after a stop must not surface as an unhandled
+    // rejection.
+    running.catch(() => undefined);
+  }
+}
+
+/**
  * Run `git worktree add` with the checkout's `<root>/<group>` directory
  * created up front, removing that directory again when the command fails.
  * Without the removal a failed add leaks the group forever: the cleanup
@@ -777,20 +901,42 @@ async function addWorktreeAt(
   /** The branch `addArgs` creates (`-b`), for removal after a stop. */
   newBranch?: string
 ): Promise<string> {
-  controls?.signal?.throwIfAborted();
+  const signal = controls?.signal;
+  const onWindows = process.platform === 'win32';
+  // Ahead of the abort check: a stop that lands while git config runs ends
+  // the launch here, not in the add's stop cleanup, which force-removes
+  // whatever checkout already sits at the target.
+  const checkoutTakesLongPaths =
+    onWindows &&
+    (await keepLongPaths(
+      async () => await turnOnSharedLongPaths(repoRoot, signal),
+      signal
+    )) === true;
+  signal?.throwIfAborted();
+  const args = [
+    ...(onWindows ? LONG_PATHS_OVERRIDE : []),
+    'worktree',
+    'add',
+    ...addArgs,
+  ];
   const groupDir = path.dirname(worktreePath);
   const createdDirectory = !fs.existsSync(worktreePath);
   fs.mkdirSync(groupDir, { recursive: true });
   try {
     if (controls) {
-      await executeStoppableGitCommand(
-        ['worktree', 'add', ...addArgs],
-        repoRoot,
-        controls
-      );
+      await executeStoppableGitCommand(args, repoRoot, controls);
     } else {
-      await executeGitCommand(['worktree', 'add', ...addArgs], repoRoot);
+      await executeGitCommand(args, repoRoot);
     }
+    if (checkoutTakesLongPaths) {
+      await keepLongPaths(
+        async () => await writeLongPaths(worktreePath, '--worktree', signal),
+        signal
+      );
+    }
+    // A stop that lands after git exits still stops the checkout, which
+    // goes the way of one stopped mid-add.
+    signal?.throwIfAborted();
   } catch (error) {
     if (controls?.signal?.aborted) {
       // A stopped add can leave files behind that git never registered.
@@ -828,7 +974,7 @@ async function addWorktreeAt(
     }
     throw error;
   }
-  return formatShellCommand(['git', 'worktree', 'add', ...addArgs]);
+  return formatShellCommand(['git', ...args]);
 }
 
 export async function createWorktreeForBranch(

@@ -1,9 +1,10 @@
+import { CredentialRefusalReason } from '@factory/droid-sdk-core/protocol/shared';
 import {
   HttpStatusCode,
   MetaError,
   ResponseError,
 } from '@factory/logging/errors';
-import { AuthFailureReason } from '@factory/runtime/auth';
+import { AuthFailureReason, TokenSourceType } from '@factory/runtime/auth';
 import { assertNever } from '@factory/utils/errors';
 
 import { ApiKeyValidationFailureReason } from '@/commands/enums';
@@ -11,10 +12,12 @@ import type {
   ApiKeyValidationDiagnosticContext,
   ApiKeyValidationFailure,
   ApiKeyValidationOutcome,
+  FactoryCredential,
 } from '@/commands/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
 import {
+  credentialRefusalMessage,
   customerLoginRequiredMessage,
   factoryApiUnavailableMessage,
   factoryApiValidationFailedMessage,
@@ -76,16 +79,39 @@ export function getAuthErrorMessage(): string {
   );
 }
 
+const REJECTION_REASON = {
+  [TokenSourceType.ApiKey]: CredentialRefusalReason.ApiKeyRejected,
+  [TokenSourceType.WorkOS]: CredentialRefusalReason.LoginRejected,
+} satisfies Record<FactoryCredential, CredentialRefusalReason>;
+
+/**
+ * What a status on the identity request says about the credential that sent
+ * it, or undefined when the status is no verdict on it. Bad request and
+ * unauthorized mean Factory did not accept the credential. Forbidden does not:
+ * an organization policy denies a valid credential the same way.
+ */
+export function credentialRefusalReason<Credential extends FactoryCredential>(
+  credential: Credential,
+  statusCode: number
+):
+  | (typeof REJECTION_REASON)[Credential]
+  | CredentialRefusalReason.AccessDenied
+  | undefined {
+  switch (statusCode) {
+    case HttpStatusCode.BadRequest:
+    case HttpStatusCode.Unauthorized:
+      return REJECTION_REASON[credential];
+    case HttpStatusCode.Forbidden:
+      return CredentialRefusalReason.AccessDenied;
+    default:
+      return undefined;
+  }
+}
+
 function classifyStatusFailure(statusCode: number): ApiKeyValidationFailure {
-  if (
-    statusCode === HttpStatusCode.BadRequest ||
-    statusCode === HttpStatusCode.Unauthorized ||
-    statusCode === HttpStatusCode.Forbidden
-  ) {
-    return {
-      reason: ApiKeyValidationFailureReason.ApiKeyRejected,
-      message: authFailureMessage(AuthFailureReason.InvalidApiKey),
-    };
+  const refusal = credentialRefusalReason(TokenSourceType.ApiKey, statusCode);
+  if (refusal) {
+    return { reason: refusal, message: credentialRefusalMessage(refusal) };
   }
   const diagnosticContext: ApiKeyValidationDiagnosticContext = {
     kind: 'summary',
@@ -110,11 +136,11 @@ function classifyStatusFailure(statusCode: number): ApiKeyValidationFailure {
  * Classify why the daemon's own FACTORY_API_KEY did not verify, from the
  * identity outcome the startup bootstrap observed.
  *
- * A bad-request, unauthorized, or forbidden status means the API rejected
- * the key. Server statuses and network failures mean validation was
- * unavailable. Other statuses and response failures (the identity parser
- * reports a malformed identity response as a `ResponseError`) mean
- * validation failed without proving either key rejection or API
+ * A bad-request or unauthorized status means the API rejected the key, and a
+ * forbidden one that it denied access. Server statuses and network failures
+ * mean validation was unavailable. Other statuses and response failures (the
+ * identity parser reports a malformed identity response as a `ResponseError`)
+ * mean validation failed without proving either key rejection or API
  * unavailability.
  */
 export function classifyApiKeyValidationFailure(

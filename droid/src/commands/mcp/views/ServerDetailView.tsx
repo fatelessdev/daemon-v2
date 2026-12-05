@@ -1,6 +1,7 @@
 import { Box, Text } from 'ink';
 import { useTranslation } from 'react-i18next';
 
+import { MCP_SETTINGS_PATH } from '@factory/common/api/mcp-servers/user';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { getMcpServerUiState } from '@factory/utils/mcp';
 
@@ -14,6 +15,7 @@ import type {
 import { formatServerType } from '@/commands/mcp/views/utils';
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
+import { getEnv } from '@/environment';
 
 interface ServerDetailViewProps {
   server: ServerWithStatus | null;
@@ -107,6 +109,8 @@ export function ServerDetailView({
           <Text color={COLORS.text.muted}>
             {t('mcpViews.serverDetail.orgBadge')}
           </Text>
+        ) : server.isUserCloud ? (
+          <Text color={COLORS.text.muted}>{t('mcpViews.cloudBadge')}</Text>
         ) : server.isManaged ? (
           <Text color={COLORS.text.muted}>
             {t('mcpViews.serverDetail.projectBadge')}
@@ -115,6 +119,26 @@ export function ServerDetailView({
       </Text>
 
       <Box marginTop={1} flexDirection="column">
+        {server.overridesUserCloudServer && (
+          <Text color={COLORS.warning}>
+            {t('mcpViews.serverDetail.overridesUserCloudServer')}
+          </Text>
+        )}
+        {uiState?.needsAccountConnection ? (
+          <Text color={COLORS.warning}>
+            {t('mcpViews.serverDetail.connectInAccount', {
+              url: `${getEnv().appBaseUrl}${MCP_SETTINGS_PATH}`,
+            })}
+          </Text>
+        ) : (
+          server.isUserCloud && (
+            <Text color={COLORS.text.muted}>
+              {t('mcpViews.serverDetail.userCloudManagedInAccount', {
+                url: `${getEnv().appBaseUrl}${MCP_SETTINGS_PATH}`,
+              })}
+            </Text>
+          )
+        )}
         <Text>
           {t('mcpViews.serverDetail.statusLabel')}
           <Text color={statusColor}>{statusText}</Text>

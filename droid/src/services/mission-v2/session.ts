@@ -6,15 +6,13 @@ import {
   MissionV2UserMessaging,
   SessionPrivacyLevel,
 } from '@factory/common/session';
-import {
-  getStartedByTopLevelSessionId,
-  isMissionV2Lead,
-} from '@factory/droid-sdk-core/protocol/session';
+import { getStartedByTopLevelSessionId } from '@factory/droid-sdk-core/protocol/session';
 import { TOOL_LLM_ID_SEND_MESSAGE } from '@factory/droid-sdk-core/protocol/tools';
 import { MetaError } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { readValidatedSessionSummary } from '@factory/runtime/session-paths';
 import {
+  getMissionV2SessionKind,
   getMissionV2SessionTagMetadata,
   hasMissionV2SessionTag,
 } from '@factory/utils/session';
@@ -22,13 +20,8 @@ import {
 import { registerMissionSessionMetadata } from '@/api/missions';
 import { getCloudSyncService } from '@/services/CloudSyncService';
 import { MISSION_V2_TOOL_CALLERS } from '@/services/mission-v2/constants';
-import { MissionStorageMode } from '@/services/mission-v2/enums';
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
-import {
-  canListMissionSessionsElsewhere,
-  getMissionStorageMode,
-  resolveMissionStorageMode,
-} from '@/services/mission-v2/mode';
+import { canListMissionSessionsElsewhere } from '@/services/mission-v2/mode';
 import type {
   MissionSessionMetadata,
   MissionV2ToolCaller,
@@ -41,6 +34,20 @@ import type {
   MissionV2SessionTagMetadata,
 } from '@factory/common/session';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
+
+/**
+ * Whether a session with `tags` refuses Spec mode. A workstream orchestrator
+ * or agent has no person waiting to approve a plan, so neither enters it.
+ */
+export function refusesSpecMode(
+  tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined
+): boolean {
+  const kind = getMissionV2SessionKind(tags);
+  return (
+    kind === MissionV2SessionKind.Orchestrator ||
+    kind === MissionV2SessionKind.Agent
+  );
+}
 
 export function isMissionV2ToolName(
   toolName: string
@@ -193,29 +200,11 @@ export function nextMissionAgentAttention({
   return kind === null ? null : { kind, since: now };
 }
 
-/** A routing pointer on an agent is emitted only for multi-machine missions. */
-export function isMultiMachineMission(
-  identity: MissionV2SessionTagMetadata
-): boolean {
-  return (
-    resolveMissionStorageMode({
-      premRouted: false,
-      cloudSessionSync: false,
-      machines: isMissionV2Lead(identity) ? identity.machines : undefined,
-      removedMachines: isMissionV2Lead(identity)
-        ? identity.removedMachines
-        : undefined,
-      orchestratorComputerId:
-        identity.kind === MissionV2SessionKind.Agent
-          ? identity.orchestratorComputerId
-          : undefined,
-    }) === MissionStorageMode.SyncOffMultiMachine
-  );
-}
-
 /**
- * SessionService-owned registration barrier. A failed attempt is retried on the
- * next lifecycle event; this holds no message outbox or durable delivery state.
+ * SessionService-owned registration barrier, for a session SessionService
+ * found to be in a sync-off multi-machine workstream. A failed attempt is
+ * retried on the next lifecycle event; this holds no message outbox or
+ * durable delivery state.
  */
 export class MissionSessionRegistration {
   private registration?: { sessionId: string; promise: Promise<void> };
@@ -227,11 +216,6 @@ export class MissionSessionRegistration {
     identity: MissionV2SessionTagMetadata;
     metadata: MissionSessionMetadata;
   }): Promise<void> {
-    if (
-      getMissionStorageMode(identity) !== MissionStorageMode.SyncOffMultiMachine
-    ) {
-      return;
-    }
     if (this.registration?.sessionId === metadata.id) {
       return await this.registration.promise;
     }

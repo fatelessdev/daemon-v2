@@ -920,10 +920,19 @@ async function awaitVerifiedCachedUser(
  * `awaitVerifiedCachedUser`); otherwise the key is verified live. When the
  * credential is this process's own, that live answer decides the process
  * identity as the refresh's own would: a denial withdraws the entry and its
- * seed, and when this epoch never confirmed the entry (a seed whose refresh
- * failed before it answered) a verified answer becomes the process identity
- * and its seed. Left at the seed, the process would compare every presenter
- * against an identity the backend no longer vouches for until it restarted.
+ * seed, and when this epoch never confirmed the credential (a seed whose
+ * refresh failed before it answered, or a first verification the backend did
+ * not answer, which left only the cooldown) a verified answer becomes the
+ * process identity and its seed. Left unconfirmed, the process would compare
+ * every presenter against an identity the backend no longer vouches for
+ * until it restarted, or refuse every presenter until the cooldown lapsed.
+ * With no entry, the answer is adopted only behind an unanswered failure,
+ * in the epoch the presenter's request started in, and a denial there is
+ * recorded as one with an entry is. A denial, the populate's or a
+ * presenter's, keeps the epoch but records an absent failure, and only a
+ * populate records an unanswered one after it, which starts a new epoch: so
+ * an answer in flight when a denial landed never lifts it, however late it
+ * lands.
  *
  * A customer deployment verifies every presenter live, in the organization
  * it asked for, and that answer says nothing about the process identity: a
@@ -950,6 +959,15 @@ export async function verifyPresentedApiKey(
   const tokenHash = apiKeyCacheHash(credential, config);
   const ownEntry = (): UserCache | null =>
     isCurrentEpoch(epoch) && cache?.tokenHash === tokenHash ? cache : null;
+  // No entry, only this epoch's unanswered failure for the credential: the
+  // state where a presenter's answer, a denial as much as a verification,
+  // speaks for the process identity.
+  const ownOutage = (): boolean =>
+    isCurrentEpoch(epoch) &&
+    cache === null &&
+    inflightPopulate === null &&
+    failedPopulate?.tokenHash === tokenHash &&
+    failedPopulate.failure.availability === CredentialAvailability.Unavailable;
   let verified: AuthedUserProfile;
   try {
     verified = await verifyApiKey(credential, config, {
@@ -958,21 +976,21 @@ export async function verifyPresentedApiKey(
   } catch (error) {
     // A confirmation in flight answers for the same credential and epoch, so
     // it cannot outrank this denial.
-    if (isCredentialDenial(error) && ownEntry()) {
+    if (isCredentialDenial(error) && (ownEntry() || ownOutage())) {
       withdrawDeniedApiKeyIdentity(tokenHash, error.statusCode);
       announcePrincipalChange();
     }
     throw error;
   }
   // A verified answer is adopted only where no confirmation is in flight:
-  // that confirmation decides the entry it published.
+  // that confirmation, or the populate verifying the credential, decides it.
   const entry = ownEntry();
-  if (
-    entry &&
-    !entry.confirming &&
-    (await entry.confirmed).availability !== CredentialAvailability.Present &&
-    cache === entry
-  ) {
+  const unconfirmed = entry
+    ? !entry.confirming &&
+      (await entry.confirmed).availability !== CredentialAvailability.Present &&
+      cache === entry
+    : ownOutage();
+  if (unconfirmed) {
     cache = confirmedEntry(
       tokenHash,
       verified,

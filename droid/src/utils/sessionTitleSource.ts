@@ -1,3 +1,4 @@
+import { isBashResultMessage } from '@factory/daemon-sdk';
 import {
   MessageContentBlockType,
   MessageRole,
@@ -55,7 +56,8 @@ function getVisibleUserTurn(
   if (
     !isVisibleUserMessage(message) ||
     isSystemNotice(message) ||
-    message.literalText === true
+    message.literalText === true ||
+    isBashResultMessage(message)
   ) {
     return null;
   }

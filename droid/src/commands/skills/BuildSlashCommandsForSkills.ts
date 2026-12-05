@@ -24,6 +24,7 @@ import { isAirgapEnabled } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
+import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import {
   activateMigration,
   getMigrationPaths,
@@ -31,7 +32,11 @@ import {
 } from '@/services/migration/store';
 import { isMissionV1Session } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
-import { injectShallowSecurityReviewAirgapContext } from '@/skills/review/customGuidelines';
+import { getAllSkills } from '@/skills/builtin';
+import {
+  activateReviewSkillGuidelines,
+  injectShallowSecurityReviewAirgapContext,
+} from '@/skills/review/customGuidelines';
 import { SkillActivationSource } from '@/telemetry/enums';
 import { recordSkillActivation } from '@/telemetry/skillActivation';
 import { trackSkillUsage } from '@/telemetry/trackSkillUsage';
@@ -343,6 +348,19 @@ export function buildSlashCommandsForSkills(options: {
         };
       }
 
+      const resolvedSkill =
+        sanitizedSkillName === 'review'
+          ? {
+              ...skill,
+              systemPrompt: await activateReviewSkillGuidelines({
+                systemPrompt: skill.systemPrompt,
+                allSkills: await getAllSkills(),
+                cwd: getAgentWorkingDirectory(),
+                sessionId,
+              }),
+            }
+          : skill;
+
       const activatedMsg = getI18n().t(
         'commands:slashMessages.skills.activated',
         { name: skill.metadata.name }
@@ -355,7 +373,7 @@ export function buildSlashCommandsForSkills(options: {
       return {
         handled: true,
         shouldRunAgent: true,
-        messageText: buildSkillCommandMessage(skill, userText),
+        messageText: buildSkillCommandMessage(resolvedSkill, userText),
       };
     };
 

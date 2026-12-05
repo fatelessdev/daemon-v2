@@ -1,9 +1,10 @@
+import { MCP_SETTINGS_PATH } from '@factory/common/api/mcp-servers/user';
 import {
   McpServerStatus,
   type McpServerStatusInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logException, logWarn } from '@factory/logging';
-import { McpSettingsManager } from '@factory/runtime/settings';
+import { McpSettingsManager, SettingsOrigin } from '@factory/runtime/settings';
 import { getMcpServerUiState, normalizeServerName } from '@factory/utils/mcp';
 
 import type {
@@ -12,6 +13,7 @@ import type {
   McpAuthSkipSource,
   McpCommandResult,
 } from '@/commands/mcp/types';
+import { getEnv } from '@/environment';
 import { buildMcpStatusNotification } from '@/exec/mcpStatusHandler';
 import { getI18n } from '@/i18n';
 import type { McpToolListRejection } from '@/mcp/enums';
@@ -87,6 +89,15 @@ function formatServerState(params: {
   }
 
   const uiState = getMcpServerUiState(info);
+  if (uiState.needsAccountConnection) {
+    return {
+      state: t('commands:mcp.list.needsAuth'),
+      needsAuth: true,
+      issue: t('common:mcpViews.serverDetail.connectInAccount', {
+        url: `${getEnv().appBaseUrl}${MCP_SETTINGS_PATH}`,
+      }),
+    };
+  }
   if (uiState.needsAuth) {
     // The Reconnect guidance also offers a reconnect on the web, which a
     // local sign-in does not replace for other machines.
@@ -131,12 +142,19 @@ function formatServerState(params: {
  * A one-shot command reads its servers once, so it waits for the
  * organization layer. Before that layer arrives, organization servers and
  * policy are missing: a member entry that an organization server overrides,
- * or that policy blocks, would be read and started in their place.
+ * or that policy blocks, would be read and started in their place. It also
+ * waits for the member's user servers (cloud), which no later change event
+ * would add to a command that has already read its servers.
  */
 export async function waitForOrgSettings(): Promise<void> {
   const settingsService = getSettingsService();
   await settingsService.initialize({ startPreferenceSync: false });
+  // Started first so the command waits for the slower of the two, not their
+  // sum. It never rejects, so nothing is left unhandled when the org wait
+  // throws.
+  const userCloudMcpServers = settingsService.waitForUserCloudMcpServers();
   await settingsService.waitForOrgSettingsApplied();
+  await userCloudMcpServers;
 }
 
 /**
@@ -233,7 +251,7 @@ export async function handleListCommand(): Promise<McpCommandResult> {
         sanitizeTerminalText(name),
         MAX_DISPLAYED_SERVER_NAME_LENGTH
       );
-      const source = attribution[normalizedName]?.source;
+      const owner = attribution[normalizedName];
       const info = statusInfoByName.get(normalizedName);
       const toolsUnavailable = toolsUnavailableByName.get(normalizedName);
       const toolCount = toolCountsByName.get(normalizedName);
@@ -252,9 +270,11 @@ export async function handleListCommand(): Promise<McpCommandResult> {
       rows.push([
         displayName,
         state,
-        source
-          ? t(`commands:mcp.list.sources.${source}`)
-          : t('commands:mcp.list.unknownSource'),
+        owner?.origin === SettingsOrigin.UserCloud
+          ? t('commands:mcp.list.sources.user_cloud')
+          : owner
+            ? t(`commands:mcp.list.sources.${owner.source}`)
+            : t('commands:mcp.list.unknownSource'),
         config.type ?? 'stdio',
         connected && !toolsUnavailable && toolCount !== undefined
           ? String(toolCount)
@@ -320,8 +340,9 @@ function createRemoteOAuthMcpSettingsManager(): McpSettingsManager {
   // Declared lazily: tests replace McpSettingsManager with plain objects that
   // cannot be extended at module load.
   class RemoteOAuthMcpSettingsManager extends McpSettingsManager {
-    override async getMcpServers(): Promise<Record<string, McpServerConfig>> {
-      const servers = await super.getMcpServers();
+    protected override selectMcpServers(
+      servers: Record<string, McpServerConfig>
+    ): Record<string, McpServerConfig> {
       return Object.fromEntries(
         Object.entries(servers).filter(([, config]) =>
           isOAuthRemoteServer(config)
@@ -389,7 +410,9 @@ export async function handleAuthAllCommand(
       );
       const pending = candidates.filter((name) => {
         const info = statusInfoByName.get(normalizeServerName(name));
-        return info !== undefined && getMcpServerUiState(info).needsAuth;
+        if (info === undefined) return false;
+        const uiState = getMcpServerUiState(info);
+        return uiState.needsAuth && !uiState.needsAccountConnection;
       });
 
       progress.onPlan(pending);

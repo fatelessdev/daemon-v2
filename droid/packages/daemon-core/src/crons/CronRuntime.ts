@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 
 import { withoutMinimumProtocolVersion } from '@factory/droid-sdk-core/protocol/shared';
@@ -12,13 +13,24 @@ import {
 
 import { CronRegistry, cronExpiryMs } from './CronRegistry';
 
+import type { CronHandOff } from './handOff/types';
 import type { CronRecordPatch } from './types';
 import type { CronRecord } from '@factory/droid-sdk-core/protocol/daemon';
 
 interface CronRuntimeOptions {
   registry: CronRegistry;
-  /** Delivers one tick; resolves true when the prompt reached the session. */
-  onSessionPrompt: (cron: CronRecord) => Promise<boolean>;
+  /**
+   * One attempt to hand a fire's prompt to its session. Every attempt of one
+   * fire carries the same `fireId`; `canSend` says whether the fire may
+   * still send, for an attempt that awaits before it does. Never rejects.
+   */
+  onSessionPrompt: (
+    cron: CronRecord,
+    fireId: string,
+    canSend: () => boolean
+  ) => Promise<CronHandOff>;
+  /** The fire ended, delivered or not; no attempt of it follows. */
+  onFireEnded?: (cronId: string, fireId: string) => void;
   canRegister?: (cron: CronRecord) => boolean;
   /** Retry host ownership before reading it; pending acquisitions do not grant ownership. */
   beforeSync?: () => void;
@@ -37,6 +49,12 @@ interface CronRuntimeOptions {
    * shutdown hooks run, so ownership alone would still admit the prompt.
    */
   isSessionClosing: (sessionId: string) => boolean;
+  /**
+   * How late a boundary that passed without a tick may still be delivered,
+   * once. Defaults to the late-callback grace, so a laptop that slept
+   * through boundaries does not catch up on them.
+   */
+  lateDeliveryWindowMs?: number;
 }
 
 type BunCronJob = {
@@ -52,6 +70,11 @@ interface RegisteredCronJob {
 interface FireOptions {
   bypassFirstFireGuard?: boolean;
   scheduledBoundary?: boolean;
+  /**
+   * The record a registration found owing its boundary. The catch-up is
+   * delivered only while the record is still exactly this one.
+   */
+  catchUpBasis?: CronRecord;
 }
 
 const CRON_RUNTIME_METRIC = 'daemon_cron_runtime_count';
@@ -68,6 +91,8 @@ const WATCHDOG_INTERVAL_MS = 30_000;
  * step; either way the jobs are re-armed from the wall clock.
  */
 const CLOCK_JUMP_TOLERANCE_MS = 5_000;
+/** Waits before each retry of a retryable hand-off; the length caps the retries. */
+const HAND_OFF_RETRY_DELAYS_MS = [2_000, 10_000] as const;
 
 function logRuntimeEvent(cron: CronRecord, status: string): void {
   Metrics.addToCounter(CRON_RUNTIME_METRIC, 1, {
@@ -79,6 +104,28 @@ function logRuntimeEvent(cron: CronRecord, status: string): void {
 
 function lifetimePassed(cron: CronRecord): boolean {
   return Date.now() >= cronExpiryMs(cron);
+}
+
+// The user edits a cron's schedule and payload; the runtime's own writes move
+// only its anchors, status and stats.
+function scheduleEdited(before: CronRecord, after: CronRecord): boolean {
+  return (
+    before.schedule.expression !== after.schedule.expression ||
+    before.schedule.recurring !== after.schedule.recurring
+  );
+}
+
+function payloadEdited(before: CronRecord, after: CronRecord): boolean {
+  return !isDeepStrictEqual(before.payload, after.payload);
+}
+
+/** The schedule with no boundary anchored, for the next sync to register. */
+function unanchored(cron: CronRecord): CronRecord['schedule'] {
+  return {
+    ...cron.schedule,
+    nextRunAt: undefined,
+    firstFireGuardUntil: undefined,
+  };
 }
 
 function nextBoundary(cron: CronRecord): CronRecord['schedule'] {
@@ -94,13 +141,20 @@ function nextBoundary(cron: CronRecord): CronRecord['schedule'] {
  * the prompt is handed to the session as a steering message at tick time
  * (the session runs it as a turn when idle and folds it into the running turn
  * otherwise), the fire counts once the hand-off is acknowledged, and the next
- * boundary is always the next future one. Local ticks without a live client
- * are skipped; the primary Computer daemon may reopen its session at fire time.
+ * boundary is always the next future one. A hand-off that fails retryably is
+ * attempted again, at most twice, before the fire settles with its error; one
+ * whose session is gone errors the cron. A boundary that passed without a
+ * tick (a cold start, a thaw, a dead timer) is delivered once while it is at
+ * most `lateDeliveryWindowMs` late, and dropped after that. Local ticks without
+ * a live client are skipped; the primary Computer daemon may reopen its
+ * session at fire time.
  */
 export class CronRuntime {
   private readonly registry: CronRegistry;
 
-  private readonly onSessionPrompt: (cron: CronRecord) => Promise<boolean>;
+  private readonly onSessionPrompt: CronRuntimeOptions['onSessionPrompt'];
+
+  private readonly onFireEnded: CronRuntimeOptions['onFireEnded'];
 
   private readonly canRegister?: (cron: CronRecord) => boolean;
 
@@ -110,24 +164,43 @@ export class CronRuntime {
 
   private readonly isSessionClosing: (sessionId: string) => boolean;
 
+  private readonly lateDeliveryWindowMs: number;
+
   private readonly jobs = new Map<string, RegisteredCronJob>();
 
   private readonly pendingImmediateFires = new Set<string>();
 
-  /** Cron ids whose hand-off this runtime is awaiting right now. */
-  private readonly inFlightFires = new Set<string>();
+  /**
+   * The fire this runtime is handing off right now, per cron id, as the
+   * token of that attempt. `closed` records a close of its session seen
+   * since the claim: a close can begin and end while an attempt awaits, and
+   * the fire must not outlive it.
+   */
+  private readonly inFlightFires = new Map<
+    string,
+    { sessionId: string; closed: boolean }
+  >();
 
   private watchdog: ReturnType<typeof setInterval> | undefined;
 
   private stopped = false;
 
+  private reconciling = false;
+
+  private resyncRequested = false;
+
   constructor(options: CronRuntimeOptions) {
     this.registry = options.registry;
     this.onSessionPrompt = options.onSessionPrompt;
+    this.onFireEnded = options.onFireEnded;
     this.canRegister = options.canRegister;
     this.beforeSync = options.beforeSync;
     this.ownsSession = options.ownsSession;
     this.isSessionClosing = options.isSessionClosing;
+    this.lateDeliveryWindowMs = Math.max(
+      0,
+      options.lateDeliveryWindowMs ?? MISSED_TICK_GRACE_MS
+    );
   }
 
   start(): void {
@@ -147,24 +220,54 @@ export class CronRuntime {
     }
     this.jobs.clear();
     this.pendingImmediateFires.clear();
+    // A hand-off still awaited is no longer this runtime's to settle; after a
+    // restart its record is recovered like any interrupted one.
+    this.inFlightFires.clear();
   }
 
   sync(): void {
+    this.reconcileOrLog(undefined);
+  }
+
+  /**
+   * A reconcile can ask for another (a catch-up it starts finds the record
+   * moved); that request runs as a further pass once this one ends, never as
+   * a pass nested inside it.
+   */
+  private reconcileOrLog(clockJumpMs: number | undefined): void {
     if (this.stopped) return;
+    for (const fire of this.inFlightFires.values()) {
+      if (this.isSessionClosing(fire.sessionId)) fire.closed = true;
+    }
+    if (this.reconciling) {
+      this.resyncRequested = true;
+      return;
+    }
+    this.reconciling = true;
     try {
-      this.reconcile();
+      let jumpMs = clockJumpMs;
+      do {
+        this.resyncRequested = false;
+        this.reconcile(jumpMs);
+        jumpMs = undefined;
+      } while (this.resyncRequested && !this.stopped);
     } catch (error) {
       // A registry write can fail, for one when its lock times out behind a
       // wedged writer. Callers are the watchdog timer and session open and
       // close paths, none of which can act on it; the next watchdog tick
       // reconciles from the records as they then are.
       logException(error, '[Automation] Cron sync failed');
+    } finally {
+      this.reconciling = false;
     }
   }
 
-  private reconcile(): void {
+  private reconcile(clockJumpMs: number | undefined): void {
     this.beforeSync?.();
+    // A held cron's job says whether its boundary is still owed, so the jobs
+    // a clock jump invalidated drop only once held crons have retired.
     this.retireHeldCrons();
+    if (clockJumpMs !== undefined) this.dropJobs(clockJumpMs);
     this.recoverStaleRunningCrons();
     this.expireLapsedCrons();
 
@@ -176,14 +279,15 @@ export class CronRuntime {
 
     for (const [cronId, registered] of this.jobs) {
       const cron = runtimeCronById.get(cronId);
-      // A job without an anchor (a schedule update dropped it) is
-      // re-registered so lateness stays detectable.
+      // A job without a valid anchor (a schedule update dropped it, or a
+      // writer left it malformed) is re-registered so lateness stays
+      // detectable.
       if (
         !cron ||
         (cron.status !== 'active' && cron.status !== 'running') ||
         !this.shouldRegister(cron) ||
         registered.expression !== cron.schedule.expression ||
-        cron.schedule.nextRunAt === undefined ||
+        this.lateness(cron) === undefined ||
         this.missedTick(cron)
       ) {
         registered.job.stop();
@@ -231,12 +335,13 @@ export class CronRuntime {
   }
 
   async fireNow(cronId: string): Promise<void> {
-    if (this.stopped) return;
     const cron = this.registry.getCron(cronId);
     if (!cron || cron.status !== 'active') {
       return;
     }
-    if (!this.shouldRegister(cron)) {
+    // Queue while stopped (startup before `start()`) or unowned so `start()` /
+    // `sync()` delivers the requested first run; `stop()` clears on shutdown.
+    if (this.stopped || !this.shouldRegister(cron)) {
       this.pendingImmediateFires.add(cronId);
       return;
     }
@@ -263,59 +368,68 @@ export class CronRuntime {
       const now = Date.now();
       const driftMs = now - lastTickAt - WATCHDOG_INTERVAL_MS;
       lastTickAt = now;
-      if (Math.abs(driftMs) > CLOCK_JUMP_TOLERANCE_MS) {
-        this.rearmJobs(driftMs);
-      }
-      this.sync();
+      this.reconcileOrLog(
+        Math.abs(driftMs) > CLOCK_JUMP_TOLERANCE_MS ? driftMs : undefined
+      );
     }, WATCHDOG_INTERVAL_MS);
     this.watchdog.unref?.();
   }
 
   /**
-   * Replaces every job's timer, which the clock jump left pointing at the
-   * wrong wall time. A boundary that passed during the freeze but inside the
-   * late-callback grace is the tick the stopped job owed, so it fires now;
-   * the following sync registers the rest against their next boundary.
+   * Drops every job, whose timer the clock jump left pointing at the wrong
+   * wall time. The rest of the reconcile registers each again, which delivers
+   * a boundary the freeze left owed.
    */
-  private rearmJobs(driftMs: number): void {
+  private dropJobs(driftMs: number): void {
     logInfo('[Automation] Clock jumped; re-arming cron jobs', {
       durationMs: driftMs,
       count: this.jobs.size,
     });
-    for (const [cronId, registered] of this.jobs) {
+    for (const registered of this.jobs.values()) {
       registered.job.stop();
-      this.jobs.delete(cronId);
-      const cron = this.registry.getCron(cronId);
-      if (cron && this.boundaryPassed(cron) && !this.missedTick(cron)) {
-        this.fireAndLog(cronId, { scheduledBoundary: true });
-      }
     }
+    this.jobs.clear();
   }
 
   /**
    * A registered job whose boundary passed without a tick has stopped
    * ticking (a freeze spanned the boundary, or Bun.cron lost the job). The
-   * watchdog re-registers it against the next future boundary; the missed
-   * boundary is not fired.
+   * watchdog replaces it, and registering it again delivers the boundary if
+   * it is still owed.
    */
   private missedTick(cron: CronRecord): boolean {
+    const lateness = this.lateness(cron);
     return (
-      cron.status === 'active' && this.lateness(cron) > MISSED_TICK_GRACE_MS
+      cron.status === 'active' &&
+      lateness !== undefined &&
+      lateness > MISSED_TICK_GRACE_MS
     );
   }
 
-  private boundaryPassed(cron: CronRecord): boolean {
-    return this.lateness(cron) > 0;
+  /** Whether the cron's anchored boundary has arrived. */
+  private boundaryDue(cron: CronRecord): boolean {
+    const lateness = this.lateness(cron);
+    return lateness !== undefined && lateness >= 0;
   }
 
-  /** Milliseconds since the cron's anchored boundary; 0 when none. */
-  private lateness(cron: CronRecord): number {
+  /** Whether the cron's anchored boundary has arrived and may still be delivered. */
+  private owed(cron: CronRecord): boolean {
+    const lateness = this.lateness(cron);
+    return (
+      lateness !== undefined &&
+      lateness >= 0 &&
+      lateness <= this.lateDeliveryWindowMs
+    );
+  }
+
+  /** Milliseconds since the cron's anchored boundary; undefined when none. */
+  private lateness(cron: CronRecord): number | undefined {
     if (!cron.schedule.nextRunAt) {
-      return 0;
+      return undefined;
     }
     const nextRunTime = new Date(cron.schedule.nextRunAt).getTime();
     if (Number.isNaN(nextRunTime)) {
-      return 0;
+      return undefined;
     }
     return Date.now() - nextRunTime;
   }
@@ -345,11 +459,10 @@ export class CronRuntime {
       }
       const registered = this.jobs.has(cron.id);
       // A one-shot whose only boundary passed while held is gone, not due
-      // at the next matching time. A registered job gets the late-callback
-      // grace.
-      const elapsed = registered
-        ? this.lateness(cron) > MISSED_TICK_GRACE_MS
-        : this.boundaryPassed(cron);
+      // at the next matching time. One this runtime has a job for is still
+      // owed its boundary inside the late-delivery window.
+      const elapsed =
+        this.boundaryDue(cron) && (!registered || !this.owed(cron));
       if (!cron.schedule.recurring && elapsed) {
         if (this.commit(cron, { status: 'expired' })) {
           logRuntimeEvent(cron, 'fire_expired');
@@ -358,13 +471,7 @@ export class CronRuntime {
       }
       const retired = this.commit(cron, {
         status: 'active',
-        schedule: registered
-          ? cron.schedule
-          : {
-              ...cron.schedule,
-              nextRunAt: undefined,
-              firstFireGuardUntil: undefined,
-            },
+        schedule: registered ? cron.schedule : unanchored(cron),
       });
       if (retired) {
         logInfo('[Automation] Retired held cron', { externalId: cron.id });
@@ -373,11 +480,10 @@ export class CronRuntime {
   }
 
   /**
-   * A cron past its lifetime, or a one-shot whose only boundary passed
-   * without a tick, has nothing left to wait for; re-registering it would
-   * deliver it at the next matching time instead. A registered one-shot gets
-   * the late-callback grace; one with no job (its session was just loaded)
-   * has already missed it.
+   * A cron past its lifetime, or a one-shot whose only boundary passed beyond
+   * the late-delivery window, has nothing left to wait for; re-registering it
+   * would deliver it at the next matching time instead. A one-shot still owed
+   * its boundary is left for its job or its registration to deliver.
    */
   private expireLapsedCrons(): void {
     for (const cron of this.registry.listRuntimeCrons()) {
@@ -385,10 +491,7 @@ export class CronRuntime {
         continue;
       }
       const missedOnlyBoundary =
-        !cron.schedule.recurring &&
-        (this.jobs.has(cron.id)
-          ? this.missedTick(cron)
-          : this.boundaryPassed(cron));
+        !cron.schedule.recurring && this.boundaryDue(cron) && !this.owed(cron);
       if (!lifetimePassed(cron) && !missedOnlyBoundary) {
         continue;
       }
@@ -429,11 +532,7 @@ export class CronRuntime {
       }
       const recovered = this.commit(cron, {
         status: 'active',
-        schedule: {
-          ...cron.schedule,
-          nextRunAt: undefined,
-          firstFireGuardUntil: undefined,
-        },
+        schedule: unanchored(cron),
       });
       if (recovered) {
         logInfo('[Automation] Recovered stale running cron', {
@@ -455,6 +554,14 @@ export class CronRuntime {
   }
 
   private register(scheduledCron: CronRecord): void {
+    // Delivering the boundary re-anchors the cron; a later sync registers it.
+    if (this.owed(scheduledCron)) {
+      this.fireAndLog(scheduledCron.id, {
+        scheduledBoundary: true,
+        catchUpBasis: scheduledCron,
+      });
+      return;
+    }
     let next: Date | null;
     try {
       next = Bun.cron.parse(scheduledCron.schedule.expression);
@@ -508,10 +615,43 @@ export class CronRuntime {
     });
   }
 
+  private skipBoundary(
+    cron: CronRecord,
+    nextScheduledBoundary: CronRecord['schedule'] | undefined,
+    skippedEvent: string,
+    resync: boolean
+  ): void {
+    if (cron.schedule.recurring) {
+      const skipped = this.commit(cron, {
+        schedule: nextScheduledBoundary ?? nextBoundary(cron),
+      });
+      if (skipped) {
+        logRuntimeEvent(cron, skippedEvent);
+      }
+      if (resync) this.sync();
+    } else if (this.commit(cron, { status: 'expired' })) {
+      logRuntimeEvent(cron, 'fire_expired');
+    } else if (resync) {
+      this.sync();
+    }
+  }
+
   private async fire(cronId: string, options: FireOptions = {}): Promise<void> {
     if (this.stopped) return;
     const cron = this.registry.getCron(cronId);
     if (!cron) {
+      return;
+    }
+    // A write since the registration read (an edit, another runtime's claim)
+    // decides the catch-up again from the record as it now is. A catch-up
+    // that moved the record without claiming it has no job yet either, so it
+    // syncs too. `commit` returns null only when the record moved; a lock
+    // timeout throws out of here instead, so none of these syncs can spin.
+    if (
+      options.catchUpBasis &&
+      !isDeepStrictEqual(cron, options.catchUpBasis)
+    ) {
+      this.sync();
       return;
     }
     // Ownership may have moved to another process after this job registered.
@@ -549,29 +689,31 @@ export class CronRuntime {
       guardUntil &&
       Date.now() < new Date(guardUntil).getTime()
     ) {
-      const skipped = this.commit(cron, {
-        schedule: nextScheduledBoundary ?? nextBoundary(cron),
-      });
-      if (skipped) {
-        logRuntimeEvent(cron, 'fire_skipped_grace');
-      }
+      this.skipBoundary(
+        cron,
+        nextScheduledBoundary,
+        'fire_skipped_grace',
+        Boolean(options.catchUpBasis)
+      );
       return;
     }
 
-    // A callback that wakes long after its boundary (the process was
+    // A callback that wakes beyond the late-delivery window (the process was
     // suspended) is the missed tick the watchdog would have dropped; the
     // callback running first must not turn it into a catch-up delivery.
-    if (options.scheduledBoundary && this.missedTick(cron)) {
-      if (cron.schedule.recurring) {
-        const skipped = this.commit(cron, {
-          schedule: nextScheduledBoundary ?? nextBoundary(cron),
-        });
-        if (skipped) {
-          logRuntimeEvent(cron, 'fire_skipped_late');
-        }
-      } else if (this.commit(cron, { status: 'expired' })) {
-        logRuntimeEvent(cron, 'fire_expired');
-      }
+    const lateness = this.lateness(cron);
+    if (
+      options.scheduledBoundary &&
+      (cron.status === 'active' || reclaimHeld) &&
+      lateness !== undefined &&
+      lateness > this.lateDeliveryWindowMs
+    ) {
+      this.skipBoundary(
+        cron,
+        nextScheduledBoundary,
+        'fire_skipped_late',
+        Boolean(options.catchUpBasis)
+      );
       return;
     }
 
@@ -579,16 +721,12 @@ export class CronRuntime {
     // runtime's to skip, not to defer: a recurring cron anchors to a future
     // boundary and a one-shot has had its only occurrence.
     if (!this.shouldRegister(cron)) {
-      if (cron.schedule.recurring) {
-        const skipped = this.commit(cron, {
-          schedule: nextScheduledBoundary ?? nextBoundary(cron),
-        });
-        if (skipped) {
-          logRuntimeEvent(cron, 'fire_skipped_unowned');
-        }
-      } else if (this.commit(cron, { status: 'expired' })) {
-        logRuntimeEvent(cron, 'fire_expired');
-      }
+      this.skipBoundary(
+        cron,
+        nextScheduledBoundary,
+        'fire_skipped_unowned',
+        false
+      );
       return;
     }
 
@@ -603,75 +741,139 @@ export class CronRuntime {
         lastRunAt: startedAt,
       },
     });
-    if (!claimed) return;
+    if (!claimed) {
+      if (options.catchUpBasis) this.sync();
+      return;
+    }
     logRuntimeEvent(cron, 'fire_started');
-    this.inFlightFires.add(cron.id);
+    // The message id of every hand-off attempt, so the worker admits a
+    // retried copy once.
+    const fireId = randomUUID();
+    const fire = { sessionId: cron.scope.sessionId, closed: false };
+    this.inFlightFires.set(cron.id, fire);
+    // A pause and resume, or another runtime, may claim a newer attempt while
+    // this one is in flight; only the newest attempt settles the record.
+    // `stop()` clears the token, so a stopped runtime retries and writes
+    // nothing but a delivery's count.
+    const ownsAttempt = (latest: CronRecord): boolean =>
+      this.inFlightFires.get(cron.id) === fire &&
+      latest.stats.lastRunAt === startedAt;
+    // Whatever moved the record or the runtime since the claim decides the
+    // fire; the settlement reads it again under the lock.
+    const canSend = (): boolean => {
+      const latest = this.registry.getCron(cron.id);
+      return Boolean(
+        latest &&
+        ownsAttempt(latest) &&
+        !fire.closed &&
+        latest.status === 'running' &&
+        !lifetimePassed(latest) &&
+        !scheduleEdited(latest, claimed) &&
+        !payloadEdited(latest, claimed) &&
+        this.canRegister?.(latest) !== false &&
+        this.shouldRegister(latest)
+      );
+    };
 
     try {
       // A fire is the daemon's automation, in whichever request's scope it
       // starts: that request's caller takes no part in the turn, so its
       // minimum protocol version is asked of no worker.
-      const delivered = await runWithAttribution(
+      const outcome = await runWithAttribution(
         withoutMinimumProtocolVersion(getRequestStore()?.requestAttribution),
-        () => this.onSessionPrompt(cron)
+        async () => {
+          let current = await this.onSessionPrompt(cron, fireId, canSend);
+          for (const delayMs of HAND_OFF_RETRY_DELAYS_MS) {
+            if (current.status !== 'retryable') break;
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, delayMs).unref?.();
+            });
+            if (!canSend()) break;
+            logRuntimeEvent(cron, 'fire_retried');
+            const retried = await this.onSessionPrompt(cron, fireId, canSend);
+            // A retry that could not go out leaves the fire failed as it was.
+            if (retried.status === 'skipped') break;
+            current = retried;
+          }
+          return current;
+        }
       );
 
+      const delivered = outcome.status === 'delivered';
       const completedAt = new Date().toISOString();
       let event: string | undefined;
-      const completed = this.registry.updateCron(cron.id, (latest) => {
+      const settled = this.registry.updateCron(cron.id, (latest) => {
+        // Another host owns the session now, and with it the record.
         if (!delivered && this.canRegister?.(latest) === false) {
           return undefined;
         }
+        // The prompt still reached the session, and the counter says how
+        // many did; the newer attempt owns everything else.
+        if (!ownsAttempt(latest)) {
+          return delivered
+            ? {
+                stats: {
+                  ...latest.stats,
+                  fireCount: latest.stats.fireCount + 1,
+                },
+              }
+            : undefined;
+        }
+        // Only a delivery proves recovery: a skipped tick leaves an earlier
+        // failure visible.
         const stats = {
           ...latest.stats,
-          fireCount: latest.stats.fireCount + (delivered ? 1 : 0),
           lastCompletedAt: completedAt,
-          lastError: undefined,
+          ...(delivered
+            ? { fireCount: latest.stats.fireCount + 1, lastError: undefined }
+            : undefined),
+          ...('error' in outcome ? { lastError: outcome.error } : undefined),
         };
         // A pause, cancel, or foreign status write that landed during the
-        // hand-off stands, but the prompt still reached the session and the
-        // counter says how many did.
+        // hand-off stands; a failure is recorded beside it.
         if (latest.status !== 'running') {
           return { stats };
+        }
+        // The session is gone, whatever schedule the user asked for. Errored
+        // rather than expired, so the loop stays listed with its reason.
+        if (outcome.status === 'permanent') {
+          event = 'fire_failed';
+          return { status: 'error', schedule: unanchored(latest), stats };
+        }
+        event = delivered
+          ? 'fire_completed'
+          : outcome.status === 'skipped'
+            ? 'fire_skipped'
+            : 'fire_failed';
+        // The user rescheduled the cron during the hand-off; the schedule they
+        // asked for arms, a one-shot's new time included.
+        if (scheduleEdited(latest, claimed)) {
+          return { status: 'active', schedule: unanchored(latest), stats };
+        }
+        // A one-shot whose every attempt failed stays listed with its error.
+        if (!latest.schedule.recurring && outcome.status === 'retryable') {
+          return { status: 'error', schedule: unanchored(latest), stats };
         }
         if (!latest.schedule.recurring) {
           event = 'fire_expired';
           return { status: 'expired', stats };
         }
-        event = delivered ? 'fire_completed' : 'fire_skipped';
         return { status: 'active', schedule: nextBoundary(latest), stats };
       });
-      if (completed && event) {
-        logRuntimeEvent(completed, event);
+      if (settled && event) {
+        logRuntimeEvent(settled, event);
       }
-    } catch (error) {
-      if (this.stopped) {
-        logWarn('[Automation] Cron hand-off interrupted by shutdown', {
-          externalId: cronId,
-          cause: error,
-        });
-        return;
-      }
-      logException(error, '[Automation] Cron fire failed', {
-        externalId: cronId,
-      });
-      const failed = this.registry.updateCron(cron.id, (latest) => ({
-        status: 'error',
-        stats: {
-          ...latest.stats,
-          lastCompletedAt: new Date().toISOString(),
-          lastError: error instanceof Error ? error.message : String(error),
-        },
-      }));
-      logRuntimeEvent(failed ?? cron, 'fire_failed');
     } finally {
-      this.inFlightFires.delete(cron.id);
-      const existing = this.jobs.get(cron.id);
-      if (existing) {
-        existing.job.stop();
-        this.jobs.delete(cron.id);
+      this.onFireEnded?.(cron.id, fireId);
+      if (this.inFlightFires.get(cron.id) === fire) {
+        this.inFlightFires.delete(cron.id);
+        const existing = this.jobs.get(cron.id);
+        if (existing) {
+          existing.job.stop();
+          this.jobs.delete(cron.id);
+        }
+        this.sync();
       }
-      this.sync();
     }
   }
 }

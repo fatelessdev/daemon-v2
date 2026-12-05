@@ -79,6 +79,8 @@ export enum PermissionMode {
 export enum DroidServerMethod {
   INITIALIZE_SESSION = 'droid.initialize_session',
   LOAD_SESSION = 'droid.load_session',
+  /** Loads a session; the result arrives as a `droid.session_page`. */
+  LOAD_SESSION_PAGE = 'droid.load_session_page',
   UNLOAD_SESSION = 'droid.unload_session',
   ADD_USER_MESSAGE = 'droid.add_user_message',
   ADMIT_SESSION_EVENT = 'droid.admit_session_event',
@@ -167,11 +169,16 @@ export enum InterruptReason {
 // Droid client methods (server to client communication)
 export enum DroidClientMethod {
   SESSION_NOTIFICATION = 'droid.session_notification',
+  /**
+   * A load's result, sent in the session's notification stream where the
+   * session was read: every notification after it is a change to it.
+   */
+  SESSION_PAGE = 'droid.session_page',
   REQUEST_PERMISSION = 'droid.request_permission',
   ASK_USER = 'droid.ask_user',
   PICK_OPTIONS = 'droid.pick_options',
   /**
-   * The droid reads no further requests. Its client counts it as disconnected
+   * Droid reads no further requests. Its client counts it as disconnected
    * from then on, even while the transport stays open.
    */
   DISCONNECT = 'droid.disconnect',
@@ -236,10 +243,14 @@ export enum SessionNotificationType {
   QUEUED_MESSAGES_DISCARDED = 'queued_messages_discarded',
   LLM_RETRY = 'llm_retry',
   /**
-   * Internal daemon keep-alive signal emitted while a long-running tool
-   * (e.g. Execute) is actively executing but not streaming output. Used by
-   * the daemon to refresh session inactivity timeouts. Not forwarded to
-   * external clients.
+   * Keep-alive that Execute, Task and TaskOutput send about every 30 seconds
+   * while their call runs, whether or not it streams output; a call waiting
+   * on a person may send none. A background Execute keeps sending it after its
+   * call returns, marked `detached` unless the session's turn is held waiting
+   * on that command, and detached ones stop after a time limit. No other tool
+   * sends it, and a client may ignore it.
+   * The daemon refreshes the session's inactivity timeout on it and passes it
+   * only to that session's listeners, never to daemon-wide ones.
    */
   TOOL_EXECUTION_HEARTBEAT = 'tool_execution_heartbeat',
   TOOL_EXECUTION_PHASE_CHANGED = 'tool_execution_phase_changed',
@@ -348,6 +359,13 @@ export enum AgentTurnCompletionReason {
    * again until the resource is freed.
    */
   HostResourcesExhausted = 'host_resources_exhausted',
+}
+
+/** Which usage limit stopped a `ModelUsageExhausted` turn. */
+export enum AgentTurnUsageLimit {
+  WorkstreamBudget = 'workstream_budget',
+  /** Only set for a positively identified managed Factory usage limit. */
+  Account = 'account',
 }
 
 /**

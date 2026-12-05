@@ -14,6 +14,7 @@ import {
   findMissionSession,
   getOpenedSessionParentId,
   readDaemonMissionV2Session,
+  readMissionStorageMode,
 } from '@/services/mission-v2/agents';
 import {
   getBusyReason,
@@ -28,7 +29,6 @@ import {
   MissionStorageMode,
 } from '@/services/mission-v2/enums';
 import { getMissionDelegationTarget } from '@/services/mission-v2/machines';
-import { getMissionStorageMode } from '@/services/mission-v2/mode';
 import type {
   ListedMissionV2Session,
   MissionAgentRosterEntry,
@@ -215,7 +215,7 @@ export async function archiveAndSyncMissionAgent(
   if (
     agent.archived === MissionAgentArchive.ComputerDeleted ||
     (agent.archived &&
-      getMissionStorageMode(identity) ===
+      readMissionStorageMode(identity) ===
         MissionStorageMode.SyncOffSingleMachine)
   ) {
     return alreadyArchived;

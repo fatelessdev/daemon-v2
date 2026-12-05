@@ -270,6 +270,7 @@ export function TextInput({
     keypressProvider.subscribe(stableHandler, {
       layer: KeypressLayer.Input,
       editsText: true,
+      holdsText: () => valueRef.current !== '',
     });
     return () => {
       keypressProvider.unsubscribe(stableHandler);

@@ -51,7 +51,7 @@ import {
 } from '@/components/transcript-rows/LeadChatSegmentRows';
 import { handleTranscriptKey } from '@/components/transcript-rows/useTranscriptViewport';
 import {
-  getLeadChatNewerLabel,
+  getLeadChatNewerRule,
   getLeadChatRowCopy,
   groupLeadChatRows,
 } from '@/components/transcript-rows/utils';
@@ -81,22 +81,35 @@ interface FullscreenChatProps {
   height: number;
   /** Tool calls waiting on the user's answer. */
   waitingToolIds: ReadonlySet<string>;
+  /** See `LeadChatToolGroups.promptActive`. */
+  promptActive: boolean;
   /**
    * Changes when what the transcript shows does without a message changing,
    * such as Show thinking, so every unit is built and drawn again.
    */
   repaintKey?: number;
-  awaitingApproval: boolean;
-  /** The agent is at work, so it may still add calls to the last tool group. */
-  turnActive?: boolean;
+  /** The turn is adding calls to its last tool group; see getGrowingUnitId. */
+  addingCalls?: boolean;
   /** A pending approval's diffs take Ctrl+O to expand them, as in scrollback. */
   promptTakesCtrlO?: boolean;
   /**
+   * A prompt or another surface owns Alt+↑/↓, so they reach it rather than
+   * scrolling the transcript: a picker moves its highlight with them.
+   */
+  promptTakesAltArrows?: boolean;
+  /**
    * Whether the composer, holding a draft, has Ctrl+Home and End, asked as
-   * each arrives, so they move its cursor rather than the transcript. A text
-   * field with focus in `pinned` has them too.
+   * each arrives, so they move its cursor rather than the transcript; it
+   * has End and Shift+↓ then too. A text field with focus in `pinned` has
+   * Ctrl+Home and End, and End and Shift+↓ while it holds text.
    */
   ctrlHomeEndTaken: () => boolean;
+  /**
+   * Whether something in `pinned` acts on ↓ and takes Shift+↓ with it: a
+   * picker or list, or a composer whose ↓ steps through history, opens a
+   * pane or moves to a list.
+   */
+  pinnedTakesDown: () => boolean;
   /** Whether the transcript takes its keys; false while a pane in the pinned rows owns them. */
   takesKeys: boolean;
   /** What stays at the bottom: prompts, the composer and the footer. */
@@ -111,6 +124,11 @@ interface FullscreenChatProps {
    * rows take no clicks, links or selection.
    */
   history?: FullscreenTranscriptHistory;
+  /**
+   * Opens the session's history older than `items`, if it has any, and
+   * says whether it did: Alt+↑ on the oldest row calls it.
+   */
+  openHistory?: () => boolean;
   /** Reports the transcript area's rows, which a history page fills. */
   onTranscriptRows?: (rows: number) => void;
   sessionId?: string;
@@ -141,17 +159,20 @@ export const FullscreenChat = forwardRef<
     width,
     height,
     waitingToolIds,
+    promptActive,
     repaintKey,
-    awaitingApproval,
-    turnActive = false,
+    addingCalls = false,
     promptTakesCtrlO = false,
+    promptTakesAltArrows = false,
     ctrlHomeEndTaken,
+    pinnedTakesDown,
     takesKeys,
     pinned,
     pinnedRef,
     setNotice,
     pullRequestUrl,
     history,
+    openHistory,
     onTranscriptRows,
     sessionId,
     keptViewRef,
@@ -180,10 +201,11 @@ export const FullscreenChat = forwardRef<
     rows: transcriptRows,
     rowsMeasured: transcriptBoxRows !== undefined,
     waitingToolIds,
+    promptActive,
     repaintKey,
     toolOutputMode,
     hookRowsShown,
-    turnActive,
+    addingCalls,
     sessionId,
     keptViewRef,
     mission,
@@ -323,13 +345,13 @@ export const FullscreenChat = forwardRef<
       if (history) return undefined;
       const lines = transcript.getClickLines(row);
       if (lines === 'newer') {
-        // The label, as the notice draws it at the row's right end.
-        const labelWidth = displayWidth(
-          getLeadChatNewerLabel(transcript.newer)
-        );
-        const start = Math.max(0, width - labelWidth - 2);
+        const { label, before } = getLeadChatNewerRule(width, transcript.newer);
         return [
-          { row, start, end: Math.min(width - 1, start + labelWidth - 1) },
+          {
+            row,
+            start: before + 1,
+            end: Math.min(width - 1, before + displayWidth(label)),
+          },
         ];
       }
       return lines.length > 0
@@ -356,10 +378,34 @@ export const FullscreenChat = forwardRef<
   useKeypressHandler(
     (event) => {
       if (
+        promptTakesAltArrows &&
+        (matchKeyboardChord(event, 'alt-arrow-up') ||
+          matchKeyboardChord(event, 'alt-arrow-down'))
+      ) {
+        return false;
+      }
+      if (
+        openHistory &&
+        transcript.atOldest &&
+        matchKeyboardChord(event, 'alt-arrow-up')
+      ) {
+        // The history opens at its newest page, so leaving it lands on the
+        // newest rows.
+        if (openHistory()) transcript.followNewest();
+        return true;
+      }
+      if (
         handleTranscriptKey(event, transcript, {
           page,
+          scrolledBack: transcript.isScrolled,
           ctrlHomeEndTaken: () =>
             pinnedFields.textFieldFocused() || ctrlHomeEndTaken(),
+          endTaken: () =>
+            pinnedFields.textFieldHoldsText() || ctrlHomeEndTaken(),
+          shiftDownTaken: () =>
+            pinnedTakesDown() ||
+            pinnedFields.textFieldHoldsText() ||
+            ctrlHomeEndTaken(),
         })
       ) {
         return true;
@@ -434,7 +480,7 @@ export const FullscreenChat = forwardRef<
                     key={`${segment.unit.key}:${segment.kind}`}
                     segment={segment}
                     width={chatWidth}
-                    awaitingApproval={awaitingApproval}
+                    awaitingApproval={waitingToolIds}
                     repaintKey={repaintKey}
                     onDrawnRows={transcript.reportDrawnRows}
                   />

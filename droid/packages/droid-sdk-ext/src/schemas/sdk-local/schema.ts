@@ -30,6 +30,7 @@ import {
   CliRequestOrNotificationSchema,
   HookCommandSchema,
   HookResultSchema,
+  McpStatusChangedNotificationSchema,
   MissionFeaturesChangedNotificationSchema,
   MissionHeartbeatNotificationSchema,
   MissionProgressEntryNotificationSchema,
@@ -320,7 +321,6 @@ const privateInputFields = {
   autonomyMode: true,
   additionalToolIds: true,
   enabledToolIds: true,
-  restrictToolIds: true,
 } as const;
 
 const privateSessionInputFields = {
@@ -328,8 +328,9 @@ const privateSessionInputFields = {
   fusion: true,
 } as const;
 
-// Only a create takes `restrictToolIds`: the public API has no call that
-// widens the list of a session that is running.
+// A create takes its `restrictToolIds` from the public tool controls, which
+// refuse an empty list. A settings update and a tool listing keep the
+// protocol's field, where an empty list means no restriction.
 export const InitializeSessionRequestParamsSchema =
   ProtocolInitializeSessionRequestParamsSchema.innerType()
     .omit(privateSessionInputFields)
@@ -750,8 +751,9 @@ export const DroidWorkingStateChangedNotificationSchema = N[4];
 export const PermissionResolvedNotificationSchema = N[7];
 export const SettingsUpdatedNotificationSchema = N[8];
 export const SessionTitleUpdatedNotificationSchema = N[9];
-// N[10] child_session_available not in the SDK surface.
-export const McpStatusChangedNotificationSchema = N[11];
+// N[10] child_session_available reaches the SDK as a stream message only, with
+// no schema alias; N[11] mcp_status_changed is re-exported by name from
+// src/index.ts.
 export const AssistantTextDeltaNotificationSchema = N[12];
 export const AssistantTextCompleteNotificationSchema = N[13];
 export const StructuredOutputNotificationSchema = N[14];
@@ -765,9 +767,10 @@ export const McpAuthCompletedNotificationSchema = N[26];
 export const HookExecutionStartedNotificationSchema = N[27];
 export const HookExecutionCompletedNotificationSchema = N[28];
 export const ToolCallNotificationSchema = N[29];
-// N[30] queued_messages_discarded, N[31] tool_execution_heartbeat,
-// N[32] session_working_directory_changed, N[33] llm_retry, and
-// N[34] tool_execution_phase_changed are not in the SDK surface.
+// N[30] queued_messages_discarded, N[31] tool_execution_heartbeat and
+// N[32] session_working_directory_changed are not in the SDK surface.
+export const LlmRetryNotificationSchema = N[33];
+// N[34] tool_execution_phase_changed is not in the SDK surface.
 export const AssistantMessageRetractedNotificationSchema = N[35];
 
 // Tool confirmation detail schemas recovered positionally from the canonical
@@ -870,6 +873,7 @@ export type HookExecutionCompletedNotification = z.infer<
   typeof HookExecutionCompletedNotificationSchema
 >;
 export type ToolCallNotification = z.infer<typeof ToolCallNotificationSchema>;
+export type LlmRetryNotification = z.infer<typeof LlmRetryNotificationSchema>;
 export type SessionTokenUsageChangedNotification = z.infer<
   typeof SessionTokenUsageChangedNotificationSchema
 >;
@@ -1069,6 +1073,8 @@ export const DroidMessageType = {
   ToolCallDelta: 'tool_call_delta',
   ToolResult: 'tool_result',
   ToolProgress: 'tool_progress',
+  ChildSessionAvailable: 'child_session_available',
+  ChildSessionSettled: 'child_session_settled',
   WorkingStateChanged: 'working_state_changed',
   TokenUsageUpdate: 'token_usage_update',
   PermissionResolved: 'permission_resolved',
@@ -1086,6 +1092,7 @@ export const DroidMessageType = {
   McpAuthCompleted: 'mcp_auth_completed',
   Hook: 'hook',
   Error: 'error',
+  LlmRetry: 'llm_retry',
   Result: 'result',
 } as const;
 

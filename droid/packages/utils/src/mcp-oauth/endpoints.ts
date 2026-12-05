@@ -14,13 +14,25 @@ import {
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { resourceUrlFromServerUrl } from '@modelcontextprotocol/sdk/shared/auth-utils.js';
 
-import { McpOAuthRefreshFailureReason } from '@factory/common/mcp-oauth';
+import {
+  McpOAuthAuthorizationRequestAnswer,
+  McpOAuthPreflightTransportFailure,
+  McpOAuthRefreshFailureReason,
+} from '@factory/common/mcp-oauth';
 import { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
 
+import {
+  findErrorCause,
+  getErrorCode,
+  isErrnoException,
+} from '../errors/errorCode';
+import { isTransientFetchError } from '../function/isTransientFetchError';
+import { isAbortTimeoutError } from '../function/timeout';
 import { VerbatimResourceUrl } from './url';
 
 import type {
   McpOAuthAuthorizationCodeExchange,
+  McpOAuthAuthorizationRequestResult,
   McpOAuthClientRegistration,
   McpOAuthRefreshResourceSource,
   McpOAuthTokenEndpointRequest,
@@ -33,6 +45,7 @@ import type {
   OAuthClientInformationMixed,
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
 
 // Authorization server endpoint calls on the SDK's stateless helpers, plus the
 // interoperability retries Factory layers on top. Callers own network policy
@@ -273,6 +286,165 @@ export async function registerClientWithRedirectFallback({
     }
     throw error;
   }
+}
+
+const DNS_FAILURE_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_NODATA',
+  'EAI_NONAME',
+]);
+const TIMEOUT_FAILURE_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+/** Node and Bun codes for a connection that failed or ended early. */
+const NETWORK_FAILURE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'UND_ERR_SOCKET',
+  'ConnectionRefused',
+  'ConnectionClosed',
+  'FailedToOpenSocket',
+]);
+/** Node and Bun name certificate and handshake failures with these words. */
+const TLS_FAILURE_CODE_PATTERN = /CERT|TLS|SSL/;
+
+/**
+ * The transport failure class of a rejected `fetch`, from error codes and
+ * names in its cause chain, never a message, which can carry the URL. Bun
+ * reports a failed DNS lookup as `ConnectionRefused`, so it classes as
+ * network there.
+ */
+function fetchTransportFailure(
+  error: unknown
+): McpOAuthPreflightTransportFailure {
+  if (findErrorCause(error, isAbortTimeoutError) !== undefined) {
+    return McpOAuthPreflightTransportFailure.Timeout;
+  }
+  const code = getErrorCode(findErrorCause(error, isErrnoException));
+  if (code !== undefined && DNS_FAILURE_CODES.has(code)) {
+    return McpOAuthPreflightTransportFailure.Dns;
+  }
+  if (code !== undefined && TIMEOUT_FAILURE_CODES.has(code)) {
+    return McpOAuthPreflightTransportFailure.Timeout;
+  }
+  if (code !== undefined && TLS_FAILURE_CODE_PATTERN.test(code)) {
+    return McpOAuthPreflightTransportFailure.Tls;
+  }
+  return (code !== undefined && NETWORK_FAILURE_CODES.has(code)) ||
+    isTransientFetchError(error)
+    ? McpOAuthPreflightTransportFailure.Network
+    : McpOAuthPreflightTransportFailure.Other;
+}
+
+/**
+ * Error codes that a redirect from the authorization endpoint carries when it
+ * refuses the client or its redirect URI. Other codes, such as invalid_target
+ * or invalid_scope, refuse the request for reasons another client keeps.
+ */
+const CLIENT_REFUSAL_ERROR_CODES = new Set([
+  'invalid_client',
+  'unauthorized_client',
+  'invalid_redirect_uri',
+]);
+
+function responseAnswer(
+  response: Response,
+  {
+    authorizationUrl,
+    registrationAvailable,
+    unjudgeable,
+  }: {
+    authorizationUrl: URL;
+    registrationAvailable: boolean;
+    unjudgeable: boolean;
+  }
+): McpOAuthAuthorizationRequestAnswer {
+  const { status } = response;
+  if (unjudgeable || status === 429 || status > 500) {
+    return McpOAuthAuthorizationRequestAnswer.Inconclusive;
+  }
+  if (status >= 400 && status < 500) {
+    return McpOAuthAuthorizationRequestAnswer.Refused;
+  }
+  if (status === 500) {
+    return registrationAvailable
+      ? McpOAuthAuthorizationRequestAnswer.Refused
+      : McpOAuthAuthorizationRequestAnswer.Inconclusive;
+  }
+  const location =
+    status >= 300 && status < 400 ? response.headers.get('location') : null;
+  const error =
+    location && URL.canParse(location, authorizationUrl)
+      ? new URL(location, authorizationUrl).searchParams.get('error')
+      : null;
+  return error && CLIENT_REFUSAL_ERROR_CODES.has(error)
+    ? McpOAuthAuthorizationRequestAnswer.Refused
+    : McpOAuthAuthorizationRequestAnswer.Accepted;
+}
+
+/**
+ * What the authorization endpoint says about the client of an authorization
+ * request before the user signs in, from a GET that does not follow
+ * redirects. A valid request gets a login page or a redirect to one. A 4xx
+ * other than 429 refuses it, such as `Unknown client` for a client ID
+ * metadata document URL, which the server cannot send to the redirect URI of
+ * a client it does not know. A redirect whose `error` names the client or its
+ * redirect URI also refuses it. A 500 refuses it only when the server
+ * registers clients: Canva answers 500 for a URL client ID while it offers
+ * registration. A 429, other 5xx answers, failed or timed-out requests and
+ * answers that `unjudgeable` matches, such as a bot check in front of the
+ * server, are inconclusive, because a caller that changes client on a
+ * refusal registers a client that stays. A failed request also reports its
+ * transport failure class, from `classifyTransportFailure` when the caller's
+ * `fetchFn` wraps its errors.
+ */
+export async function authorizationRequestAnswer({
+  authorizationUrl,
+  fetchFn,
+  registrationAvailable,
+  signal,
+  unjudgeable,
+  classifyTransportFailure = fetchTransportFailure,
+}: {
+  authorizationUrl: URL;
+  fetchFn: FetchLike;
+  registrationAvailable: boolean;
+  signal: AbortSignal;
+  unjudgeable?: (response: Response) => boolean;
+  classifyTransportFailure?: (
+    error: unknown
+  ) => McpOAuthPreflightTransportFailure;
+}): Promise<McpOAuthAuthorizationRequestResult> {
+  const outcome = await fetchFn(authorizationUrl, {
+    redirect: 'manual',
+    signal,
+  }).then(
+    (response) => ({ response }),
+    (error: unknown) => ({ transportFailure: classifyTransportFailure(error) })
+  );
+  if (!('response' in outcome)) {
+    return {
+      answer: McpOAuthAuthorizationRequestAnswer.Inconclusive,
+      transportFailure: outcome.transportFailure,
+    };
+  }
+  const { response } = outcome;
+  await response.body?.cancel().catch(() => undefined);
+  return {
+    answer: responseAnswer(response, {
+      authorizationUrl,
+      registrationAvailable,
+      unjudgeable: unjudgeable?.(response) ?? false,
+    }),
+  };
 }
 
 /**

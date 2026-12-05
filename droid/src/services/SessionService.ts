@@ -4,8 +4,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import os from 'os';
 import path from 'path';
 
+import { z } from 'zod';
+
 import { BackendRoute } from '@factory/common/api/backend';
 import { CloudSyncPinnedSessionsResponseSchema } from '@factory/common/api/prem';
+import { PINNED_SESSION_METADATA_QUERY } from '@factory/common/api/sessions';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   ROOT_MESSAGE_ID,
@@ -82,7 +85,10 @@ import {
 } from '@factory/droid-core/tools/definitions';
 import { MAX_PDF_SIZE_BYTES } from '@factory/droid-core/tools/definitions/cli/constants';
 import { DiskBand } from '@factory/droid-sdk-core/computers';
-import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  LOCAL_MACHINE_ID,
+  MachineType,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   DecompSessionType,
   DroidWorkingState,
@@ -119,6 +125,7 @@ import {
   applySessionTagPatch,
   isMissionV2Lead,
   getMissionMachineAddedBy,
+  type MissionV2LeadTagMetadata,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
   canonicalizeToolCallIds,
@@ -196,6 +203,7 @@ import {
   type ForkTranscript,
 } from '@factory/runtime/session-paths/fork';
 import {
+  readSessionStartedAt,
   rewriteSessionSummaryLine,
   rewriteSessionSummaryLineAsync,
 } from '@factory/runtime/session-paths/summary';
@@ -206,6 +214,7 @@ import {
   mutateSessionSettingsAtomicSync,
   readMissionMachinesPromptBaseline,
   readSessionSettings,
+  readSessionSettingsState,
   reconcileSessionSettingsForSave,
   sessionToolLists,
   setPendingSessionStart,
@@ -260,6 +269,7 @@ import {
   getCustomModelProviderId,
 } from '@factory/utils/models';
 import {
+  clampReasoningEffortForConfig,
   getByokOnlyRefusalReason,
   isByokOnlyPolicy,
   resolveByokSessionModel,
@@ -313,7 +323,6 @@ import {
   settingsProvenance,
   modelFacts,
   modelChange,
-  effortChanges,
   modelUpgradeFacts,
   settingsProvenanceFromChain,
   type SettingsProvenanceFact,
@@ -322,8 +331,15 @@ import { calculateFactoryTokenUsage } from '@factory/utils/usage';
 
 import { setCurrentSessionTagsSource } from '@/agent/turnContext';
 import { BackendClient } from '@/api/BackendClient';
-import { readBackendSession } from '@/api/sessions';
-import { getEnv, getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
+import { parseEachDroppingUnreadable } from '@/api/schemas';
+import { BackendSessionRowSchema, readBackendSession } from '@/api/sessions';
+import type { BackendSessionRow } from '@/api/types';
+import {
+  getEnv,
+  getRuntimeAuthConfig,
+  isAirgapEnabled,
+  isDirectlyInvokedExec,
+} from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { areAutomationMemoryToolsEnabled } from '@/feature-flags/service';
 import { CompactionSummaryKind } from '@/hooks/compaction/enums';
@@ -340,7 +356,6 @@ import { getI18n, loadUserLocale } from '@/i18n';
 import { exactSelector } from '@/mcp/utils';
 import { getDefaultModelId } from '@/models/availability';
 import {
-  getModelDefaultReasoningEffort,
   getReasoningEffortDisplayName,
   getTuiModelConfig,
   predictModelSwitchEffects,
@@ -387,11 +402,17 @@ import {
   getCloudSyncService,
   isCloudSessionSyncEnabled,
 } from '@/services/CloudSyncService';
+import {
+  enterSession,
+  holdSessionHost,
+} from '@/services/daemon/sessionHostExclusion';
+import type { SessionHold } from '@/services/daemon/types';
 import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import {
   CloudSessionDefaultsSettlement,
   HookSide,
+  OrgPolicyAsk,
   SessionAppendDropReason,
 } from '@/services/enums';
 import {
@@ -431,12 +452,16 @@ import {
   MissionV2StartTrigger,
 } from '@/services/mission-v2/enums';
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
-import { getMissionStorageMode } from '@/services/mission-v2/mode';
+import {
+  findMissionLead,
+  getMissionStorageMode,
+} from '@/services/mission-v2/mode';
 import {
   getNewMissionLeadMessaging,
   MissionSessionRegistration,
   nextMissionAgentAttention,
   readMissionSessionPrivacyLevel,
+  refusesSpecMode,
   resolveMissionV2Identity,
 } from '@/services/mission-v2/session';
 import { reportMissionV2Started } from '@/services/mission-v2/telemetry';
@@ -542,7 +567,6 @@ import { prewarmConnectorToolsCache } from '@/tools/executors/client/connectors/
 import { buildSessionCommandEnv } from '@/tools/executors/client/sessionCommandEnv';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import {
-  MODEL_SLOT_EFFORT_KEYS,
   SESSION_END_LISTENER_TIMEOUT_MS,
   SHUTDOWN_HOOK_PRIORITY,
 } from '@/utils/constants';
@@ -550,7 +574,10 @@ import {
   computeContextUsageRatio,
   computeLastCallCompactionTokens,
 } from '@/utils/contextUsage';
-import { SessionNotFoundError } from '@/utils/errors';
+import {
+  InvalidSessionListCursorError,
+  SessionNotFoundError,
+} from '@/utils/errors';
 import { stripUserMessageSystemBlocks } from '@/utils/escapeUserMessageSystemTags';
 import {
   setSecureDirectoryPermissionsSync,
@@ -567,6 +594,7 @@ import type { ModelResolutionSettingsView } from '@/utils/modelResolution/types'
 import {
   clampReasoningEffortForModel,
   resolveReasoningEffortForTurn,
+  resolveSlotReasoningEffortForTurn,
   isMessageText,
   resolveHardDeprecatedModelFallback,
 } from '@/utils/modelUtils';
@@ -677,7 +705,16 @@ const DEFAULT_PINNED_SYNC_BUDGET_MS = 5_000;
 const ORCHESTRATOR_CLOUD_SYNC_TTL_MS = 5_000;
 /** How long an agent's request waits to read its orchestrator's Cloud Sync. */
 const ORCHESTRATOR_CLOUD_SYNC_READ_BUDGET_MS = 2_000;
+/** Whether a create asks for org policy, by its strict model check's ask. */
+const CREATE_ASKS_ORG_POLICY: Record<OrgPolicyAsk, boolean> = {
+  [OrgPolicyAsk.Asked]: false,
+  [OrgPolicyAsk.Owed]: true,
+};
 let pinnedSyncBudgetMs = DEFAULT_PINNED_SYNC_BUDGET_MS;
+/** A pinned response's records, once its ids parsed, before each is read. */
+const PinnedSessionRecordsSchema = z.object({
+  sessions: z.array(z.unknown()).optional(),
+});
 
 /** What a parent with no direct background Task children, or none of its concern, sees them doing. */
 const NO_CHILD_LIFECYCLE: ChildLifecycle = {
@@ -800,15 +837,32 @@ function upgradesPickedLegacyModels({
   );
 }
 
+/**
+ * A Mission orchestrator created with no chosen level saves the built-in
+ * default instead of none.
+ */
+function isMissionOrchestratorBirth(
+  tags: SessionTag[] | undefined,
+  sessionId: string,
+  decompSessionType: DecompSessionType | undefined
+): boolean {
+  return (
+    decompSessionType === DecompSessionType.Orchestrator ||
+    resolveMissionV2Identity(tags, sessionId)?.kind ===
+      MissionV2SessionKind.Orchestrator
+  );
+}
+
 function legacyModelUpgradeNotice(
   upgrade: LegacyModelUpgrade,
   settings: Pick<SessionSettings, 'reasoningEffort' | 'specModeReasoningEffort'>
 ): string {
-  const reasoningEffort =
-    (upgrade.slot === LegacyModelUpgradeSlot.SpecMode
+  const reasoningEffort = clampReasoningEffortForConfig(
+    getTuiModelConfig(upgrade.toModelId),
+    upgrade.slot === LegacyModelUpgradeSlot.SpecMode
       ? settings.specModeReasoningEffort
-      : settings.reasoningEffort) ??
-    getModelDefaultReasoningEffort(upgrade.toModelId);
+      : settings.reasoningEffort
+  );
   return getI18n().t('common:appMessages.legacyModelAutoUpgraded', {
     model: upgrade.fromModelId,
     replacementModel: upgrade.toModelId,
@@ -897,29 +951,12 @@ function resolveForkModelSettings(
   source: SessionSettings | null,
   overrides: ForkModelOverrides | undefined
 ): ForkModelOverrides {
-  const model = overrides?.model ?? source?.model;
-  const reasoningEffort = overrides?.reasoningEffort ?? source?.reasoningEffort;
-  const specModeModel = overrides?.specModeModel ?? source?.specModeModel;
-  const specModeReasoningEffort =
-    overrides?.specModeReasoningEffort ?? source?.specModeReasoningEffort;
   return {
-    model,
-    // Overridden values are clamped to what the model supports, as a
-    // mid-session model or effort switch would be.
-    reasoningEffort:
-      (overrides?.model ?? overrides?.reasoningEffort) !== undefined &&
-      model &&
-      reasoningEffort
-        ? clampReasoningEffortForModel(model, reasoningEffort)
-        : reasoningEffort,
-    specModeModel,
+    model: overrides?.model ?? source?.model,
+    reasoningEffort: overrides?.reasoningEffort ?? source?.reasoningEffort,
+    specModeModel: overrides?.specModeModel ?? source?.specModeModel,
     specModeReasoningEffort:
-      (overrides?.specModeModel ?? overrides?.specModeReasoningEffort) !==
-        undefined &&
-      specModeModel &&
-      specModeReasoningEffort
-        ? clampReasoningEffortForModel(specModeModel, specModeReasoningEffort)
-        : specModeReasoningEffort,
+      overrides?.specModeReasoningEffort ?? source?.specModeReasoningEffort,
   };
 }
 
@@ -1047,6 +1084,30 @@ type SessionEndOwner = 'client' | 'agent';
  * load is still running.
  */
 type SlotModelFallback = AppliedModelFallback & { slot: ModelSlotLabel };
+
+interface LoadSessionOptions {
+  /** The daemon worker still owns execution, migrations and hooks. */
+  displayOnly?: boolean;
+  loadAllMessages?: boolean;
+  /**
+   * `startup` when a create adopts the session's existing transcript;
+   * absent means `resume`.
+   */
+  sessionStartSource?: 'startup';
+  autoRejectPermissionRequests?: boolean;
+  disableBuiltinSkills?: boolean;
+  sessionSource?: SessionSource;
+  sessionLocation?: SessionLocation;
+  /** The caller posts the returned `modelFallback` notice itself. */
+  deferModelFallbackNotice?: boolean;
+  /** The tool lists a create that adopts the session names for it. */
+  toolLists?: SessionToolLists;
+}
+
+type LoadedSession = DroidSession & {
+  sessionStart: SessionStartHookParams;
+  modelFallback?: SlotModelFallback;
+};
 
 const TRANSCRIPT_DISK_WAIT_LIMIT_MS = 10 * 60_000;
 
@@ -1213,25 +1274,52 @@ function limitAndFilterListedSessions(
   );
 }
 
-function decodeSessionListOffset(cursor?: string): number {
-  if (!cursor) {
+function encodeSessionListOffset(offset: number): string {
+  return Buffer.from(JSON.stringify({ offset })).toString('base64');
+}
+
+function decodeSessionListOffset(
+  cursor: string | undefined,
+  { strict = false }: { strict?: boolean } = {}
+): number {
+  if (cursor === undefined) {
+    return 0;
+  }
+  if (!strict && cursor.length === 0) {
     return 0;
   }
 
   try {
-    const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString()) as {
-      offset?: unknown;
-    };
-    return typeof decoded.offset === 'number' && Number.isFinite(decoded.offset)
-      ? Math.max(0, Math.floor(decoded.offset))
-      : 0;
+    const decoded: unknown = JSON.parse(
+      Buffer.from(cursor, 'base64').toString('utf8')
+    );
+    if (
+      typeof decoded === 'object' &&
+      decoded !== null &&
+      !Array.isArray(decoded)
+    ) {
+      const offset = (decoded as { offset?: unknown }).offset;
+      if (strict) {
+        if (
+          typeof offset === 'number' &&
+          Number.isSafeInteger(offset) &&
+          offset >= 0 &&
+          encodeSessionListOffset(offset) === cursor
+        ) {
+          return offset;
+        }
+      } else if (typeof offset === 'number' && Number.isFinite(offset)) {
+        return Math.max(0, Math.floor(offset));
+      }
+    }
   } catch {
-    return 0;
+    // Handled below based on strictness.
   }
-}
 
-function encodeSessionListOffset(offset: number): string {
-  return Buffer.from(JSON.stringify({ offset })).toString('base64');
+  if (strict) {
+    throw new InvalidSessionListCursorError(cursor);
+  }
+  return 0;
 }
 
 /**
@@ -1240,7 +1328,8 @@ function encodeSessionListOffset(offset: number): string {
  */
 interface CreateSessionInitialSettings {
   model?: string;
-  reasoningEffort?: ReasoningEffort;
+  /** `null` saves no level, as a copy of a session with none does. */
+  reasoningEffort?: ReasoningEffort | null;
   interactionMode?: DroidInteractionMode;
   autonomyLevel?: AutonomyLevel;
   specModeModel?: string | null;
@@ -1251,6 +1340,7 @@ interface CreateSessionInitialSettings {
   toolExecutionModeLegacyPin?: boolean;
   allowSubagentsInScripts?: boolean;
   systemPrompt?: SystemPromptConfig;
+  subagentsInheritSystemPrompt?: boolean;
   standardModelsToRestoreWhenUsageIsAvailable?: StandardModelsToRestore;
   fusion?: boolean;
 }
@@ -1299,6 +1389,12 @@ interface CreateSessionWithIdParams {
   restrictToolIds?: string[]; // Restrictive allowlist: agent may only use these tools
   /** Settings overrides included in the initial synchronous write. */
   initialSettings?: CreateSessionInitialSettings;
+  /**
+   * A strict SDK start's org-policy ask (askOrgPolicyForSessionStart); an
+   * `Owed` one is asked here, in a daemon worker too. Unset, a create asks
+   * only in a droid exec its caller invoked.
+   */
+  orgPolicyAsk?: OrgPolicyAsk;
   /** Autonomy this run applies to the session without saving it. */
   runAutonomy?: SessionAutonomy;
   /**
@@ -1387,6 +1483,8 @@ interface CreateNewSessionParams {
   autoRejectPermissionRequests?: boolean;
   /** When true, Factory-provided builtin skills are unavailable. */
   disableBuiltinSkills?: boolean;
+  /** See `CreateSessionWithIdParams.orgPolicyAsk`. */
+  orgPolicyAsk?: OrgPolicyAsk;
   /** See `CreateSessionWithIdParams.onStartRow`. */
   onStartRow?: CreateSessionWithIdParams['onStartRow'];
   /** See `CreateSessionWithIdParams.onCurrent`. */
@@ -2330,6 +2428,13 @@ export class SessionService implements SessionLike {
     | { sessionId: string; pending: boolean }
     | undefined = undefined;
 
+  /**
+   * The session whose reasoning levels this process mirrors from its daemon,
+   * which reports a level with none saved as the model's default; a save
+   * from the mirror keeps the levels on disk.
+   */
+  private daemonMirroredEffortSessionId: string | null = null;
+
   // Token usage tracking for the current session
   private sessionTokenUsage: TokenUsage = {
     inputTokens: 0,
@@ -2523,6 +2628,35 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * This process's hold on the active session. Undefined for a session
+   * that runs elsewhere and is shown here.
+   */
+  private activeSessionHold: SessionHold | undefined;
+
+  /**
+   * This service's door to a session: runs a transition to `sessionId` as
+   * one entry of its process, under a hold taken before the transition's
+   * first effect. `setActiveSession` keeps the hold once the session is the
+   * active one; a transition that does not get there gives it back, and the
+   * active session's hold is left as it was.
+   */
+  private hostingSession<T>(
+    sessionId: string,
+    transition: (hold: SessionHold | undefined) => Promise<T>
+  ): Promise<T> {
+    return enterSession(sessionId, async () => {
+      const hold = await holdSessionHost(sessionId);
+      try {
+        return await transition(hold);
+      } finally {
+        if (this.activeSessionHold !== hold) {
+          hold?.release();
+        }
+      }
+    });
+  }
+
+  /**
    * Single transition point for the SessionService's active session.
    *
    * All callers that change which session is currently "active" in the TUI
@@ -2534,6 +2668,11 @@ export class SessionService implements SessionLike {
    *
    * Title is optional: when a caller has none, the tab shows the default
    * title instead of keeping the previous session's.
+   *
+   * `hold` is the hold the caller took on the session before its first
+   * effect, and becomes this service's from here. The hold on the session
+   * left behind is given back once its queued settings writes have landed;
+   * each append is an entry of its own, which keeps the session to its end.
    */
   private setActiveSession(params: {
     sessionId: string;
@@ -2542,7 +2681,15 @@ export class SessionService implements SessionLike {
     hostId?: string;
     title: string | null | undefined;
     historyTruncatedAtCompaction: boolean;
+    hold: SessionHold | undefined;
   }): void {
+    const previous = this.activeSessionHold;
+    this.activeSessionHold = params.hold;
+    if (previous) {
+      void this.waitForPendingSessionSettingsWrites(previous.sessionId).then(
+        () => previous.release()
+      );
+    }
     this.setCurrentSessionId(params.sessionId);
     this.currentSessionCwd = params.cwd;
     this.currentSessionStorageDir =
@@ -2557,7 +2704,7 @@ export class SessionService implements SessionLike {
     if (this.remoteSessionView?.id !== sessionId) {
       this.remoteSessionView = undefined;
     }
-    if (this.isSessionSwitch(sessionId)) {
+    if (!this.isCurrentSession(sessionId)) {
       this.currentSessionGeneration += 1;
       this.closeResponsesWsSession();
       if (this.currentSessionId) {
@@ -2577,6 +2724,7 @@ export class SessionService implements SessionLike {
       getRemoteDelegationService().clearSession(previousSessionId);
     }
     this.currentSessionId = sessionId;
+    this.daemonMirroredEffortSessionId = null;
     this.runAutonomy = undefined;
     if (previousSessionId) this.pruneDroidStatusLane(previousSessionId);
     // Inside an agent runtime scope this moves the scope's session identity
@@ -2649,7 +2797,14 @@ export class SessionService implements SessionLike {
     this.sessionSettings.effectiveFactoryRouterModel = undefined;
   }
 
-  public setModel(model: string, reasoningEffort?: ReasoningEffort): void {
+  /**
+   * `reasoningEffort` is saved with the model, `null` removes the saved level,
+   * and undefined keeps it.
+   */
+  public setModel(
+    model: string,
+    reasoningEffort?: ReasoningEffort | null
+  ): void {
     const previousModel = this.getModel();
     const previousConfigured = this.sessionSettings.model;
     const effectiveModel = resolveIfFactoryRouterOrFallback(model, {
@@ -2670,20 +2825,9 @@ export class SessionService implements SessionLike {
       nextModel: effectiveModel,
     });
     if (reasoningEffort) {
-      this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-        effectiveModel,
-        reasoningEffort
-      );
-    } else if (this.sessionSettings.reasoningEffort !== undefined) {
-      // No explicit effort was passed, but the session already has one.
-      // Re-clamp it against the new model so callers that switch the model
-      // without supplying an effort (e.g. enforceOrgModelPolicyOnLoad and
-      // enforceProviderLockOnLoad) cannot leave the session with an effort
-      // value that is invalid for the newly-selected model.
-      this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-        effectiveModel,
-        this.sessionSettings.reasoningEffort
-      );
+      this.sessionSettings.reasoningEffort = reasoningEffort;
+    } else if (reasoningEffort === null) {
+      delete this.sessionSettings.reasoningEffort;
     }
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
@@ -2734,14 +2878,9 @@ export class SessionService implements SessionLike {
       : settingsService.validateModelAccess(modelId);
   }
 
+  /** Saved as picked: a turn fits it to whichever model runs. */
   public setReasoningEffort(effort: ReasoningEffort): void {
-    // The configured slot belongs to the configured model: an Auto Model
-    // session's cached route carries its own effort, so clamping against the
-    // routed pick would rewrite the user's choice.
-    this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-      this.getDisplayModel(),
-      effort
-    );
+    this.sessionSettings.reasoningEffort = effort;
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
     }
@@ -2882,7 +3021,6 @@ export class SessionService implements SessionLike {
     return (
       this.currentSessionId === sessionId &&
       this.isCurrentSessionCloudSyncEligible &&
-      getFlag(FactoryFeatureFlags.PrAutofix) &&
       isMissionV2AgentSession(this.sessionSettings.tags)
     );
   }
@@ -2904,7 +3042,6 @@ export class SessionService implements SessionLike {
   ): void {
     if (
       (created.length === 0 && updated.length === 0) ||
-      !getFlag(FactoryFeatureFlags.PrAutofix) ||
       !isMissionV2AgentSession(this.sessionSettings.tags)
     ) {
       return;
@@ -3024,6 +3161,10 @@ export class SessionService implements SessionLike {
     const previousTags = this.sessionSettings.tags;
     const previousBaseline = this.sessionSettings.missionMachinesPromptBaseline;
     const previousBtwSource = this.sessionSettings.btwSource;
+    // The agent slot is released before the save, so a failed save must put
+    // the record back for the next turn's restore to retry.
+    const previousStandardModelsToRestore =
+      this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable;
     this.sessionSettings.tags = tags;
     // A session that becomes a lead here starts from these machines.
     if (!isMissionV2Lead(previousIdentity)) {
@@ -3055,6 +3196,9 @@ export class SessionService implements SessionLike {
       } catch (error) {
         this.sessionSettings.tags = previousTags;
         this.sessionSettings.missionMachinesPromptBaseline = previousBaseline;
+        this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable =
+          previousStandardModelsToRestore;
+        this.emitStandardRestorePending();
         if (previousBtwSource !== undefined) {
           this.sessionSettings.btwSource = previousBtwSource;
         }
@@ -3483,6 +3627,32 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * The lead of `identity`'s workstream as {@link findMissionLead} finds it
+   * among the sessions saved on this machine.
+   */
+  public readSavedMissionLead(
+    identity: MissionV2SessionTagMetadata
+  ): MissionV2LeadTagMetadata | undefined {
+    return findMissionLead(identity, (sessionId) =>
+      getMissionV2SessionTagMetadata(this.readSavedSessionTagsById(sessionId))
+    );
+  }
+
+  /**
+   * The storage mode of the workstream `identity` belongs to, as its tag and
+   * its lead saved here decide it.
+   */
+  private readMissionStorageMode(
+    identity: MissionV2SessionTagMetadata
+  ): MissionStorageMode {
+    return getMissionStorageMode(
+      identity,
+      () => this.readSavedMissionLead(identity),
+      LOCAL_MACHINE_ID
+    );
+  }
+
+  /**
    * Missions 2.0 agents publish what they work on for the orchestrator's
    * roster; a single-machine orchestrator reads the daemon instead.
    */
@@ -3493,7 +3663,7 @@ export class SessionService implements SessionLike {
     const identity = getMissionV2SessionTagMetadata(this.sessionSettings.tags);
     return (
       identity?.kind === MissionV2SessionKind.Agent &&
-      getMissionStorageMode(identity) !==
+      this.readMissionStorageMode(identity) !==
         MissionStorageMode.SyncOffSingleMachine
     );
   }
@@ -4038,7 +4208,7 @@ export class SessionService implements SessionLike {
       );
       if (
         !identity ||
-        getMissionStorageMode(identity) !==
+        this.readMissionStorageMode(identity) !==
           MissionStorageMode.SyncOffMultiMachine
       ) {
         return Promise.resolve(false);
@@ -4380,7 +4550,8 @@ export class SessionService implements SessionLike {
       !sessionId ||
       !identity ||
       this.isCurrentSessionCloudSyncExcluded ||
-      getMissionStorageMode(identity) !== MissionStorageMode.SyncOffMultiMachine
+      this.readMissionStorageMode(identity) !==
+        MissionStorageMode.SyncOffMultiMachine
     ) {
       return;
     }
@@ -4696,8 +4867,9 @@ export class SessionService implements SessionLike {
   /**
    * The level the next turn runs the main slot at, after organization policy
    * steps a disabled level down. Only for what a turn sends or reports:
-   * copying, comparing or saving it would persist the step, so use
-   * {@link getRequestedReasoningEffort} for that. For Auto Model sessions,
+   * copying, comparing or saving it would persist the step, so copy the slot
+   * into another session with {@link getReasoningEffortToCopy}, and compare
+   * or save with {@link getSavedReasoningEffort}. For Auto Model sessions,
    * returns the cached candidate's effort so the engine sees a coherent model
    * and reasoning pair instead of mixing the cached model with the [None] UI
    * effort.
@@ -4707,11 +4879,33 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * {@link getReasoningEffort} before organization policy steps it: the level
-   * to copy into another session, compare against a saved level, or save.
+   * The level the main slot asks of its model, fitted to what the model
+   * offers, before organization policy steps it; in an Auto Model session,
+   * the cached pick's level.
    */
   public getRequestedReasoningEffort(): ReasoningEffort {
     return this.resolveMainReasoningEffort().requested;
+  }
+
+  /**
+   * The level a copy of `slot` carries with {@link getModel}, or with
+   * {@link getSpecModeModel} for the Spec slot. On Auto Model those name the
+   * cached pick, so the copy carries the pick's level; otherwise the slot's
+   * saved level, undefined when none is saved so the copy keeps following
+   * its model's default.
+   */
+  public getReasoningEffortToCopy(
+    slot: 'main' | 'spec' = 'main'
+  ): ReasoningEffort | undefined {
+    const routed = this.sessionSettings.effectiveFactoryRouterModel;
+    const [model, saved] =
+      slot === 'spec'
+        ? [
+            this.getDisplaySpecModeModel(),
+            this.sessionSettings.specModeReasoningEffort,
+          ]
+        : [this.getDisplayModel(), this.sessionSettings.reasoningEffort];
+    return routed && isRouterModel(model) ? routed.reasoningEffort : saved;
   }
 
   /**
@@ -4732,9 +4926,24 @@ export class SessionService implements SessionLike {
         );
       }
     }
-    return resolveReasoningEffortForTurn(
+    return resolveSlotReasoningEffortForTurn(
       this.getDisplayModel(),
-      this.getDisplayReasoningEffort()
+      this.sessionSettings.reasoningEffort
+    );
+  }
+
+  /**
+   * The active slot's saved level as a turn on `modelId` runs it, for a
+   * retry sent to another model than the slot's own.
+   */
+  public resolveActiveSlotReasoningEffortForModel(
+    modelId: string
+  ): ResolvedReasoningEffort {
+    return resolveSlotReasoningEffortForTurn(
+      modelId,
+      this.getActiveModelSlot() === 'specModeModel'
+        ? this.sessionSettings.specModeReasoningEffort
+        : this.sessionSettings.reasoningEffort
     );
   }
 
@@ -4752,8 +4961,18 @@ export class SessionService implements SessionLike {
   public getDisplayReasoningEffort(): ReasoningEffort {
     return (
       this.sessionSettings.reasoningEffort ??
-      getSettingsService().getReasoningEffort()
+      clampReasoningEffortForModel(this.getDisplayModel(), undefined)
     );
+  }
+
+  /** The main level a person chose for this session; undefined when none. */
+  public getSavedReasoningEffort(): ReasoningEffort | undefined {
+    return this.sessionSettings.reasoningEffort;
+  }
+
+  /** The Spec slot's {@link getSavedReasoningEffort}. */
+  public getSavedSpecModeReasoningEffort(): ReasoningEffort | undefined {
+    return this.sessionSettings.specModeReasoningEffort;
   }
 
   /**
@@ -4766,14 +4985,14 @@ export class SessionService implements SessionLike {
   public getCompactionHandoffSettings(): CreateSessionInitialSettings {
     return {
       model: this.sessionSettings.model ?? getSettingsService().getModel(),
-      reasoningEffort: this.getDisplayReasoningEffort(),
+      reasoningEffort: this.sessionSettings.reasoningEffort ?? null,
       // Saved autonomy only: a run's or the bypass's elevation ends with the
       // run and must not become the successor's saved level.
       interactionMode: this.getSavedInteractionMode(),
       autonomyLevel: this.getSavedAutonomyLevel(),
       specModeModel: this.sessionSettings.specModeModel ?? undefined,
       specModeReasoningEffort:
-        this.sessionSettings.specModeReasoningEffort ?? undefined,
+        this.sessionSettings.specModeReasoningEffort ?? null,
       compactionThresholdCheckEnabled:
         this.getCompactionThresholdCheckEnabled(),
       // Carry only a pinned mode; a model-resolved mode is re-resolved by the
@@ -4786,6 +5005,8 @@ export class SessionService implements SessionLike {
       }),
       allowSubagentsInScripts: this.sessionSettings.allowSubagentsInScripts,
       systemPrompt: this.sessionSettings.systemPrompt,
+      subagentsInheritSystemPrompt:
+        this.sessionSettings.subagentsInheritSystemPrompt,
       // The successor runs the same models, so it switches back to Standard
       // when usage resets, as this session would have.
       standardModelsToRestoreWhenUsageIsAvailable:
@@ -4867,19 +5088,14 @@ export class SessionService implements SessionLike {
   public syncSettingsFromDaemon(
     settings: SettingsUpdatedNotification['settings']
   ): void {
+    this.daemonMirroredEffortSessionId = this.currentSessionId;
+
     if (settings.modelId !== undefined) {
       this.sessionSettings.model = settings.modelId;
     }
 
     if (settings.reasoningEffort !== undefined) {
-      const modelId =
-        settings.modelId ??
-        this.sessionSettings.model ??
-        getSettingsService().getModel();
-      this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-        modelId,
-        settings.reasoningEffort
-      );
+      this.sessionSettings.reasoningEffort = settings.reasoningEffort;
     }
 
     if (
@@ -4915,16 +5131,8 @@ export class SessionService implements SessionLike {
     }
 
     if (settings.specModeReasoningEffort !== undefined) {
-      const specModeModelId =
-        settings.specModeModelId ??
-        this.sessionSettings.specModeModel ??
-        getSettingsService().getSpecModeModel() ??
-        this.getModel();
       this.sessionSettings.specModeReasoningEffort =
-        clampReasoningEffortForModel(
-          specModeModelId,
-          settings.specModeReasoningEffort
-        );
+        settings.specModeReasoningEffort;
     } else {
       delete this.sessionSettings.specModeReasoningEffort;
     }
@@ -4980,6 +5188,7 @@ export class SessionService implements SessionLike {
       toolExecutionMode: settings.toolExecutionMode,
       allowSubagentsInScripts: settings.allowSubagentsInScripts,
       systemPrompt: settings.systemPrompt,
+      subagentsInheritSystemPrompt: settings.subagentsInheritSystemPrompt,
       tokenUsage: { ...tokenUsage },
     };
     this.sessionTokenUsage = tokenUsage;
@@ -4994,6 +5203,7 @@ export class SessionService implements SessionLike {
       hostId: snapshot.hostId,
       title: snapshot.session.title,
       historyTruncatedAtCompaction: snapshot.hasOlderMessages ?? false,
+      hold: undefined,
     });
     this.currentDecompSessionType =
       getDecompSessionTypeFromTags(settings.tags) ?? snapshot.decompSessionType;
@@ -5270,39 +5480,20 @@ export class SessionService implements SessionLike {
     );
   }
 
-  /**
-   * Set the interaction mode (Auto, Spec, or Mission).
-   * When no explicit spec model is configured, reasoning effort is
-   * carried between Auto and Spec modes automatically. A caller whose
-   * session entered Spec without that carry passes
-   * `carryReasoningEffort: false`, so leaving Spec changes the mode only.
-   */
-  public setInteractionMode(
-    mode: DroidInteractionMode,
-    { carryReasoningEffort = true }: { carryReasoningEffort?: boolean } = {}
-  ): void {
+  /** Set the interaction mode (Auto, Spec, or Mission). */
+  public setInteractionMode(mode: DroidInteractionMode): void {
+    if (
+      mode === DroidInteractionMode.Spec &&
+      refusesSpecMode(this.sessionSettings.tags)
+    ) {
+      logInfo('[SessionService] Refused Spec mode for a workstream session');
+      return;
+    }
     const previousMode = this.getInteractionMode();
     const effectiveMode = this.runAutonomy
       ? this.resolveRunInteractionMode(mode)
       : mode;
     this.owePendingSpecModeReminders(previousMode, effectiveMode);
-
-    // Sync reasoning effort between Auto and Spec when no explicit spec model
-    if (carryReasoningEffort && !this.hasSpecModeModel()) {
-      if (
-        previousMode === DroidInteractionMode.Auto &&
-        mode === DroidInteractionMode.Spec
-      ) {
-        this.sessionSettings.specModeReasoningEffort =
-          this.resolveMainReasoningEffort().requested;
-      } else if (
-        previousMode === DroidInteractionMode.Spec &&
-        mode === DroidInteractionMode.Auto
-      ) {
-        this.sessionSettings.reasoningEffort =
-          this.resolveSpecModeReasoningEffort().requested;
-      }
-    }
 
     if (this.runAutonomy) {
       this.runAutonomy = {
@@ -5408,7 +5599,11 @@ export class SessionService implements SessionLike {
       this.getDecompSessionType() === DecompSessionType.Orchestrator ||
       getMissionV2SessionKind(this.sessionSettings.tags) ===
         MissionV2SessionKind.Orchestrator;
-    return orchestrator ? DroidInteractionMode.Mission : requested;
+    if (orchestrator) return DroidInteractionMode.Mission;
+    return requested === DroidInteractionMode.Spec &&
+      refusesSpecMode(this.sessionSettings.tags)
+      ? DroidInteractionMode.Auto
+      : requested;
   }
 
   /** The mode in force: a run override, else the saved mode. */
@@ -5562,7 +5757,9 @@ export class SessionService implements SessionLike {
   public getNextInteractionMode(): DroidInteractionMode {
     switch (this.getInteractionMode()) {
       case DroidInteractionMode.Auto:
-        return DroidInteractionMode.Spec;
+        return refusesSpecMode(this.sessionSettings.tags)
+          ? DroidInteractionMode.Auto
+          : DroidInteractionMode.Spec;
       case DroidInteractionMode.Spec:
       case DroidInteractionMode.Mission:
       default:
@@ -5576,9 +5773,10 @@ export class SessionService implements SessionLike {
     return newMode;
   }
 
+  /** The spec slot's {@link setModel}. */
   public setSpecModeModel(
     model: string,
-    reasoningEffort?: ReasoningEffort
+    reasoningEffort?: ReasoningEffort | null
   ): void {
     const previousModel =
       this.sessionSettings.specModeModel ??
@@ -5604,14 +5802,9 @@ export class SessionService implements SessionLike {
       nextModel: effectiveModel,
     });
     if (reasoningEffort) {
-      this.sessionSettings.specModeReasoningEffort =
-        clampReasoningEffortForModel(effectiveModel, reasoningEffort);
-    } else if (this.sessionSettings.specModeReasoningEffort !== undefined) {
-      this.sessionSettings.specModeReasoningEffort =
-        clampReasoningEffortForModel(
-          effectiveModel,
-          this.sessionSettings.specModeReasoningEffort
-        );
+      this.sessionSettings.specModeReasoningEffort = reasoningEffort;
+    } else if (reasoningEffort === null) {
+      delete this.sessionSettings.specModeReasoningEffort;
     }
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
@@ -5619,12 +5812,9 @@ export class SessionService implements SessionLike {
     this.emitSessionSettingsChanged();
   }
 
-  /** See {@link setReasoningEffort}; same configured-slot clamp. */
+  /** See {@link setReasoningEffort}. */
   public setSpecModeReasoningEffort(effort: ReasoningEffort): void {
-    this.sessionSettings.specModeReasoningEffort = clampReasoningEffortForModel(
-      this.getDisplaySpecModeModel(),
-      effort
-    );
+    this.sessionSettings.specModeReasoningEffort = effort;
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
     }
@@ -5635,11 +5825,6 @@ export class SessionService implements SessionLike {
   /** The spec slot's {@link getReasoningEffort}: never copy or save it. */
   public getSpecModeReasoningEffort(): ReasoningEffort {
     return this.resolveSpecModeReasoningEffort().used;
-  }
-
-  /** The spec slot's {@link getRequestedReasoningEffort}. */
-  public getRequestedSpecModeReasoningEffort(): ReasoningEffort {
-    return this.resolveSpecModeReasoningEffort().requested;
   }
 
   /** See {@link resolveMainReasoningEffort}. */
@@ -5656,9 +5841,9 @@ export class SessionService implements SessionLike {
         );
       }
     }
-    return resolveReasoningEffortForTurn(
+    return resolveSlotReasoningEffortForTurn(
       this.hasSpecModeModel() ? configuredSpecModel : this.getDisplayModel(),
-      this.getDisplaySpecModeReasoningEffort()
+      this.sessionSettings.specModeReasoningEffort
     );
   }
 
@@ -5666,7 +5851,12 @@ export class SessionService implements SessionLike {
   public getDisplaySpecModeReasoningEffort(): ReasoningEffort {
     return (
       this.sessionSettings.specModeReasoningEffort ??
-      getSettingsService().getSpecModeReasoningEffort()
+      clampReasoningEffortForModel(
+        this.hasSpecModeModel()
+          ? this.getDisplaySpecModeModel()
+          : this.getDisplayModel(),
+        undefined
+      )
     );
   }
 
@@ -5800,16 +5990,26 @@ export class SessionService implements SessionLike {
     modelId: string;
     reasoningEffort: ReasoningEffort;
   } {
+    // The display getters report a held level as saved; a child inherits the
+    // level it runs as on the active model.
     if (this.getActiveModelSlot() === 'specModeModel') {
+      const modelId = this.getDisplaySpecModeModel();
       return {
-        modelId: this.getDisplaySpecModeModel(),
-        reasoningEffort: this.getDisplaySpecModeReasoningEffort(),
+        modelId,
+        reasoningEffort: clampReasoningEffortForModel(
+          modelId,
+          this.getDisplaySpecModeReasoningEffort()
+        ),
       };
     }
 
+    const modelId = this.getDisplayModel();
     return {
-      modelId: this.getDisplayModel(),
-      reasoningEffort: this.getDisplayReasoningEffort(),
+      modelId,
+      reasoningEffort: clampReasoningEffortForModel(
+        modelId,
+        this.getDisplayReasoningEffort()
+      ),
     };
   }
 
@@ -6097,6 +6297,46 @@ export class SessionService implements SessionLike {
    */
   public getEnabledToolIds(): string[] {
     return this.sessionSettings.enabledToolIds || [];
+  }
+
+  /**
+   * A session's tool lists: the held ones for the current session, and for
+   * another the ones its settings file has. A list is saved before it is held
+   * (`setToolSelectionOverrides`), so the file of a session that is no longer
+   * current has its latest lists, and a session with no file has none.
+   * Unreadable when the file cannot be located or read, so a caller bounding
+   * a child by the lists can refuse rather than bound it by none.
+   */
+  public getSessionToolLists(
+    sessionId: string | null
+  ):
+    | { readable: true; lists: Required<SessionToolLists> }
+    | { readable: false } {
+    if (this.isCurrentSession(sessionId)) {
+      return {
+        readable: true,
+        lists: {
+          restrictToolIds: this.getRestrictToolIds(),
+          disabledToolIds: this.getDisabledToolIds(),
+          enabledToolIds: this.getEnabledToolIds(),
+        },
+      };
+    }
+    const settingsPath = sessionId
+      ? this.findSessionSettingsPath(sessionId, true)
+      : null;
+    if (!settingsPath) return { readable: false };
+    const read = readSessionSettingsState(settingsPath);
+    if (read.state === 'failed') return { readable: false };
+    const saved = read.state === 'present' ? read.settings : {};
+    return {
+      readable: true,
+      lists: {
+        restrictToolIds: saved.restrictToolIds ?? [],
+        disabledToolIds: saved.disabledToolIds ?? [],
+        enabledToolIds: saved.enabledToolIds ?? [],
+      },
+    };
   }
 
   /**
@@ -6442,6 +6682,10 @@ export class SessionService implements SessionLike {
     return this.sessionSettings.systemPrompt;
   }
 
+  public getSubagentsInheritSystemPrompt(): boolean | undefined {
+    return this.sessionSettings.subagentsInheritSystemPrompt;
+  }
+
   /**
    * Get the attachments directory for a session.
    */
@@ -6706,6 +6950,7 @@ export class SessionService implements SessionLike {
       skipPermissionsUnsafe: params?.skipPermissionsUnsafe,
       autoRejectPermissionRequests: params?.autoRejectPermissionRequests,
       disableBuiltinSkills: params?.disableBuiltinSkills,
+      orgPolicyAsk: params?.orgPolicyAsk,
       onStartRow: params?.onStartRow,
       onCurrent: params?.onCurrent,
     });
@@ -6785,12 +7030,18 @@ export class SessionService implements SessionLike {
     let readiness: Record<string, unknown> | undefined;
     let outcome: 'success' | 'failure' = 'failure';
     try {
-      const sessionId = await this.createSessionWithIdInternal(params, {
-        record: (...observed) => facts.push(...observed),
-        captureReadiness: (value) => {
-          readiness = value;
-        },
-      });
+      const sessionId = await this.hostingSession(params.sessionId, (hold) =>
+        this.createSessionWithIdInternal(
+          params,
+          {
+            record: (...observed) => facts.push(...observed),
+            captureReadiness: (value) => {
+              readiness = value;
+            },
+          },
+          hold
+        )
+      );
       outcome = 'success';
       return sessionId;
     } finally {
@@ -7029,7 +7280,8 @@ export class SessionService implements SessionLike {
 
   private async createSessionWithIdInternal(
     params: CreateSessionWithIdParams,
-    { record, captureReadiness }: SessionSelectionRecorder
+    { record, captureReadiness }: SessionSelectionRecorder,
+    hold: SessionHold | undefined
   ): Promise<string> {
     this.createModelFallbackNotice = undefined;
     await this.ensureFeatureFlagsSettled();
@@ -7135,6 +7387,20 @@ export class SessionService implements SessionLike {
       searchFrom: getAgentWorkingDirectory(),
       importsHistory: Boolean(importedHistory),
     });
+    // A session born here records the org policy it starts under, so a
+    // start that owes the ask (a droid exec its caller invoked, or a strict
+    // SDK start whose check could not ask) asks once more after a failed
+    // startup request. An existing transcript is loaded instead, and the
+    // load is the start.
+    const { orgPolicyAsk } = params;
+    if (
+      !existingSessionPath &&
+      (orgPolicyAsk === undefined
+        ? isDirectlyInvokedExec()
+        : CREATE_ASKS_ORG_POLICY[orgPolicyAsk])
+    ) {
+      await getSettingsService().askOrgPolicyForSessionStart();
+    }
     // Orchestrator sessions must use Mission mode so the mission UI (green border)
     // renders correctly. Without this, /new in mission mode would reset the
     // interactionMode to the global default (Auto) and the green box would vanish.
@@ -7168,10 +7434,8 @@ export class SessionService implements SessionLike {
     }
     if (adopted) {
       // The saved sidecar predates the caller's request, so every explicit
-      // choice is applied over it. Mode goes first because switching it
-      // copies effort between the Auto and Spec slots. A run's autonomy
-      // applies without saving, so the saved mode and level stay the
-      // session's own.
+      // choice is applied over it. A run's autonomy applies without saving,
+      // so the saved mode and level stay the session's own.
       if (skipPermissionsUnsafe !== undefined) {
         getExecRuntimeConfig().setSkipAllConfirmations(skipPermissionsUnsafe);
       }
@@ -7242,23 +7506,13 @@ export class SessionService implements SessionLike {
           nextModel: this.sessionSettings.specModeModel,
         });
       }
-      // Setting an effort clamps it to its slot's model, so a saved effort is
-      // re-applied when only the model was requested.
-      const reasoningEffort =
-        initialSettings?.reasoningEffort ??
-        (requireAllowedInitialModels.model
-          ? this.sessionSettings.reasoningEffort
-          : undefined);
-      if (reasoningEffort !== undefined) {
-        this.setReasoningEffort(reasoningEffort);
+      if (initialSettings?.reasoningEffort) {
+        this.setReasoningEffort(initialSettings.reasoningEffort);
       }
-      const specModeReasoningEffort =
-        initialSettings?.specModeReasoningEffort ??
-        (requireAllowedInitialModels.specModeModel
-          ? this.sessionSettings.specModeReasoningEffort
-          : undefined);
-      if (specModeReasoningEffort) {
-        this.setSpecModeReasoningEffort(specModeReasoningEffort);
+      if (initialSettings?.specModeReasoningEffort) {
+        this.setSpecModeReasoningEffort(
+          initialSettings.specModeReasoningEffort
+        );
       }
       if (initialSettings?.compactionThresholdCheckEnabled !== undefined) {
         this.setCompactionThresholdCheckEnabled(
@@ -7275,6 +7529,10 @@ export class SessionService implements SessionLike {
       }
       if (initialSettings?.systemPrompt !== undefined) {
         this.sessionSettings.systemPrompt = initialSettings.systemPrompt;
+      }
+      if (initialSettings?.subagentsInheritSystemPrompt !== undefined) {
+        this.sessionSettings.subagentsInheritSystemPrompt =
+          initialSettings.subagentsInheritSystemPrompt;
       }
       if (initialSettings?.standardModelsToRestoreWhenUsageIsAvailable) {
         this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable =
@@ -7423,9 +7681,11 @@ export class SessionService implements SessionLike {
     // above and does not count. Deliberately NOT counted: compaction successors
     // (createInactiveSessionWithId) and /fork copies, which are bookkeeping
     // copies of work already counted once — the metric means sessions a user
-    // or automation started. Identity and session stamping happen at export
-    // time, so the counter carries no attributes of its own.
-    CustomerMetrics.addToCounter(MetricName.SESSION_COUNT, 1);
+    // or automation started. The new session is not active yet, so it is
+    // named explicitly; the record-time stamp would read the previous one.
+    CustomerMetrics.addToCounter(MetricName.SESSION_COUNT, 1, {
+      [AttributeName.SESSION_ID]: sessionId,
+    });
 
     this.sessionSettings = { ...this.sessionSettings, ...toolLists };
 
@@ -7440,6 +7700,7 @@ export class SessionService implements SessionLike {
       hostId,
       title,
       historyTruncatedAtCompaction: false,
+      hold,
     });
     onCurrent?.();
     this.restoreDeferredTools(sessionId, recordedDeferredTools, tags);
@@ -7482,6 +7743,8 @@ export class SessionService implements SessionLike {
 
     // initialSettings (from caller) take priority over pendingSettings (from
     // pre-session UI interactions) which take priority over global defaults.
+    // A reasoning level is saved only when someone chose one; explicit null
+    // saves none.
     captureReadiness(settingsService.getModelPreferenceReadiness());
     record(
       ...settingsProvenanceFromChain(settingsService.getDebugResolutionChain())
@@ -7518,9 +7781,17 @@ export class SessionService implements SessionLike {
         unusableAuthoredModel ??
         settingsService.getModel(undefined, record),
       reasoningEffort:
-        initialSettings?.reasoningEffort ??
-        pendingSettings.reasoningEffort ??
-        settingsService.getReasoningEffort(record),
+        initialSettings?.reasoningEffort !== undefined
+          ? (initialSettings.reasoningEffort ?? undefined)
+          : (pendingSettings.reasoningEffort ??
+            settingsService.getConfiguredReasoningEffort(record) ??
+            (isMissionOrchestratorBirth(
+              tags,
+              sessionId,
+              resolvedDecompSessionType
+            )
+              ? settingsService.getReasoningEffort(record)
+              : undefined)),
       // When initialSettings explicitly provides specModeModel (even as null
       // to clear), treat it as a hard override with no fallback to
       // pending/global.
@@ -7536,20 +7807,9 @@ export class SessionService implements SessionLike {
           ? (initialSettings.specModeReasoningEffort ?? undefined)
           : (pendingSettings.specModeReasoningEffort ??
             (hasGlobalSpecModel
-              ? settingsService.getSpecModeReasoningEffort(record)
+              ? settingsService.getConfiguredSpecModeReasoningEffort(record)
               : undefined)),
     };
-    // An unset spec effort resolves to the spec model's own default. When
-    // that model is upgraded, the replacement's default applies instead of
-    // carrying the legacy model's default forward.
-    const explicitSpecModeReasoningEffort =
-      initialSettings?.specModeReasoningEffort !== undefined
-        ? (initialSettings.specModeReasoningEffort ?? undefined)
-        : (pendingSettings.specModeReasoningEffort ??
-          (hasGlobalSpecModel
-            ? settingsService.getSettings().general?.sessionDefaultSettings
-                ?.specModeReasoningEffort
-            : undefined));
     // Models the caller named for this session rather than saved defaults.
     const callerPickedModel =
       initialSettings?.model !== undefined ||
@@ -7572,49 +7832,33 @@ export class SessionService implements SessionLike {
     // New sessions start on the current model line unless the user kept the
     // legacy model, the enterprise does not allow its replacement, or a
     // programmatic caller named the legacy model itself.
-    const legacyModelUpgrades = (
-      await this.resolveLegacyModelUpgrades({
-        sessionDefaultSettings: {
-          ...requestedSessionDefaults,
-          ...(keepPickedLegacyModels && callerPickedModel
-            ? { model: undefined }
-            : {}),
-          ...(keepPickedLegacyModels && callerPickedSpecModel
-            ? { specModeModel: undefined }
-            : {}),
-          specModeReasoningEffort: explicitSpecModeReasoningEffort,
-        },
-      })
-    ).map((upgrade) =>
-      upgrade.slot === LegacyModelUpgradeSlot.SpecMode &&
-      upgrade.reasoningEffort === undefined
-        ? {
-            ...upgrade,
-            reasoningEffort: getModelDefaultReasoningEffort(upgrade.toModelId),
-          }
-        : upgrade
-    );
+    const legacyModelUpgrades = await this.resolveLegacyModelUpgrades({
+      sessionDefaultSettings: {
+        ...requestedSessionDefaults,
+        ...(keepPickedLegacyModels && callerPickedModel
+          ? { model: undefined }
+          : {}),
+        ...(keepPickedLegacyModels && callerPickedSpecModel
+          ? { specModeModel: undefined }
+          : {}),
+      },
+    });
     const upgradedSessionDefaults =
       applyLegacyModelUpgradesToGeneral(
         { sessionDefaultSettings: requestedSessionDefaults },
         legacyModelUpgrades
       )?.sessionDefaultSettings ?? requestedSessionDefaults;
-    record(
-      ...modelUpgradeFacts(
-        {
-          ...requestedSessionDefaults,
-          specModeReasoningEffort: explicitSpecModeReasoningEffort,
-        },
-        upgradedSessionDefaults
-      )
-    );
+    // An upgrade replaces only the model: the saved levels hold across it.
     const sessionModel =
       upgradedSessionDefaults.model ?? requestedSessionDefaults.model;
-    const sessionEffort =
-      upgradedSessionDefaults.reasoningEffort ??
-      requestedSessionDefaults.reasoningEffort;
     const sessionSpecModel = upgradedSessionDefaults.specModeModel;
-    const sessionSpecEffort = upgradedSessionDefaults.specModeReasoningEffort;
+    record(
+      ...modelUpgradeFacts(requestedSessionDefaults, {
+        ...requestedSessionDefaults,
+        model: sessionModel,
+        specModeModel: sessionSpecModel,
+      })
+    );
     // Creation owns default derivation, including hosted agents that never
     // run a process bootstrap. Pending choices were captured above. Deriving
     // after the last await before the assignment below leaves the live trio
@@ -7664,6 +7908,9 @@ export class SessionService implements SessionLike {
       DEFAULT_ALLOW_SUBAGENTS_IN_SCRIPTS;
     const sessionSystemPrompt =
       initialSettings?.systemPrompt ?? pendingSettings.systemPrompt;
+    const sessionSubagentsInheritSystemPrompt =
+      initialSettings?.subagentsInheritSystemPrompt ??
+      pendingSettings.subagentsInheritSystemPrompt;
     // A saved Fusion default applies only to a top-level TUI session with no
     // model named: other clients choose Fusion per launch, and a session that
     // cannot use it keeps it dormant.
@@ -7704,18 +7951,12 @@ export class SessionService implements SessionLike {
       assistantActiveTimeMs: 0,
       ...getNewSessionPromptSettings(),
       model: sessionModel,
-      reasoningEffort: clampReasoningEffortForModel(
-        sessionModel,
-        sessionEffort
-      ),
+      reasoningEffort: requestedSessionDefaults.reasoningEffort,
       interactionMode: sessionInteractionMode,
       autonomyLevel: sessionAutonomyLevel,
       autonomyMode: sessionAutonomyMode,
       specModeModel: sessionSpecModel,
-      specModeReasoningEffort:
-        sessionSpecModel && sessionSpecEffort
-          ? clampReasoningEffortForModel(sessionSpecModel, sessionSpecEffort)
-          : sessionSpecEffort,
+      specModeReasoningEffort: requestedSessionDefaults.specModeReasoningEffort,
       compactionThresholdCheckEnabled: sessionCompactionThresholdCheckEnabled,
       ...(toolExecutionModeOverride !== undefined && {
         toolExecutionModeOverride,
@@ -7724,6 +7965,9 @@ export class SessionService implements SessionLike {
       ...(worktreeMetadata ? { worktree: worktreeMetadata } : {}),
       ...(sessionSystemPrompt !== undefined && {
         systemPrompt: sessionSystemPrompt,
+      }),
+      ...(sessionSubagentsInheritSystemPrompt !== undefined && {
+        subagentsInheritSystemPrompt: sessionSubagentsInheritSystemPrompt,
       }),
       ...(initialSettings?.standardModelsToRestoreWhenUsageIsAvailable && {
         standardModelsToRestoreWhenUsageIsAvailable:
@@ -7739,15 +7983,6 @@ export class SessionService implements SessionLike {
     this.captureMissionMachinesPromptBaseline();
     getSettingsService().setMissionCloudSyncAllowed(
       SessionService.isTaggedMissionCloudSyncAllowed(this.sessionSettings.tags)
-    );
-    record(
-      ...effortChanges(
-        {
-          reasoningEffort: sessionEffort,
-          specModeReasoningEffort: sessionSpecEffort,
-        },
-        this.sessionSettings
-      )
     );
     this.refreshProviderRouting({ refreshRouting: true });
     const modelFallback = this.migrateSessionModels({
@@ -8126,10 +8361,17 @@ export class SessionService implements SessionLike {
 
     const settingsService = getSettingsService();
     const model = initialSettings?.model ?? settingsService.getModel();
-    const reasoningEffort = clampReasoningEffortForModel(
-      model,
-      initialSettings?.reasoningEffort ?? settingsService.getReasoningEffort()
-    );
+    const reasoningEffort =
+      initialSettings?.reasoningEffort !== undefined
+        ? (initialSettings.reasoningEffort ?? undefined)
+        : (settingsService.getConfiguredReasoningEffort() ??
+          (isMissionOrchestratorBirth(
+            tags,
+            sessionId,
+            getDecompSessionTypeFromTags(tags)
+          )
+            ? settingsService.getReasoningEffort()
+            : undefined));
     const resolvedDefaults = resolveInteractionSettingsWithLegacyFallback(
       {
         interactionMode: settingsService.getInteractionMode(),
@@ -8184,6 +8426,10 @@ export class SessionService implements SessionLike {
       }),
       ...(initialSettings?.systemPrompt !== undefined && {
         systemPrompt: initialSettings.systemPrompt,
+      }),
+      ...(initialSettings?.subagentsInheritSystemPrompt !== undefined && {
+        subagentsInheritSystemPrompt:
+          initialSettings.subagentsInheritSystemPrompt,
       }),
       ...(initialSettings?.standardModelsToRestoreWhenUsageIsAvailable && {
         standardModelsToRestoreWhenUsageIsAvailable:
@@ -8327,6 +8573,36 @@ export class SessionService implements SessionLike {
     source?: string,
     options?: ForkSessionOptions
   ): Promise<string> {
+    const newSessionId = options?.sessionId ?? generateUUID();
+    const fork = (hold: SessionHold | undefined) =>
+      this.writeFork(
+        newSessionId,
+        hold,
+        sourceSessionId,
+        copyBoundary,
+        newTitle,
+        parentSessionId,
+        source,
+        options
+      );
+    // Whoever writes the copy enters its session. A fork that leaves the
+    // active session where it is keeps no hold after: nothing runs the copy
+    // until something loads it.
+    return options?.preserveCurrentSession
+      ? enterSession(newSessionId, () => fork(undefined))
+      : this.hostingSession(newSessionId, fork);
+  }
+
+  private async writeFork(
+    newSessionId: string,
+    hold: SessionHold | undefined,
+    sourceSessionId: string,
+    copyBoundary: ForkCopyBoundary,
+    newTitle: string,
+    parentSessionId: string | undefined,
+    source: string | undefined,
+    options: ForkSessionOptions | undefined
+  ): Promise<string> {
     await this.ensureFeatureFlagsSettled();
     const forkStartTime = Date.now();
     const metricsLabels = source ? { source } : {};
@@ -8341,8 +8617,6 @@ export class SessionService implements SessionLike {
       Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
       throw new SessionNotFoundError({ sessionId: sourceSessionId });
     }
-
-    const newSessionId = generateUUID();
 
     logInfo('[Session] Forking session', {
       sessionId: newSessionId,
@@ -8457,9 +8731,12 @@ export class SessionService implements SessionLike {
     if (transcript.invalidTarget !== undefined) {
       Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
       throw new MetaError(
-        transcript.invalidTarget === 'sideband'
-          ? 'Cannot fork before a transcript-only message'
-          : 'Target message not found in source session'
+        {
+          sideband: 'Cannot fork before a transcript-only message',
+          imported:
+            'Cannot rewind or fork to a message imported from another tool',
+          notFound: 'Target message not found in source session',
+        }[transcript.invalidTarget]
       );
     }
 
@@ -8556,6 +8833,12 @@ export class SessionService implements SessionLike {
       !combinedTags.some((tag) => tag.name === SESSION_TAG_READ_ONLY)
         ? [...combinedTags, { name: SESSION_TAG_READ_ONLY }]
         : combinedTags;
+    // A fork in a droid exec its caller invoked starts the run's session, so
+    // once its source is admitted it asks as a new session does. An
+    // in-session copy starts nothing until it is loaded, and that load asks.
+    if (!options?.preserveCurrentSession && isDirectlyInvokedExec()) {
+      await getSettingsService().askOrgPolicyForSessionStart();
+    }
     // A fork is a new session, so it gets the same automatic legacy-model
     // upgrade as one created from scratch, including keeping a model a
     // programmatic caller names as an override; the source session keeps its
@@ -8605,15 +8888,17 @@ export class SessionService implements SessionLike {
             source: 'fork',
           }
         : undefined;
+    const forkUpgradedModels = applyLegacyModelUpgradesToGeneral(
+      { sessionDefaultSettings: sourceModelSettings },
+      forkLegacyModelUpgrades
+    )?.sessionDefaultSettings;
     const forkedSessionSettings = {
       ...(sourceSessionSettings ?? {}),
       ...sourceModelSettings,
-      ...(forkLegacyModelUpgrades.length > 0
-        ? applyLegacyModelUpgradesToGeneral(
-            { sessionDefaultSettings: sourceModelSettings },
-            forkLegacyModelUpgrades
-          )?.sessionDefaultSettings
-        : {}),
+      // An upgrade replaces only the model: the saved levels hold across it.
+      model: forkUpgradedModels?.model ?? sourceModelSettings.model,
+      specModeModel:
+        forkUpgradedModels?.specModeModel ?? sourceModelSettings.specModeModel,
       assistantActiveTimeMs: 0,
       tokenUsage: undefined,
       inclusiveTokenUsage: undefined,
@@ -8698,10 +8983,6 @@ export class SessionService implements SessionLike {
         ...modelFacts(options?.modelOverrides ?? {}, {
           source: SettingsProvenanceSource.Explicit,
         }),
-        ...effortChanges(
-          { ...sourceSessionSettings, ...options?.modelOverrides },
-          sourceModelSettings
-        ),
         ...modelUpgradeFacts({ ...sourceModelSettings }, forkedSessionSettings),
       ]),
     });
@@ -8841,6 +9122,7 @@ export class SessionService implements SessionLike {
       hostId: forkSummary.hostId,
       title: newTitle,
       historyTruncatedAtCompaction: false,
+      hold,
     });
     this.lastMessageId = forkTailId;
     this.persistedMessageSeqs = new Map(
@@ -9168,9 +9450,6 @@ export class SessionService implements SessionLike {
     const slot = this.getActiveModelSlot();
     const specSlotIsActive = slot === 'specModeModel';
 
-    // setModel re-clamps reasoningEffort against the new model when no
-    // explicit effort is passed, so the session lands on a valid effort
-    // for the migrated model.
     const mainFallback = this.migrateSessionModelSlot({
       label: 'model',
       record: options.record,
@@ -9307,7 +9586,9 @@ export class SessionService implements SessionLike {
 
   /**
    * Before-turn hydration join (join-at-consumption): resolves once
-   * org-managed settings have propagated into SettingsService, then
+   * org-managed settings have propagated into SettingsService and the
+   * member's user servers (cloud) list has its first answer (both bounded
+   * by the org settings budget and waited for together), then
    * re-validates this session's pinned model/autonomy against the hydrated
    * policy. A failed remote load proceeds on the last-known snapshot after
    * logging; unlike auto-update authorization, user turns must remain
@@ -9323,8 +9604,9 @@ export class SessionService implements SessionLike {
    *
    * Resolves with how the join settled so the turn owner can attribute the
    * wait: `TimedOut` when the cloud session-defaults pull outlived its
-   * startup budget, `Degraded` when the org load was not authoritative or
-   * the pull failed, `Released` otherwise. `turnId` keys the nested
+   * startup budget or the user servers (cloud) list outlived the join's,
+   * `Degraded` when the org load was not authoritative or the pull failed,
+   * `Released` otherwise. `turnId` keys the nested
    * cloud-defaults sample; undefined for a turn without one (a pending-tools
    * resume).
    */
@@ -9332,8 +9614,25 @@ export class SessionService implements SessionLike {
     turnId: string | undefined
   ): Promise<PreTurnStepOutcome> {
     const settingsService = getSettingsService();
+    // Started before the org wait so the turn waits for the slower of the
+    // two, not their sum: a Prem with user servers (cloud) turned off still
+    // answers the list request. It never rejects, so nothing is left
+    // unhandled when the org wait throws.
+    const userCloudMcpServers = recordPreTurnStep({
+      step: PreTurnStep.UserCloudMcpServers,
+      run: async () =>
+        (await settingsService.waitForUserCloudMcpServers())
+          ? PreTurnStepOutcome.Released
+          : PreTurnStepOutcome.TimedOut,
+      labelsOf: (outcome) => ({
+        sessionId: this.getCurrentSessionId() ?? undefined,
+        turnId,
+        outcome,
+      }),
+    });
     const authoritative = await settingsService.waitForOrgSettingsApplied();
     await settingsService.joinOrgSettingsRefreshInflight();
+    const userCloudMcpServersOutcome = await userCloudMcpServers;
     if (!authoritative) {
       logWarn(
         '[SessionService] First turn proceeding with degraded org policy'
@@ -9368,8 +9667,11 @@ export class SessionService implements SessionLike {
     });
     this.reapplyGlobalAutonomyDefaultsIfUntouched();
     this.revalidateSessionAgainstOrgPolicy();
-    // The budget explains the join's duration better than a degraded load.
+    // A budget explains the join's duration better than a degraded load.
     if (cloudDefaults !== PreTurnStepOutcome.Released) return cloudDefaults;
+    if (userCloudMcpServersOutcome !== PreTurnStepOutcome.Released) {
+      return userCloudMcpServersOutcome;
+    }
     return authoritative
       ? PreTurnStepOutcome.Released
       : PreTurnStepOutcome.Degraded;
@@ -9572,16 +9874,9 @@ export class SessionService implements SessionLike {
       reason: NonNullable<SettingsProvenanceFact['reason']>[number]
     ): void => {
       const previous = resolved;
-      const effortKey = MODEL_SLOT_EFFORT_KEYS[slot.label];
-      const previousEffort = this.sessionSettings[effortKey];
       slot.set(next);
       resolved = slot.get() ?? next;
       slot.record(modelChange(slot.label, previous, resolved, reason));
-      for (const fact of effortChanges(
-        { [effortKey]: previousEffort },
-        { [effortKey]: this.sessionSettings[effortKey] }
-      ))
-        slot.record(fact);
     };
     const getCurrentFallback = () =>
       appliedFallback?.fallbackModelId === resolved
@@ -10640,8 +10935,15 @@ export class SessionService implements SessionLike {
     // Clear before awaiting: a pending emit that fires while hooks settle
     // would resolve the owning agent scope after it began disposing.
     this.resetSessionTokenUsageEmitter();
-    await this.endSessionStartHooks();
-    await this.settleSessionSettingsWrites();
+    try {
+      await this.endSessionStartHooks();
+      await this.settleSessionSettingsWrites();
+    } finally {
+      // After the session's last writes: with the hold gone another
+      // process may host the session, and would write the same files.
+      this.activeSessionHold?.release();
+      this.activeSessionHold = undefined;
+    }
     if (this.currentSessionId) {
       getMissionExecutionWakeLockService().release({
         sessionId: this.currentSessionId,
@@ -11394,26 +11696,31 @@ export class SessionService implements SessionLike {
       sessionId,
       this.currentSessionStorageDir
     );
-    const organizationClaim = await this.getMessageOrganizationClaim(message);
-    const appendUnder = (messageId: string) =>
-      this.appendMessageToSessionClaimingOrganization(
-        message,
-        { sessionId, sessionPath, id: messageId, ...organizationClaim, meta },
-        'wait'
-      );
-    let result = await appendUnder(id);
-    if (
-      !result.appended &&
-      result.reason === SessionAppendDropReason.AlreadyPersisted
-    ) {
-      logWarn(
-        '[Session] appendMessage found an already-persisted message id; regenerating id',
-        { messageId: id }
-      );
-      id = generateUUID();
-      result = await appendUnder(id);
-    }
-    return result;
+    // An entry of its own from the moment it names the session: a switch
+    // away while it is on its way to the disk gives the session back only
+    // once it has landed.
+    return enterSession(sessionId, async () => {
+      const organizationClaim = await this.getMessageOrganizationClaim(message);
+      const appendUnder = (messageId: string) =>
+        this.appendMessageToSessionClaimingOrganization(
+          message,
+          { sessionId, sessionPath, id: messageId, ...organizationClaim, meta },
+          'wait'
+        );
+      let result = await appendUnder(id);
+      if (
+        !result.appended &&
+        result.reason === SessionAppendDropReason.AlreadyPersisted
+      ) {
+        logWarn(
+          '[Session] appendMessage found an already-persisted message id; regenerating id',
+          { messageId: id }
+        );
+        id = generateUUID();
+        result = await appendUnder(id);
+      }
+      return result;
+    });
   }
 
   /**
@@ -12089,30 +12396,21 @@ export class SessionService implements SessionLike {
    */
   public async loadSession(
     sessionId: string,
-    options: {
-      /** The daemon worker still owns execution, migrations and hooks. */
-      displayOnly?: boolean;
-      loadAllMessages?: boolean;
-      /**
-       * `startup` when a create adopts the session's existing transcript;
-       * absent means `resume`.
-       */
-      sessionStartSource?: 'startup';
-      autoRejectPermissionRequests?: boolean;
-      disableBuiltinSkills?: boolean;
-      sessionSource?: SessionSource;
-      sessionLocation?: SessionLocation;
-      /** The caller posts the returned `modelFallback` notice itself. */
-      deferModelFallbackNotice?: boolean;
-      /** The tool lists a create that adopts the session names for it. */
-      toolLists?: SessionToolLists;
-    } = {}
-  ): Promise<
-    DroidSession & {
-      sessionStart: SessionStartHookParams;
-      modelFallback?: SlotModelFallback;
-    }
-  > {
+    options: LoadSessionOptions = {}
+  ): Promise<LoadedSession> {
+    // A display-only load runs nothing of the session here.
+    return options.displayOnly
+      ? this.readAsActiveSession(sessionId, options, undefined)
+      : this.hostingSession(sessionId, (hold) =>
+          this.readAsActiveSession(sessionId, options, hold)
+        );
+  }
+
+  private async readAsActiveSession(
+    sessionId: string,
+    options: LoadSessionOptions,
+    hold: SessionHold | undefined
+  ): Promise<LoadedSession> {
     await this.ensureFeatureFlagsSettled();
     // An executing load must read the appends issued before it; a display-only
     // one reads the durable prefix and must not hang on a disk wait.
@@ -12164,6 +12462,18 @@ export class SessionService implements SessionLike {
     } = await this.readAdmittedConversation(sessionId, sessionMessagesPath, {
       allMessages: options.loadAllMessages,
     });
+    // A load that starts a session in a droid exec its caller invoked is the
+    // run's start, so a startup policy request that failed gets one more ask
+    // before the session reads the policy. It asks once the transcript is
+    // admitted; a missing session throws above, and the create that follows
+    // asks. A load of the session already current starts nothing.
+    if (
+      !options.displayOnly &&
+      !this.isCurrentSession(sessionId) &&
+      isDirectlyInvokedExec()
+    ) {
+      await getSettingsService().askOrgPolicyForSessionStart();
+    }
 
     const runtimeCwd = getSessionSummaryRuntimeCwd(sessionMetadata);
 
@@ -12252,11 +12562,12 @@ export class SessionService implements SessionLike {
     {
       const settingsService = getSettingsService();
       resumeReadiness = settingsService.getModelPreferenceReadiness();
+      // A configured model is adopted with its configured level; a session
+      // that saved a model but no level runs that model's default.
       if (settings.model === undefined) {
         settings.model = settingsService.getModel(undefined, record);
-      }
-      if (settings.reasoningEffort === undefined) {
-        settings.reasoningEffort = settingsService.getReasoningEffort(record);
+        settings.reasoningEffort ??=
+          settingsService.getConfiguredReasoningEffort(record);
       }
       if (
         settings.interactionMode === undefined ||
@@ -12308,41 +12619,13 @@ export class SessionService implements SessionLike {
       ) {
         settings.specModeModel = settingsService.getSpecModeModel(record);
         settings.specModeReasoningEffort =
-          settingsService.getSpecModeReasoningEffort(record);
+          settingsService.getConfiguredSpecModeReasoningEffort(record);
       }
     }
 
     const hadStaleCompactionModelSnapshot =
       settings.compactionModel !== undefined;
     delete settings.compactionModel;
-
-    const effortBeforeClamp = settings.reasoningEffort;
-    const specEffortBeforeClamp = settings.specModeReasoningEffort;
-    // Clamp reasoning efforts to supported values for the model.
-    // Persisted settings may contain efforts that are no longer valid
-    // (e.g., user had Anthropic model with "Max", then switched to OpenAI).
-    if (settings.model && settings.reasoningEffort) {
-      settings.reasoningEffort = clampReasoningEffortForModel(
-        settings.model,
-        settings.reasoningEffort
-      );
-    }
-    if (settings.specModeModel && settings.specModeReasoningEffort) {
-      settings.specModeReasoningEffort = clampReasoningEffortForModel(
-        settings.specModeModel,
-        settings.specModeReasoningEffort
-      );
-    }
-
-    resumeFacts?.push(
-      ...effortChanges(
-        {
-          reasoningEffort: effortBeforeClamp,
-          specModeReasoningEffort: specEffortBeforeClamp,
-        },
-        settings
-      )
-    );
 
     const restoredTokenUsage = settings.tokenUsage
       ? normalizeTokenUsage(settings.tokenUsage)
@@ -12460,6 +12743,7 @@ export class SessionService implements SessionLike {
       hostId: sessionMetadata.hostId,
       title: sessionMetadata.title,
       historyTruncatedAtCompaction: wasTruncatedAtCompaction,
+      hold,
     });
     // A session created with a bare mission tag before this CLI knew the
     // identity shape gains it on load, the same way a new session does.
@@ -12784,26 +13068,36 @@ export class SessionService implements SessionLike {
     currentCwd?: string;
     cursor?: string;
     pageSize?: number;
+    excludeSubagents?: boolean;
+    strictCursor?: boolean;
   }): Promise<{
     sessions: SessionMetadata[];
     nextCursor?: string;
   }> {
-    const { currentCwd, cursor, pageSize = 50 } = options || {};
+    const {
+      currentCwd,
+      cursor,
+      pageSize = 50,
+      excludeSubagents = false,
+      strictCursor = false,
+    } = options || {};
+    const startIndex = decodeSessionListOffset(cursor, {
+      strict: strictCursor,
+    });
     const allSessions = await this.getAllNonEmptySessions({
       currentCwd,
       fetchOutsideCWD: !currentCwd,
     });
 
-    const filteredSessions = currentCwd
-      ? allSessions.filter(
-          (session) => session.isCurrentProject && session.cwd === currentCwd
-        )
-      : allSessions.filter(
-          // The listing has already left out sessions whose directory is missing.
-          (session) => session.cwd !== undefined
-        );
-
-    const startIndex = decodeSessionListOffset(cursor);
+    const filteredSessions = allSessions.filter((session) => {
+      if (excludeSubagents && session.isSubagent) {
+        return false;
+      }
+      return currentCwd
+        ? session.isCurrentProject && session.cwd === currentCwd
+        : // The listing has already left out sessions whose directory is missing.
+          session.cwd !== undefined;
+    });
     const paginatedSessions = filteredSessions.slice(
       startIndex,
       startIndex + pageSize
@@ -12869,7 +13163,7 @@ export class SessionService implements SessionLike {
    * request for the session already current is not a switch.
    */
   public beginSessionSwitch(sessionId: string | undefined): () => void {
-    if (!this.isSessionSwitch(sessionId)) return () => {};
+    if (this.isCurrentSession(sessionId)) return () => {};
     this.pendingSessionSwitches += 1;
     let settled = false;
     return () => {
@@ -12892,12 +13186,16 @@ export class SessionService implements SessionLike {
     return (
       this.isSessionSwitchPending() ||
       this.currentSessionGeneration !== generation ||
-      this.currentSessionId !== sessionId
+      !this.isCurrentSession(sessionId)
     );
   }
 
-  private isSessionSwitch(sessionId: string | null | undefined): boolean {
-    return sessionId !== this.currentSessionId;
+  /**
+   * Whether `sessionId` is this process's current session. A durable caller
+   * such as a Script asks before reading the live session as its own.
+   */
+  public isCurrentSession(sessionId: string | null | undefined): boolean {
+    return sessionId === this.currentSessionId;
   }
 
   public closeResponsesWsSession(): void {
@@ -13625,7 +13923,7 @@ export class SessionService implements SessionLike {
    * The conversation a load reads from `sessionId`'s transcript at
    * `sessionPath`: from its latest compaction anchor on, or whole with
    * `allMessages`. The reader rejects a transcript without a `session_start`
-   * header, and a transcript of an organization the active one cannot see is
+   * header. A transcript of an organization the active one cannot see is
    * not found, as the session list hides it. Returns the visibility it
    * checked against with the conversation.
    */
@@ -14707,9 +15005,9 @@ export class SessionService implements SessionLike {
         ...(this.sessionSettings.model !== undefined && {
           modelId: this.sessionSettings.model,
         }),
-        ...(this.sessionSettings.reasoningEffort !== undefined && {
-          reasoningEffort: this.sessionSettings.reasoningEffort,
-        }),
+        // The levels a client's own request is acknowledged with, so an
+        // automatic switch of a slot with none moves every viewer too.
+        reasoningEffort: this.getDisplayReasoningEffort(),
         ...(this.sessionSettings.autonomyMode !== undefined && {
           autonomyMode: this.sessionSettings.autonomyMode,
         }),
@@ -14718,9 +15016,14 @@ export class SessionService implements SessionLike {
         ...(this.sessionSettings.specModeModel !== undefined && {
           specModeModelId: this.sessionSettings.specModeModel,
         }),
-        ...(this.sessionSettings.specModeReasoningEffort !== undefined && {
-          specModeReasoningEffort: this.sessionSettings.specModeReasoningEffort,
-        }),
+        ...(this.hasSpecModeModel()
+          ? {
+              specModeReasoningEffort: this.getDisplaySpecModeReasoningEffort(),
+            }
+          : this.sessionSettings.specModeReasoningEffort !== undefined && {
+              specModeReasoningEffort:
+                this.sessionSettings.specModeReasoningEffort,
+            }),
         ...(this.sessionSettings.compactionThresholdCheckEnabled !==
           undefined && {
           compactionThresholdCheckEnabled:
@@ -14778,13 +15081,17 @@ export class SessionService implements SessionLike {
         ? { ...this.sessionSettings.childInclusiveTokenUsageBySessionId }
         : undefined,
     };
+    const preserveOnDiskReasoningEfforts =
+      this.daemonMirroredEffortSessionId === sessionId;
     const reconcile = (latestOnDiskSettings: SessionSettings) => {
       const held =
         this.currentSessionId === sessionId
           ? this.sessionSettings
           : inMemorySettings;
       return {
-        ...reconcileSessionSettingsForSave(held, latestOnDiskSettings),
+        ...reconcileSessionSettingsForSave(held, latestOnDiskSettings, {
+          preserveOnDiskReasoningEfforts,
+        }),
         // The file's tool lists, then the ones this save sets. Decided here,
         // where the file is written, and not in the reconcile above, because
         // that is also how a landed save is folded back into this service: a
@@ -14995,9 +15302,8 @@ export class SessionService implements SessionLike {
         return; // Session file doesn't exist
       }
 
-      const sessionStats = fs.statSync(sessionPath);
-      const sessionStartTime = sessionStats.birthtimeMs;
-      const sessionDurationMs = Date.now() - sessionStartTime;
+      const sessionDurationMs =
+        Date.now() - (await readSessionStartedAt(sessionPath)).getTime();
 
       // Count messages in the session
       let messageCount = 0;
@@ -15714,19 +16020,23 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Sync pinned sessions from the backend API into the local cache.
+   * Sync pinned sessions from the backend API into the local cache, and
+   * resolve to the caller's own pinned sessions as the backend recorded them:
+   * a pinned session on another machine lists by its record even when it is
+   * older than the newest page of the session list. None when the sync fails.
    * On the first call, migrates any local-only `.favorites` entries
    * to the backend, then renames the file to `.favorites.migrated`.
    */
-  public async syncPinnedSessions(): Promise<void> {
+  public async syncPinnedSessions(): Promise<readonly BackendSessionRow[]> {
     try {
       const backendClient = new BackendClient();
       const deadline = AbortSignal.timeout(pinnedSyncBudgetMs);
-      const parsed = await this.fetchBackendPinnedSessionIds(
-        backendClient,
-        deadline
-      );
-      if (!parsed.success) return;
+      const body = await this.fetchBackendPinnedSessions(backendClient, {
+        signal: deadline,
+        withSessions: true,
+      });
+      const parsed = CloudSyncPinnedSessionsResponseSchema.safeParse(body);
+      if (!parsed.success) return [];
 
       const serverIds = new Set(parsed.data.sessionIds);
       const failedLocalMigrationIds = new Set<string>();
@@ -15775,28 +16085,39 @@ export class SessionService implements SessionLike {
       // Replace local cache with the authoritative server state, while keeping
       // locally present favorites that could not be migrated yet.
       this.saveFavoriteSessions(serverIds);
+      // From the raw records: the response schema reads an unknown status as
+      // none, which the session list's row schema drops the row for.
+      return parseEachDroppingUnreadable(
+        PinnedSessionRecordsSchema.parse(body).sessions ?? [],
+        BackendSessionRowSchema,
+        '[Session] Dropped unreadable pinned session rows'
+      );
     } catch (error) {
       logWarn('[Session] Failed to sync pinned sessions from API', { error });
+      return [];
     }
   }
 
   /**
-   * The backend's pinned session ids as a parse result, so each caller
-   * decides how a malformed response is handled.
+   * The backend's pinned sessions response, unparsed, so each caller decides
+   * how a malformed response is handled. `withSessions` asks for the owned
+   * pinned sessions' records too; a backend that predates them sends ids only.
    */
-  private async fetchBackendPinnedSessionIds(
+  private async fetchBackendPinnedSessions(
     backendClient: BackendClient,
-    signal?: AbortSignal
-  ): Promise<
-    ReturnType<typeof CloudSyncPinnedSessionsResponseSchema.safeParse>
-  > {
+    {
+      signal,
+      withSessions,
+    }: { signal?: AbortSignal; withSessions?: boolean } = {}
+  ): Promise<unknown> {
     const response = await backendClient.request({
       route: BackendRoute.GetPinnedSessions,
       init: { ...(signal && { signal }) },
+      ...(withSessions && {
+        query: new URLSearchParams({ [PINNED_SESSION_METADATA_QUERY]: 'true' }),
+      }),
     });
-    return CloudSyncPinnedSessionsResponseSchema.safeParse(
-      await response.json()
-    );
+    return response.json();
   }
 
   private async requestBackendPin(
@@ -15935,7 +16256,9 @@ export class SessionService implements SessionLike {
    */
   public async toggleBackendPin(sessionId: string): Promise<boolean> {
     const backendClient = new BackendClient();
-    const parsed = await this.fetchBackendPinnedSessionIds(backendClient);
+    const parsed = CloudSyncPinnedSessionsResponseSchema.safeParse(
+      await this.fetchBackendPinnedSessions(backendClient)
+    );
     if (!parsed.success) {
       throw new MetaError('Unexpected pinned sessions response', {
         cause: parsed.error,

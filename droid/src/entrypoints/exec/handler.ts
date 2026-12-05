@@ -4,8 +4,12 @@ import path from 'path';
 
 import chalk from 'chalk';
 
-import { SESSION_TAG_MISSION_ORCHESTRATOR } from '@factory/common/session';
+import {
+  SESSION_TAG_MISSION_ORCHESTRATOR,
+  SessionHostKind,
+} from '@factory/common/session';
 import { DroidMode } from '@factory/common/shared';
+import { SessionInUseError } from '@factory/daemon-core/session-host-admission';
 import { droidApi } from '@factory/droid-core/api/droid';
 import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
@@ -16,7 +20,6 @@ import {
   ExecInputFormatSchema,
   ExecOutputFormat as OutputFormat,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { EnvironmentVariable } from '@factory/environment';
 import { logWarn } from '@factory/logging';
 import {
   AuthenticationError,
@@ -65,18 +68,17 @@ import {
   getExecSessionToolRestriction,
   getExecSessionToolRestrictionWrites,
 } from '@/entrypoints/exec/oneShotJsonRpcOptions';
+import { isDaemonWorker, markDirectlyInvokedExec } from '@/environment';
 import { ExecSystemEventSubtype } from '@/exec/enums';
-import {
-  buildExecFailureSummary,
-  buildExecSummaryFromResult,
-} from '@/exec/exec-summary';
+import { buildExecSummaryFromResult } from '@/exec/exec-summary';
 import { prepareExecRun, runRenderlessExec } from '@/exec/renderlessExecRunner';
 import { getMissionExecSystemPrompt } from '@/exec/sessionSystemPrompt';
 import {
-  buildCliErrorEvent,
   buildExecCompletionEvent,
   buildHookSettingsChangedEvent,
+  classifyExecErrorCode,
   getExecUsage,
+  printErrorOutput,
   printHookNoticesToStderr,
   subscribeToStreamJsonEvents,
   toExecUsage,
@@ -102,7 +104,16 @@ import {
   getWorktreeDirDeprecationMessage,
 } from '@/i18n';
 import { getTuiModelConfig } from '@/models/config';
-import { getAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  configureDaemonAgentHostFactory,
+  resolveDaemonAgentHostFactory,
+} from '@/services/daemon/daemonAgentExecutionConfig';
+import {
+  holdSessionHost,
+  nameSessionHost,
+  sessionInUseMessage,
+} from '@/services/daemon/sessionHostExclusion';
+import type { SessionHold } from '@/services/daemon/types';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import {
   getExecRuntimeConfig,
@@ -129,7 +140,6 @@ import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { exitWithCode } from '@/utils/exitWithCode';
 import { resolveActiveSessionModel } from '@/utils/modelResolution';
 import { safeStdoutWrite } from '@/utils/safeStdoutWrite';
-import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import {
   rescopeSettingsAfterCwdChange,
   setAgentWorkingDirectory,
@@ -242,20 +252,6 @@ async function readFilePrompt(filePath: string): Promise<string> {
       new MetaError('Error reading file', { path: filePath, cause: error })
     );
   }
-}
-
-/**
- * Get zero usage for error cases where no tokens were consumed.
- */
-function getZeroUsage(): ExecUsage {
-  return {
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_read_input_tokens: 0,
-    cache_creation_input_tokens: 0,
-    factory_credits: 0,
-    thinking_tokens: 0,
-  };
 }
 
 function printSuccessOutput(
@@ -544,43 +540,6 @@ function printToolCatalog(params: {
   }
 }
 
-function printErrorOutput(
-  outputFormat: ExecCommandOptions['outputFormat'],
-  sessionId: string,
-  startTime: number,
-  error: unknown,
-  message: string,
-  // Try to get actual usage if any tokens were consumed, otherwise use zero
-  usage: ExecUsage = sessionId ? getExecUsage() : getZeroUsage()
-): void {
-  if (outputFormat === OutputFormat.Json) {
-    const durationMs = Date.now() - startTime;
-    const errorSummary: ExecSummary = buildExecFailureSummary(
-      sessionId,
-      durationMs,
-      usage,
-      0,
-      message
-    );
-    writeStdout(JSON.stringify(errorSummary));
-    return;
-  }
-  if (
-    outputFormat === OutputFormat.StreamJson ||
-    outputFormat === OutputFormat.Debug
-  ) {
-    writeExecEvent(buildCliErrorEvent(error, sessionId));
-    return;
-  }
-  writeStderr(
-    chalk.red(
-      getI18n().t('commands:exec.errorDuringExecution', {
-        message: sanitizeTerminalDisplayText(message, { stripSgr: true }),
-      })
-    )
-  );
-}
-
 type ExecDeferredPromptResolver = typeof resolveDeferredPromptFromRawText;
 
 export async function resolveExecPromptForAgent(
@@ -599,6 +558,39 @@ export async function resolveExecPromptForAgent(
   return deferredPromptResult.status === 'resolved'
     ? deferredPromptResult.result.messageText
     : prompt;
+}
+
+/**
+ * The session an exec run hosts by an id it was given, held from startup:
+ * the one its mode opens. A protocol server's requests name their own, a
+ * fork's is held as the fork makes it, `--list-tools` opens none, and the
+ * deprecated `stream-json` input makes one of its own unless `-s` names one.
+ * An empty `-s` names none: the run reads it as absent and creates one.
+ */
+export function execStartupSessionId(
+  options: Pick<
+    ExecCommandOptions,
+    'inputFormat' | 'listTools' | 'fork' | 'sessionId' | 'initSessionId'
+  >,
+  {
+    servesAcp,
+    worktreeSessionId,
+  }: { servesAcp: boolean; worktreeSessionId: string | undefined }
+): string | undefined {
+  if (
+    servesAcp ||
+    options.listTools ||
+    options.fork !== undefined ||
+    options.inputFormat === 'stream-jsonrpc'
+  ) {
+    return undefined;
+  }
+  if (options.inputFormat === 'stream-json') {
+    return options.sessionId || undefined;
+  }
+  return (
+    options.sessionId || options.initSessionId || worktreeSessionId || undefined
+  );
 }
 
 /**
@@ -622,15 +614,14 @@ export async function runExecAction({
   awaitCatalogReady?: () => Promise<void>;
   mcpStartup?: Promise<void>;
 }): Promise<void> {
-  // Only a daemon marks the workers it spawns. Anything else invoked exec
-  // itself, including SDK releases that predate the marker and name only
-  // FACTORY_UPSTREAM_CLIENT_TYPE.
-  const daemonWorker =
-    getAgentEnvironmentVariable(
-      EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION
-    ) === '0';
+  const servesAcp =
+    options.outputFormat === OutputFormat.AcpDaemon ||
+    options.outputFormat === OutputFormat.Acp;
+  // An ACP run serves an editor, every other run itself.
+  nameSessionHost(servesAcp ? SessionHostKind.Editor : SessionHostKind.Exec);
+  if (!servesAcp) markDirectlyInvokedExec();
   getExecRuntimeConfig().setOriginAttribution(
-    daemonWorker
+    isDaemonWorker()
       ? undefined
       : mintExecOriginAttribution({
           execInputFormat: ExecInputFormatSchema.optional().parse(
@@ -638,6 +629,19 @@ export async function runExecAction({
           ),
           execOutputFormat: options.outputFormat ?? OutputFormat.Text,
         })
+  );
+  // Every format's Task subagents run through a same-process daemon core that
+  // reads this factory when its first agent starts, so the shared-process gate
+  // is read from the refreshed flags rather than from a disk snapshot.
+  configureDaemonAgentHostFactory(
+    fetchFeatureFlags()
+      .then(() => waitForFeatureFlagsRefresh())
+      .catch((error) => {
+        logWarn('[Exec] Failed to refresh feature flags for agent hosting', {
+          cause: error,
+        });
+      })
+      .then(() => resolveDaemonAgentHostFactory())
   );
   // Mutable reference so the cleanup closure can access worktreeInfo
   // set later inside commandWrapper.
@@ -678,6 +682,7 @@ export async function runExecAction({
   // mirror headless mode.
   await commandWrapper(async () => {
     let stopListening: (() => void) | undefined;
+    let sessionHold: SessionHold | undefined;
     try {
       // Set log group ID if provided
       if (options.logGroupId) {
@@ -701,20 +706,35 @@ export async function runExecAction({
         await assertWorkstreamsAvailable();
       }
 
+      // Derive the checkout's group directory from the session id the run
+      // will use (matching the daemon's `<uuid8>/<repo>` layout), minting
+      // one now when the session is only created later in this run.
+      if (options.worktree !== undefined) {
+        worktreeSessionId =
+          options.initSessionId ?? options.sessionId ?? randomUUID();
+      }
+      // The run hosts the session it names from here to its end. Taken
+      // before the checkout made for that session, one another process
+      // hosts costs no checkout. Taken before the first message of streamed
+      // input, it ends the run by naming that host, where the message's own
+      // refusal would leave a run that exits 0.
+      const namedSessionId = execStartupSessionId(options, {
+        servesAcp,
+        worktreeSessionId,
+      });
+      if (namedSessionId !== undefined) {
+        sessionHold = await holdSessionHost(namedSessionId);
+      }
+
       // Handle --worktree flag: create the worktree before any run setup
       let worktreeInfo: WorktreeSessionInfo | undefined;
-      if (options.worktree !== undefined) {
+      if (options.worktree !== undefined && worktreeSessionId !== undefined) {
         try {
           const worktreesRoot = resolveCliWorktreesRoot({
             worktreeDirFlag: options.worktreeDir,
             worktreeDirectorySetting:
               getSettingsService().getWorktreeDirectory(),
           });
-          // Derive the checkout's group directory from the session id the run
-          // will use (matching the daemon's `<uuid8>/<repo>` layout), minting
-          // one now when the session is only created later in this run.
-          worktreeSessionId =
-            options.initSessionId ?? options.sessionId ?? randomUUID();
           const created = await setupCliWorktree({
             worktreeOption: options.worktree,
             worktreeName: worktreeSessionId.slice(-8),
@@ -775,7 +795,21 @@ export async function runExecAction({
         try {
           await resolveModelOptions(options);
         } catch (error) {
-          writeStderr(chalk.red(getUserFacingError(error)));
+          const message = getUserFacingError(error);
+          if (
+            options.outputFormat === OutputFormat.Json ||
+            options.outputFormat === OutputFormat.StreamJson ||
+            options.outputFormat === OutputFormat.Debug
+          ) {
+            printErrorOutput(
+              options.outputFormat,
+              '',
+              Date.now(),
+              error,
+              message
+            );
+          }
+          writeStderr(chalk.red(message));
           throw markErrorReported(
             error instanceof Error ? error : new MetaError(String(error))
           );
@@ -844,10 +878,7 @@ export async function runExecAction({
 
       // ACP mode serves every session through an in-process daemon. Must be
       // before session fetch - the daemon manages sessions internally.
-      if (
-        options.outputFormat === OutputFormat.AcpDaemon ||
-        options.outputFormat === OutputFormat.Acp
-      ) {
+      if (servesAcp) {
         const { runAcpDaemon } = await import('@/exec/acpDaemonRunner');
         // The ACP daemon serves the protocol from here on; close the
         // startup root before entering the runner loop.
@@ -1042,7 +1073,9 @@ export async function runExecAction({
             startTime,
             message,
             message,
-            usage
+            usage,
+            result.errorCode ??
+              classifyExecErrorCode(undefined, result.completionReason)
           );
           throw markErrorReported(
             new MetaError('Workstream run ended with an error', {
@@ -1446,7 +1479,11 @@ export async function runExecAction({
               sessionId,
               startTime,
               reportedText,
-              isRunnerAuthMessage ? authMessage : reportedText
+              isRunnerAuthMessage ? authMessage : reportedText,
+              undefined,
+              result.errorCode ??
+                classifyExecErrorCode(undefined, result.completionReason),
+              result.turnAssistantMessageCount
             );
           }
           throw markErrorReported(
@@ -1485,12 +1522,18 @@ export async function runExecAction({
         unsubscribeStreamJson?.();
       }
     } catch (error) {
+      // A session another process hosts ends the run by naming that host.
+      if (error instanceof SessionInUseError && !isErrorReported(error)) {
+        writeStderr(chalk.red(sessionInUseMessage(error.holder)));
+        throw markErrorReported(error);
+      }
       // Re-throw so commandWrapper treats as failure
       throw error instanceof Error ? error : new MetaError(String(error));
     } finally {
       // The listeners are added before the session is set up, outside the
       // inner try, so a setup that throws has to remove them here.
       stopListening?.();
+      sessionHold?.release();
     }
   }, wrapperOptions); // end commandWrapper
 }

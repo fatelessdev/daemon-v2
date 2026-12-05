@@ -182,23 +182,56 @@ export function parseMcpSelector(raw: string): McpSelector | undefined {
   }
 
   try {
+    // A lone surrogate survives decoding but no selector can format it.
     const serverName = decodeURIComponent(encodedServerName);
-    if (!serverName.trim()) {
+    if (!serverName.trim() || !serverName.isWellFormed()) {
       return undefined;
     }
     if (encodedToolName === undefined) {
       return { serverName };
     }
     const toolName = decodeURIComponent(encodedToolName);
-    return toolName ? { serverName, toolName } : undefined;
+    return toolName && toolName.isWellFormed()
+      ? { serverName, toolName }
+      : undefined;
   } catch {
     return undefined;
   }
 }
 
+/**
+ * The server and tool names `raw` spells as `mcp:<server>/<tool>`, the server
+ * name trimmed as `mcp:` selection reads it, or undefined when `raw` is not
+ * such a selector. Which tools it names is {@link selectMcpTools}'s answer.
+ */
+export function parseMcpToolSelector(
+  raw: string
+): Required<McpSelector> | undefined {
+  if (!isMcpSelector(raw)) return undefined;
+  const selector = parseMcpSelector(raw);
+  return selector?.toolName === undefined
+    ? undefined
+    : { serverName: selector.serverName.trim(), toolName: selector.toolName };
+}
+
 /** A server name as `mcp:` selection compares it when it folds case. */
-function foldServerName(serverName: string): string {
+export function foldServerName(serverName: string): string {
   return serverName.toLowerCase();
+}
+
+/**
+ * Which of `servers` the selector server name `serverName` means: the one
+ * spelled exactly so when there is one, else every one equal to it with case
+ * folded ({@link selectMcpTools}).
+ */
+export function mcpServerMatcher(
+  servers: ReadonlySet<string>,
+  serverName: string
+): (name: string) => boolean {
+  const name = serverName.trim();
+  return servers.has(name)
+    ? (candidate) => candidate === name
+    : (candidate) => foldServerName(candidate) === foldServerName(name);
 }
 
 /**
@@ -220,11 +253,10 @@ export function selectMcpTools(
   );
   const selected = new Set<FactoryTool>();
   for (const selector of selectors) {
-    const serverName = selector.serverName.trim();
-    const sameServer =
-      !foldCase && servers.has(serverName)
-        ? (name: string) => name === serverName
-        : (name: string) => foldServerName(name) === foldServerName(serverName);
+    const sameServer = mcpServerMatcher(
+      foldCase ? new Set() : servers,
+      selector.serverName
+    );
     for (const tool of tools) {
       const identity = tool.mcpIdentity;
       if (

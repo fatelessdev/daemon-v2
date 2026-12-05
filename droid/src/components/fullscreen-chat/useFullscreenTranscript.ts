@@ -45,7 +45,10 @@ import {
 } from '@/components/transcript-rows/utils';
 import type { HistoryMessage } from '@/hooks/types';
 import type { ToolExecution } from '@/types/types';
-import { useTranscriptShellSearchDialect } from '@/utils/transcriptView';
+import {
+  useTranscriptShellSearchDialect,
+  useTranscriptWorkingDirectory,
+} from '@/utils/transcriptView';
 
 const ALL_FOLDED: FullscreenView = {
   scroll: null,
@@ -66,10 +69,11 @@ export function useFullscreenTranscript({
   rows,
   rowsMeasured = true,
   waitingToolIds,
+  promptActive,
   repaintKey,
   toolOutputMode = ToolOutputDisplay.Expanded,
   hookRowsShown = false,
-  turnActive = false,
+  addingCalls = false,
   sessionId,
   keptViewRef,
   mission,
@@ -81,12 +85,14 @@ export function useFullscreenTranscript({
   rowsMeasured?: boolean;
   /** Tool calls waiting on the user's answer. */
   waitingToolIds: ReadonlySet<string>;
+  /** See `LeadChatToolGroups.promptActive`. */
+  promptActive: boolean;
   /** Concise and Minimal group the calls as the main chat does. */
   toolOutputMode?: ToolOutputDisplay;
   /** `hooks.showHookOutput`, as scrollback reads it. */
   hookRowsShown?: boolean;
-  /** The agent may still add calls to the last group. */
-  turnActive?: boolean;
+  /** The turn is adding calls to its last group; see getGrowingUnitId. */
+  addingCalls?: boolean;
   /** Changes when the settings the units are built from do. */
   repaintKey?: number;
   sessionId?: string;
@@ -100,7 +106,11 @@ export function useFullscreenTranscript({
 }): {
   rows: LeadChatRow[];
   short: boolean;
+  /** The oldest row is among `rows`. */
+  atOldest: boolean;
   newer: number;
+  /** Whether the view the actions since the last render left is scrolled back. */
+  isScrolled: () => boolean;
   reportDrawnRows: LeadChatDrawnRowsHandler;
   /** Where the shown units record the lines they last drew. */
   rowSources: MouseRowSources;
@@ -141,6 +151,7 @@ export function useFullscreenTranscript({
   const [toolRowCache] = useState<CompactTranscriptRowCache>(() => new Map());
   const [measureCache] = useState<LeadChatMeasureCache>(() => new Map());
   const shellSearchDialect = useTranscriptShellSearchDialect();
+  const workingDirectory = useTranscriptWorkingDirectory();
   // Settings such as the language change how a row reads.
   const described = useMemo<LeadChatToolRowCache>(
     () => createLeadChatToolRowCache(),
@@ -156,11 +167,13 @@ export function useFullscreenTranscript({
           items,
           toolOutputMode,
           groupTools: getMainChatToolGrouping(toolOutputMode, {
-            turnActive,
+            addingCalls,
             waitingToolIds,
+            promptActive,
             folds,
             described,
           }),
+          previewsSenders: true,
         },
         mode: LeadChatMode.Folded,
         width,
@@ -175,6 +188,7 @@ export function useFullscreenTranscript({
               waitingToolIds,
               mission,
               shellSearchDialect,
+              workingDirectory,
             });
           }
           folded.add(tool.id);
@@ -186,6 +200,7 @@ export function useFullscreenTranscript({
               waitingToolIds,
               mission,
               shellSearchDialect,
+              workingDirectory,
             },
             toolRowCache
           );
@@ -215,10 +230,12 @@ export function useFullscreenTranscript({
       items,
       width,
       waitingToolIds,
+      promptActive,
       toolOutputMode,
       hookRowsShown,
       shellSearchDialect,
-      turnActive,
+      workingDirectory,
+      addingCalls,
       toolRowCache,
       measureCache,
       described,
@@ -236,16 +253,18 @@ export function useFullscreenTranscript({
     settled: rowsMeasured,
     source: items,
   });
-  const { getIndex } = viewport;
+  const { getIndex, update } = viewport;
   return {
     rows: viewport.rows,
     short: !viewport.scrolled && viewport.rows.length < rows,
+    atOldest: viewport.atOldest,
     newer: viewport.newer,
+    isScrolled: viewport.isScrolled,
     reportDrawnRows: viewport.reportDrawnRows,
     rowSources: viewport.rowSources,
     scroll: viewport.scroll,
     scrollToOldest: () => {
-      setView((current) => ({
+      update((current) => ({
         folds: current.folds,
         scroll: scrollFullscreenTranscriptToOldest(
           getIndex(current.folds),

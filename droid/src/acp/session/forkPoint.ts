@@ -8,6 +8,7 @@ import {
   type FactoryDroidMessage,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { isRecord } from '@factory/utils/json';
+import { isImportedMessageId } from '@factory/utils/session';
 
 import type { AirForkPoint } from '@/acp/session/types';
 
@@ -114,5 +115,12 @@ export function resolveForkCopyBoundary(
       'Fork point message was not found in the session'
     );
   }
-  return { kind: 'throughTurn', messageId: messages[index].id };
+  const { id } = messages[index];
+  if (isImportedMessageId(id)) {
+    throw RequestError.invalidParams(
+      { messageId: point.messageId },
+      'Fork point message was imported from another tool'
+    );
+  }
+  return { kind: 'throughTurn', messageId: id };
 }

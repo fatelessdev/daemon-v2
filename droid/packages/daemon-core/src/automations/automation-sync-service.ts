@@ -77,6 +77,11 @@ import {
 } from './host-power-state';
 import { sha256Hex } from './memory-files';
 import {
+  clearOwnedHereAnswer,
+  readOwnedHereAnswer,
+  writeOwnedHereAnswer,
+} from './ownership-state';
+import {
   claimRunSessionMarker,
   clearRunSessionMarker,
   getInFlightRunSessions,
@@ -114,6 +119,7 @@ import type {
   InFlightRunSessionMarkerRecord,
   PendingSetupEvaluation,
   PendingSetupState,
+  SyncResult,
   TrackedSessionInfo,
 } from './types';
 import type { RecordRunDeliveryRequest } from '@factory/common/api/v0/automations';
@@ -235,6 +241,14 @@ const SYNC_COOLDOWN_MS = 30_000;
  * their own and never wait for it.
  */
 const PERIODIC_SYNC_INTERVAL_MS = 5 * 60_000;
+
+/**
+ * Longest a run a client or a relay dispatch asks for waits for a first
+ * ownership answer (see `ownershipForRun`). A sync answers in seconds; past
+ * this the run is refused rather than started on a copy that may be another
+ * machine's.
+ */
+const OWNERSHIP_ANSWER_RUN_WAIT_MS = 20_000;
 
 /**
  * Tick of the background timer. Every tick is a suspend probe (see
@@ -815,6 +829,36 @@ export class AutomationSyncService {
   private readonly backendWithheldAutomationIds = new Set<string>();
 
   /**
+   * Ids another machine owns, by the last successful sync that carried them
+   * (`ownedByAnotherHost`). Only the owner runs an automation, so this
+   * machine neither dispatches these nor replays their queued reports. Kept
+   * in memory, never in the automation's folder: two machines can share one
+   * folder, and a write there would reach the owner too. Maintained by
+   * `applyOwnershipAnswers`.
+   */
+  private readonly automationIdsOwnedElsewhere = new Set<string>();
+
+  /**
+   * Ids a successful sync has carried, so this machine has heard which
+   * machine owns them (here, or the ones in `automationIdsOwnedElsewhere`).
+   * Maintained by `applyOwnershipAnswers`.
+   */
+  private readonly automationIdsWithOwnershipAnswer = new Set<string>();
+
+  /** Ids the poller has held for an ownership answer, so later holds wait out the cooldown. */
+  private readonly ownershipAnswerRequested = new Set<string>();
+
+  /**
+   * Whether the answer kept across restarts (`./ownership-state`) says this
+   * host owns each id: read at most once per id and process, and updated as
+   * syncs answer (see `wasToldItOwns`).
+   */
+  private readonly keptOwnedHereAnswers = new Map<string, boolean>();
+
+  /** Whether a sync asked for by `isAwaitingOwnershipAnswer` is still queued. */
+  private ownershipAnswerSyncQueued = false;
+
+  /**
    * The backend's last answer on whether this org has the Automations
    * product: `false` when the last successful sync that reported at least
    * one automation had every one of them withheld, `true` when it kept at
@@ -842,6 +886,9 @@ export class AutomationSyncService {
   private lastMemorySnapshotVersion = 0;
 
   private hostIdPromise: Promise<string | undefined> | undefined;
+
+  /** The host identity once `resolveHostId` has it, for the synchronous ownership checks. */
+  private resolvedHostId: string | undefined;
 
   private periodicSyncTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -1336,13 +1383,123 @@ export class AutomationSyncService {
    * The poller does not dispatch such an automation: its outcome reports
    * would all 404 (no record to attach them to), leaving the run
    * unattributed and unable to alert or auto-pause. An id, or the org, is
-   * released once a later sync no longer withholds it.
+   * released once a later sync no longer withholds it. Also true for an
+   * automation another machine owns ({@link isOwnedByAnotherHost}), whose
+   * runs are that machine's to start.
    */
   isDispatchWithheldByBackend(automationId: string): boolean {
     return (
       this.backendAutomationsEnabled === false ||
-      this.backendWithheldAutomationIds.has(automationId)
+      this.backendWithheldAutomationIds.has(automationId) ||
+      this.automationIdsOwnedElsewhere.has(automationId)
     );
+  }
+
+  /**
+   * Whether another machine owns this automation, by the last successful
+   * sync that carried it. Only the owner runs it, so nothing starts it here,
+   * whether the poller, a client or a relay dispatch asks. Released once a
+   * later sync that carries the id no longer names it.
+   */
+  isOwnedByAnotherHost(automationId: string): boolean {
+    return this.automationIdsOwnedElsewhere.has(automationId);
+  }
+
+  /**
+   * Whether the poller holds a due automation until a sync says which
+   * machine owns it: no sync since this daemon started has carried it, and
+   * this machine was not last told it owns it (`wasToldItOwns`), as with a
+   * folder just copied or shared from another machine, which may be that
+   * machine's to run. Held for as long as the backend takes to answer, since
+   * a copy that runs unanswered may run on the wrong machine; an owner that
+   * restarts during an outage still runs on its kept answer. The first hold
+   * of an id asks for a sync at once and later ones on the usual cooldown,
+   * one sync at a time however many ids wait.
+   */
+  isAwaitingOwnershipAnswer(automationId: string): boolean {
+    if (this.needsNoOwnershipAnswer(automationId)) return false;
+    const firstRequest = !this.ownershipAnswerRequested.has(automationId);
+    this.ownershipAnswerRequested.add(automationId);
+    if (!this.ownershipAnswerSyncQueued) {
+      this.ownershipAnswerSyncQueued = true;
+      void this.syncNow({ ignoreCooldown: firstRequest }).finally(() => {
+        this.ownershipAnswerSyncQueued = false;
+      });
+    }
+    return true;
+  }
+
+  /**
+   * Whether a run a client or a relay dispatch asks for may start here now
+   * (the poller's hold, `isAwaitingOwnershipAnswer`, covers scheduled runs).
+   * With no answer yet, asks for a sync and waits up to
+   * OWNERSHIP_ANSWER_RUN_WAIT_MS for it, and is `unanswered` when none
+   * arrives, so a copy is never run on a guess.
+   */
+  async ownershipForRun(
+    automationId: string
+  ): Promise<'owned_here' | 'owned_elsewhere' | 'unanswered'> {
+    if (!this.needsNoOwnershipAnswer(automationId)) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        this.syncNow({ ignoreCooldown: true }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, OWNERSHIP_ANSWER_RUN_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
+    if (this.automationIdsOwnedElsewhere.has(automationId)) {
+      return 'owned_elsewhere';
+    }
+    return this.needsNoOwnershipAnswer(automationId)
+      ? 'owned_here'
+      : 'unanswered';
+  }
+
+  /**
+   * Whether this machine need not wait for a sync to say who owns the
+   * automation: a sync since start-up said, or this machine was last told it
+   * owns it. Only a local daemon in an org whose automations the backend
+   * records ever waits. A computer runs the automations made for it (nothing
+   * moves a local automation onto one, and a copy there is still refused once
+   * a sync answers), and no record names an owner in airgap mode or in an org
+   * without the Automations product, so those run as they always did.
+   */
+  private needsNoOwnershipAnswer(automationId: string): boolean {
+    return (
+      this.machineId !== LOCAL_MACHINE_ID ||
+      this.runtimeAuthConfig.airgapEnabled ||
+      this.backendAutomationsEnabled === false ||
+      this.automationIdsWithOwnershipAnswer.has(automationId) ||
+      this.wasToldItOwns(automationId)
+    );
+  }
+
+  /**
+   * Whether the answer this machine kept for the automation across restarts
+   * is that it owns it (`./ownership-state`), so an owner keeps running
+   * through a backend outage after a restart while a copy that was never
+   * told it owns the automation waits. No answer until the host identity
+   * resolves, nor for an id with no uuid, which is never kept.
+   */
+  private wasToldItOwns(automationId: string): boolean {
+    const hostId = this.resolvedHostId;
+    if (hostId === undefined || !UUID_RE.test(automationId)) return false;
+    let ownedHere = this.keptOwnedHereAnswers.get(automationId);
+    if (ownedHere === undefined) {
+      try {
+        ownedHere = readOwnedHereAnswer(this.homeDir, automationId, hostId);
+      } catch (cause) {
+        logWarn('[Automation] Could not read the kept ownership answer', {
+          automationId,
+          cause,
+        });
+        ownedHere = false;
+      }
+      this.keptOwnedHereAnswers.set(automationId, ownedHere);
+    }
+    return ownedHere;
   }
 
   /**
@@ -2546,16 +2703,25 @@ export class AutomationSyncService {
     if (!automationUuid || skippedDetail !== undefined) {
       return Promise.resolve();
     }
-    // Queued before the first attempt so a report lost to a crash, an
-    // outage or a missing token is replayed until the backend answers it.
-    AutomationSyncService.updatePendingRunReports(automationPath, (reports) => [
-      ...reports.filter((pending) => pending.runId !== report.runId),
-      report,
-    ]);
-    const write = this.sendDueRunReports({
-      automationPath,
-      automationUuid,
-      newReport: report,
+    const write = this.resolveHostId().then((hostId) => {
+      // Names the machine that ran the run, whichever machine ends up
+      // sending the queued report: the backend refuses a run report from a
+      // machine that does not own the automation.
+      const stamped = hostId === undefined ? report : { ...report, hostId };
+      // Queued before the first attempt so a report lost to a crash, an
+      // outage or a missing token is replayed until the backend answers it.
+      AutomationSyncService.updatePendingRunReports(
+        automationPath,
+        (reports) => [
+          ...reports.filter((pending) => pending.runId !== report.runId),
+          stamped,
+        ]
+      );
+      return this.sendDueRunReports({
+        automationPath,
+        automationUuid,
+        newReport: stamped,
+      });
     });
     this.trackTerminalWrite(write);
     return write;
@@ -2736,14 +2902,21 @@ export class AutomationSyncService {
   /**
    * Replay the queued run reports whose backoff has elapsed. Runs after a
    * sync the backend answered, so a queue left by an outage or a restart
-   * drains once the backend is reachable again.
+   * drains once the backend is reachable again. Only for the automations
+   * that sync carried: one it left out got no ownership answer.
    */
   private replayPendingRunReports(
     descriptors: ValidAutomationDescriptor[]
   ): void {
     for (const descriptor of descriptors) {
       const automationUuid = descriptor.config.id;
-      if (!automationUuid) {
+      // The owner sends the reports queued for an automation another machine
+      // owns; replaying them here would also rewrite the queue in a folder
+      // the owner may share.
+      if (
+        !automationUuid ||
+        this.automationIdsOwnedElsewhere.has(automationUuid)
+      ) {
         continue;
       }
       this.trackTerminalWrite(
@@ -3548,12 +3721,16 @@ export class AutomationSyncService {
         );
         this.reportOversizedPrompts(result.oversized, reportedIds);
         this.applyBackendWithholds(result.skipped, reportedIds, now);
+        this.applyOwnershipAnswers(result.ownedByAnotherHost, reportedIds);
+        if (hostId !== undefined) {
+          this.keepOwnershipAnswers(hostId, result, reportedIds);
+        }
         AutomationSyncService.applyTargetSessionVerdicts(
           result.targetSessions,
           includedDescriptors
         );
         this.applyChainSources(result.chainSources, reportedIds);
-        this.replayPendingRunReports(validAutomations);
+        this.replayPendingRunReports(includedDescriptors);
       }
 
       // Only record identities the backend actually saw, so a failed sync
@@ -3700,6 +3877,7 @@ export class AutomationSyncService {
         const { getHostIdentityService } =
           await import('@factory/runtime/host');
         const identity = await getHostIdentityService().getHostIdentity();
+        this.resolvedHostId = identity.hostId;
         return identity.hostId;
       } catch (error) {
         logWarn('[Automation] Failed to resolve host identity', {
@@ -3876,6 +4054,76 @@ export class AutomationSyncService {
       if (!current.has(automationId)) {
         this.reportedOversizedPromptIds.delete(automationId);
       }
+    }
+  }
+
+  /**
+   * Record which of the automations this sync reported another machine owns
+   * (`ownedByAnotherHost`). Same scoping as `applyBackendWithholds`: an id
+   * leaves the set only when a sync that carried it came back without it.
+   * Nothing is written to the automation's folder, which the owner may
+   * share: this machine stops on its own state alone.
+   */
+  private applyOwnershipAnswers(
+    ownedElsewhereIds: string[],
+    reportedIds: string[]
+  ): void {
+    const current = new Set(ownedElsewhereIds);
+    for (const automationId of reportedIds) {
+      this.automationIdsWithOwnershipAnswer.add(automationId);
+      this.ownershipAnswerRequested.delete(automationId);
+      if (!current.has(automationId)) {
+        if (this.automationIdsOwnedElsewhere.delete(automationId)) {
+          logInfo(
+            '[Automation] Another machine no longer owns this automation',
+            {
+              automationId,
+            }
+          );
+        }
+      } else if (!this.automationIdsOwnedElsewhere.has(automationId)) {
+        this.automationIdsOwnedElsewhere.add(automationId);
+        logInfo(
+          '[Automation] Another machine owns this automation; this machine will not run it',
+          { automationId }
+        );
+      }
+    }
+  }
+
+  /**
+   * Keep this sync's ownership answers across restarts (see `wasToldItOwns`):
+   * an automation it carried that the backend kept for this host is this
+   * host's, and one another machine owns, or that the backend deleted, merged
+   * into another id or found under another account, is not. Only a sync that
+   * named this host decides. Best-effort like the marker store: a lost write
+   * only means the next start waits for a sync.
+   */
+  private keepOwnershipAnswers(
+    hostId: string,
+    result: Pick<
+      SyncResult,
+      'ownedByAnotherHost' | 'deleted' | 'collisions' | 'adopted' | 'skipped'
+    >,
+    reportedIds: string[]
+  ): void {
+    const notOwnedHere = new Set([
+      ...result.ownedByAnotherHost,
+      ...result.deleted,
+      ...result.collisions,
+      ...result.adopted.map((adoption) => adoption.reportedId),
+    ]);
+    const withheld = new Set(result.skipped);
+    for (const automationId of reportedIds) {
+      if (!UUID_RE.test(automationId) || withheld.has(automationId)) continue;
+      const ownedHere = !notOwnedHere.has(automationId);
+      if (this.keptOwnedHereAnswers.get(automationId) === ownedHere) continue;
+      if (ownedHere) {
+        writeOwnedHereAnswer(this.homeDir, automationId, hostId);
+      } else {
+        clearOwnedHereAnswer(this.homeDir, automationId);
+      }
+      this.keptOwnedHereAnswers.set(automationId, ownedHere);
     }
   }
 

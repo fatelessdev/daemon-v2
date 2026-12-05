@@ -1,3 +1,6 @@
+import { TOOL_RESULT_PENDING_MARKER } from '@factory/common/sessionV2';
+import { TOOL_LLM_ID_EXECUTE } from '@factory/droid-sdk-core/protocol/tools';
+
 import { describeToolHeaderActivity } from '@/components/toolHeaderState';
 import { AskUserTool } from '@/components/tools/implementations/AskUserTool';
 import { ConnectAppTool } from '@/components/tools/implementations/ConnectAppTool';
@@ -30,11 +33,18 @@ import type {
   ToolCallPresentation,
   ToolCallPresentationContext,
   ToolComponent,
+  ToolDisplayOverride,
+  ToolDisplayOverrideProps,
 } from '@/components/tools/registry/types';
 import { getToolHeaderPartsWidth } from '@/components/tools/ToolHeader';
+import { areSearchToolsRolledIntoExecute } from '@/services/ExecRuntimeConfigService';
 import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
+import type { ToolExecution } from '@/types/types';
+import { displayWidth } from '@/utils/displayWidth';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import { formatJsonResultAsList } from '@/utils/tool-result-helpers';
+
+import type { ShellSearchDialect } from '@factory/utils/shell';
 
 /**
  * Tool display name to renderer. A `Map`, not an object literal: a tool named
@@ -49,7 +59,10 @@ const toolRegistry = new Map<string, ToolComponent>([
   // before `title`; AskUser's header comes from its parts. Don't show their
   // raw input as the label. Set here because a renderer object holding a
   // non-function field fails factory/constants-file-organization.
-  ['Execute', { ...ExecuteTool, suppressDefaultHeaderLabel: true }],
+  [
+    'Execute',
+    { ...ExecuteTool, suppressDefaultHeaderLabel: true, inputPrompt: '$ ' },
+  ],
   ['Grep', GrepTool],
   ['Glob', GlobTool],
   ['ExitSpecMode', { ...ExitSpecModeTool, suppressDefaultHeaderLabel: true }],
@@ -109,6 +122,78 @@ export function getToolComponent(toolName: string): ToolComponent {
 }
 
 /**
+ * The search tools an Execute call is drawn as, where searches are rolled
+ * into Execute; one of them draws in place of the command's own view.
+ */
+export function getExecuteSearchOverrides(
+  props: ToolDisplayOverrideProps
+): ToolDisplayOverride[] | undefined {
+  return areSearchToolsRolledIntoExecute()
+    ? ExecuteTool.getDisplayOverrides?.(props)
+    : undefined;
+}
+
+// Counting sanitizes the whole output, so each call's count is kept until
+// what it counts changes.
+const toolOutputLineCounts = new WeakMap<
+  ToolExecution,
+  {
+    result: ToolExecution['result'];
+    detailedContent: ToolExecution['detailedContent'];
+    toolInput: ToolExecution['toolInput'];
+    shellSearchDialect: ShellSearchDialect;
+    searchesRolledIn: boolean;
+    count: number | undefined;
+  }
+>();
+
+/**
+ * The lines of output `tool`'s opened view draws, where it draws at most
+ * as many as it is told; see ToolComponent.getOutputLineCount.
+ */
+export function getToolOutputLineCount(
+  tool: ToolExecution,
+  shellSearchDialect: ShellSearchDialect
+): number | undefined {
+  const result = tool.detailedContent || tool.result;
+  if (!result || result === TOOL_RESULT_PENDING_MARKER) return undefined;
+  const searchesRolledIn = areSearchToolsRolledIntoExecute();
+  const kept = toolOutputLineCounts.get(tool);
+  if (
+    kept !== undefined &&
+    kept.result === tool.result &&
+    kept.detailedContent === tool.detailedContent &&
+    kept.toolInput === tool.toolInput &&
+    kept.shellSearchDialect === shellSearchDialect &&
+    kept.searchesRolledIn === searchesRolledIn
+  ) {
+    return kept.count;
+  }
+  const props: ToolDisplayOverrideProps = {
+    input: tool.toolInput,
+    result: sanitizeTerminalDisplayText(result),
+    isError: tool.isError,
+    contentWidth: 0,
+    shellSearchDialect,
+  };
+  // A command drawn as the one search it runs draws that tool's view.
+  const count =
+    tool.toolName === TOOL_LLM_ID_EXECUTE &&
+    getExecuteSearchOverrides(props)?.length === 1
+      ? undefined
+      : getToolComponent(tool.toolName).getOutputLineCount?.(props);
+  toolOutputLineCounts.set(tool, {
+    result: tool.result,
+    detailedContent: tool.detailedContent,
+    toolInput: tool.toolInput,
+    shellSearchDialect,
+    searchesRolledIn,
+    count,
+  });
+  return count;
+}
+
+/**
  * A call's header, from its tool's renderer: name or badge, label or parts
  * fitted to the row, overflow hint, state and whether the name shimmers,
  * sanitized for the terminal. It changes nothing, but it is not pure: the
@@ -129,11 +214,12 @@ export function describeToolCall(
   const sanitizedBadge = badge
     ? { ...badge, text: sanitizeTerminalDisplayText(badge.text) }
     : undefined;
-  const parts = component
+  const inputPrompt = context.inputOnly ? component.inputPrompt : undefined;
+  const inputParts = component
     .getHeaderParts?.(
       call.input,
       context.inputOnly
-        ? context.headerWidth
+        ? context.headerWidth - displayWidth(inputPrompt ?? '')
         : getToolHeaderPartsWidth(
             context.headerWidth,
             call.toolName,
@@ -144,6 +230,12 @@ export function describeToolCall(
       call.isError
     )
     .map((part) => ({ ...part, text: sanitizeTerminalDisplayText(part.text) }));
+  // A header draws its parts as a list, so the prompt starts the first.
+  const [firstPart, ...restParts] = inputParts ?? [];
+  const parts =
+    inputPrompt && firstPart
+      ? [{ ...firstPart, text: inputPrompt + firstPart.text }, ...restParts]
+      : inputParts;
   const overflowText =
     context.renderMode !== ToolHeaderRenderMode.Detailed && call.displayResult
       ? component.getHeaderSuffix?.(

@@ -5,6 +5,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 
 import type { ExecRunnerProps } from '@/exec/types';
+import { ShutdownSignal } from '@/utils/enums';
 
 /**
  * A run's stop signal, held for the turn it stops. The first stop is the
@@ -45,23 +46,32 @@ export function createTurnStopLatch() {
 }
 
 /**
+ * Why each signal the process exits on stops a turn: SIGINT is the user's
+ * stop, SIGTERM a supervisor's shutdown, SIGHUP the terminal's, and SIGBREAK
+ * (Windows Ctrl+Break) the console's.
+ */
+const STOP_SIGNAL_CAUSE: Record<ShutdownSignal, InterruptReason> = {
+  [ShutdownSignal.SIGINT]: InterruptReason.User,
+  [ShutdownSignal.SIGTERM]: InterruptReason.Shutdown,
+  [ShutdownSignal.SIGHUP]: InterruptReason.Shutdown,
+  [ShutdownSignal.SIGBREAK]: InterruptReason.Shutdown,
+};
+
+/**
  * Calls `stop` with the cause of each stop signal until the returned undo
- * runs. The process exits on each of the three: SIGINT is the user's stop,
- * SIGTERM a supervisor's shutdown, SIGHUP the terminal's.
+ * runs.
  */
 export function onStopSignal(
   stop: (reason: InterruptReason) => void
 ): () => void {
-  const listeners = {
-    SIGINT: () => stop(InterruptReason.User),
-    SIGTERM: () => stop(InterruptReason.Shutdown),
-    SIGHUP: () => stop(InterruptReason.Shutdown),
-  };
-  for (const [signal, listener] of Object.entries(listeners)) {
+  const listeners = Object.values(ShutdownSignal).map(
+    (signal) => [signal, () => stop(STOP_SIGNAL_CAUSE[signal])] as const
+  );
+  for (const [signal, listener] of listeners) {
     process.on(signal, listener);
   }
   return () => {
-    for (const [signal, listener] of Object.entries(listeners)) {
+    for (const [signal, listener] of listeners) {
       process.removeListener(signal, listener);
     }
   };

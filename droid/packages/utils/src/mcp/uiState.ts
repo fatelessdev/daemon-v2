@@ -1,4 +1,5 @@
 import {
+  canSignInMcpServer,
   McpServerStatus,
   McpServerType,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -112,15 +113,17 @@ export function getMcpServerUiState(
   const authState = getMcpServerAuthUiState(server);
   const isAuthenticated = authState === McpServerAuthUiState.Authenticated;
   const needsAuth = authState === McpServerAuthUiState.NeedsAuth;
+  const canSignIn = canSignInMcpServer(server);
 
   return {
     canAuthenticate:
-      isRemoteServer && needsAuth && !isConnecting && !isDisabled,
+      isRemoteServer && needsAuth && canSignIn && !isConnecting && !isDisabled,
     isAuthenticated,
     isConnected,
     isConnecting,
     isDisabled,
     needsAuth,
+    needsAccountConnection: needsAuth && !canSignIn,
     shouldShowError: Boolean(server.error) && !isConnecting && !isDisabled,
   };
 }

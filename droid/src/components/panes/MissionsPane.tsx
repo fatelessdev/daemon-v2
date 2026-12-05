@@ -102,6 +102,7 @@ export function MissionsPane({
           missions={wiring.missions}
           missionsV2={wiring.missionsV2}
           missionsV2Availability={wiring.missionsV2Availability}
+          searchingElsewhere={wiring.missionsSearchingElsewhere}
           currentMissionId={wiring.currentMissionId}
           currentMissionV2Id={wiring.currentMissionV2Id}
           remoteMachine={wiring.missionsRemoteMachine}

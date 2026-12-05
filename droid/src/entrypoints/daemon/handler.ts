@@ -12,6 +12,7 @@ import { CommanderError } from 'commander';
 
 import { ComputerProviderType } from '@factory/common/api/v0/computers';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { SessionHostKind } from '@factory/common/session';
 import { RelayCloseCode, ServiceName } from '@factory/common/shared';
 import { DaemonCore } from '@factory/daemon-core';
 import {
@@ -86,16 +87,24 @@ import type { McpCatalogPrewarmCounts } from '@/mcp/types';
 import { setAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { prepareWholeProcessDescendantLaunch } from '@/sandbox/wholeProcessDescendantLaunch';
+import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import {
   discoverConfigInstructions,
   createConfigPullStartup,
 } from '@/services/config-sync/ConfigItemService';
-import { resolveDaemonAgentHostFactory } from '@/services/daemon/daemonAgentExecutionConfig';
+import {
+  listSubagentSessionIds,
+  resolveDaemonAgentHostFactory,
+} from '@/services/daemon/daemonAgentExecutionConfig';
 import {
   isSystemdNotifyEnabled,
   notifyReady,
   notifyStopping,
 } from '@/services/daemon/notifyReady';
+import {
+  getSessionHostAdmission,
+  nameSessionHost,
+} from '@/services/daemon/sessionHostExclusion';
 import { connectSharedSessionPeer } from '@/services/daemon/sharedSessionPeer';
 import { backfillMissionMetadataToCloud } from '@/services/mission/MissionMetadataBackfillService';
 import { shouldRetainSessionForTaskWork } from '@/services/task-invocations/sessionRetention';
@@ -402,9 +411,21 @@ export async function runDaemonAction(
     throw customerRemoteAccessRefused();
   }
   const ipcOnly = options.listen === DaemonListenMode.Ipc;
+  // Desktop's own daemon stays Desktop's whatever else it is asked to do.
+  nameSessionHost(
+    ipcOnly
+      ? SessionHostKind.Desktop
+      : options.remoteAccess
+        ? SessionHostKind.Service
+        : SessionHostKind.Terminal
+  );
   let parentIpcDisconnected = false;
   let removeParentIpcDisconnectListener: (() => void) | undefined;
-  let shutdown: ((closeCode?: RelayCloseCode) => Promise<void>) | undefined;
+  let shutdown:
+    | ((
+        updateSessionHostPid?: (sessionId: string) => number | undefined
+      ) => Promise<void>)
+    | undefined;
   let idleUpdateInFlight: Promise<UpdateOutcome> | undefined;
   let idleUpdateRestartPending = false;
 
@@ -635,12 +656,14 @@ export async function runDaemonAction(
         request
       ),
     connectSharedSessionPeer,
+    listSubagentSessionIds,
 
     // From CLI environment extras (properly resolved via @factory/environment)
     shell: env.extras.shell,
     homeDir: env.extras.homeDir,
     machineId,
     machineType,
+    hostAdmission: getSessionHostAdmission(),
     scmCredentialMode: env.extras.scmCredentialMode,
     scmCredentialPremOrigin: env.extras.scmCredentialPremOrigin,
     onScmCredentialsChanged: startup.onScmCredentialsChanged,
@@ -742,7 +765,10 @@ export async function runDaemonAction(
       !ipcOnly &&
       getEnv().extras.autoUpdateEnabled &&
       getAdministratorDistributedOrigin() === undefined
-        ? async (isCurrentlyIdle: () => boolean) => {
+        ? async (
+            isCurrentlyIdle: () => boolean,
+            getSessionHostPid: (sessionId: string) => number | undefined
+          ) => {
             if (!idleUpdateRestartPending) {
               const update = idleUpdateInFlight ?? runDaemonIdleUpdate();
               idleUpdateInFlight = update;
@@ -770,7 +796,7 @@ export async function runDaemonAction(
             logInfo(
               '[daemon] Idle update applied; exiting for supervisor restart'
             );
-            await shutdown?.(RelayCloseCode.DaemonUpdating);
+            await shutdown?.(getSessionHostPid);
           }
         : undefined,
 
@@ -805,12 +831,25 @@ export async function runDaemonAction(
 
   // Every path into here ends the process, so shutting-down is the right
   // default. Tearing down the relay connection alone does not come through
-  // this closure and must not report it.
-  shutdown = async (
-    closeCode: RelayCloseCode = RelayCloseCode.DaemonShuttingDown
-  ) => {
+  // this closure and must not report it. Only the update handler passes
+  // `updateSessionHostPid`, which makes the exit that update's.
+  shutdown = async (updateSessionHostPid) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    if (updateSessionHostPid) {
+      // Here, not in the handler: an update that finds another shutdown
+      // already owning the exit returned above, and marks nothing.
+      try {
+        backgroundProcessTracker.markUpdateStopUnderway(updateSessionHostPid);
+      } catch (error) {
+        // The update is installed, so the restart goes on; the sessions
+        // of the commands it stops are then not told.
+        logWarn(
+          '[daemon] Failed to mark the background commands an update stops',
+          { cause: error }
+        );
+      }
+    }
     // Synchronous, before the first await: no connector catalog request may
     // start or publish behind the exit, including while a session is still
     // draining inside daemon.stop(). The shutdown coordinator's hook aborts
@@ -836,6 +875,9 @@ export async function runDaemonAction(
       resolver();
     }
 
+    const closeCode = updateSessionHostPid
+      ? RelayCloseCode.DaemonUpdating
+      : RelayCloseCode.DaemonShuttingDown;
     // Started before any await: stop() ends the core's lifetime
     // synchronously, so a startup pass that settles while systemd is being
     // told cannot relaunch the daemon behind this shutdown.
@@ -880,7 +922,8 @@ export async function runDaemonAction(
 
   // The coordinator owns the process's signals. The daemon stops whenever the
   // process commits to exiting, including before this point, whoever asked.
-  // Not passed directly: the listener's event would land in closeCode.
+  // Not passed directly: the listener's event would land in
+  // updateSessionHostPid.
   const shutdownOnExit = (): void => {
     void shutdown?.();
   };

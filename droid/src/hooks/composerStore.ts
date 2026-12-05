@@ -21,6 +21,16 @@ import { readTags, tagScanContext } from '@/utils/extractTaggedFiles';
 const clampCursor = (cursor: number, text: string) =>
   Math.max(0, Math.min(cursor, text.length));
 
+export function emptyComposerDraft(): NewComposerDraft {
+  return {
+    text: '',
+    cursor: 0,
+    pastes: new Map(),
+    attachments: createEmptyChatDraftAttachments(),
+    isBashMode: false,
+  };
+}
+
 /** No text but whitespace, and no attachments. */
 export function isComposerDraftEmpty(draft: ComposerDraft): boolean {
   return (
@@ -57,14 +67,7 @@ export function createComposerStore(
     cursor: clampCursor(draft.cursor, draft.text),
     attachments: normalizeAttachments(draft.attachments),
   });
-  const emptyDraft = () =>
-    withId({
-      text: '',
-      cursor: 0,
-      pastes: new Map(),
-      attachments: createEmptyChatDraftAttachments(),
-      isBashMode: false,
-    });
+  const emptyDraft = () => withId(emptyComposerDraft());
 
   const text = initial.text ?? '';
   let state: ComposerState = {
@@ -88,9 +91,41 @@ export function createComposerStore(
   const renewed = new Map<number, number>();
   // Sent drafts that will not come back, whose updates are not kept
   const retired = new Set<number>();
-  // Parked draft id -> the one parked below it when an update emptied it
-  // off the shelf
+  // Parked draft id -> the one parked below it when it left the shelf empty
   const parkedBelow = new Map<number, number>();
+  // What pulled prompts alone have left in the composer's draft since
+  // something else last emptied it
+  let pulled: Pick<ComposerDraft, 'id' | 'text' | 'attachments'> | undefined;
+  // Compared by image id: loading a draft back rebuilds its images, keeping
+  // their ids and its files.
+  const onlyPulled = (draft: ComposerDraft) => {
+    const { images, files } = draft.attachments;
+    return (
+      pulled?.id === draft.id &&
+      pulled.text === draft.text &&
+      pulled.attachments.files === files &&
+      pulled.attachments.images.length === images.length &&
+      pulled.attachments.images.every(
+        (image, index) => image.id === images[index]?.id
+      )
+    );
+  };
+  // A send empties its draft before renewing it, so the session a prompt
+  // came back from is noted as the draft empties, kept by the sent id at the
+  // renewal, and given back with the draft if the send fails.
+  let emptiedHandBack: { id: number; from: string } | undefined;
+  const sentHandBacks = new Map<number, string>();
+  const withSentHandBack = <
+    T extends NewComposerDraft & { readonly id?: number },
+  >(
+    draft: T
+  ): T => {
+    const from =
+      draft.id === undefined ? undefined : sentHandBacks.get(draft.id);
+    if (draft.id === undefined || from === undefined) return draft;
+    sentHandBacks.delete(draft.id);
+    return { handedBackFrom: from, ...draft };
+  };
   // Draft id -> updates waiting for a draft with that id to be back
   const waiting = new Map<
     number,
@@ -114,7 +149,20 @@ export function createComposerStore(
 
   const write = (draft: ComposerDraft) => {
     const previous = state.active;
-    const next = { ...draft, cursor: clampCursor(draft.cursor, draft.text) };
+    if (isComposerDraftEmpty(draft)) {
+      if (!onlyPulled(draft)) pulled = undefined;
+      if (draft.handedBackFrom !== undefined) {
+        emptiedHandBack = { id: draft.id, from: draft.handedBackFrom };
+      }
+    } else {
+      emptiedHandBack = undefined;
+    }
+    const next = {
+      ...draft,
+      cursor: clampCursor(draft.cursor, draft.text),
+      ...(draft.handedBackFrom !== undefined &&
+        isComposerDraftEmpty(draft) && { handedBackFrom: undefined }),
+    };
     if (
       next.id === previous.id &&
       next.text === previous.text &&
@@ -156,6 +204,15 @@ export function createComposerStore(
     return true;
   };
 
+  const updateDraftWhenHeld = (
+    id: number,
+    update: (draft: ComposerDraft) => ComposerDraft
+  ) => {
+    if (!updateDraftOf(id, update) && !retired.has(id)) {
+      waiting.set(id, [...(waiting.get(id) ?? []), update]);
+    }
+  };
+
   // The composer's draft goes by `to` from now on, and so do its loads.
   const renameActive = (to: number) => {
     const from = state.active.id;
@@ -168,10 +225,13 @@ export function createComposerStore(
   // that brought nothing: it leaves, and what waited on it runs as if it had
   // stayed.
   const settle = (removed: ReadonlySet<number> = new Set()) => {
-    const dropped = new Set([
-      ...removed,
-      ...state.shelf.filter((draft) => !hasContent(draft)).map(({ id }) => id),
-    ]);
+    const dropped = new Set(removed);
+    state.shelf.forEach((draft, index) => {
+      if (hasContent(draft)) return;
+      dropped.add(draft.id);
+      const below = state.shelf[index - 1];
+      if (below) parkedBelow.set(draft.id, below.id);
+    });
     if (dropped.size > 0) {
       commit({
         ...state,
@@ -234,12 +294,21 @@ export function createComposerStore(
     setBashMode: (isBashMode) => {
       write({ ...state.active, isBashMode });
     },
+    hasContent: () => hasContent(state.active),
     updateDraftOf,
-    updateDraftWhenHeld: (id, update) => {
-      if (!updateDraftOf(id, update) && !retired.has(id)) {
-        waiting.set(id, [...(waiting.get(id) ?? []), update]);
-      }
+    updatePulled: (id, update) => {
+      updateDraftWhenHeld(id, (draft) => {
+        const next = update(draft);
+        if (
+          draft.id === state.active.id &&
+          (isComposerDraftEmpty(draft) || onlyPulled(draft))
+        ) {
+          pulled = { id, text: next.text, attachments: next.attachments };
+        }
+        return next;
+      });
     },
+    holdsOnlyPulled: () => onlyPulled(state.active),
     setAttachmentsOf: (id, value) =>
       updateDraftOf(id, (draft) => {
         const attachments = resolveAttachments(draft.attachments, value);
@@ -248,20 +317,32 @@ export function createComposerStore(
           : { ...draft, attachments };
       }),
     renew: () => {
+      // A draft sent with images still holds them here, so it has not
+      // emptied and still names the session it came back from.
+      const from =
+        emptiedHandBack?.id === state.active.id
+          ? emptiedHandBack.from
+          : state.active.handedBackFrom;
+      if (from !== undefined) sentHandBacks.set(state.active.id, from);
+      emptiedHandBack = undefined;
       const id = nextId++;
       renameActive(id);
-      commit({ ...state, active: { ...state.active, id } });
+      commit({
+        ...state,
+        active: { ...state.active, id, handedBackFrom: undefined },
+      });
     },
     restoreUnsent: (draft) => {
       if (!isComposerDraftEmpty(state.active)) return false;
       renameActive(draft.id);
-      commit({ ...state, active: withId(draft, draft.id) });
+      commit({ ...state, active: withId(withSentHandBack(draft), draft.id) });
       applyWaiting();
       return true;
     },
     retire: (id) => {
       retired.add(id);
       waiting.delete(id);
+      sentHandBacks.delete(id);
     },
     liveIdOf: (id) => {
       let live = id;
@@ -352,7 +433,7 @@ export function createComposerStore(
     present: (draft) => {
       const parksOccupant = hasContent(state.active);
       commit({
-        active: withId(draft, draft.id),
+        active: withId(withSentHandBack(draft), draft.id),
         shelf: parksOccupant ? [...state.shelf, state.active] : state.shelf,
       });
       applyWaiting();

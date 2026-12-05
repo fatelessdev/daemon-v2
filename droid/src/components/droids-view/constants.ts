@@ -31,12 +31,10 @@ export const DROIDS_VIEW_HIDDEN_COMMANDS: readonly string[] = [
 
 /**
  * Commands a remote droid's chat hides that the composer still offers for a
- * new droid on another machine: they read this machine's sessions and usage
+ * new droid on another machine: they read this machine's usage or diagnostics
  * or set up this terminal, rather than set up the droid.
  */
 export const DROIDS_VIEW_REMOTE_TARGET_KEPT_COMMANDS: readonly string[] = [
-  SlashCommandName.Sessions,
-  SlashCommandName.Resume,
   SlashCommandName.Stats,
   SlashCommandName.TerminalSetup,
   SlashCommandName.Statusline,

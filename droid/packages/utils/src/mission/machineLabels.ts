@@ -31,6 +31,7 @@ import {
 } from './enums';
 
 import type {
+  MissionAgentCustomModel,
   MissionAgentMachinesSummary,
   MissionMachineOption,
   MissionMachineRemovalStatus,
@@ -45,7 +46,6 @@ import type {
   MissionRemoteMachineTarget,
   SessionTag,
 } from '@factory/droid-sdk-core/protocol/session';
-import type { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
 /**
  * SpawnAgent records template provenance on the agent, so it survives a
@@ -143,10 +143,7 @@ export function isMissionMachineElsewhere(
  * wrote under another id leases the same credential but exists only where
  * that entry does.
  */
-function isPortableConnectedModel(model: {
-  id: string;
-  credentialSource?: CustomModelCredentialSource;
-}): boolean {
+function isPortableConnectedModel(model: MissionAgentCustomModel): boolean {
   if (model.credentialSource === undefined) return false;
   const providerId = getCustomModelProviderId(model.id);
   return CONNECTED_MODEL_PROVIDERS.some(
@@ -170,7 +167,7 @@ export function isCustomModelOfferedToMissionAgents({
   machines,
   orchestratorComputerId,
 }: {
-  model: { id: string; credentialSource?: CustomModelCredentialSource };
+  model: MissionAgentCustomModel;
   isOrganizationModel: boolean;
   machines: readonly MissionMachine[];
   /** Absent when the orchestrator runs on a device with no computer record. */

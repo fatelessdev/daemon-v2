@@ -485,18 +485,18 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
     });
   }
 
-  async reconcileSessionPermissions(
+  reconcileSessionPermissions(
     sessionId: string,
-    restore: () => Promise<void>,
+    restore: () => void,
     keepRequestIds: ReadonlySet<string>
-  ): Promise<void> {
-    await this.batchStoreChanges(sessionId, async () => {
+  ): void {
+    this.batchStoreChanges(sessionId, () => {
       this.clearSessionPermissions(sessionId, {
         preserveRelayed: true,
         keepRequestIds,
         keepAnswers: true,
       });
-      await restore();
+      restore();
     });
   }
 
@@ -552,10 +552,7 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
     this.removeAllListeners();
   }
 
-  private async batchStoreChanges(
-    sessionId: string,
-    update: () => Promise<void>
-  ): Promise<void> {
+  private batchStoreChanges(sessionId: string, update: () => void): void {
     const batch = this.storeChangeBatches.get(sessionId) ?? {
       depth: 0,
       dirty: false,
@@ -563,7 +560,7 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
     batch.depth++;
     this.storeChangeBatches.set(sessionId, batch);
     try {
-      await update();
+      update();
     } finally {
       batch.depth--;
       if (batch.depth === 0) {

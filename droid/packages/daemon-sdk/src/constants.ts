@@ -30,6 +30,13 @@ export const SEARCH_SESSIONS_CANCEL_PROTOCOL_VERSION = '1.259.0';
 export const MCP_OAUTH_SKIP_CONSENT_PROMPT_PROTOCOL_VERSION = '1.370.0';
 
 /**
+ * The first daemon protocol version that honors `subagentsInheritSystemPrompt`
+ * on `initialize_session`. Older daemons strip the unknown field and start
+ * sessions whose Task children still omit a replacement system prompt.
+ */
+export const SUBAGENTS_INHERIT_SYSTEM_PROMPT_PROTOCOL_VERSION = '1.399.0';
+
+/**
  * The first daemon protocol version that lists one skill by name
  * (`list_skills` `skillName`). Older daemons drop the name and list every
  * skill.

@@ -58,6 +58,7 @@ export const INFERENCE_PROVIDER_CONFIGS = {
     promptCache: CLAUDE_PROMPT_CACHE,
     usesRegistryModelIds: true,
     modelFixtureCoverage: 'sampled',
+    customEndpointDomains: ['anthropic.com'],
   },
   [ApiProvider.VERTEX_ANTHROPIC]: {
     promptCache: CLAUDE_PROMPT_CACHE,

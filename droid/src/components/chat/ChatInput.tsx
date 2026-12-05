@@ -955,6 +955,25 @@ export function ChatInput({
       }
     | undefined
   >(undefined);
+  // Text cleared and typed again is a new message, though its draft keeps
+  // its id. A send clears the text too, but renews the id before any typing.
+  // An undo puts the whole text back in one write, which typing never does
+  // past its first character, so that is still the same message.
+  useEffect(() => {
+    let clearedId: number | undefined;
+    return store.subscribe(() => {
+      const { id, text } = store.getState().active;
+      if (text === '') {
+        clearedId = id;
+        return;
+      }
+      const unsent = unsentDraftRef.current;
+      if (clearedId === id && unsent?.draftId === id && unsent.text !== text) {
+        unsentDraftRef.current = undefined;
+      }
+      clearedId = undefined;
+    });
+  }, [store]);
   const handleSubmit = useCallback(
     async (text: string, options?: ChatSubmitOptions) => {
       if (!onSubmit) return;

@@ -27,6 +27,24 @@ export const McpServerStatusInfoSchema = z.object({
   isManaged: z.boolean(),
   /** Read it with {@link canMemberToggleMcpServer}: an older daemon omits it. */
   memberCanToggle: z.boolean().optional(),
+  /** Read it with {@link canRemoveMcpServer}: an older daemon omits it. */
+  memberCanRemove: z.boolean().optional(),
+  /** Read it with {@link canChangeMcpServerTools}: an older daemon omits it. */
+  memberCanChangeTools: z.boolean().optional(),
+  /** Read it with {@link canSignInMcpServer}: an older daemon omits it. */
+  memberCanSignIn: z.boolean().optional(),
+  /**
+   * One of the member's user servers (cloud), kept in their Factory account.
+   * Its `source` is `user`, and `isManaged` is true so that a client that
+   * predates this field offers no change the daemon would refuse. Read
+   * whether a server is managed with {@link isManagedMcpServer}.
+   */
+  isUserCloud: z.boolean().optional(),
+  /**
+   * A local server that replaces the member's user server (cloud) of the
+   * same name on this device.
+   */
+  overridesUserCloudServer: z.boolean().optional(),
   blockedByPolicy: z.boolean().optional(),
   error: z.string().optional(),
   toolCount: z.number().optional(),
@@ -53,6 +71,60 @@ export function canMemberToggleMcpServer(
   return server.memberCanToggle ?? server.source !== SettingsLevel.Org;
 }
 
+/**
+ * Whether the member can remove the server from this device. A daemon that
+ * predates `memberCanRemove` allows it for an unmanaged user server.
+ */
+export function canRemoveMcpServer(
+  server: Pick<
+    z.infer<typeof McpServerStatusInfoSchema>,
+    'source' | 'isManaged' | 'memberCanRemove'
+  >
+): boolean {
+  return (
+    server.memberCanRemove ??
+    (server.source === SettingsLevel.User && !server.isManaged)
+  );
+}
+
+/**
+ * Whether the member can turn the server's tools on or off. A daemon that
+ * predates `memberCanChangeTools` refuses it only for an organization server.
+ */
+export function canChangeMcpServerTools(
+  server: Pick<
+    z.infer<typeof McpServerStatusInfoSchema>,
+    'source' | 'memberCanChangeTools'
+  >
+): boolean {
+  return server.memberCanChangeTools ?? server.source !== SettingsLevel.Org;
+}
+
+/**
+ * Whether the member can sign in to the server on this device. A user server
+ * (cloud) takes its credential only from the member's Factory account, so a
+ * grant it lacks is connected there instead. A daemon that predates
+ * `memberCanSignIn` serves no such server, and allows sign-in on every one.
+ */
+export function canSignInMcpServer(
+  server: Pick<z.infer<typeof McpServerStatusInfoSchema>, 'memberCanSignIn'>
+): boolean {
+  return server.memberCanSignIn ?? true;
+}
+
+/**
+ * Whether the server is managed for the member, such as a project server,
+ * rather than their own. A user server (cloud) is sent with `isManaged` for
+ * clients that predate `isUserCloud`, but it is the member's own server.
+ */
+export function isManagedMcpServer(
+  server: Pick<
+    z.infer<typeof McpServerStatusInfoSchema>,
+    'isManaged' | 'isUserCloud'
+  >
+): boolean {
+  return server.isManaged && server.isUserCloud !== true;
+}
 // MCP status summary (shared between LIST_MCP_SERVERS result and MCP_STATUS_CHANGED notification)
 export const McpStatusSummarySchema = z.object({
   total: z.number(),

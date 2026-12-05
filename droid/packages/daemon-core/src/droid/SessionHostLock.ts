@@ -3,10 +3,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { logInfo, logWarn } from '@factory/logging';
+import { SESSION_HOSTS_SUBPATH } from '@factory/runtime/cli/home';
 import {
   acquireFileLock,
   FileLockTimeoutError,
-  isProcessAlive,
+  isFileLockOwnerAlive,
   readFileLockOwnerSync,
   releaseFileLock,
 } from '@factory/runtime/file-lock';
@@ -14,7 +15,19 @@ import { getFactoryDirName } from '@factory/utils/environment';
 
 /** Every core hosted on one Computer contends for session ownership here. */
 export function getSessionHostLockDir(homeDir: string): string {
-  return path.join(homeDir, getFactoryDirName(), 'session-hosts');
+  return path.join(homeDir, getFactoryDirName(), SESSION_HOSTS_SUBPATH);
+}
+
+/**
+ * The lock a session is held by in `directory`, named by a hash of its id,
+ * which fits every file system's names whatever the id.
+ */
+export function getSessionLockPath(
+  directory: string,
+  sessionId: string
+): string {
+  const key = createHash('sha256').update(sessionId).digest('hex');
+  return path.join(directory, `${key}.lock`);
 }
 
 /**
@@ -52,7 +65,8 @@ export class SessionHostLock {
         return fs.existsSync(lockPath);
       }
       return (
-        owner.token !== this.tokens.get(sessionId) && isProcessAlive(owner.pid)
+        owner.token !== this.tokens.get(sessionId) &&
+        isFileLockOwnerAlive(owner)
       );
     } catch (error) {
       logWarn('[Daemon] Could not read session host lock', {
@@ -133,7 +147,6 @@ export class SessionHostLock {
   }
 
   private lockPath(sessionId: string): string {
-    const key = createHash('sha256').update(sessionId).digest('hex');
-    return path.join(this.directory, `${key}.lock`);
+    return getSessionLockPath(this.directory, sessionId);
   }
 }

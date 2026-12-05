@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { ROUTER_MODEL_IDS } from '@factory/droid-sdk-core/protocol/llm';
 import {
   ClientType,
   ExecInputFormatSchema,
@@ -95,6 +96,8 @@ export const UsageClientAttributionWriteSchema = wireRole(
     turn_id: UsageTurnIdSchema.optional().catch(undefined),
     turn_trigger: z.nativeEnum(TurnTrigger).optional().catch(undefined),
     root_turn_id: UsageTurnIdSchema.optional().catch(undefined),
+    // A router id this version does not know reads as absent.
+    router_id: z.enum(ROUTER_MODEL_IDS).optional().catch(undefined),
     request_surface: RequestSurfaceSchema.optional().catch(undefined),
     exec_output_format: ExecOutputFormatSchema.optional().catch(undefined),
     exec_input_format: ExecInputFormatSchema.optional().catch(undefined),

@@ -329,13 +329,89 @@ function matchBounds(match: RegExpExecArray, indices: Indices): SecretRange {
   return [indices.lead?.[0] ?? match.index, match.index + match[0].length];
 }
 
+const JS_BINDING_PREFIX = /\b(?:const|let|var)[ \t]+$/;
+const TS_TYPE_BODY_PREFIX =
+  /\b(?:type[ \t]+[\w$]+[ \t]*=|interface[ \t]+[\w$]+)[ \t]*\{[ \t]*$/;
+const ENCODED_ENV_REFERENCE = /^%24%7b[A-Za-z_]\w*%7d$/i;
+const PYTHON_ENV_REFERENCE = /^\{os\.environ\[(["'])[A-Za-z_]\w*\1\]\}$/;
+const NPM_AUTH_PLACEHOLDER =
+  /=(?:redacted|(?:test|fake)-token|your_token_here)$/i;
+const NPM_AUTH_PLACEHOLDER_TAIL_LENGTH = '=your_token_here'.length;
+
+// These are conventions of checked-in source, not a guarantee about what a
+// service accepts. Keep redacting the same material when it appears in output.
+function isGitSourcePlaceholder(
+  text: string,
+  match: SecretMatch,
+  groups: Groups,
+  indices: Indices
+): boolean {
+  switch (match.ruleId) {
+    case 'generic-assignment': {
+      const [nameStart, nameEnd] = indices.name!;
+      const [start, end] = indices.value!;
+      const value = groups.value!;
+      if (start - nameEnd > 24 || !/^[A-Za-z_$][\w$]*$/.test(value)) {
+        return false;
+      }
+      const operator = text.slice(nameEnd, start).trim();
+      const prefix = text.slice(Math.max(0, nameStart - 128), nameStart);
+      // Recognize a bare identifier left of ?? only in a JS declaration.
+      if (operator === '=' && JS_BINDING_PREFIX.test(prefix)) {
+        return (
+          /^[ \t]*\?\?/.test(text.slice(end, end + 24)) && isWordComposed(value)
+        );
+      }
+      // Recognize inline type members such as password: TypeV2<string>.
+      return (
+        operator === ':' &&
+        text[end] === '<' &&
+        TS_TYPE_BODY_PREFIX.test(prefix) &&
+        /^[A-Z]/.test(value) &&
+        /^<[ \t]*(?:string|number|boolean|unknown|never)[ \t]*>[ \t]*[;,}]/.test(
+          text.slice(end, end + 32)
+        ) &&
+        isWordComposed(value)
+      );
+    }
+    case 'url-credentials': {
+      const pass = groups.pass!;
+      return (
+        ENCODED_ENV_REFERENCE.test(pass) ||
+        (PYTHON_ENV_REFERENCE.test(pass) &&
+          /[fF]["']$/.test(
+            text.slice(Math.max(0, match.start - 2), match.start)
+          ))
+      );
+    }
+    case 'npm-auth-token': {
+      // The regex may stop partway through a credential at punctuation.
+      // Only exempt an exact placeholder at the end of the npmrc line.
+      const { end } = match;
+      return (
+        (end === text.length || text[end] === '\r' || text[end] === '\n') &&
+        NPM_AUTH_PLACEHOLDER.test(
+          text.slice(
+            Math.max(match.start, end - NPM_AUTH_PLACEHOLDER_TAIL_LENGTH),
+            end
+          )
+        )
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 /**
  * Every match of the detection patterns that survives the identifier, URL
- * and value gates, grouped by rule in pattern order. The diff scanner and
- * output scrubbing both route through here so they cannot disagree on what
- * is a secret.
+ * and value gates, grouped by rule in pattern order. Git scans additionally
+ * exempt specific source placeholders; redaction stays conservative.
  */
-export function findSecrets(input: string): SecretMatch[] {
+export function findSecrets(
+  input: string,
+  { purpose = 'redaction' }: { purpose?: 'git' | 'redaction' } = {}
+): SecretMatch[] {
   // Blanking copies the text, and almost no text holds a data URI.
   const text = input.includes(';base64,')
     ? input.replace(DATA_URI_PATTERN, (uri) => ' '.repeat(uri.length))
@@ -368,7 +444,13 @@ export function findSecrets(input: string): SecretMatch[] {
           groups,
           indices
         );
-        if (found) matches.push(found);
+        if (
+          found &&
+          (purpose !== 'git' ||
+            !isGitSourcePlaceholder(text, found, groups, indices))
+        ) {
+          matches.push(found);
+        }
       }
       // One position on, not past the match, so a token of another rule
       // that starts inside this one is still found.

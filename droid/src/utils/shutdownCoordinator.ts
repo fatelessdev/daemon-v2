@@ -17,6 +17,7 @@ import {
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 
+import { flushCustomModelUsage } from '@/llm-proxy/customModelUsage';
 import { MCP_SERVER_TEARDOWN_BOUND_MS } from '@/mcp/constants';
 import {
   getAgentRuntimeScope,
@@ -28,7 +29,10 @@ import {
   ExitEnvelopeKind,
 } from '@/services/exitCourier/enums';
 import type { McpService } from '@/services/mcp/McpService';
-import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import {
+  CUSTOM_MODEL_USAGE_FLUSH_TIMEOUT_MS,
+  SHUTDOWN_HOOK_PRIORITY,
+} from '@/utils/constants';
 import {
   ExitStage,
   ShutdownReason,
@@ -1234,11 +1238,11 @@ class ShutdownCoordinator {
 }
 
 const coordinator = new ShutdownCoordinator();
-let authCommandHookRegistered = false;
+let exitHooksRegistered = false;
 
 export function initShutdownCoordinator(): void {
-  if (!authCommandHookRegistered) {
-    authCommandHookRegistered = true;
+  if (!exitHooksRegistered) {
+    exitHooksRegistered = true;
     coordinator.registerHook(
       'active-auth-commands',
       async () => {
@@ -1247,6 +1251,16 @@ export function initShutdownCoordinator(): void {
         await ModelInit.shutdownActiveAuthCommands();
       },
       { priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses }
+    );
+    // Registered here, not with a process's first report: that report can be
+    // the one a turn makes as the exit stops it, after the hooks were read.
+    coordinator.registerHook(
+      'custom-model-usage-flush',
+      () => flushCustomModelUsage(),
+      {
+        priority: SHUTDOWN_HOOK_PRIORITY.CustomModelUsageFlush,
+        timeoutMs: CUSTOM_MODEL_USAGE_FLUSH_TIMEOUT_MS,
+      }
     );
   }
   coordinator.registerSignalHandlers();

@@ -70,14 +70,6 @@ export function resolveEnv(options: ResolveEnvOptions): string | undefined {
   return fallback;
 }
 
-/**
- * Parse an unknown value as a string.
- * Returns undefined for anything that is not a string.
- */
-export function toString(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined;
-}
-
 export function resolveEnvAsPositiveInt(
   options: ResolveEnvOptions
 ): number | undefined {

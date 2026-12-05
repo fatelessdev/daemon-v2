@@ -40,7 +40,10 @@ import {
 import { CommanderError } from 'commander';
 import { DAEMON_EXIT_UPDATED } from '@factory/droid-sdk-core/protocol/daemon';
 import { FACTORY_PROTOCOL_VERSION } from '@factory/droid-sdk-core/protocol/droid/schemas/constants';
-import { isProtocolVersionAtLeast } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  CredentialRefusalReason,
+  isProtocolVersionAtLeast,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { captureAndStripSystemdEnv } from '@factory/environment';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
@@ -48,6 +51,7 @@ import { StartupPhase } from '@factory/logging/tracing/startup';
 import { sanitizeDiagnosticText } from '@factory/runtime/diagnostics';
 import {
   isRequiredRuntimeSettingsOverlayError,
+  SettingsManager,
   startPeriodicConnectedModelProvidersRefresh,
   syncConnectedModelProviders,
 } from '@factory/runtime/settings';
@@ -142,12 +146,7 @@ configureSessionIndexHost({
 
 await import('@/api/init');
 
-try {
-  const { SettingsManager } = await import('@factory/runtime/settings');
-  setFactoryTierProvider(() => SettingsManager.getInstance().getOrgTier());
-} catch {
-  // Best-effort
-}
+setFactoryTierProvider(() => SettingsManager.getInstance().getOrgTier());
 
 // Construct SessionService eagerly so the provider never lazily builds it from
 // inside the telemetry hot path (CliTelemetryClient.getAdditionalTags), which
@@ -542,12 +541,13 @@ export async function run(
         if (!refusal) writeStderr(apiKeyValidationFailure.message);
 
         switch (apiKeyValidationFailure.reason) {
-          case ApiKeyValidationFailureReason.ApiKeyRejected:
+          case CredentialRefusalReason.ApiKeyRejected:
+          case CredentialRefusalReason.AccessDenied:
             // No start under this key can finish its update check, so its
             // remedy is the refusal's reason.
             if (refusal) refusal.cause ??= apiKeyValidationFailure.message;
             logWarn('[daemon-startup] FACTORY_API_KEY validation failed', {
-              reason: ApiKeyValidationFailureReason.ApiKeyRejected,
+              reason: apiKeyValidationFailure.reason,
             });
             break;
           case ApiKeyValidationFailureReason.FactoryApiUnavailable: {
@@ -631,10 +631,14 @@ export async function run(
         });
       // Keeps connected account providers in user settings in step with
       // their connections; desktop also asks for this on load. A daemon runs
-      // for days, so it rechecks them and their models periodically.
+      // for days, so it rechecks them and their models periodically, and the
+      // member's user servers (cloud) with them.
       if (settingsInitOk) {
         void syncConnectedModelProviders();
-        startPeriodicConnectedModelProvidersRefresh();
+        startPeriodicConnectedModelProvidersRefresh(async () => {
+          await SettingsManager.getInstance().refreshUserCloudMcpServers();
+          await syncConnectedModelProviders();
+        });
       }
 
       // Sync configured marketplaces/plugins as a best-effort background task,

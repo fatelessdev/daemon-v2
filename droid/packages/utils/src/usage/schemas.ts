@@ -12,17 +12,19 @@ import type {
 import type { ProviderTokenUsage } from './types';
 
 const tokenCount = z.number().int().nonnegative().safe();
-const rate = z
+export const ProviderFscDecimalSchema = z
   .string()
   .regex(
     new RegExp(`^(0|[1-9][0-9]*)(\\.[0-9]{1,${PROVIDER_FSC_DECIMAL_PLACES}})?$`)
   );
 
 const ProviderTokenPricesSchema: z.ZodType<ProviderTokenPrices> = z.object({
-  input: rate,
-  output: rate,
-  cacheRead: rate.optional(),
-  cacheWrite: z.record(z.nativeEnum(PromptCacheRetention), rate).optional(),
+  input: ProviderFscDecimalSchema,
+  output: ProviderFscDecimalSchema,
+  cacheRead: ProviderFscDecimalSchema.optional(),
+  cacheWrite: z
+    .record(z.nativeEnum(PromptCacheRetention), ProviderFscDecimalSchema)
+    .optional(),
 });
 
 export const ProviderPricingSnapshotSchema: z.ZodType<ResolvedProviderModelPricing> =
@@ -31,7 +33,7 @@ export const ProviderPricingSnapshotSchema: z.ZodType<ResolvedProviderModelPrici
     rates: ProviderTokenPricesSchema,
     regionalMultipliers: z.record(
       z.nativeEnum(InferenceRegion),
-      rate.optional()
+      ProviderFscDecimalSchema.optional()
     ),
     regionalPricingSource: z.string().optional(),
     longContext: z

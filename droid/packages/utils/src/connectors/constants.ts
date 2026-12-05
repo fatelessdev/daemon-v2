@@ -18,6 +18,21 @@ export const CONNECTOR_RATE_LIMIT_MAX_SECONDS = 120;
 export const CONNECTOR_AUTH_REQUIRED_PREFIX = 'Authentication required';
 
 /**
+ * Opening words of the model's notice for a rate-limited connector request, as
+ * a stored result carries it. Display surfaces match on it to tell a brief
+ * rate limit apart from a failed call.
+ */
+export const CONNECTOR_RATE_LIMITED_PREFIX = 'Connector rate limited:';
+
+/**
+ * The notice a live rate-limited `ConnectApp` call shows the user, under the
+ * error envelope. The CLI writes it in English whatever the session language,
+ * so every surface that streams the call live can recognize it.
+ */
+export const CONNECT_APP_RATE_LIMITED_USER_NOTICE =
+  'Connectors are briefly rate limited, try again shortly';
+
+/**
  * Opening words of the FetchUrl error produced when a page answers with a
  * sign-in wall instead of its content. Written and read only through
  * `formatSignInRequiredHeadline` and `parseSignInRequiredResult`.

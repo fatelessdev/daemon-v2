@@ -5,14 +5,19 @@ import {
   McpOAuthVaultTokenResponseSchema,
 } from '@factory/common/api/mcp-oauth-vault';
 import { logInfo } from '@factory/logging';
+import { isPremOutageHttpStatus } from '@factory/utils/api';
 import { assertNever } from '@factory/utils/errors';
 
 import { BackendClient, readRequestIdentity } from '@/api/BackendClient';
 import { getRuntimeAuthConfig } from '@/environment';
 import {
   MCP_VAULT_ANSWER_TTL_MS,
+  MCP_VAULT_CONNECT_IN_ACCOUNT_MESSAGE,
+  MCP_VAULT_CONNECT_IN_ACCOUNT_REASON,
   MCP_VAULT_GUIDANCE_MESSAGES,
   MCP_VAULT_GUIDANCE_REASONS,
+  MCP_VAULT_NOT_SERVED_MESSAGE,
+  MCP_VAULT_NOT_SERVED_REASON,
   MCP_VAULT_OUTAGE_BACKOFF_BASE_MS,
   MCP_VAULT_OUTAGE_BACKOFF_MAX_MS,
   MCP_VAULT_TOKEN_FETCH_TIMEOUT_MS,
@@ -47,7 +52,7 @@ function refusedGrantOf(lease: McpVaultLease): RefusedGrant | undefined {
 type CacheEntry =
   | {
       state: McpVaultCacheState.Holding;
-      token: Omit<McpVaultLease, 'afterRefusal'>;
+      token: Omit<McpVaultLease, 'afterRefusal'> & { accessToken: string };
       /** The token is never used at or after this time. */
       expiresAt: number;
       askAgainAt: number;
@@ -59,6 +64,8 @@ type CacheEntry =
       askAgainAt: number;
       /** Prem failures in a row; absent when Prem answered. */
       outages?: number;
+      /** Prem refused the vault itself to the member, not just a grant. */
+      refusedVault?: true;
     }
   | {
       state: McpVaultCacheState.Reconnect;
@@ -109,10 +116,18 @@ function deleteFrom<T>(
   map.get(serverName)?.delete(serverUrl);
 }
 
-/** A Prem status that ends the request with outage guidance, not local sign-in. */
-function isPremOutageStatus(status: number): boolean {
-  // A 401 from Prem means the Factory sign-in, not the MCP grant, failed.
-  return status === 401 || status === 408 || status === 429 || status >= 500;
+/**
+ * Ends a request to a server only the member's account can sign in to:
+ * a sign-in on this device would not be the account's.
+ */
+export function connectInAccountGuidance(
+  serverName: string
+): McpOAuthGuidanceError {
+  return new McpOAuthGuidanceError(MCP_VAULT_CONNECT_IN_ACCOUNT_MESSAGE, {
+    name: serverName,
+    reason: MCP_VAULT_CONNECT_IN_ACCOUNT_REASON,
+    errorMessage: MCP_VAULT_CONNECT_IN_ACCOUNT_MESSAGE,
+  });
 }
 
 function retryAfterMs(response: Response, now: number): number | undefined {
@@ -129,7 +144,10 @@ function retryAfterMs(response: Response, now: number): number | undefined {
  * for the signed-in principal, per catalog server name and exact server URL.
  * "No grant" falls through to local sign-in; a grant that needs a new
  * connection ends the request with guidance, and so does an outage for a
- * server whose grant Prem reported in this process.
+ * server whose grant Prem reported in this process. A vault-only server
+ * never falls through: with "no grant" its request goes without a token,
+ * a sign-in it would need asks for a connection in the Factory account
+ * instead, and an outage gives the outage guidance.
  */
 export class PremVaultSource implements McpVaultSource {
   private readonly entries: ServerMap<CacheEntry> = new Map();
@@ -175,7 +193,7 @@ export class PremVaultSource implements McpVaultSource {
 
   async answer(server: McpVaultServer): Promise<McpVaultLease | undefined> {
     const principal = await this.readPrincipal(server);
-    if (!principal) return undefined;
+    if (!principal) return this.local(server, false, false);
     const pending = readFrom(this.inflight, server);
     if (pending) return this.toLease(server, await pending, false);
 
@@ -193,7 +211,7 @@ export class PremVaultSource implements McpVaultSource {
     sent: McpVaultLease
   ): Promise<McpVaultLease | undefined> {
     const principal = await this.readPrincipal(server);
-    if (!principal) return undefined;
+    if (!principal) return this.local(server, false, true);
     // Checked again after each wait, so no await separates the last check
     // from the decision below and two refusals cannot both re-fetch.
     let pending = readFrom(this.inflight, server);
@@ -211,7 +229,7 @@ export class PremVaultSource implements McpVaultSource {
     if (!entry) {
       // Forgotten since the request started: a first refusal asks Prem again.
       return sent.afterRefusal
-        ? undefined
+        ? this.keepRefusal(server)
         : this.toLease(server, await this.fetch(principal, server, sent), true);
     }
     if (entry.state !== McpVaultCacheState.Holding) {
@@ -219,7 +237,9 @@ export class PremVaultSource implements McpVaultSource {
     }
     if (entry.token.accessToken !== sent.accessToken) {
       // Another request already replaced the refused token.
-      return sent.afterRefusal ? undefined : this.toLease(server, entry, true);
+      return sent.afterRefusal
+        ? this.keepRefusal(server)
+        : this.toLease(server, entry, true);
     }
     if (!sent.afterRefusal) {
       return this.toLease(
@@ -242,13 +262,17 @@ export class PremVaultSource implements McpVaultSource {
     return this.toLease(server, reconnect, true);
   }
 
+  checkLocalSignIn(server: McpVaultServer): void {
+    if (server.vaultOnly) this.throwConnectInAccount(server.serverName);
+  }
+
   forget(serverName: string): void {
     this.entries.delete(serverName);
     this.inflight.delete(serverName);
   }
 
   private toLease(
-    { serverName }: McpVaultServer,
+    server: McpVaultServer,
     entry: CacheEntry,
     afterRefusal: boolean
   ): McpVaultLease | undefined {
@@ -256,13 +280,62 @@ export class PremVaultSource implements McpVaultSource {
       case McpVaultCacheState.Holding:
         return { ...entry.token, afterRefusal };
       case McpVaultCacheState.Local:
-        return undefined;
+        // Outages are counted only on a Local entry that a failure wrote.
+        return this.local(
+          server,
+          Boolean(entry.outages),
+          afterRefusal,
+          entry.refusedVault
+        );
       case McpVaultCacheState.Reconnect:
       case McpVaultCacheState.Unavailable:
-        throw this.guidance(serverName, entry.state);
+        throw this.guidance(server.serverName, entry.state);
       default:
         return assertNever(entry);
     }
+  }
+
+  /**
+   * Local sign-in, or for a vault-only server what replaces it. Its request
+   * goes without a token, since the server may need none; a sign-in it then
+   * asks for ends at `checkLocalSignIn`. After the server refused a vault
+   * token, no token replaces it, so the request ends with the guidance. When
+   * Prem refused the vault itself, the account may no longer be allowed the
+   * server, so it gets no request.
+   */
+  private local(
+    server: McpVaultServer,
+    outage: boolean,
+    afterRefusal: boolean,
+    refusedVault = false
+  ): McpVaultLease | undefined {
+    if (!server.vaultOnly) return undefined;
+    if (refusedVault) {
+      throw new McpOAuthGuidanceError(MCP_VAULT_NOT_SERVED_MESSAGE, {
+        name: server.serverName,
+        reason: MCP_VAULT_NOT_SERVED_REASON,
+        errorMessage: MCP_VAULT_NOT_SERVED_MESSAGE,
+      });
+    }
+    if (outage) {
+      throw this.guidance(server.serverName, McpVaultCacheState.Unavailable);
+    }
+    if (afterRefusal) return this.throwConnectInAccount(server.serverName);
+    return { afterRefusal: false };
+  }
+
+  /**
+   * Keeps the server's 401, or for a vault-only server ends the request:
+   * a kept 401 would start a sign-in on this device. The next request asks
+   * the vault again.
+   */
+  private keepRefusal(server: McpVaultServer): undefined {
+    if (!server.vaultOnly) return undefined;
+    throw this.guidance(server.serverName, McpVaultCacheState.Unavailable);
+  }
+
+  private throwConnectInAccount(serverName: string): never {
+    throw connectInAccountGuidance(serverName);
   }
 
   private guidance(
@@ -295,7 +368,7 @@ export class PremVaultSource implements McpVaultSource {
     try {
       principal = await this.principalRead;
     } catch (error) {
-      if (readFrom(this.grantServers, server)) {
+      if (server.vaultOnly || readFrom(this.grantServers, server)) {
         throw this.guidance(
           server.serverName,
           McpVaultCacheState.Unavailable,
@@ -417,14 +490,14 @@ export class PremVaultSource implements McpVaultSource {
         phase,
         statusCode: response.status,
       });
-      return isPremOutageStatus(response.status)
+      return isPremOutageHttpStatus(response.status)
         ? this.unavailable(
             server,
             previous,
             refused,
             retryAfterMs(response, this.now())
           )
-        : local;
+        : { ...local, refusedVault: true };
     }
 
     let parsed: ReturnType<typeof McpOAuthVaultTokenResponseSchema.safeParse>;
@@ -576,22 +649,32 @@ export class PremVaultSource implements McpVaultSource {
 
 let backendClient: BackendClient | undefined;
 
-function getBackendClient(): BackendClient {
+/** One client for every MCP request to Prem: the vault and the user servers (cloud) list. */
+export function getMcpBackendClient(): BackendClient {
   backendClient ??= new BackendClient();
   return backendClient;
 }
 
+/**
+ * The signed-in member every MCP answer from Prem is keyed to, so the vault
+ * and the user servers (cloud) list never serve one member's answer to
+ * another. Undefined without an organization and user.
+ */
+export async function readMcpAccountPrincipal(): Promise<
+  McpVaultPrincipal | undefined
+> {
+  const identity = await readRequestIdentity(getRuntimeAuthConfig());
+  if (!identity.organizationId || !identity.userId) return undefined;
+  return {
+    key: `${identity.organizationId}\u0000${identity.userId}`,
+    identity,
+  };
+}
+
 const backendVaultTokenTransport: McpVaultTokenTransport = {
-  async readPrincipal() {
-    const identity = await readRequestIdentity(getRuntimeAuthConfig());
-    if (!identity.organizationId || !identity.userId) return undefined;
-    return {
-      key: `${identity.organizationId}\u0000${identity.userId}`,
-      identity,
-    };
-  },
+  readPrincipal: readMcpAccountPrincipal,
   async hasPrem() {
-    const client = getBackendClient();
+    const client = getMcpBackendClient();
     // Only Prem serves the vault; without a known Prem host the silent
     // answer is local sign-in instead of an error from the route.
     return (
@@ -600,7 +683,7 @@ const backendVaultTokenTransport: McpVaultTokenTransport = {
     );
   },
   requestToken(principal, body, signal) {
-    return getBackendClient().request({
+    return getMcpBackendClient().request({
       route: BackendRoute.McpOAuthVaultToken,
       identity: principal.identity,
       requireCredentials: true,

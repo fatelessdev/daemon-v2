@@ -273,3 +273,26 @@ export function getGenerateImageSavedPath(
     ?.trim();
   return filePath || undefined;
 }
+
+/**
+ * The tools an initialize enables beyond the defaults: its `enabledToolIds`
+ * with the `additionalToolIds` enabled alongside them, or undefined when it
+ * names neither.
+ */
+export function mergeAdditionalToolIds(params: {
+  additionalToolIds?: string[];
+  enabledToolIds?: string[];
+}): string[] | undefined {
+  if (
+    params.additionalToolIds === undefined &&
+    params.enabledToolIds === undefined
+  ) {
+    return undefined;
+  }
+  return Array.from(
+    new Set([
+      ...(params.enabledToolIds ?? []),
+      ...(params.additionalToolIds ?? []),
+    ])
+  );
+}

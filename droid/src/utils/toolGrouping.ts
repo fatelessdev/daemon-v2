@@ -15,6 +15,7 @@ import type {
   GroupedItem,
   ToolExecution,
 } from '@/types/types';
+import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
 
 const GROUPABLE_TOOLS = new Set([
   'Read',
@@ -32,6 +33,26 @@ function isToolExecution(
   return 'toolName' in item && 'status' in item;
 }
 
+/** A settled command drawn as the one Grep, Glob or LS call it ran. */
+export function asSearchExecution(
+  execution: ToolExecution,
+  search: {
+    toolName: string;
+    input: Record<string, unknown>;
+    result: string | undefined;
+    isError: boolean;
+  }
+): ToolExecution {
+  return {
+    ...execution,
+    toolName: search.toolName,
+    toolInput: search.input,
+    result: search.result,
+    isError: search.isError,
+    status: search.isError ? ToolCallStatus.Error : ToolCallStatus.Completed,
+  };
+}
+
 function normalizeExecuteSearch(
   item: HistoryMessage | ToolExecution,
   dialect: ShellSearchDialect
@@ -39,8 +60,7 @@ function normalizeExecuteSearch(
   if (
     !isToolExecution(item) ||
     item.toolName !== TOOL_LLM_ID_EXECUTE ||
-    (item.status !== ToolCallStatus.Completed &&
-      item.status !== ToolCallStatus.Error) ||
+    isLiveToolExecutionForTranscript(item) ||
     typeof item.toolInput.command !== 'string' ||
     typeof item.result !== 'string'
   ) {
@@ -55,14 +75,7 @@ function normalizeExecuteSearch(
   });
   if (!override) return item;
 
-  return {
-    ...item,
-    toolName: override.toolName,
-    toolInput: override.input,
-    result: override.result,
-    isError: override.isError,
-    status: override.isError ? ToolCallStatus.Error : ToolCallStatus.Completed,
-  };
+  return asSearchExecution(item, override);
 }
 
 /** Whether scrollback folds a run of this tool's calls into one group. */

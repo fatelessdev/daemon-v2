@@ -1,6 +1,10 @@
 import { IntegrationType } from '../../../integrations/enums';
 import { PremAuthEndpoint } from '../enums';
 
+/** Why Prem refuses text that PostgreSQL jsonb cannot store. */
+export const POSTGRES_TEXT_MESSAGE =
+  'Must not contain NUL characters or unpaired surrogates';
+
 /** Current JSON format stored in Prem's user-preferences snapshot. */
 export const USER_PREFERENCES_SCHEMA_VERSION = 1 as const;
 
@@ -12,6 +16,9 @@ export const PREM_OPERATOR_API_PATH = '/api/internal/prem-operator';
 
 /** Path segment, after the deployment id, of the operator's workflow build status read. */
 export const PREM_OPERATOR_WORKFLOW_BUILDS_SEGMENT = 'workflow-builds';
+
+/** Factory-hosted Prem's candidate-only provider pricing cron. */
+export const PREM_PROVIDER_PRICE_CHECK_CRON_PATH = '/api/cron/provider-pricing';
 
 /** Version of the Prem native-client federated authentication protocol. */
 export const PREM_FEDERATED_AUTH_PROTOCOL_VERSION = 1;
@@ -45,6 +52,14 @@ export const PREM_LEGACY_SCM_INTEGRATIONS = [
 export const PREM_SESSION_METADATA_PATH =
   '/api/apps/cloud-sync/sessions/metadata';
 
+/**
+ * Prem's message text search for Global's public search: the search GET's
+ * scan, with the phrase in a POST body, where no recorder that keeps URLs
+ * sees it.
+ */
+export const PREM_SESSION_TEXT_SEARCH_PATH =
+  '/api/apps/cloud-sync/sessions/search/text';
+
 /** Customer-hosted Prem's deployment cloud SCM app status and management. */
 export const SCM_CLOUD_APPS_PATH = '/api/integrations/scm/cloud-apps';
 
@@ -76,6 +91,10 @@ export const CLOUD_SYNC_MESSAGE_MAX_BYTES = 1024 * 1024;
  * the cloud copy keeps the last list it took until the total drops back.
  */
 export const CLOUD_SYNC_MESSAGE_REACTIONS_MAX = 10_000;
+/** Most messages one session read returns when it asks for a page. */
+export const CLOUD_SYNC_SESSION_READ_MAX_MESSAGES = 500;
+/** Messages a paged session read returns when it names no limit. */
+export const CLOUD_SYNC_SESSION_READ_DEFAULT_MESSAGES = 100;
 /** Most tags a sync-off session metadata registration may carry. */
 export const CLOUD_SYNC_SESSION_METADATA_MAX_TAGS = 64;
 /**
@@ -143,3 +162,20 @@ export const SESSION_ARTIFACT_FAVICON_CONTENT_TYPES = [
   'image/jpeg',
   'image/webp',
 ] as const;
+
+/** The smallest limit a workstream can hold, in FSC: 10M. */
+export const WORKSTREAM_BUDGET_MIN_FSC = 10_000_000;
+
+/** The largest limit a workstream can hold, in FSC. */
+export const WORKSTREAM_BUDGET_MAX_FSC = 1e15;
+
+/** Code on the 403 for a limit change the organization keeps to Owners and Managers. */
+export const WORKSTREAM_LIMIT_CHANGES_RESTRICTED_ERROR_CODE =
+  'workstream_limit_changes_restricted';
+
+/**
+ * Code on the 403 for setting a workstream limit in an organization without
+ * Enterprise Controls, which workstream limits are part of.
+ */
+export const WORKSTREAM_LIMITS_UNAVAILABLE_ERROR_CODE =
+  'workstream_limits_unavailable';

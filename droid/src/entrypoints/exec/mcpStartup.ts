@@ -1,8 +1,12 @@
-import { ExecInputFormat as InputFormat } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  ExecInputFormat as InputFormat,
+  ExecOutputFormat as OutputFormat,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { logException } from '@factory/logging';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 
 import { ExecCommandOptions } from '@/commands/types';
+import { requiresOrgPolicy } from '@/environment';
 import { getMcpService } from '@/services/mcp/McpService';
 import { getSettingsService } from '@/services/SettingsService';
 import {
@@ -15,6 +19,7 @@ type ExecMcpStartupOptions = Pick<
   ExecCommandOptions,
   | 'listTools'
   | 'inputFormat'
+  | 'outputFormat'
   | 'enabledTools'
   | 'additionalTools'
   | 'disabledTools'
@@ -25,6 +30,7 @@ type ExecMcpStartupOptions = Pick<
 >;
 
 interface ExecMcpStartupDependencies {
+  waitForUserCloudMcpServers: () => Promise<unknown>;
   startMcp: () => Promise<void>;
   waitForSettle: () => Promise<boolean>;
   startBackgroundTask: typeof startBackgroundStartupTask;
@@ -66,15 +72,34 @@ function hasExplicitToolCatalogOverrides(
 }
 
 /**
+ * Whether exec gives this invocation to the JSON-RPC host, paired or
+ * one-shot: both write the JSON-RPC stream, and validation refuses JSON-RPC
+ * input with any other output. `--list-tools` prints the catalog and returns
+ * before the host.
+ */
+function hostsJsonRpcSession(options: ExecMcpStartupOptions): boolean {
+  return (
+    options.listTools !== true &&
+    options.outputFormat === OutputFormat.StreamJsonrpc
+  );
+}
+
+/**
  * Starts MCP for exec without joining default one-shot startup.
  *
  * Complete-catalog operations and explicit blocking policy keep the joined
  * path; all other one-shot modes use the startup observability kernel's
- * detached task, which measures only the start.
+ * detached task, which measures only the start. A JSON-RPC host whose launch
+ * requires its organization's policy starts none here: its shared start
+ * ({@link startJsonRpcHostMcpInitialization}) runs once it is admitted. No
+ * other mode has an admission to wait for, so each starts as it does without
+ * the requirement.
  */
 export async function startExecMcpInitialization(
   options: ExecMcpStartupOptions,
   dependencies: ExecMcpStartupDependencies = {
+    waitForUserCloudMcpServers: () =>
+      getSettingsService().waitForUserCloudMcpServers(),
     startMcp: () => getMcpService().start(),
     waitForSettle: () => getMcpService().waitForStartupSettled(),
     startBackgroundTask: startBackgroundStartupTask,
@@ -82,6 +107,7 @@ export async function startExecMcpInitialization(
     blockOnStartupLoad: getSettingsService().getBlockOnStartupLoad(),
   }
 ): Promise<void> {
+  if (hostsJsonRpcSession(options) && requiresOrgPolicy()) return;
   const shouldJoin =
     options.listTools === true ||
     options.inputFormat === InputFormat.StreamJson ||
@@ -97,6 +123,9 @@ export async function startExecMcpInitialization(
   }
 
   await dependencies.runBlockingPhase(StartupPhase.McpInit, async () => {
+    // The complete catalog includes the user servers (cloud), and joined
+    // callers read it before any turn joins their first list.
+    await dependencies.waitForUserCloudMcpServers();
     await dependencies.startMcp();
     // Joined callers read the tool registry synchronously once this phase
     // ends (resolveToolSelection for --list-tools and the catalog-override

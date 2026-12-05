@@ -6,7 +6,7 @@
  */
 
 import { Box, Text } from 'ink';
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -75,7 +75,17 @@ export function SandboxViolationPrompt({
     [options]
   );
 
+  // The first answer is the one sent, and a failed send draws the prompt
+  // anew from the draft: the highlight moves to that answer and then stays,
+  // so the retry offers the grant that was sent.
+  const answeredRef = useRef(false);
   const handleConfirm = async (outcome: ToolConfirmationOutcome) => {
+    if (!answeredRef.current) {
+      answeredRef.current = true;
+      if (promptOptions.some((option) => option.value === outcome)) {
+        setHighlight(outcome);
+      }
+    }
     setLastSandboxPromptOutcome(outcome);
     if (outcome === ToolConfirmationOutcome.Cancel) {
       await onConfirm(outcome, []);
@@ -92,6 +102,7 @@ export function SandboxViolationPrompt({
     rowKey: (option) => String(option.value),
     anchorKey: highlight,
     onIndexChange: (index) => {
+      if (answeredRef.current) return;
       setHighlight(promptOptions[index]?.value);
     },
     wrapAround: true,

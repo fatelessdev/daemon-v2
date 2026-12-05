@@ -650,6 +650,7 @@ export function createDroidAgentHostFactory(): InProcessDroidAgentHostFactory {
       for (const [name, value] of Object.entries(options.environment ?? {})) {
         claimed.scope.setEnvironmentVariable(name, value);
       }
+      claimed.scope.requireOrgPolicy = options.requireOrgPolicy ?? false;
       // The spare's settings were resolved at its build. Its watcher retires
       // it on edits it can see, but a .factory or .agents directory that did
       // not exist then was cached as absent with nothing to watch, so a launch
@@ -715,6 +716,7 @@ export function createDroidAgentHostFactory(): InProcessDroidAgentHostFactory {
       ...launch,
       daemonConnection,
       environment: options.environment,
+      requireOrgPolicy: options.requireOrgPolicy,
     });
     let admitted: boolean;
     try {

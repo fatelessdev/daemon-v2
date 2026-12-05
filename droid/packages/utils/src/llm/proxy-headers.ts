@@ -6,6 +6,7 @@ import {
   FACTORY_OPENAI_ORG_ID,
   OPENAI_PLATFORM_HEADER,
   ROOT_TURN_ID_HEADER,
+  ROUTER_ID_HEADER,
   TURN_ID_HEADER,
   TURN_TRIGGER_HEADER,
 } from '@factory/common/llm';
@@ -97,14 +98,15 @@ export function prepareOpenAICompatibleUpstreamHeaders(
 }
 
 /**
- * The turn facts a request carries in Factory headers, as raw input for
- * `UsageClientAttributionWriteSchema`.
+ * The turn facts and the router a request carries in Factory headers, as raw
+ * input for `UsageClientAttributionWriteSchema`.
  */
 export function getUsageTurnAttributionHeaderValues(headers: Headers) {
   return {
     turn_id: headers.get(TURN_ID_HEADER),
     turn_trigger: headers.get(TURN_TRIGGER_HEADER),
     root_turn_id: headers.get(ROOT_TURN_ID_HEADER),
+    router_id: headers.get(ROUTER_ID_HEADER),
   };
 }
 

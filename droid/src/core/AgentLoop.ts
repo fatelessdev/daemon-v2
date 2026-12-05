@@ -32,12 +32,13 @@ import {
   classifyLlmFailureFacts,
   classifyNetworkFailureCause,
   extractEmptyResponseTelemetry,
-  FACTORY_402_REASON_USER_OVER_QUOTA,
   getAutoModelFallbackReason,
   getFactoryDisplayable402Body,
   isAuthenticationError,
   isContentModerationError,
   isContextLimitError,
+  isDroidCoreSwapIneligible402Body,
+  isFactoryManagedBillingOrAuthError,
   isFallbackCreditRejection,
   isNoActiveSubscription402Body,
   isOverloadedError,
@@ -47,6 +48,7 @@ import {
   isRequestTooLargeError,
   isThinkingSignatureError,
   isTimeoutError,
+  isWorkstreamBudgetReached402Body,
   LLMContentModerationError,
   LLMContextLengthExceededError,
   LLMEmptyResponseError,
@@ -102,6 +104,7 @@ import {
   ThinkingBlock,
   ToolResultBlock,
   ToolUseBlock,
+  WORK_UPDATE_SENDER_KIND,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import {
@@ -230,10 +233,12 @@ import {
   CompressTrigger,
   EndOfTurnContinuationAction,
   LateToolCatalogFollowUpOutcome,
+  StoppedPromptDisposition,
 } from '@/core/enums';
 import {
   SubmittedMessageNotSavedError,
   SubmittedMessageTooLargeError,
+  SubmittedPromptRefusedError,
   TurnRecordNotSavedError,
   type SubmittedMessageRefusedError,
 } from '@/core/errors';
@@ -291,6 +296,7 @@ import type {
   LateToolCatalogSource,
   LateToolCatalogToolNames,
   LateToolCatalogWakeTurn,
+  PromptSubmitAdmission,
   ResumablePendingToolItem,
   SettledToolCall,
   TokenLimitChoice,
@@ -302,6 +308,11 @@ import {
   injectQueuedUserMessages,
   isUserRequest,
 } from '@/core/userMessageInjection';
+import {
+  decideUserPromptSubmit,
+  skipsPromptSubmitHooks,
+  stoppedPromptDisposition,
+} from '@/core/userPromptSubmit';
 import { getRuntimeAuthConfig } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import {
@@ -414,6 +425,7 @@ import { TokenLimitAction } from '@/services/enums';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { getFileTimestampTracker } from '@/services/FileTimestampTracker';
 import {
+  blockedSubmissionNotice,
   convertAutonomyModeToPermissionMode,
   emitNotificationHook,
   executeHooksWithDisplay,
@@ -480,6 +492,7 @@ import {
   owesMessageUserReminder,
 } from '@/services/mission-v2/messages';
 import { getMissionMachineRemovalEnforcer } from '@/services/mission-v2/removal';
+import { isTopLevelSessionAgent } from '@/services/mission-v2/session';
 import { getSpawnAgentTaskIdMode } from '@/services/mission-v2/tasks';
 import {
   abortActiveModelInit,
@@ -554,7 +567,10 @@ import {
   extractAgentErrorType,
   logAgentException,
 } from '@/utils/agentErrorLogger';
-import { classifyAgentTurnCompletionReason } from '@/utils/agentTurnCompletion';
+import {
+  classifyAgentTurnCompletionReason,
+  classifyAgentTurnUsageLimit,
+} from '@/utils/agentTurnCompletion';
 import { selectByokErrorMessage } from '@/utils/byokErrorMessage';
 import {
   getByokUnmappedModelNotice,
@@ -563,6 +579,7 @@ import {
 import { getVisibleAssistantOutput } from '@/utils/cleanMessage';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import {
+  ENVIRONMENT_REFRESH_NOTICE,
   STANDARD_RESTORE_BILLING_TIMEOUT_MS,
   UNKNOWN_DROID_CORE_OVERAGE_SNAPSHOT,
 } from '@/utils/constants';
@@ -607,13 +624,9 @@ import {
   showUnstoredSystemNotice,
 } from '@/utils/messages/persistSystem';
 import {
-  hookContextMessageId,
-  isCompactionContextRow,
-  isHookContextRow,
-  isPromptOwnedRow,
+  planHookContextRowId,
   planPromptOwnedRowId,
   promptContextMessageId,
-  promptOwnedRowIds,
 } from '@/utils/messageUtils';
 import { resolveActiveSessionModel } from '@/utils/modelResolution';
 import {
@@ -1573,8 +1586,9 @@ export class AgentLoop {
 
   private compactionAbortRef: AbortController | null = null;
 
-  // Ends a request's wait to plan its machines notice when the turn stops.
-  private machinesNoticeAbortRef: AbortController | null = null;
+  // Ends the wait in flight that the turn's stop cuts short: a request's wait
+  // to plan its machines notice, or a queued prompt's hooks.
+  private turnStopWaitRef: AbortController | null = null;
 
   private wrapUpAbortRef: AbortController | null = null;
 
@@ -2147,12 +2161,12 @@ export class AgentLoop {
    * notice names no request: clients read a request-correlated message as
    * that request's prompt confirmed and would drop the prompt being handed
    * back. A transcript that just refused the message cannot hold its notice
-   * either.
+   * either. A refused prompt's notice is already shown.
    */
   private refuseSubmittedMessage(refusal: SubmittedMessageRefusedError): void {
     if (refusal instanceof SubmittedMessageNotSavedError) {
       showUnstoredSystemNotice(this.params.updateAction, refusal.message);
-    } else {
+    } else if (!(refusal instanceof SubmittedPromptRefusedError)) {
       this.persistSystem(refusal.message, MessageVisibility.UserOnly);
     }
     this.params.onSubmittedMessageRefused?.(refusal);
@@ -2443,7 +2457,7 @@ export class AgentLoop {
     } catch {
       logWarn('[Compaction] Failed to abort compaction summarization');
     }
-    this.machinesNoticeAbortRef?.abort();
+    this.turnStopWaitRef?.abort();
     // Prevent duplicate cancellations
     if (this.cancellationPromiseRef) {
       logInfo(
@@ -2654,7 +2668,7 @@ export class AgentLoop {
 
   /**
    * Single write path for the compaction summary refs. Also installs them in
-   * the ConversationStateManager, whose env-block collapse must never drop an
+   * the ConversationStateManager, whose summary collapse must never drop an
    * anchor: a dropped anchor forces the fail-open keep-everything boundary in
    * resolveSummarySuffixStart. Adopting a summary starts its discovery epoch,
    * whichever process saved it: the guidelines and skills discovered before
@@ -2844,17 +2858,27 @@ export class AgentLoop {
     });
   }
 
-  private async persistMissionMachinesNotice(sessionId: string): Promise<void> {
+  /**
+   * Runs `wait` under a signal the turn's stop aborts, already aborted when
+   * the turn has stopped.
+   */
+  private async untilTurnStop<T>(
+    wait: (stopped: AbortSignal) => Promise<T>
+  ): Promise<T> {
     const stop = new AbortController();
-    this.machinesNoticeAbortRef = stop;
+    this.turnStopWaitRef = stop;
     if (this.turnStopRequested) stop.abort();
     try {
-      await this.persistMissionMachinesNoticeUntil(sessionId, stop.signal);
+      return await wait(stop.signal);
     } finally {
-      if (this.machinesNoticeAbortRef === stop) {
-        this.machinesNoticeAbortRef = null;
-      }
+      if (this.turnStopWaitRef === stop) this.turnStopWaitRef = null;
     }
+  }
+
+  private async persistMissionMachinesNotice(sessionId: string): Promise<void> {
+    await this.untilTurnStop((stopped) =>
+      this.persistMissionMachinesNoticeUntil(sessionId, stopped)
+    );
   }
 
   private async persistMissionMachinesNoticeUntil(
@@ -2960,22 +2984,33 @@ export class AgentLoop {
   }
 
   /**
-   * Tells a Missions 2.0 orchestrator its workstream title with an
+   * Tells a Missions 2.0 orchestrator or agent its workstream title with an
    * append-only reminder whenever it differs from the last one in the active
    * transcript. The title is generated while the first request is in flight
    * and can be renamed later, so it stays out of the system prompt, whose
-   * every change rewrites the whole cached prefix. A side chat names the
-   * workstream by the main session it was forked from.
+   * every change rewrites the whole cached prefix. The workstream is named by
+   * its orchestrator, which for an orchestrator's side chat is the main
+   * session it was forked from.
    */
   private async persistWorkstreamTitleNotice(sessionId: string): Promise<void> {
     const sessionService = getSessionService();
-    const identity = getMissionV2SessionTagMetadata(
-      sessionService.getCurrentSessionTags()
-    );
-    if (identity?.kind !== MissionV2SessionKind.Orchestrator) return;
-    const titleSessionId =
-      (isSideChatSession() && sessionService.getBtwSourceSessionId()) ||
-      sessionId;
+    const tags = sessionService.getCurrentSessionTags();
+    const identity = getMissionV2SessionTagMetadata(tags);
+    let titleSessionId: string;
+    if (identity?.kind === MissionV2SessionKind.Orchestrator) {
+      titleSessionId =
+        (isSideChatSession() && sessionService.getBtwSourceSessionId()) ||
+        sessionId;
+    } else if (
+      identity?.kind === MissionV2SessionKind.Agent &&
+      !isTopLevelSessionAgent(identity, tags)
+    ) {
+      // An orchestrator on another machine has no local session to read a
+      // title from; its agents rely on the opening message's context.
+      titleSessionId = identity.missionId;
+    } else {
+      return;
+    }
     const history = this.params.getConversationHistory();
     const notice = planWorkstreamTitleNotice({
       title: sessionService.getSessionTitle(titleSessionId),
@@ -3075,6 +3110,102 @@ export class AgentLoop {
     );
     this.refuseSubmittedMessage(refusal);
     return refusal;
+  }
+
+  /**
+   * Whether no UserPromptSubmit hook is asked about a message taken from the
+   * queue: one that is no user request, a queued AskUser record, or one the
+   * session already stores.
+   */
+  private asksNoPromptHook(
+    queued: QueuedUserMessageRunParams,
+    messageId: string
+  ): boolean {
+    return (
+      !isUserRequest(queued) ||
+      isAskUserAnswerRecord({ messageId }) ||
+      getSessionService().hasPersistedMessage(messageId)
+    );
+  }
+
+  /**
+   * Admits a message taken from the queue just before it enters the
+   * transcript, as the UserPromptSubmit hooks of the session current as it
+   * leaves the queue decide under the turn's stop. Resolves the admission, or
+   * null once the message is refused: a block hands it back with the hooks'
+   * reason, and a stop does with it what {@link stoppedPromptDisposition}
+   * says, as the stop does with the same prompt still queued. A message that
+   * is no user request, a queued AskUser record, one the session already
+   * stores, or one a hook would see but the session's organization would
+   * refuse to save is admitted with nothing run: its save refuses it.
+   */
+  private async admitTakenMessage(
+    queued: QueuedUserMessageRunParams,
+    messageId: string
+  ): Promise<PromptSubmitAdmission | null> {
+    if (
+      this.asksNoPromptHook(queued, messageId) ||
+      (!skipsPromptSubmitHooks() &&
+        (await getSessionService().refusesMessageForActiveOrganization({
+          id: messageId,
+          role: queued.role ?? MessageRole.User,
+        })))
+    ) {
+      return { hookContext: undefined };
+    }
+    const decision = await this.untilTurnStop((abortSignal) =>
+      decideUserPromptSubmit({
+        sessionId: getSessionService().getCurrentSessionId() ?? 'unknown',
+        messageId,
+        prompt: queued.asSent?.text ?? queued.text,
+        hasImages:
+          (queued.images?.length ?? 0) > 0 ||
+          queued.content?.some(
+            ({ type }) => type === MessageContentBlockType.Image
+          ) === true,
+        abortSignal,
+      })
+    );
+    let refusal: {
+      notice: string;
+      decision: SubmittedPromptRefusedError['decision'];
+    };
+    switch (decision.kind) {
+      case 'admitted':
+        return { hookContext: decision.hookContext };
+      case 'blocked':
+        refusal = {
+          notice: blockedSubmissionNotice(decision.reason),
+          decision: { kind: 'blocked', reason: decision.reason },
+        };
+        break;
+      case 'stopped': {
+        const disposition = stoppedPromptDisposition({
+          messageId,
+          sender: queued.sender,
+          userMessageSource: queued.userMessageSource,
+          queuePlacement: queued.asSent?.queuePlacement,
+        });
+        if (disposition === StoppedPromptDisposition.Persist) {
+          return { hookContext: undefined };
+        }
+        refusal = {
+          notice: getI18n().t('common:appMessages.requestCancelledByUser'),
+          decision: { kind: 'stopped', disposition },
+        };
+        break;
+      }
+      default:
+        return assertNever(decision);
+    }
+    this.refuseSubmittedMessage(
+      new SubmittedPromptRefusedError(refusal.notice, {
+        messageId,
+        requestId: queued.requestId,
+        decision: refusal.decision,
+      })
+    );
+    return null;
   }
 
   /**
@@ -3320,11 +3451,15 @@ export class AgentLoop {
   private async appendTurnRecord(
     message: FactoryDroidMessage
   ): Promise<AppendMessageToSessionResult> {
-    return await this.saveTurnRecord(() =>
+    const result = await this.saveTurnRecord(() =>
       getSessionService().appendMessage(message, {
         compactionSummaryId: this.lastSummaryRef?.id,
       })
     );
+    if (result.appended && message.role === MessageRole.Assistant) {
+      this.params.onAssistantMessageAppended?.();
+    }
+    return result;
   }
 
   /**
@@ -4341,12 +4476,19 @@ export class AgentLoop {
       resamples: 0,
     };
     // Second rung: one retry on another model, so a refusal that also
-    // declines there can't loop. Set to the model the retry must run on.
+    // declines there can't loop. Tracks the override, origin model, original
+    // refusal, and single-use credit token together so all reset sites clear
+    // them atomically.
     let hasAttemptedRefusalRetry = false;
-    let refusalRetryModelOverride: string | null = null;
-    let refusalRetryFromModel: string | null = null;
-    // Held in memory for the single retry that redeems it, never persisted.
-    let refusalRetryCreditToken: string | undefined;
+    const refusalRetry: {
+      pending: {
+        modelOverride: string;
+        fromModel: string;
+        fromCustomModel: boolean;
+        originalError: unknown;
+        creditToken: string | undefined;
+      } | null;
+    } = { pending: null };
     // Past both rungs: tell the agent once and continue on the session model.
     // Re-armed with the rungs; a refusal of the continuation ends the turn.
     let hasContinuedPastRefusal = false;
@@ -4358,7 +4500,9 @@ export class AgentLoop {
 
     let shouldContinueFromStopHook = false;
     let stopHookReasonToInject: string | null = null;
-    let queuedEndOfLoopMessage: QueuedUserMessageRunParams | undefined;
+    let queuedEndOfLoopMessage:
+      | (QueuedUserMessageRunParams & { hookContext: string | undefined })
+      | undefined;
     let endOfTurnContinuationText: string | null = null;
     let endOfTurnContinuationError: Error | undefined;
     // Bound once the loop body defines it. Until then the turn takes nothing
@@ -4651,7 +4795,20 @@ export class AgentLoop {
               (queuedMessage.images?.length ?? 0) > 0 ||
               (queuedMessage.files?.length ?? 0) > 0)
           ) {
-            queuedEndOfLoopMessage = queuedMessage;
+            const taken = {
+              ...queuedMessage,
+              messageId: queuedMessage.messageId ?? generateUUID(),
+            };
+            const admission = await this.admitTakenMessage(
+              taken,
+              taken.messageId
+            );
+            if (admission) {
+              queuedEndOfLoopMessage = {
+                ...taken,
+                hookContext: admission.hookContext,
+              };
+            }
           }
         }
 
@@ -4769,7 +4926,8 @@ export class AgentLoop {
           endOfTurnContinuationText = null;
           if (queuedEndOfLoopMessage) {
             // Taken before the drain: a message whose save fails is reported
-            // unsent and must not be dispatched as the next turn.
+            // unsent and must not be dispatched as the next turn. The drain
+            // admits it again, and a stopped turn's admission runs no hook.
             const taken = queuedEndOfLoopMessage;
             queuedEndOfLoopMessage = undefined;
             await injectQueuedUserMessagesAtTurnEnd?.([taken]);
@@ -5626,12 +5784,13 @@ export class AgentLoop {
         });
       }
 
-      // The environment block is snapshotted only where the prompt cache is
-      // already cold or broken: first message, /cwd change, provider switch,
-      // a resume or fork whose newest snapshot names another directory.
-      // Same-directory resume and same-provider model changes deliberately
-      // do NOT re-snapshot; that would spend a full prefix invalidation on
-      // live-state lines the model can rediscover, and compaction/provider
+      // The environment block is snapshotted only when what it describes
+      // changed: first message, /cwd change, provider switch, a resume or
+      // fork whose newest snapshot names another directory. A new snapshot
+      // follows the older ones, which stay in place. Same-directory resume
+      // and same-provider model changes deliberately do NOT re-snapshot;
+      // that would spend context on live-state lines the model can
+      // rediscover, and compaction/provider
       // switch summaries embed a fresh block anyway — which also covers a
       // /compact handoff's first turn, so appending another here would put
       // two same-turn environment blocks in front of the model.
@@ -5652,15 +5811,25 @@ export class AgentLoop {
         sessionService.markByokUnmappedNoticeShown(activeCustomModel.id);
       }
 
-      // A side chat forked during main's first request already carries main's
-      // environment block; a fresh one would supersede it and reorder the
-      // prefix the fork shares with main's request.
-      const inheritsEnvironment =
-        isSideChatSession() &&
+      // A first turn can find an environment block already in view: a side
+      // chat forked during main's first request carries main's, and a rewind
+      // or retry before the first prompt keeps the prompt's context row. A
+      // second copy would only repeat it; a side chat keeps main's even when
+      // it names another directory, so its prefix stays the one it shares
+      // with main's request.
+      const environmentInHistory =
         lastReminderTextMatching(
           retainedHistoryForReminders,
           isStandaloneSystemInfoReminder
         ) !== null;
+      const inheritsEnvironment =
+        environmentInHistory &&
+        (isSideChatSession() ||
+          snapshotNamesWorkingDirectory(
+            retainedHistoryForReminders,
+            this.lastSummaryRef?.systemInfo,
+            getAgentWorkingDirectory()
+          ));
       let systemInfoRefreshCollected = false;
       if (
         (isFirstMessage && !summaryEmbedsEnvironment && !inheritsEnvironment) ||
@@ -5702,6 +5871,12 @@ export class AgentLoop {
             count: (systemInfo.guidelinesInfo ?? []).length,
           });
           announcesStateChange ||= needsSystemInfoRefresh;
+          if (environmentInHistory || summaryEmbedsEnvironment) {
+            stableContextBlocks.push({
+              type: MessageContentBlockType.Text,
+              text: ENVIRONMENT_REFRESH_NOTICE,
+            });
+          }
           stableContextBlocks.push({
             type: MessageContentBlockType.Text,
             text: formatSystemReminder(systemInfo, {
@@ -5989,7 +6164,6 @@ export class AgentLoop {
       );
 
       const userMessageId = messageId ?? generateUUID();
-      const promptOwnedIds = promptOwnedRowIds(userMessageId);
       // The rows a prompt owns (hook context, context message) are keyed to it,
       // so a retry finds them. A fork before the prompt drops its hook rows;
       // its context rows stay, as the prefix of the request that carried it.
@@ -6038,17 +6212,11 @@ export class AgentLoop {
         event: (typeof HOOK_CONTEXT_EVENTS)[number],
         text: string
       ): void => {
-        const id = planPromptOwnedRowId({
-          baseId: hookContextMessageId(userMessageId, event),
-          blocks: [{ type: MessageContentBlockType.Text, text }],
+        const id = planHookContextRowId({
+          userMessageId,
+          event,
+          text,
           retained: retainedHistoryForReminders,
-          superseded: (_, after) =>
-            after.some(
-              (row) =>
-                (isHookContextRow(row) &&
-                  !isPromptOwnedRow(row, promptOwnedIds)) ||
-                isCompactionContextRow(row)
-            ),
           isTaken: isOwnedRowIdTaken,
         });
         if (id !== undefined) {
@@ -7072,12 +7240,28 @@ export class AgentLoop {
           onLedgerReminderPersisted: () => {
             ledgerRemindedThisTurn = true;
           },
-          admitUserMessage: async (queuedMessage, queuedRequestId) =>
-            !(await this.refuseOversizedUserMessage(
-              queuedMessage,
-              queuedRequestId,
-              { mayRoute: true }
-            )),
+          admitUserMessage: async (queuedMessage, queued) => {
+            // A message no hook is asked about is sized with no await ahead
+            // of it, as on dev: the session current as the drain reached it
+            // is the one whose model it is sized for.
+            const admission = this.asksNoPromptHook(queued, queuedMessage.id)
+              ? { hookContext: undefined }
+              : await this.admitTakenMessage(queued, queuedMessage.id);
+            return admission &&
+              !(await this.refuseOversizedUserMessage(
+                queuedMessage,
+                queued.requestId,
+                { mayRoute: true }
+              ))
+              ? admission
+              : null;
+          },
+          getHistoryInView: () => {
+            const history = this.params.getConversationHistory();
+            return history.slice(
+              resolveSummarySuffixStart(history, this.lastSummaryRef)
+            );
+          },
           onMessageNotSaved: (unsaved) => this.refuseSubmittedMessage(unsaved),
           isTurnStopped: () => this.turnStopRequested,
         });
@@ -7105,9 +7289,7 @@ export class AgentLoop {
         if (!promoted) return false;
         // A pending refusal-retry override outranks the router pick at the
         // loop head, so leaving it set would re-send on the same model.
-        refusalRetryModelOverride = null;
-        refusalRetryFromModel = null;
-        refusalRetryCreditToken = undefined;
+        refusalRetry.pending = null;
         this.retractInFlightAssistantMessage();
         Metrics.addToCounter(Metric.ROUTING_FALLBACK_COUNT, 1, {
           source: loggableModelRef(promoted.previousModelId),
@@ -7121,6 +7303,38 @@ export class AgentLoop {
           type: reason,
         });
         return true;
+      };
+
+      // A BYOK turn whose refusal retry crossed onto a Factory-managed model
+      // must not surface a Factory 402/auth failure (e.g. no active Factory
+      // subscription) or pause a mission; drop the override and restore the
+      // original BYOK refusal so the continuation rung can still rescue the
+      // turn on the user's BYOK model.
+      const recoverByokManagedRefusalRetry = (retryErr: unknown): unknown => {
+        const active = refusalRetry.pending;
+        if (
+          !active ||
+          !active.fromCustomModel ||
+          modelConfig.isCustom ||
+          !isFactoryManagedBillingOrAuthError(retryErr)
+        ) {
+          return undefined;
+        }
+        const { fromModel, modelOverride, originalError } = active;
+        logWarn(
+          '[Agent] Managed refusal retry unavailable on Factory billing/auth; restoring BYOK model',
+          {
+            modelId: loggableModelRef(fromModel),
+            fallbackModelId: modelOverride,
+            cause: retryErr,
+          }
+        );
+        modelSetting = fromModel;
+        modelConfig = getTuiModelConfig(modelSetting);
+        provider = modelConfig.modelProvider;
+        telemetryClient.setModelId(modelSetting);
+        refusalRetry.pending = null;
+        return originalError;
       };
 
       if (!resumeFromPendingTools) {
@@ -7304,14 +7518,28 @@ export class AgentLoop {
           // classified against the model that was just replaced.
           ({ modelSetting, modelConfig, provider, reasoningEffort } =
             resolveTurnModelContext(sessionService));
+          // Router attribution for this request and its persisted assistant
+          // message: set when the active slot is router-configured, so
+          // `modelSetting` is a routed pick rather than a direct user choice.
+          // Read together with the model, before the awaits below, so a
+          // settings change during them cannot relabel the resolved model.
+          const activeModelForAttribution =
+            sessionService.getDisplayActiveModel();
+          const currentRouterId = isRouterModel(activeModelForAttribution)
+            ? activeModelForAttribution
+            : undefined;
           // The retry runs before we know it works, so it overrides the model
           // for this turn only; the session is pinned in
           // `commitRefusalRetryModel` once the turn actually succeeds. A retry
           // that also refuses therefore leaves the user's selection untouched.
-          if (refusalRetryModelOverride) {
-            modelSetting = refusalRetryModelOverride;
+          if (refusalRetry.pending) {
+            modelSetting = refusalRetry.pending.modelOverride;
             modelConfig = getTuiModelConfig(modelSetting);
             provider = modelConfig.modelProvider;
+            reasoningEffort =
+              sessionService.resolveActiveSlotReasoningEffortForModel(
+                modelSetting
+              ).used;
           }
           telemetryClient.setModelId(modelSetting);
           if (
@@ -7491,7 +7719,7 @@ export class AgentLoop {
             })
           );
           if (
-            !refusalRetryModelOverride &&
+            !refusalRetry.pending &&
             sessionService.getCurrentSessionId() === sessionId
           ) {
             const displayModel = sessionService.getDisplayActiveModel();
@@ -7721,16 +7949,8 @@ export class AgentLoop {
               : cachedHistory;
 
           // Snapshot loop-mutable variables so the closure below is safe.
-          const currentCreditToken = refusalRetryCreditToken;
+          const currentCreditToken = refusalRetry.pending?.creditToken;
           const currentSpecMode = isSpecMode;
-          // Router attribution for the persisted assistant message: set when
-          // the active slot is router-configured, so `currentModel` is a
-          // routed pick rather than a direct user choice.
-          const activeModelForAttribution =
-            sessionService.getDisplayActiveModel();
-          const currentRouterId = isRouterModel(activeModelForAttribution)
-            ? activeModelForAttribution
-            : undefined;
           // sendMessage sends a changed effort as an in-band effort plan on a
           // model with `supportsMidConversationEffortChanges`, and in the
           // top-level effort field on any other model. On Opus 5.5, which
@@ -7747,13 +7967,11 @@ export class AgentLoop {
           // wire level and step it up. Sends and the reuse snapshot keep the
           // requested level and let the provider translate it again.
           const requestedReasoningEffort = currentReasoningEffort;
-          // A refusal retry asks its model for the level the refuser ran at;
-          // any other request asks for the slot's saved level.
-          const readPolicyStepDown = refusalRetryModelOverride
+          // A refusal retry runs the slot's saved level on its own model.
+          const readPolicyStepDown = refusalRetry.pending
             ? () =>
-                resolveReasoningEffortForTurn(
-                  currentModel,
-                  requestedReasoningEffort
+                sessionService.resolveActiveSlotReasoningEffortForModel(
+                  currentModel
                 )
             : () => sessionService.getActiveResolvedReasoningEffort();
           const currentOutputFormat =
@@ -7906,6 +8124,7 @@ export class AgentLoop {
                 modelId: currentModel,
                 reasoningEffort: currentReasoningEffort,
               }),
+              routerId: currentRouterId,
             });
             return {
               ...send,
@@ -7946,6 +8165,14 @@ export class AgentLoop {
               // failure and would skip both rungs, as on the main send path.
               if (isContentModerationError(retryErr)) {
                 retryRefusal.pending = retryErr;
+                return undefined;
+              }
+              // Post-compaction or signature-recovery retries on a managed
+              // refusal fallback use the same BYOK recovery as the main send.
+              const recoveredByokRefusal =
+                recoverByokManagedRefusalRetry(retryErr);
+              if (recoveredByokRefusal !== undefined) {
+                retryRefusal.pending = recoveredByokRefusal;
                 return undefined;
               }
               if (promoteAutoModelFallback(retryErr)) {
@@ -8100,18 +8327,23 @@ export class AgentLoop {
               });
               if (retryModel) {
                 hasAttemptedRefusalRetry = true;
-                refusalRetryModelOverride = retryModel;
                 // Redeeming reprices the already-cached span at cache-read
                 // rates; prompt caches are per-model, so without it the retry
                 // pays cold cache-writes on the new model. A prefill claim is
                 // not redeemed yet: it requires echoing the refused content
                 // back, so the credit is skipped rather than sent with a body
                 // the server would reject.
-                refusalRetryCreditToken =
-                  err instanceof LLMContentModerationError &&
-                  !err.hasPrefillClaim
-                    ? err.creditToken
-                    : undefined;
+                refusalRetry.pending = {
+                  modelOverride: retryModel,
+                  fromModel: modelSetting,
+                  fromCustomModel: Boolean(modelConfig.isCustom),
+                  originalError: err,
+                  creditToken:
+                    err instanceof LLMContentModerationError &&
+                    !err.hasPrefillClaim
+                      ? err.creditToken
+                      : undefined,
+                };
                 this.retractInFlightAssistantMessage();
                 recordRefusalOutcome('retried', modelSetting, err);
                 logInfo('[Agent] Retrying refused turn on another model', {
@@ -8122,7 +8354,6 @@ export class AgentLoop {
                       ? err.refusalCategory
                       : undefined,
                 });
-                refusalRetryFromModel = modelSetting;
                 this.setState((prev) => ({
                   ...prev,
                   status: { ...prev.status, state: AgentStatusState.Thinking },
@@ -8135,32 +8366,33 @@ export class AgentLoop {
             }
 
             if (
-              refusalRetryCreditToken !== undefined &&
+              refusalRetry.pending?.creditToken !== undefined &&
               isFallbackCreditRejection(err)
             ) {
               logInfo('[Agent] Fallback credit rejected; retrying unpriced', {
                 modelId: modelSetting,
               });
-              refusalRetryCreditToken = undefined;
+              refusalRetry.pending.creditToken = undefined;
+              continue;
+            }
+
+            // Re-enter the catch with the restored BYOK model and original
+            // refusal so the continuation rung can still rescue the turn,
+            // falling back to throwing the original refusal if exhausted.
+            const recoveredByokRefusal = recoverByokManagedRefusalRetry(err);
+            if (recoveredByokRefusal !== undefined) {
+              retryRefusal.pending = recoveredByokRefusal;
               continue;
             }
 
             const factory402Body = getFactoryDisplayable402Body(err);
             if (factory402Body !== null) {
-              // Enterprise per-user caps (reason `UserOverQuota`) apply
-              // across every model, so a Droid Core swap cannot unblock
-              // the user and would silently override the org admin's model
-              // policy. Never attempt a swap for those; surface the notice.
-              const isEnterpriseCap =
-                factory402Body.reason === FACTORY_402_REASON_USER_OVER_QUOTA;
-              // No plan covers Droid Core either, so a swap only buys a
-              // second 402 behind a misleading "switched" notice.
-              const isNoPlan = isNoActiveSubscription402Body(factory402Body);
               // Factory-displayable 402: try a transparent Droid Core
-              // auto-swap. Eligibility (overage preference, recommended
-              // core model, eligible slot) is enforced inside the util.
+              // auto-swap, unless the refusal covers every model. Eligibility
+              // (overage preference, recommended core model, eligible slot)
+              // is enforced inside the util.
               let swapResult = { didSwap: false };
-              if (!isEnterpriseCap && !isNoPlan) {
+              if (!isDroidCoreSwapIneligible402Body(factory402Body)) {
                 const droidCoreOverageSnapshot =
                   await droidCoreOverageSnapshotPromise;
                 swapResult = await swapEligibleModelsToDroidCore({
@@ -8223,9 +8455,7 @@ export class AgentLoop {
               refusalContinuationCount += 1;
               hasAttemptedRefusalResample = true;
               hasAttemptedRefusalRetry = true;
-              refusalRetryModelOverride = null;
-              refusalRetryFromModel = null;
-              refusalRetryCreditToken = undefined;
+              refusalRetry.pending = null;
               this.retractInFlightAssistantMessage();
               if (
                 await this.persistLoopNudge(
@@ -8429,7 +8659,7 @@ export class AgentLoop {
               // Compaction can also release a refusal pin, moving the session
               // back to the model the pin replaced; rebuild the same way.
               const nextModel =
-                refusalRetryModelOverride ??
+                refusalRetry.pending?.modelOverride ??
                 resolveTurnModelContext(sessionService).modelSetting;
               if (nextModel !== currentModel) {
                 logInfo(
@@ -8546,15 +8776,13 @@ export class AgentLoop {
 
           // Every accepted response passes here, whether the main send or a
           // recovery retry produced it, and a cancelled one has already left.
-          if (refusalRetryModelOverride && refusalRetryFromModel) {
+          if (refusalRetry.pending) {
             servedByRefusalRetry = true;
             this.commitRefusalRetryModel({
-              fromModel: refusalRetryFromModel,
-              toModel: refusalRetryModelOverride,
+              fromModel: refusalRetry.pending.fromModel,
+              toModel: refusalRetry.pending.modelOverride,
             });
-            refusalRetryModelOverride = null;
-            refusalRetryFromModel = null;
-            refusalRetryCreditToken = undefined;
+            refusalRetry.pending = null;
           }
 
           if (streamingResult.usedApiProvider) {
@@ -9437,6 +9665,27 @@ export class AgentLoop {
                 break;
               }
 
+              // A watch-note wake can legitimately end without a message when
+              // the update carries nothing the user needs to hear about. On
+              // Chat Completions models there is no provider end-of-turn
+              // marker, so accept a truly empty normal stop as intentional
+              // silence while still recovering dropped/incomplete stops and
+              // thinking-tag-only replies (rawTrimmedLen > 0).
+              if (
+                turnOpener?.sender?.kind === WORK_UPDATE_SENDER_KIND &&
+                rawTrimmedLen === 0 &&
+                streamingResult.stopReason === LanguageModelFinishReason.Stop
+              ) {
+                logInfo(
+                  '[Agent] Watch-note turn ended silently with no message',
+                  { sessionId }
+                );
+                progressOutcome = AgentPhaseOutcome.Success;
+                this.turnExit.ending = AgentTurnEnding.WatchNoteSilent;
+                finishedOnModelStop = true;
+                break;
+              }
+
               // The provider explicitly closed the turn with a completed
               // assistant message carrying no content: the model chose to say
               // nothing, so nudging it to continue only burns turns until the
@@ -9644,8 +9893,10 @@ export class AgentLoop {
         /^402\b/.test(errorMessage);
       // A displayable Factory 402 (org credit limit) gets the managed quota
       // UX even on BYOK models, instead of BYOK provider guidance.
-      const isFactoryQuota402 =
-        isPaymentRequired402 && getFactoryDisplayable402Body(error) !== null;
+      const factoryBody = isPaymentRequired402
+        ? getFactoryDisplayable402Body(error)
+        : null;
+      const isFactoryQuota402 = factoryBody !== null;
 
       if (error instanceof HookStopError) {
         endsWithoutFollowUp = true;
@@ -9684,6 +9935,12 @@ export class AgentLoop {
           ? contextLimitCompactionFailureReason(error)
           : classifyAgentTurnCompletionReason(error);
         endsWithoutFollowUp ||= endedByContextLimitCompaction;
+        if (
+          errorCompletionReason ===
+          AgentTurnCompletionReason.ModelUsageExhausted
+        ) {
+          this.turnExit.usageLimit = classifyAgentTurnUsageLimit(error);
+        }
         const isManagedAuthError =
           !modelConfig.isCustom && isAuthenticationError(error);
         // The sender can replace the model before it dispatches (a removed
@@ -9952,7 +10209,6 @@ export class AgentLoop {
           // Render the backend's `detail` verbatim when it set
           // `displayToUser: true`; otherwise (e.g. BYOK upstream billing)
           // surface the raw error text.
-          const factoryBody = getFactoryDisplayable402Body(error);
           if (factoryBody && isNoActiveSubscription402Body(factoryBody)) {
             // No plan is not a limit that resets, so skip the re-check advice
             // and the "limit cleared" recovery note it arms.
@@ -9962,6 +10218,14 @@ export class AgentLoop {
               }),
               MessageVisibility.UserOnly
             );
+          } else if (
+            factoryBody &&
+            isWorkstreamBudgetReached402Body(factoryBody)
+          ) {
+            // Prem's detail already says who can raise the workstream's
+            // limit; the account-limit advice and its "limit cleared" note
+            // do not apply.
+            this.persistSystem(factoryBody.detail, MessageVisibility.UserOnly);
           } else if (factoryBody) {
             sessionService.markDisplayableCreditLimit402();
             this.persistSystem(
@@ -10026,6 +10290,7 @@ export class AgentLoop {
           content: queuedMessage.content,
           images: queuedMessage.images,
           files: queuedMessage.files,
+          hookContext: queuedMessage.hookContext,
           outputFormat: queuedMessage.outputFormat,
           messageId: queuedMessage.messageId,
           hostTurnId,
@@ -10606,7 +10871,7 @@ export class AgentLoop {
       });
     }
     this.compactionAbortRef = null;
-    this.machinesNoticeAbortRef?.abort();
+    this.turnStopWaitRef?.abort();
 
     // Cancel running tools and resolve pending confirmations
     this.toolExecutor.cancelAllTools().catch((error) => {

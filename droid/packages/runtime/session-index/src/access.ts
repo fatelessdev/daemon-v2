@@ -254,12 +254,14 @@ function holdMutation<Facts extends { readonly sessionId: string }>(
 }
 
 /**
- * Transcripts {@link noteSessionFilesChanged} was told about before the store
- * was open, re-read once it opens. Held for the reason mutations are: a store
- * that opens covered from an earlier run would otherwise keep the row as it
- * was until the next refresh. Bounded like them, and cleared with them.
+ * Transcripts {@link noteSessionFilesChanged} and
+ * {@link noteSessionFilesReplaced} were told about before the store was open,
+ * re-read or dropped once it opens; the value is whether the files were
+ * removed or replaced whole. Held for the reason mutations are: a store that opens covered from
+ * an earlier run would otherwise keep the row as it was until the next
+ * refresh. Bounded like them, and cleared with them.
  */
-const heldSessionFiles = new Set<string>();
+const heldSessionFiles = new Map<string, boolean>();
 
 /**
  * The held-file replay in flight, shared by startup and retries. The set can
@@ -267,27 +269,51 @@ const heldSessionFiles = new Set<string>();
  */
 let replayingSessionFiles: Promise<boolean> | undefined;
 
-function holdSessionFile(transcriptPath: string): void {
-  if (heldSessionFiles.size < HELD_MUTATIONS_CAP) {
-    heldSessionFiles.add(transcriptPath);
+/**
+ * A replacement held once stays one: it reads a copy that is back from its
+ * first line, so it also covers a change noted after it.
+ */
+function holdSessionFile(transcriptPath: string, replaced: boolean): void {
+  const wasReplaced = heldSessionFiles.get(transcriptPath);
+  if (
+    wasReplaced === undefined &&
+    heldSessionFiles.size >= HELD_MUTATIONS_CAP
+  ) {
+    return;
   }
+  heldSessionFiles.set(transcriptPath, replaced || wasReplaced === true);
+}
+
+/** Never rejects; false when refused for a reason that passes with time. */
+function writeSessionFile(
+  store: SessionIndexStore,
+  transcriptPath: string,
+  replaced: boolean,
+  skipIfMoved = false
+): Promise<boolean> {
+  return replaced
+    ? store.forgetSession(transcriptPath)
+    : store.refreshSession(transcriptPath, skipIfMoved);
 }
 
 /**
  * Awaited by the open that replays them, so a caller joining that open, a
- * listing or a daemon write, sees the rows re-read. `refreshSession` never
- * rejects. True when a re-read was refused and held again, for the caller to
- * schedule the retry.
+ * listing or a daemon write, sees the rows re-read. True when a re-read was
+ * refused and held again, for the caller to schedule the retry.
  */
 function replayHeldSessionFiles(store: SessionIndexStore): Promise<boolean> {
   if (replayingSessionFiles !== undefined) return replayingSessionFiles;
   const held = [...heldSessionFiles];
   heldSessionFiles.clear();
   const replay = Promise.all(
-    held.map((transcriptPath) => store.refreshSession(transcriptPath))
+    held.map(([transcriptPath, replaced]) =>
+      writeSessionFile(store, transcriptPath, replaced)
+    )
   ).then((landed) => {
     const refused = held.filter((_, index) => !landed[index]);
-    for (const transcriptPath of refused) holdSessionFile(transcriptPath);
+    for (const [transcriptPath, replaced] of refused) {
+      holdSessionFile(transcriptPath, replaced);
+    }
     return heldSessionFiles.size > 0;
   });
   replayingSessionFiles = replay;
@@ -1191,14 +1217,44 @@ export function configureSessionIndexHost({
 }
 
 /** A re-read a peer's lock or the log cap refused is held for the retry. */
-async function refreshOrHold(
+async function writeOrHold(
   store: SessionIndexStore,
   transcriptPath: string,
+  replaced: boolean,
   skipIfMoved: boolean
 ): Promise<void> {
-  if (await store.refreshSession(transcriptPath, skipIfMoved)) return;
-  holdSessionFile(transcriptPath);
+  if (await writeSessionFile(store, transcriptPath, replaced, skipIfMoved)) {
+    return;
+  }
+  holdSessionFile(transcriptPath, replaced);
   scheduleHeldRetry();
+}
+
+async function noteSessionFiles(
+  transcriptPath: string,
+  replaced: boolean,
+  skipIfMoved: boolean
+): Promise<void> {
+  const ready = readySessionIndexStore();
+  if (ready !== undefined) {
+    await writeOrHold(ready, transcriptPath, replaced, skipIfMoved);
+    return;
+  }
+  if (openGate === undefined) {
+    const availability = await openSessionIndexForRead();
+    if (availability.kind === 'ready') {
+      await writeOrHold(
+        availability.store,
+        transcriptPath,
+        replaced,
+        skipIfMoved
+      );
+      return;
+    }
+    if (!isRetryableOutcome(availability)) return;
+  }
+  holdSessionFile(transcriptPath, replaced);
+  prepareSessionIndex();
 }
 
 /**
@@ -1225,21 +1281,23 @@ export async function noteSessionFilesChanged(
   transcriptPath: string,
   skipIfMoved = false
 ): Promise<void> {
-  const ready = readySessionIndexStore();
-  if (ready !== undefined) {
-    await refreshOrHold(ready, transcriptPath, skipIfMoved);
-    return;
-  }
-  if (openGate === undefined) {
-    const availability = await openSessionIndexForRead();
-    if (availability.kind === 'ready') {
-      await refreshOrHold(availability.store, transcriptPath, skipIfMoved);
-      return;
-    }
-    if (!isRetryableOutcome(availability)) return;
-  }
-  holdSessionFile(transcriptPath);
-  prepareSessionIndex();
+  await noteSessionFiles(transcriptPath, false, skipIfMoved);
+}
+
+/**
+ * Tell the index that the writer that owns one session's files deleted them
+ * or replaced them whole, as the external importer does when it removes a
+ * session or writes a newer copy of one. The row is dropped when no copy is
+ * left, and otherwise read again from the transcript's first line:
+ * {@link noteSessionFilesChanged} resumes at the stored offset, which is
+ * right only for an append, so a replaced transcript read that way keeps the
+ * old recency. Opens, holds and never rejects as that does; a call refused
+ * because a write landed on the row meanwhile is held and tried again.
+ */
+export async function noteSessionFilesReplaced(
+  transcriptPath: string
+): Promise<void> {
+  await noteSessionFiles(transcriptPath, true, false);
 }
 
 /**

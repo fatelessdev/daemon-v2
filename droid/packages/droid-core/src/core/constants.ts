@@ -19,3 +19,8 @@ export const DESIGN_MD_FILE_NAMES = [
   'Design.md',
   'design.md',
 ] as const;
+
+/**
+ * Possible file names for code review guidelines.
+ */
+export const REVIEW_MD_FILE_NAMES = ['REVIEW.md'] as const;

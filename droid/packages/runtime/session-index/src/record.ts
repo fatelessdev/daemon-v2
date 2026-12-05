@@ -30,6 +30,7 @@ import { QuarantineOperation, RefreshPace, WalCheckpointMode } from './enums';
 import {
   SCHEMA_VERSION,
   emptyRefreshResult,
+  forgetSessionFile,
   hasRowToBackfill,
   lowerSchemaVersion,
   refreshSessionFile,
@@ -57,6 +58,7 @@ import type {
   DecodedSessionTags,
   IndexedSession,
   IndexedSessionEntry,
+  RefreshOptions,
   SessionAppendFacts,
   SessionIndexScope,
   SessionIndexStore,
@@ -733,30 +735,26 @@ export function createSessionIndexStore(
   }
 
   /**
-   * The per-session refresh running for each session, keyed by transcript
-   * file name, so a second refresh of a session starts once the first has
-   * written. Each reads the files as they are when it starts, and without
-   * this an earlier read that finished last would put the older title back.
+   * The per-session refresh or removal running for each session, keyed by
+   * transcript file name, so a second one starts once the first has written.
+   * Each reads the files as they are when it starts, and without this an
+   * earlier read that finished last would put the older title back.
    * A refresh pass is ordered against these by the check in its own write;
    * see `refreshFileRows`.
    */
   const sessionRefreshes = new Map<string, Promise<boolean>>();
 
-  /** False when refused for a reason that passes with time; see `recordWrite`. */
-  async function refreshOneSession(
-    transcriptPath: string,
-    skipIfMoved: boolean
+  /**
+   * One session's re-read or removal. False when refused for a reason that
+   * passes with time; see `recordWrite`.
+   */
+  async function writeOneSession(
+    write: (options: RefreshOptions) => Promise<boolean>
   ): Promise<boolean> {
     if (closed) return true;
     if (declinesAtWalCap()) return false;
     try {
-      const written = await refreshSessionFile(
-        driver,
-        sessionsDir,
-        transcriptPath,
-        { searchProjection: searchProjection() },
-        skipIfMoved
-      );
+      const written = await write({ searchProjection: searchProjection() });
       noteWalGrowth();
       return written;
     } catch (error) {
@@ -782,6 +780,25 @@ export function createSessionIndexStore(
         onCorruption(error, QuarantineOperation.Recover);
       }
       return true;
+    }
+  }
+
+  /** Runs after the session's earlier re-read or removal; never rejects. */
+  async function queueSessionWrite(
+    transcriptPath: string,
+    write: (options: RefreshOptions) => Promise<boolean>
+  ): Promise<boolean> {
+    const sessionFile = path.basename(transcriptPath);
+    const writing = (
+      sessionRefreshes.get(sessionFile) ?? Promise.resolve(true)
+    ).then(() => writeOneSession(write));
+    sessionRefreshes.set(sessionFile, writing);
+    try {
+      return await writing;
+    } finally {
+      if (sessionRefreshes.get(sessionFile) === writing) {
+        sessionRefreshes.delete(sessionFile);
+      }
     }
   }
 
@@ -882,20 +899,21 @@ export function createSessionIndexStore(
         return emptyRefreshResult(startedAt, 1);
       }
     },
-    async refreshSession(transcriptPath, skipIfMoved = false) {
-      const sessionFile = path.basename(transcriptPath);
-      // `refreshOneSession` never rejects, so neither does the chain.
-      const refreshing = (
-        sessionRefreshes.get(sessionFile) ?? Promise.resolve(true)
-      ).then(() => refreshOneSession(transcriptPath, skipIfMoved));
-      sessionRefreshes.set(sessionFile, refreshing);
-      try {
-        return await refreshing;
-      } finally {
-        if (sessionRefreshes.get(sessionFile) === refreshing) {
-          sessionRefreshes.delete(sessionFile);
-        }
-      }
+    refreshSession(transcriptPath, skipIfMoved = false) {
+      return queueSessionWrite(transcriptPath, (options) =>
+        refreshSessionFile(
+          driver,
+          sessionsDir,
+          transcriptPath,
+          options,
+          skipIfMoved
+        )
+      );
+    },
+    forgetSession(transcriptPath) {
+      return queueSessionWrite(transcriptPath, (options) =>
+        forgetSessionFile(driver, sessionsDir, transcriptPath, options)
+      );
     },
     recordMutations,
     recordMutation(facts: SessionMutationFacts): boolean {

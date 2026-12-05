@@ -4,6 +4,7 @@ import { EventEmitter } from 'events';
 import {
   AgentTurnCompletionReason,
   type AgentTurnStopReason,
+  type AgentTurnUsageLimit,
   DecompSessionType,
   DroidWorkingState,
   ToolConfirmationOutcome,
@@ -249,6 +250,7 @@ export interface AgentEventPayloads {
   [AgentEvent.WorkingStateChanged]: {
     state: DroidWorkingState;
     sessionId: string;
+    synthetic?: boolean;
   };
   [AgentEvent.CancellationRequested]: {
     sessionId: string;
@@ -257,10 +259,15 @@ export interface AgentEventPayloads {
     sessionId: string;
     reason: AgentTurnCompletionReason;
     stopReason?: AgentTurnStopReason;
+    usageLimit?: AgentTurnUsageLimit;
     stoppedScriptCalls?: string[];
     /** See `AgentTurnExit.naturalStop`; set only beside a Completed reason. */
     naturalStop?: true;
     turnId?: string;
+    /** True when settling a submission that never opened a foreground turn. */
+    unstarted?: boolean;
+    /** The session a `SpecHandoff` turn's approved spec ran in place. */
+    newSessionId?: string;
     /** Inclusive of subagent sessions; see `childTokenUsage` for the split. */
     tokenUsage: TokenUsage;
     cumulativeTokenUsage: TokenUsage;
@@ -268,6 +275,11 @@ export interface AgentEventPayloads {
     cumulativeChildTokenUsage: TokenUsage;
     /** Wall clock for this turn alone, blocked time included. */
     durationMs: number;
+    /**
+     * Assistant messages this turn's loop saved to the transcript. Undefined
+     * on a completion the host forces as its process exits.
+     */
+    turnAssistantMessageCount: number | undefined;
   };
   [AgentEvent.SettingsUpdated]: {
     settings: Partial<SessionSettings>;
@@ -349,6 +361,10 @@ export interface AgentEventPayloads {
     sessionId: string;
     /** User-facing replacement for the raw error text, when one applies. */
     userMessage?: string;
+    /** Submission message id when this error belongs to a specific submission. */
+    turnId?: string;
+    /** True when the error belongs to a submission that never opened a foreground turn. */
+    unstarted?: boolean;
   };
   [AgentEvent.LlmRetryScheduled]: LlmRetryInfo & {
     sessionId: string;

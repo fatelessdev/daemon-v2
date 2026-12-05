@@ -139,11 +139,34 @@ export function sessionToolLists(settings: SessionToolLists): SessionToolLists {
   };
 }
 
+const SAVED_REASONING_EFFORT_KEYS = [
+  'reasoningEffort',
+  'specModeReasoningEffort',
+] as const satisfies readonly (keyof SessionSettings)[];
+
+/**
+ * `preserveOnDiskReasoningEfforts` is for a copy that mirrors another
+ * process's reported levels: a reported level is filled with the model's
+ * default when none is saved, so the file keeps the levels a person saved,
+ * absence included.
+ */
 export function reconcileSessionSettingsForSave(
   inMemorySettings: SessionSettings,
-  onDiskSettings: SessionSettings
+  onDiskSettings: SessionSettings,
+  {
+    preserveOnDiskReasoningEfforts = false,
+  }: { preserveOnDiskReasoningEfforts?: boolean } = {}
 ): SessionSettings {
   const merged: SessionSettings = { ...inMemorySettings };
+  if (preserveOnDiskReasoningEfforts) {
+    for (const key of SAVED_REASONING_EFFORT_KEYS) {
+      if (onDiskSettings[key] === undefined) {
+        Reflect.deleteProperty(merged, key);
+      } else {
+        merged[key] = onDiskSettings[key];
+      }
+    }
+  }
   if (onDiskSettings.archivedAt && inMemorySettings.archivedAt === undefined) {
     merged.archivedAt = onDiskSettings.archivedAt;
   }
@@ -375,15 +398,38 @@ function readPersisted(settingsPath: string): PersistedRead {
 }
 
 /**
- * Read and schema-normalize persisted session settings.
- *
- * Returns `null` when the file is absent, unreadable, or invalid; read failures
- * are logged for callers that intentionally treat those cases alike.
+ * What a read of a session's settings file found: no file, its settings, or
+ * a read that failed or found bytes holding no settings. A session born with
+ * no tool lists has no file, so `absent` is not a failure.
+ */
+type SessionSettingsState =
+  | { state: 'absent' }
+  | { state: 'present'; settings: SessionSettings }
+  | { state: 'failed' };
+
+/** Read and schema-normalize persisted session settings; failures are logged. */
+export function readSessionSettingsState(
+  settingsPath: string
+): SessionSettingsState {
+  const read = readPersisted(settingsPath);
+  switch (read.state) {
+    case 'absent':
+      return { state: 'absent' };
+    case 'present':
+      return { state: 'present', settings: read.settings };
+    default:
+      return { state: 'failed' };
+  }
+}
+
+/**
+ * `readSessionSettingsState` for callers that treat an absent file and a
+ * failed read alike: `null` for both.
  */
 export function readSessionSettings(
   settingsPath: string
 ): SessionSettings | null {
-  const read = readPersisted(settingsPath);
+  const read = readSessionSettingsState(settingsPath);
   return read.state === 'present' ? read.settings : null;
 }
 

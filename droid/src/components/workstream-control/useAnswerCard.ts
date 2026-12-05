@@ -1,4 +1,12 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+
+import { QUEUED_ASK_USER_TYPING_GUARD_MS } from '@factory/utils/askUser';
 
 import {
   NEW_ASK_USER_FORM,
@@ -28,10 +36,19 @@ import {
   getWorkstreamControlChord,
   isQueuedAskUserRequest,
 } from '@/components/workstream-control/utils';
-import { usePromptOpened } from '@/contexts/KeypressProvider';
+import {
+  usePromptAnswered,
+  usePromptOpened,
+} from '@/contexts/KeypressProvider';
 import { useAskUserTypingGuard } from '@/hooks/useAskUserTypingGuard';
 import { getI18n } from '@/i18n';
 import type { KeyEvent } from '@/keyboard/types';
+import {
+  getAskUserChangeVersion,
+  getRecordedQueuedAskUserAnswerIds,
+  recordQueuedAskUserAnswers,
+  subscribeToAskUserChanges,
+} from '@/services/AskUserAnswerStore';
 import {
   answerDaemonAskUser,
   cancelDaemonAskUser,
@@ -146,17 +163,20 @@ function withRequest(
  * which answers or skips (Ctrl+X) each set in the session that asked it. A
  * set being sent leaves the tab's form, and one that fails to send comes
  * back saying so. Esc hides either form behind a line over the composer,
- * which shows it again on Enter; a set asked under a new tool call also
- * shows the tab's form again. The answers being made and the AskUser and
- * picker drafts are kept per prompt until the daemon no longer holds it,
- * apart from the session on screen's own question, which keeps the main
- * chat's draft. Each hosted component gets the same props until its prompt
- * or its answer changes.
+ * which shows it again on Enter and skips that set on Ctrl+X; a set
+ * asked under a new tool call also shows the tab's form again. The answers
+ * being made and the AskUser and picker drafts are kept per prompt until the
+ * daemon no longer holds it, apart from the session on screen's own question
+ * and an approval the main chat holds, which keep the main chat's drafts.
+ * Each hosted component gets the same props until its prompt or its answer
+ * changes.
  */
 export function useAnswerCard({
   node,
   maxRows,
   onScreen,
+  confirmationDraftFor,
+  queueTakesCtrlX,
 }: AnswerCardOptions): AnswerCardController {
   const t = getI18n().t;
   const { sessionId } = node.droid;
@@ -263,6 +283,7 @@ export function useAnswerCard({
   // A prompt takes one answer: it stays sending until the daemon resolves
   // the prompt, and only a failed send can be answered again.
   const promptOpened = usePromptOpened();
+  const promptAnswered = usePromptAnswered();
   const sendAnswer = useCallback(
     (requestId: string, respond: () => Promise<void>) => {
       if (answeredRef.current.has(requestId)) return;
@@ -311,6 +332,12 @@ export function useAnswerCard({
       : onScreen?.askUserFormStateFor(mainChatDraftKey);
   const updateMainChatDraftRef = useRef(onScreen?.updateAskUserFormStateFor);
   updateMainChatDraftRef.current = onScreen?.updateAskUserFormStateFor;
+  // An approval the main chat also holds keeps its draft on any tab, so the
+  // option it highlighted is the one Enter answers with here.
+  const confirmationDraft =
+    prompt?.kind === PendingDroidPromptKind.Permission
+      ? confirmationDraftFor(prompt.request.requestId)
+      : undefined;
   // The component answering the prompt, and the subagent asking, when the
   // tab's session isn't.
   const answering = useMemo(():
@@ -403,6 +430,7 @@ export function useAnswerCard({
       hosted: {
         kind: AnswerCardHostedKind.Confirmation,
         details,
+        draft: confirmationDraft,
         defaultAutonomyLevel,
       },
     };
@@ -416,6 +444,7 @@ export function useAnswerCard({
     formState,
     mainChatDraftKey,
     mainChatDraft,
+    confirmationDraft,
     typingGuard,
   ]);
 
@@ -616,6 +645,20 @@ export function useAnswerCard({
     };
   };
 
+  // The main chat's answers and skips to the session on screen's own sets
+  // are on their way, so its line leaves them out.
+  useSyncExternalStore(subscribeToAskUserChanges, getAskUserChangeVersion);
+  // When the line last skipped a set: the set it moves on to keeps its first
+  // second, as a form's does, so a repeated Ctrl+X can't skip it unseen.
+  const lineSkippedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  // A Ctrl+X meant to clear the last queued message can land just after the
+  // agent took it, so the line's skip waits out the same second from then.
+  const queueTookCtrlXRef = useRef(queueTakesCtrlX);
+  if (queueTookCtrlXRef.current !== queueTakesCtrlX) {
+    queueTookCtrlXRef.current = queueTakesCtrlX;
+    if (!queueTakesCtrlX) lineSkippedAtRef.current = Date.now();
+  }
+
   const showQueued = () => {
     setQueuedHidden((current) => withoutId(current, sessionId));
     selectSet(paneSets[0]?.requestId);
@@ -644,9 +687,13 @@ export function useAnswerCard({
       });
     }
     // The queued sets whose form is hidden, the main chat's and the tab's.
+    const recorded = getRecordedQueuedAskUserAnswerIds();
     const lineSets = queued.filter(
       (set) =>
-        (tabOnScreen && set.sessionId === sessionId) || paneSets.includes(set)
+        (tabOnScreen &&
+          set.sessionId === sessionId &&
+          !recorded.has(set.requestId)) ||
+        paneSets.includes(set)
     );
     const first = lineSets[0];
     if (!first) {
@@ -671,6 +718,10 @@ export function useAnswerCard({
       waitingFrom
     );
     const question = first.questions[0]?.question;
+    // The session on screen's own sets are the main chat's form's.
+    const mainChat = paneSets.length === 0 ? onScreen : undefined;
+    // A skip from the line that failed to send says so there.
+    const lineSend = paneSets[0] && requests.get(paneSets[0].requestId)?.send;
     return {
       kind: AnswerCardKind.Queued,
       title: joinTitleParts([
@@ -694,20 +745,44 @@ export function useAnswerCard({
               },
             ]
           : []),
+        ...(lineSend?.kind === AnswerCardSendKind.Failed
+          ? [
+              {
+                text: t('common:workstreamControl.sendFailed', {
+                  error: lineSend.error,
+                }),
+                color: COLORS.error,
+              },
+            ]
+          : []),
         ...(question
           ? [{ text: safeDroidText(question), color: COLORS.text.muted }]
           : []),
       ]),
       rows: 1,
       onOpen: () => {
-        // The session on screen's own sets are the main chat's form's.
-        const mainChat = paneSets.length === 0 ? onScreen : undefined;
         promptOpened(
           sessionId,
           (mainChat ? lineSets : paneSets).map(({ requestId }) => requestId)
         );
         if (mainChat) mainChat.openQueuedAskUser();
         else showQueued();
+      },
+      // Skips the set Enter would show first. The main chat's form sends the
+      // skip recorded for its set, as for its own Ctrl+X.
+      onSkip: () => {
+        const now = Date.now();
+        if (now - lineSkippedAtRef.current < QUEUED_ASK_USER_TYPING_GUARD_MS) {
+          return;
+        }
+        lineSkippedAtRef.current = now;
+        if (mainChat) {
+          recordQueuedAskUserAnswers(first.requestId, []);
+          promptAnswered(sessionId);
+          return;
+        }
+        const [set] = paneSets;
+        if (set) sendAnswer(set.requestId, () => cancelDaemonAskUser(set));
       },
     };
   })();

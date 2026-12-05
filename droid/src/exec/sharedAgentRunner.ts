@@ -7,6 +7,7 @@ import {
   AgentTurnCompletionReason,
   DroidWorkingState,
   type AgentTurnStopReason,
+  type AgentTurnUsageLimit,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo, logWarn } from '@factory/logging';
@@ -83,6 +84,7 @@ import { emitAgentTurnCompletedMetrics } from '@/telemetry/agentTurnMetrics';
 import type { ImageAttachment } from '@/types/types';
 import {
   classifyAgentTurnCompletionReason,
+  classifyAgentTurnUsageLimit,
   isPermissionDenialTurnReason,
   isSuccessfulTurnCompletionReason,
 } from '@/utils/agentTurnCompletion';
@@ -163,6 +165,8 @@ interface TurnReason {
   reason: AgentTurnCompletionReason;
   /** Whether it is the one the loop classified at its catch site. */
   fromCatchSite: boolean;
+  /** Kind classified from a thrown error, if that error decided the reason. */
+  usageLimit?: AgentTurnUsageLimit;
 }
 
 /**
@@ -175,12 +179,21 @@ interface TurnReason {
  * different terminal error is never masked by an earlier persisted one.
  */
 function resolveTerminalErrorReason(
-  derived: AgentTurnCompletionReason,
-  persisted: AgentTurnCompletionReason | undefined
+  error: unknown,
+  persisted?: AgentTurnCompletionReason
 ): TurnReason {
-  return derived === AgentTurnCompletionReason.Error && persisted
-    ? { reason: persisted, fromCatchSite: true }
-    : { reason: derived, fromCatchSite: false };
+  const reason = classifyAgentTurnCompletionReason(error);
+  if (reason === AgentTurnCompletionReason.Error && persisted) {
+    return { reason: persisted, fromCatchSite: true };
+  }
+  return {
+    reason,
+    fromCatchSite: false,
+    usageLimit:
+      reason === AgentTurnCompletionReason.ModelUsageExhausted
+        ? classifyAgentTurnUsageLimit(error)
+        : undefined,
+  };
 }
 
 /**
@@ -202,10 +215,7 @@ export function resolveAgentLoopTurnReason(
 ): TurnReason {
   const catchSiteReason = agentLoop.state.errorCompletionReason;
   if (error !== undefined) {
-    return resolveTerminalErrorReason(
-      classifyAgentTurnCompletionReason(error),
-      catchSiteReason
-    );
+    return resolveTerminalErrorReason(error, catchSiteReason);
   }
   if (
     agentLoop.didEndDueToPermissionRejection() ||
@@ -322,10 +332,18 @@ interface EmitAgentTurnCompletedNotificationParams {
    * so a Stop the host already took ends the turn `Cancelled`.
    */
   stopReason?: AgentTurnStopReason;
+  usageLimit?: AgentTurnUsageLimit;
   tokenUsageAtTurnStart?: TokenUsage;
   childTokenUsageAtTurnStart?: TokenUsage;
   /** Wall clock starts when the turn opens, so blocked time is included. */
   turnStartedAtMs?: number;
+  /**
+   * Reads, as the completion is published, how many assistant messages the
+   * turn's loop saved. It returns nothing on a completion the host forces as
+   * its process exits: that turn was cut short, so its completion claims no
+   * count. Absent when no loop ran, which counts as zero.
+   */
+  readTurnAssistantMessageCount?: () => number | undefined;
   /** What a completion reads; one emitted outside a run has no resting state to commit. */
   callbacks?: Pick<
     AgentRunCallbacks,
@@ -368,6 +386,10 @@ interface EmitAgentTurnCompletedNotificationParams {
   };
   /** The reason the agent loop reached, when the runner reports another `reason` in its place. */
   loopReason?: AgentTurnCompletionReason;
+  /** True when settling a submission that never opened a foreground turn. */
+  unstarted?: boolean;
+  /** The session the turn's approved spec ran in place; reported only as a `SpecHandoff`. */
+  newSessionId?: string;
 }
 
 function readTurnMetricLabels(): {
@@ -393,9 +415,11 @@ async function emitAgentTurnCompletedNotificationOnce({
   sessionId,
   reason,
   stopReason,
+  usageLimit,
   tokenUsageAtTurnStart,
   childTokenUsageAtTurnStart,
   turnStartedAtMs,
+  readTurnAssistantMessageCount,
   callbacks,
   turnId,
   coalescedMessageIds,
@@ -407,6 +431,8 @@ async function emitAgentTurnCompletedNotificationOnce({
   reasonFromCatchSite,
   metricLabels,
   loopReason = reason,
+  unstarted,
+  newSessionId,
 }: EmitAgentTurnCompletedNotificationParams): Promise<void> {
   // Durable outcomes span runner instances. A merely pending permission never
   // writes one; PermissionRejected is itself terminal for the exact turn.
@@ -436,6 +462,9 @@ async function emitAgentTurnCompletedNotificationOnce({
       ? { ...decided, stopReason }
       : decided;
   let outcome: AgentTurnOutcomeEvent;
+  let resolvedUsageLimit = reasonFromCatchSite
+    ? turnExit?.usageLimit
+    : usageLimit;
   try {
     outcome = resolveConfiguredTurnOutcome({
       turnId,
@@ -443,16 +472,23 @@ async function emitAgentTurnCompletedNotificationOnce({
       reason: completion.reason,
     });
   } catch (error) {
+    const failure = resolveTerminalErrorReason(error);
     outcome = {
       type: 'agent_turn_outcome',
       turnId,
-      reason: classifyAgentTurnCompletionReason(error),
+      reason: failure.reason,
       resultKind: structuredOutputObligation
         ? AgentTurnResultKind.Null
         : AgentTurnResultKind.Text,
     };
+    resolvedUsageLimit = failure.usageLimit;
   }
   const resolvedReason = outcome.reason;
+  const usageLimitMetadata =
+    resolvedReason === AgentTurnCompletionReason.ModelUsageExhausted &&
+    resolvedUsageLimit !== undefined
+      ? { usageLimit: resolvedUsageLimit }
+      : {};
   // A stop reason explains only the reason it was written with: a
   // structured-output verdict that replaced the reason leaves it off. The
   // Script calls the close cut are a fact of the turn, so they stay beside
@@ -511,13 +547,18 @@ async function emitAgentTurnCompletedNotificationOnce({
   let storedTurnIds: ReadonlySet<string> = new Set();
   if (completionMetadataPersisted) {
     const storedOutcomes: AgentTurnOutcomeEvent[] = [
-      ...(resendable.has(turnId) ? [] : [outcome]),
+      ...(resendable.has(turnId)
+        ? []
+        : [{ ...outcome, ...usageLimitMetadata }]),
       ...[...settled].map(
         ([promptMessageId, promptCompletion]): AgentTurnOutcomeEvent => ({
           type: 'agent_turn_outcome',
           turnId: promptMessageId,
           reason: promptCompletion.reason,
           resultKind: AgentTurnResultKind.Null,
+          ...(promptCompletion.reason ===
+            AgentTurnCompletionReason.ModelUsageExhausted &&
+            usageLimitMetadata),
         })
       ),
     ];
@@ -596,6 +637,7 @@ async function emitAgentTurnCompletedNotificationOnce({
     reason: outcome.reason,
     ...(outcome.reason === written.reason &&
       written.stopReason && { stopReason: written.stopReason }),
+    ...(outcome.reason === resolvedReason && usageLimitMetadata),
     ...(written.stoppedScriptCalls && {
       stoppedScriptCalls: written.stoppedScriptCalls,
     }),
@@ -604,6 +646,9 @@ async function emitAgentTurnCompletedNotificationOnce({
     ...(outcome.reason === AgentTurnCompletionReason.Completed &&
       turnExit?.naturalStop && { naturalStop: true as const }),
     turnId,
+    ...(unstarted && { unstarted: true }),
+    ...(outcome.reason === AgentTurnCompletionReason.SpecHandoff &&
+      newSessionId && { newSessionId }),
     tokenUsage: subtractTokenUsage(
       cumulativeTokenUsage,
       tokenUsageAtTurnStart ?? cumulativeTokenUsage
@@ -615,6 +660,9 @@ async function emitAgentTurnCompletedNotificationOnce({
     ),
     cumulativeChildTokenUsage,
     durationMs,
+    turnAssistantMessageCount: readTurnAssistantMessageCount
+      ? readTurnAssistantMessageCount()
+      : 0,
   });
   sessionService.reportRemoteDelegationTurnOutcome(sessionId, outcome.reason);
   void reportMissionAgentTurnOutcome({
@@ -704,7 +752,12 @@ export function emitAgentTurnCompletedNotification(
 /** How the turn ended: what its loop recorded, or why its process stopped it. */
 type TurnEnding = Pick<
   EmitAgentTurnCompletedNotificationParams,
-  'loopReason' | 'turnExit' | 'stopReason' | 'reasonFromCatchSite'
+  | 'loopReason'
+  | 'turnExit'
+  | 'stopReason'
+  | 'reasonFromCatchSite'
+  | 'usageLimit'
+  | 'newSessionId'
 >;
 
 function createAgentTurnCompletedEmitter({
@@ -727,12 +780,15 @@ function createAgentTurnCompletedEmitter({
     defaultReason: AgentTurnCompletionReason,
     readEnding?: () => TurnEnding
   ) => Promise<void>;
+  recordAssistantMessageAppended: () => void;
+  getAssistantMessageCount: () => number;
   recordCoalescedMessageId: (messageId: string) => void;
   recordRejectedMessageId: (messageId: string) => void;
   recordRefusedMessage: (refusal: SubmittedMessageRefusedError) => void;
   recordStoppedScriptCalls: (toolUseIds: readonly string[]) => void;
 } {
   let emission: Promise<void> | undefined;
+  let turnAssistantMessageCount = 0;
   const coalescedMessageIds = new Set<string>();
   const rejectedMessageIds = new Set<string>();
   const stoppedScriptCalls = new Set<string>();
@@ -760,6 +816,10 @@ function createAgentTurnCompletedEmitter({
       tokenUsageAtTurnStart,
       childTokenUsageAtTurnStart,
       turnStartedAtMs,
+      readTurnAssistantMessageCount: () =>
+        ending?.stopReason === undefined
+          ? turnAssistantMessageCount
+          : undefined,
       callbacks: {
         ...callbacks,
         onTurnOutcome: (outcome) => openedOnHost?.settle(outcome),
@@ -800,6 +860,10 @@ function createAgentTurnCompletedEmitter({
   return {
     emit,
     captureMetricLabels,
+    recordAssistantMessageAppended: () => {
+      turnAssistantMessageCount += 1;
+    },
+    getAssistantMessageCount: () => turnAssistantMessageCount,
     recordCoalescedMessageId: (messageId) => {
       coalescedMessageIds.add(messageId);
     },
@@ -917,6 +981,7 @@ function createAgentLoop(opts: {
   getIdeClient?: SharedAgentRunParams['getIdeClient'];
   getIdeState?: SharedAgentRunParams['getIdeState'];
   drainAllQueuedUserMessages?: AgentRunCallbacks['drainAllQueuedUserMessages'];
+  onAssistantMessageAppended: () => void;
   onCoalescedUserMessagePersisted?: AgentLoopParams['onCoalescedUserMessagePersisted'];
   onQueuedUserMessageRejected?: AgentLoopParams['onQueuedUserMessageRejected'];
   onSubmittedMessageRefused?: AgentLoopParams['onSubmittedMessageRefused'];
@@ -1026,6 +1091,7 @@ function createAgentLoop(opts: {
     getToolExecutions: () => manager.getToolExecutions(),
     setUiRenderCutoff: (messageId) => manager.setUiRenderCutoff(messageId),
     drainAllQueuedUserMessages: opts.drainAllQueuedUserMessages,
+    onAssistantMessageAppended: opts.onAssistantMessageAppended,
     onCoalescedUserMessagePersisted: opts.onCoalescedUserMessagePersisted,
     onQueuedUserMessageRejected: opts.onQueuedUserMessageRejected,
     onSubmittedMessageRefused: opts.onSubmittedMessageRefused,
@@ -1054,7 +1120,10 @@ async function startApprovedSpecHandoff({
   planningSessionId: string;
   callbacks?: AgentRunCallbacks;
   runInPlace: (prompt: string) => Promise<ExecRunResult>;
-}): Promise<{ handedOffToClient: boolean; inPlaceResult?: ExecRunResult }> {
+}): Promise<{
+  handedOffToClient: boolean;
+  inPlace?: { newSessionId: string; result: ExecRunResult };
+}> {
   if (
     hasMissionV2SessionTag(
       getSessionService().getSessionTags(planningSessionId)
@@ -1083,7 +1152,7 @@ async function startApprovedSpecHandoff({
 
   return {
     handedOffToClient: false,
-    inPlaceResult: await runInPlace(handoff.userMessage),
+    inPlace: { newSessionId, result: await runInPlace(handoff.userMessage) },
   };
 }
 
@@ -1128,7 +1197,7 @@ export async function runAgentWithSession(
     images = [],
     files,
     permissionHandler,
-    systemPromptOverride,
+    resolveSystemPrompt,
     messageId,
     requestId,
     role,
@@ -1157,6 +1226,7 @@ export async function runAgentWithSession(
   if (!sessionId) {
     throw new Error(getI18n().t('common:execRunner.noActiveSessionController'));
   }
+  const systemPromptOverride = resolveSystemPrompt?.();
   const turnId = messageId;
   let structuredOutputObligation: StructuredOutputObligation | undefined;
   const turnCompletion = createAgentTurnCompletedEmitter({
@@ -1251,6 +1321,7 @@ export async function runAgentWithSession(
       getIdeClient,
       getIdeState,
       drainAllQueuedUserMessages: callbacks?.drainAllQueuedUserMessages,
+      onAssistantMessageAppended: turnCompletion.recordAssistantMessageAppended,
       onCoalescedUserMessagePersisted: turnCompletion.recordCoalescedMessageId,
       onQueuedUserMessageRejected: turnCompletion.recordRejectedMessageId,
       onSubmittedMessageRefused: turnCompletion.recordRefusedMessage,
@@ -1263,7 +1334,9 @@ export async function runAgentWithSession(
 
     // Collect result from agent run
     let runError: unknown;
-    let specHandoffResult: ExecRunResult | undefined;
+    let specHandoffInPlace:
+      | { newSessionId: string; result: ExecRunResult }
+      | undefined;
     let specHandedOffToClient = false;
     let disposed = false;
     // A handoff that rejects lands in `runError`, which classifies the
@@ -1326,7 +1399,7 @@ export async function runAgentWithSession(
                 prompt: handoffPrompt,
                 messageId: generateUUID(),
                 permissionHandler,
-                systemPromptOverride,
+                resolveSystemPrompt,
                 getIdeClient,
                 getIdeState,
                 factoryTraceParentContext,
@@ -1336,7 +1409,7 @@ export async function runAgentWithSession(
           },
         });
         specHandedOffToClient = handoffOutcome.handedOffToClient;
-        specHandoffResult = handoffOutcome.inPlaceResult;
+        specHandoffInPlace = handoffOutcome.inPlace;
       }
     } catch (err) {
       runError = err;
@@ -1352,7 +1425,8 @@ export async function runAgentWithSession(
       }
     }
 
-    if (specHandoffResult) {
+    if (specHandoffInPlace) {
+      const { newSessionId, result } = specHandoffInPlace;
       fallbackCompletionReason = {
         reason: AgentTurnCompletionReason.SpecHandoff,
         fromCatchSite: false,
@@ -1362,9 +1436,10 @@ export async function runAgentWithSession(
         () => ({
           loopReason: reasonBeforeSpecHandoff,
           turnExit: agentLoop.consumeTurnExit(),
+          newSessionId,
         })
       );
-      return specHandoffResult;
+      return result;
     }
 
     // Build the result from the loop's in-memory conversation. Re-reading the
@@ -1414,6 +1489,7 @@ export async function runAgentWithSession(
     await emitAgentTurnCompleted(defaultCompletionReason.reason, () => ({
       loopReason: reasonBeforeSpecHandoff,
       reasonFromCatchSite: defaultCompletionReason.fromCatchSite,
+      usageLimit: defaultCompletionReason.usageLimit,
       turnExit: agentLoop.consumeTurnExit(),
     }));
 
@@ -1426,13 +1502,14 @@ export async function runAgentWithSession(
     return {
       finalText,
       numTurns,
+      turnAssistantMessageCount: turnCompletion.getAssistantMessageCount(),
       isError,
       completionReason: defaultCompletionReason.reason,
       sessionId,
     };
   } catch (error) {
     fallbackCompletionReason = resolveTerminalErrorReason(
-      classifyAgentTurnCompletionReason(error),
+      error,
       activeAgentLoop?.state.errorCompletionReason
     );
     throw error;
@@ -1440,6 +1517,7 @@ export async function runAgentWithSession(
     try {
       await emitAgentTurnCompleted(fallbackCompletionReason.reason, () => ({
         reasonFromCatchSite: fallbackCompletionReason.fromCatchSite,
+        usageLimit: fallbackCompletionReason.usageLimit,
         turnExit: activeAgentLoop?.consumeTurnExit(),
       })).finally(() => {
         callbacks.commitRestingWorkingState();
@@ -1506,7 +1584,7 @@ export async function resumeAgentWithSession(
   params: Pick<
     SharedAgentRunParams,
     | 'permissionHandler'
-    | 'systemPromptOverride'
+    | 'resolveSystemPrompt'
     | 'getIdeClient'
     | 'getIdeState'
     | 'mcpStatusWarning'
@@ -1529,10 +1607,11 @@ export async function resumeAgentWithSession(
     turnId,
     mcpStatusWarning,
     permissionHandler,
-    systemPromptOverride,
+    resolveSystemPrompt,
     getIdeClient,
     getIdeState,
   } = params;
+  const systemPromptOverride = resolveSystemPrompt?.();
   let structuredOutputObligation: StructuredOutputObligation | undefined;
   let activeAgentLoop: AgentLoop | undefined;
   // A resumed turn's clock can only start here: the original run's elapsed
@@ -1551,6 +1630,7 @@ export async function resumeAgentWithSession(
   };
   const endSpaceTurn = getSpaceSyncService().beginTurn(sessionId);
   let reasonBeforeSpecHandoff: AgentTurnCompletionReason | undefined;
+  let specHandoffSessionId: string | undefined;
 
   try {
     const configuredToolFormat =
@@ -1589,10 +1669,11 @@ export async function resumeAgentWithSession(
     // callers awaiting the turn (e.g. the foreground Task loop) cannot hang.
     const agentLoop = createAgentLoop({
       toolExecutionContext,
-      systemPromptOverride: params.systemPromptOverride,
+      systemPromptOverride,
       getIdeClient: params.getIdeClient,
       getIdeState: params.getIdeState,
       drainAllQueuedUserMessages: callbacks?.drainAllQueuedUserMessages,
+      onAssistantMessageAppended: turnCompletion.recordAssistantMessageAppended,
       onCoalescedUserMessagePersisted: turnCompletion.recordCoalescedMessageId,
       onQueuedUserMessageRejected: turnCompletion.recordRejectedMessageId,
       onSubmittedMessageRefused: turnCompletion.recordRefusedMessage,
@@ -1629,7 +1710,7 @@ export async function resumeAgentWithSession(
       // loop reached.
       reasonBeforeSpecHandoff = fallbackCompletionReason.reason;
       try {
-        await startApprovedSpecHandoff({
+        const handoffOutcome = await startApprovedSpecHandoff({
           payload: specPayload,
           planningSessionId: sessionId,
           callbacks,
@@ -1639,30 +1720,25 @@ export async function resumeAgentWithSession(
                 prompt: handoffPrompt,
                 messageId: generateUUID(),
                 permissionHandler,
-                systemPromptOverride,
+                resolveSystemPrompt,
                 getIdeClient,
                 getIdeState,
               },
               callbacks
             ),
         });
+        specHandoffSessionId = handoffOutcome.inPlace?.newSessionId;
         fallbackCompletionReason = {
           reason: AgentTurnCompletionReason.SpecHandoff,
           fromCatchSite: false,
         };
       } catch (err) {
-        fallbackCompletionReason = {
-          reason: classifyAgentTurnCompletionReason(err),
-          fromCatchSite: false,
-        };
+        fallbackCompletionReason = resolveTerminalErrorReason(err);
         agentEventBus.emit(AgentEvent.AgentError, { error: err, sessionId });
       }
     }
   } catch (err) {
-    fallbackCompletionReason = {
-      reason: classifyAgentTurnCompletionReason(err),
-      fromCatchSite: false,
-    };
+    fallbackCompletionReason = resolveTerminalErrorReason(err);
     logException(err, '[Daemon] Resume setup failed');
   } finally {
     try {
@@ -1670,7 +1746,9 @@ export async function resumeAgentWithSession(
         .emit(fallbackCompletionReason.reason, () => ({
           loopReason: reasonBeforeSpecHandoff,
           reasonFromCatchSite: fallbackCompletionReason.fromCatchSite,
+          usageLimit: fallbackCompletionReason.usageLimit,
           turnExit: activeAgentLoop?.consumeTurnExit(),
+          newSessionId: specHandoffSessionId,
         }))
         .finally(() => {
           callbacks.commitRestingWorkingState();

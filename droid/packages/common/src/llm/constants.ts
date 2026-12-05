@@ -44,6 +44,26 @@ export const TURN_TRIGGER_HEADER = 'x-factory-turn-trigger';
 export const ROOT_TURN_ID_HEADER = 'x-factory-root-turn-id';
 
 /**
+ * The router (Auto model) whose pick an LLM request serves, reported by the
+ * client and recorded on the usage event as `router_id`. Sent only for a
+ * request on a router-configured slot. Like the turn facts, an unverified
+ * analytics hint: never an input to billing, authorization or routing.
+ */
+export const ROUTER_ID_HEADER = 'x-factory-router-id';
+
+/**
+ * Every usage-attribution header above. Each hop that forwards or admits
+ * client headers on the way to the usage record spreads this one list, so a
+ * new attribution field is added once rather than per hop.
+ */
+export const USAGE_ATTRIBUTION_HEADERS = [
+  TURN_ID_HEADER,
+  TURN_TRIGGER_HEADER,
+  ROOT_TURN_ID_HEADER,
+  ROUTER_ID_HEADER,
+] as const;
+
+/**
  * Names the workstream a managed LLM request spends from: its orchestrator's
  * session id. Every session in a workstream sends it, Task subagents included.
  */

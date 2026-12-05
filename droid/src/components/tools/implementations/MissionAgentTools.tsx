@@ -26,11 +26,14 @@ import { getMarkdownPlainText } from '@factory/utils/text';
 import { ToolCallState } from '@factory/utils/toolCallGrouping';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { CallStopKind } from '@/components/enums';
 import { MarkdownText } from '@/components/MarkdownText';
 import { getMissionAgentMachines } from '@/components/mission-roster/utils';
+import { measureMarkdownRows } from '@/components/renderMarkdown';
 import {
+  getCallStop,
   getCompactRowState,
-  getNeverRunReason,
+  getHookStopText,
   isHostStoppedResult,
 } from '@/components/toolHeaderState';
 import {
@@ -56,6 +59,9 @@ import { resolveSpawnAgentMachine } from '@/services/mission-v2/machines';
 import { getMissionRosterStore } from '@/services/mission-v2/rosterStores';
 import { getSessionService } from '@/services/SessionService';
 import type { ToolExecution } from '@/types/types';
+import { parseMarkdown } from '@/utils/markdown/parser';
+import { getThemedMarkdownConfig } from '@/utils/markdown/themedConfig';
+import type { ParsedMarkdown } from '@/utils/markdown/types';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
 
@@ -125,6 +131,28 @@ export function getMissionMessageHeading(
 }
 
 /**
+ * What a message another mission session sent draws under its heading,
+ * `width` columns wide: Ctrl+O's window over `content`, which a peer's
+ * message of any length keeps to, the rows its markdown lays out to, and the
+ * notice when the window cuts it.
+ */
+export function getMissionMessageBody(
+  content: string,
+  width: number,
+  parse: (markdown: string) => ParsedMarkdown = parseMarkdown
+): { displayText: string; truncationNotice: string | undefined; rows: number } {
+  const { displayText, truncationNotice } = getDetailedViewWindow(content);
+  return {
+    displayText,
+    truncationNotice,
+    rows: measureMarkdownRows(parse(displayText), {
+      ...getThemedMarkdownConfig(),
+      maxWidth: width,
+    }),
+  };
+}
+
+/**
  * The first line with words once its Markdown is read as plain text, on one
  * row: links keep their label, and a line of only images or markup is
  * skipped.
@@ -146,8 +174,11 @@ type MissionToolRowBuilder = (props: {
   missionId: string | undefined;
   /** The shown mission's orchestrator tags, when the surface has them. */
   leadTags?: readonly SessionTag[];
-  /** The call settled without ever running. */
-  neverRan?: boolean;
+  /**
+   * The call settled with no outcome of its own: it never ran, or the host
+   * or a hook stopped it.
+   */
+  stopped?: boolean;
 }) => MissionToolRow | undefined;
 
 type MissionToolState = 'Pending' | 'Done' | 'Failed';
@@ -273,18 +304,19 @@ function MissionAgentToolRow({
   detailed: boolean;
 }) {
   const shownMission = useContext(MissionToolsMissionContext);
-  // A call that never ran, or that the host stopped, did not fail: its row
-  // reads as on its way, then gives the reason it holds or ends with
-  // "interrupted", as other views do.
-  const reason = toolProps.neverRunReason;
-  const neverRan = reason !== undefined;
-  const isError = !neverRan && toolProps.isError === true;
+  // A call that never ran, or that the host or a hook stopped, did not fail:
+  // its row reads as on its way, then gives the reason it holds, the hook's,
+  // or ends with "interrupted", as other views do.
+  const stop = toolProps.callStop;
+  const stopped = stop !== undefined;
+  const reason = stop?.kind === CallStopKind.Rejected ? stop.reason : '';
+  const isError = !stopped && toolProps.isError === true;
   const row = buildRow({
     input: toolProps.input,
-    result: neverRan ? undefined : toolProps.result,
+    result: stopped ? undefined : toolProps.result,
     isError,
     detailed,
-    neverRan,
+    stopped,
     missionId: shownMission?.missionId ?? getCurrentMissionId(),
     leadTags: shownMission?.leadTags,
   });
@@ -310,9 +342,11 @@ function MissionAgentToolRow({
     <Box flexDirection="column">
       <Text color={isError ? COLORS.error : COLORS.text.muted}>
         ↳ {row.line}
-        {reason === ''
-          ? `  ${getI18n().t('common:toolSummary.interruptedTail')}`
-          : ''}
+        {stop?.kind === CallStopKind.HookStop
+          ? `  ${getHookStopText(stop.reason, 'tail')}`
+          : stop?.kind === CallStopKind.Interrupted
+            ? `  ${getI18n().t('common:toolSummary.interruptedTail')}`
+            : ''}
       </Text>
       {text || notice !== undefined ? (
         <Box marginLeft={TEXT_INDENT} flexDirection="column">
@@ -375,7 +409,7 @@ function createMissionAgentTool(
           result: stopped ? undefined : result,
           isError: isError && !stopped,
           detailed: false,
-          neverRan: stopped,
+          stopped,
           missionId: getCurrentMissionId(),
         })?.line ?? DefaultTool.getSummaryLine(input, result, isError)
       );
@@ -463,7 +497,7 @@ const spawnRow: MissionToolRowBuilder = (props) => {
     (props.missionId === getCurrentMissionId()
       ? getSessionService().getCurrentSessionTags()
       : undefined);
-  if (state === 'Pending' && leadTags && props.neverRan !== true) {
+  if (state === 'Pending' && leadTags && props.stopped !== true) {
     const note = describeSpawnMachine(props.input, leadTags).setupNote;
     return note ? { ...row, line: `${row.line} · ${note}` } : row;
   }
@@ -562,17 +596,17 @@ export function getMissionAgentToolSummary(
   const state = getCompactRowState(tool);
   // A call stopped before it finished, or that never ran, reads as on its
   // way, not as failed; its row ends with "interrupted" or gives its reason.
-  const neverRan = getNeverRunReason(tool) !== undefined;
+  const stopped = getCallStop(tool) !== undefined;
   const settled =
     !isLiveToolExecutionForTranscript(tool) &&
     state !== ToolCallState.Interrupted &&
-    !neverRan;
+    !stopped;
   const row = buildRow({
     input: tool.toolInput,
     result: settled ? (tool.result ?? '') : undefined,
     isError: settled && state !== ToolCallState.Done,
     detailed: false,
-    neverRan,
+    stopped,
     missionId: mission.missionId,
     leadTags: mission.leadTags,
   });

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import {
+  AGENT_PROFILE_ACCESS_ROLES,
   AGENT_PROFILE_DEFAULT_NAME,
   AGENT_PROFILE_DEFAULT_SERVICE_ACCOUNT_NAME,
   AGENT_PROFILE_IDS,
@@ -30,6 +31,7 @@ import type {
   BuiltInAgentProfileId,
 } from '@factory/common/api/organization/agent-profiles';
 import type { SlackProfileAppApproval } from '@factory/common/api/organization/agent-profiles/slack-app';
+import type { WorkosMembershipRole } from '@factory/common/organization';
 
 export { JIRA_AGENT_PROFILE_DIRECTIVE } from './constants';
 export { AgentProfileWorkstreamMachineKind } from './enums';
@@ -258,7 +260,8 @@ export function isAgentProfileOwner({
 /**
  * Whether the member `userId`, in `directoryGroups`, may use a profile with
  * `access`: no access means everyone, otherwise the member must be listed
- * individually, belong to a listed group, or be one of `ownerUserIds` while
+ * individually, belong to a listed group, hold a listed organization role,
+ * or be one of `ownerUserIds` while
  * `ownersEnabled`. A group from a source the caller cannot match grants
  * nothing, so an unknown source fails closed.
  */
@@ -266,6 +269,7 @@ export function canUseAgentProfile({
   access,
   userId,
   directoryGroups,
+  memberRole,
   ownerUserIds,
   ownersEnabled = false,
 }: {
@@ -277,6 +281,7 @@ export function canUseAgentProfile({
     | undefined;
   userId: string;
   directoryGroups: readonly string[] | undefined;
+  memberRole?: WorkosMembershipRole | undefined;
   ownerUserIds?: readonly string[];
   /** Whether the organization has owners on. */
   ownersEnabled?: boolean;
@@ -285,11 +290,15 @@ export function canUseAgentProfile({
   if (access.userIds?.includes(userId)) return true;
   if (ownersEnabled && ownerUserIds?.includes(userId)) return true;
   const memberGroups = new Set(directoryGroups ?? []);
-  return access.groups.some(
-    (group) =>
-      group.source === AgentProfileGroupSource.Directory &&
-      memberGroups.has(group.id)
-  );
+  return access.groups.some(({ source, id }) => {
+    if (source === AgentProfileGroupSource.Directory)
+      return memberGroups.has(id);
+    return (
+      source === AgentProfileGroupSource.Role &&
+      id === memberRole &&
+      AGENT_PROFILE_ACCESS_ROLES.some((role) => role.id === id)
+    );
+  });
 }
 
 /**
@@ -364,11 +373,13 @@ function plural(count: number, singular: string, pluralForm: string): string {
  */
 export function formatAgentProfileAccessDeniedMessage({
   profileName,
+  roleNames = [],
   groupNames,
   unnamedGroupCount,
   userCount,
 }: AgentProfileAccessDeniedDetails): string {
   const parts = [
+    ...roleNames,
     ...(groupNames.length > 0
       ? [
           `${groupNames.length === 1 ? 'group' : 'groups'} ${groupNames.join(', ')}`,

@@ -14,6 +14,8 @@ import type { McpToolInfo } from '@factory/droid-sdk-core/protocol/droid';
 interface ToolDetailViewProps {
   serverName: string;
   tool: McpToolInfo | null;
+  /** False when the daemon refuses tool changes on the tool's server. */
+  canToggleTool: boolean;
   onSelectAction: (action: ToolAction) => void;
   paneHeight?: number;
 }
@@ -21,6 +23,7 @@ interface ToolDetailViewProps {
 export function ToolDetailView({
   serverName,
   tool: mcpTool,
+  canToggleTool,
   onSelectAction,
   paneHeight,
 }: ToolDetailViewProps) {
@@ -30,7 +33,9 @@ export function ToolDetailView({
     ? convertMcpToolInfoToToolInfo(mcpTool)
     : null;
 
-  const actions: ToolActionItem[] = tool ? buildToolActions(isDisabled) : [];
+  const actions: ToolActionItem[] = tool
+    ? buildToolActions(isDisabled, canToggleTool)
+    : [];
 
   const items = actions.map((action) => ({
     key: `action-${action.action}`,

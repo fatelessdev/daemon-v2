@@ -8,6 +8,7 @@ import {
 } from '@factory/common/api/pr-autofix';
 
 import type { BackendClient } from '@/api/BackendClient';
+import { isAirgapEnabled } from '@/environment';
 
 import type {
   PrAutofixBranchPullRequestsRequest,
@@ -21,13 +22,20 @@ import type {
   PrAutofixWriteSubscriptionRequest,
 } from '@factory/common/api/pr-autofix';
 
-/** Whether this deployment serves the routes PR auto-fix reads and writes. */
+/**
+ * Whether this CLI can use PR auto-fix: it is not airgapped, and its
+ * deployment serves the routes PR auto-fix reads and writes, which customer
+ * Prem does not.
+ */
 export function isPrAutofixAvailable(client: BackendClient): boolean {
-  return [
-    BackendRoute.PrAutofixSubscriptions,
-    BackendRoute.GetPrAutofixMission,
-    BackendRoute.UpdatePrAutofixMission,
-  ].every((route) => client.isRouteAvailable(route));
+  return (
+    !isAirgapEnabled() &&
+    [
+      BackendRoute.PrAutofixSubscriptions,
+      BackendRoute.GetPrAutofixMission,
+      BackendRoute.UpdatePrAutofixMission,
+    ].every((route) => client.isRouteAvailable(route))
+  );
 }
 
 /** Creates or updates the session's PR auto-fix subscription for one PR. */

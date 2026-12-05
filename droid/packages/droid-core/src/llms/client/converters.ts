@@ -40,7 +40,11 @@ import {
   supportsResponsesCustomTools,
 } from '@factory/utils/llm';
 import { mapToOpenAIEffort } from '@factory/utils/llm/providers/reasoning';
-import { isHiddenSystemMessage, toolResultText } from '@factory/utils/messages';
+import {
+  isHiddenSystemMessage,
+  toolResultText,
+  withoutNul,
+} from '@factory/utils/messages';
 import {
   HARNESS_AUTHORED_REMINDER_MESSAGE_ID_PREFIX,
   SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
@@ -2215,7 +2219,15 @@ function getReplayableNativeGeminiContent(
   ) {
     return undefined;
   }
-  return parsed.data;
+  // Only text parts lose NUL; function-call arguments describe what ran.
+  // Gemini accepts an edited earlier turn and only drops its hidden thoughts.
+  // A turn left with no parts is rebuilt like any other unusable payload.
+  const parts = parsed.data.parts.flatMap((part) => {
+    if (!part.text?.includes('\0')) return [part];
+    const cleaned = { ...part, text: withoutNul(part.text) };
+    return isValidGeminiPart(cleaned) ? [cleaned] : [];
+  });
+  return parts.length > 0 ? { ...parsed.data, parts } : undefined;
 }
 
 /** Where a tool call sits in its assistant turn, plus Gemini's own call ID. */

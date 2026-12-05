@@ -379,7 +379,22 @@ class SessionRosterStore {
       following.stopMachines();
       following.stopMachines = undefined;
     }
+    this.lookUpMachines();
   };
+
+  /**
+   * The inventory lists no unlisted computer, such as a subagent's template
+   * computer, so it is asked for each one a row names. It reads one at most
+   * once between two loads, however often the roster asks.
+   */
+  private lookUpMachines(): void {
+    const computers = this.roster.agents.flatMap(({ computerId }) =>
+      computerId ? [{ computerId }] : []
+    );
+    if (computers.length > 0) {
+      void getMachineInventory().lookUpComputers(computers);
+    }
+  }
 
   /** Reads idle subagents' previews until the returned release runs. */
   private readonly holdPreviews = (): (() => void) => {

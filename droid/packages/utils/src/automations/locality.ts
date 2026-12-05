@@ -17,6 +17,7 @@ import type {
   ComputerAutomationTarget,
   AutomationRunTargetLabelFormatter,
 } from './types';
+import type { RecordRunDeliveryRequest } from '@factory/common/api/v0/automations';
 
 /**
  * Whether a scheduled automation runs on the local machine (this user's own
@@ -50,6 +51,90 @@ export function isLocalAutomation(automation: {
     !automation.executionTemplateId &&
     automation.runConfig !== AutomationRunConfig.OrgDefault &&
     automation.triggerType !== AutomationTriggerType.Github
+  );
+}
+
+/**
+ * The machine that owns a local automation, by the one rule every decider
+ * on Global and Prem applies: the machine its target session runs on when
+ * it delivers into a local session, else the machine its record names (the
+ * first to sync it). A decider that reads no target session says so with
+ * `targetSessionHostId: undefined`, as the reports of a standalone run do.
+ */
+export function owningHostId({
+  storedHostId,
+  targetSessionHostId,
+}: {
+  storedHostId: string | undefined;
+  /** The machine of the automation's target session, when the decider read it as a local session. */
+  targetSessionHostId: string | undefined;
+}): string | undefined {
+  return targetSessionHostId ?? storedHostId;
+}
+
+/**
+ * Whether a local automation's shared-session delivery report comes from a
+ * machine that does not own the automation, on Global and Prem alike. Only
+ * the owning machine runs it, so another machine's runs are not the
+ * automation's and their reports are refused. The owner is the one the sync
+ * names (`owningHostId`), so a stamp an older sync left on another machine
+ * refuses none of the owner's reports.
+ *
+ * A daemon names the machine it runs on (`hostId`). One that predates the
+ * field names none, and the one tell left is a target it reports unavailable
+ * that is still a live local session: the machine that session runs on owns
+ * the automation and can see it, so the report came from another machine.
+ * The cost falls on an owner still on such a daemon whose machine lost a
+ * session the backend still holds: its target-gone report is refused like a
+ * non-owner's, which would otherwise pause the automation for an owner that
+ * can deliver. An archived or missing session is one the owner cannot
+ * deliver into either, so such a report stands.
+ */
+export function isDeliveryReportFromAnotherMachine({
+  storedHostId,
+  report,
+  target,
+}: {
+  storedHostId: string | undefined;
+  report: Pick<RecordRunDeliveryRequest, 'hostId' | 'status' | 'reason'>;
+  /** The target session as the owner's local session; absent when it cannot be read as one. */
+  target: { hostId: string; archived: boolean } | undefined;
+}): boolean {
+  if (report.hostId) {
+    const ownerHostId = owningHostId({
+      storedHostId,
+      targetSessionHostId: target?.hostId,
+    });
+    return !!ownerHostId && report.hostId !== ownerHostId;
+  }
+  return (
+    report.status === 'failed' &&
+    report.reason === 'target_session_unavailable' &&
+    !!target &&
+    !target.archived
+  );
+}
+
+/**
+ * Whether a computer's daemon reports a local automation. The API cannot move
+ * a local automation onto a computer, and a sync does not move a record to
+ * the machine that reports its files, so the report is of a copy of its
+ * folder, and the machine that owns the automation runs it:
+ * the copy changes nothing, on Global and Prem alike, like a report from
+ * another machine. The other way stays open: a local daemon may take an
+ * automation a create classified as a computer's, as a custom-model (BYOM)
+ * machine's daemon does for one created on that machine's computer, and a
+ * sync cannot tell that from a copy. A record that names no machine yet
+ * takes the side of the first report that names one.
+ */
+export function isLocalAutomationCopyOnComputer(
+  stored: { machineId?: string },
+  reported: { machineId?: string | null }
+): boolean {
+  return (
+    stored.machineId === LOCAL_MACHINE_ID &&
+    !!reported.machineId &&
+    reported.machineId !== LOCAL_MACHINE_ID
   );
 }
 

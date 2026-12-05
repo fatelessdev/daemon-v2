@@ -8,8 +8,10 @@ import '@/utils/patch-console';
 import '@/embed-native-libs';
 
 /* eslint-disable import/order */
+import { SessionHostKind } from '@factory/common/session';
 import { ClientType } from '@factory/common/shared';
 import { BuiltInThemeName } from '@factory/common/theme/enums';
+import { SessionInUseError } from '@factory/daemon-core/session-host-admission';
 import { OperationCanceledError } from '@factory/daemon-sdk';
 import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session/sources/enums';
 import { logException, logInfo, logWarn } from '@factory/logging';
@@ -37,6 +39,12 @@ import {
   configureDaemonAgentHostFactory,
   resolveDaemonAgentHostFactory,
 } from '@/services/daemon/daemonAgentExecutionConfig';
+import {
+  holdSessionHost,
+  nameSessionHost,
+  sessionInUseMessage,
+} from '@/services/daemon/sessionHostExclusion';
+import type { SessionHold } from '@/services/daemon/types';
 
 import { getSessionService } from '@/services/SessionService';
 import { settingsService } from '@/services/SettingsService';
@@ -231,6 +239,7 @@ export async function run(
   bootstrap: TuiBootstrap,
   runInteractive: typeof import('@/main').main
 ): Promise<void> {
+  nameSessionHost(SessionHostKind.Terminal);
   // The TUI is a caller in its own right: work it starts outside any request
   // scope (keypresses, startup) is attributed to it.
   getExecRuntimeConfig().setOriginAttribution({
@@ -481,6 +490,23 @@ export async function run(
         return;
       }
 
+      // A checkout made for a session another process hosts would be left
+      // behind by the refusal, so the session is taken before the checkout
+      // is made and kept until the session service has taken it too.
+      let resumedHold: SessionHold | undefined;
+      if (
+        options.worktree !== undefined &&
+        typeof options.resume === 'string'
+      ) {
+        try {
+          resumedHold = await holdSessionHost(toSessionId(options.resume));
+        } catch (error) {
+          if (!(error instanceof SessionInUseError)) throw error;
+          writeStderr(sessionInUseMessage(error.holder));
+          await exitWithCode(1);
+          return;
+        }
+      }
       if (!(await setupTuiWorktree(options, ensureFlagsWarm))) {
         return;
       }
@@ -582,10 +608,17 @@ export async function run(
         | undefined;
       if (resumeSessionId) {
         try {
+          // The session service holds the session from here, for as long
+          // as it is this TUI's active one.
           session = await sessionService.loadSession(resumeSessionId);
           resume = { kind: 'local', sessionId: resumeSessionId };
         } catch (error) {
           if (isStartRefusedByExit(error)) return;
+          if (error instanceof SessionInUseError) {
+            writeStderr(sessionInUseMessage(error.holder));
+            await exitWithCode(1);
+            return;
+          }
           if (!(error instanceof SessionNotFoundError)) throw error;
           const row = await findBackendSession(resumeSessionId);
           const [placed] = row
@@ -608,6 +641,8 @@ export async function run(
           resume = placed;
         }
       }
+      // Every way out before here ends the process, and its holds with it.
+      resumedHold?.release();
 
       if (session) {
         originalCwd = process.cwd();

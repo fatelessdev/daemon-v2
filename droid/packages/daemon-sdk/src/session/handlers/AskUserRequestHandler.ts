@@ -52,43 +52,47 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
       count: request.params.questions.length,
     });
 
-    const machineId =
-      context?.machineId ?? this.pendingRequests.get(id)?.machineId;
+    const existingRequest = this.pendingRequests.get(id);
+    const machineId = context?.machineId ?? existingRequest?.machineId;
     const pending: PendingAskUserRequest = {
       requestId: id,
       sessionId,
       toolCallId: request.params.toolCallId,
       questions: request.params.questions,
-      timestamp: Date.now(),
+      timestamp: existingRequest?.timestamp ?? Date.now(),
       ...(request.params.blocking === false ? { blocking: false } : {}),
       ...(context?.isRestored ? { isRestored: true } : {}),
       ...(machineId ? { machineId } : {}),
     };
 
-    const existingRequest = this.pendingRequests.get(id);
-    if (existingRequest) {
-      this.pendingRequests.set(id, pending);
-      this.emitStoreChanged([existingRequest.sessionId, pending.sessionId]);
-
-      logInfo('[Daemon] Duplicate ask-user request replay', {
-        requestId: id,
-        sessionId,
-      });
-
-      return;
-    }
-
-    for (const [pendingId, existing] of this.pendingRequests) {
-      if (
-        existing.sessionId === sessionId &&
-        existing.toolCallId === pending.toolCallId
-      ) {
-        this.clearAskUser(pendingId);
-      }
-    }
-
+    // Store before dropping any replaced request so the tool call stays
+    // pending at every store change.
     this.pendingRequests.set(id, pending);
-    this.emitStoreChanged([pending.sessionId]);
+    if (existingRequest) {
+      this.emitStoreChanged([existingRequest.sessionId, pending.sessionId]);
+      // Sent again in its own mode, the request is one every reader already
+      // shows. Sent in the other mode, it changes what the person is offered
+      // (Droid is stopped on it or keeps working), so readers that build their
+      // prompt from announcements (the TUI) hear it again.
+      if (existingRequest.blocking === pending.blocking) {
+        logInfo('[Daemon] Duplicate ask-user request replay', {
+          requestId: id,
+          sessionId,
+        });
+        return;
+      }
+    } else {
+      for (const [pendingId, existing] of this.pendingRequests) {
+        if (
+          pendingId !== id &&
+          existing.sessionId === sessionId &&
+          existing.toolCallId === pending.toolCallId
+        ) {
+          this.clearAskUser(pendingId);
+        }
+      }
+      this.emitStoreChanged([pending.sessionId]);
+    }
     this.emit('askUserRequested', pending);
   }
 
@@ -169,14 +173,14 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
    * `keepRequestIds` names prompts the worker issued live after the caller's
    * snapshot was captured; they are pending whatever that snapshot says.
    */
-  async reconcileSessionAskUserRequests(
+  reconcileSessionAskUserRequests(
     sessionId: string,
-    restore: () => Promise<void>,
+    restore: () => void,
     keepRequestIds: ReadonlySet<string>
-  ): Promise<void> {
-    await this.batchStoreChanges(sessionId, async () => {
+  ): void {
+    this.batchStoreChanges(sessionId, () => {
       this.clearSessionRequests(sessionId, false, keepRequestIds);
-      await restore();
+      restore();
     });
   }
 
@@ -256,10 +260,7 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
     }
   }
 
-  private async batchStoreChanges(
-    sessionId: string,
-    update: () => Promise<void>
-  ): Promise<void> {
+  private batchStoreChanges(sessionId: string, update: () => void): void {
     const batch = this.storeChangeBatches.get(sessionId) ?? {
       depth: 0,
       dirty: false,
@@ -267,7 +268,7 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
     batch.depth++;
     this.storeChangeBatches.set(sessionId, batch);
     try {
-      await update();
+      update();
     } finally {
       batch.depth--;
       if (batch.depth === 0) {

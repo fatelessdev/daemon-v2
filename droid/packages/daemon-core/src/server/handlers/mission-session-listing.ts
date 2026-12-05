@@ -6,8 +6,9 @@ import {
 import { calculateRepoLevel } from '@factory/utils/agentReadiness';
 import { getMissionSessionRoleFromTags } from '@factory/utils/session';
 
+import { compareSessionListOrder } from './session-list-page';
+
 import type {
-  LocalMissionSessionsPage,
   MissionReadinessLevelLookup,
   MissionSessionIndexEntry,
   SessionIndexEntry,
@@ -34,22 +35,20 @@ export function shouldIncludeMissionSession(
 
 /**
  * Builds the authoritative local mission listing by merging persisted mission
- * artifacts with orchestrator-tagged session summaries. Artifact-only missions
- * remain visible for legacy sessions, while a known non-mission tag state
- * suppresses stale artifacts after a session exits mission mode. A mission
- * whose session the caller filtered out (archived, another organization)
- * stays hidden with it rather than being listed as artifact-only.
+ * artifacts with orchestrator-tagged session summaries, in list order by the
+ * merged `mtime`. Artifact-only missions remain visible for legacy sessions,
+ * while a known non-mission tag state suppresses stale artifacts after a
+ * session exits mission mode. A mission whose session the caller filtered
+ * out (archived, another organization) stays hidden with it rather than
+ * being listed as artifact-only.
  */
-export async function listLocalMissionSessionsPage({
+export function listLocalMissionSessions({
   missionsDir,
   sessionsById,
   emptySessionsById,
   hiddenSessionIds,
   readMissionMetadata,
   missionStateFilter,
-  includeSession,
-  endBefore,
-  limit,
 }: {
   missionsDir: string;
   sessionsById: ReadonlyMap<string, SessionIndexEntry>;
@@ -64,15 +63,11 @@ export async function listLocalMissionSessionsPage({
     sessionId: string
   ) => FactoryMissionArtifactMetadata | undefined;
   missionStateFilter: ReadonlySet<FactoryMissionArtifactMetadata['state']>;
-  /** The request's filters other than the mission ones. */
-  includeSession: (session: SessionIndexEntry) => Promise<boolean>;
-  endBefore?: number;
-  limit: number;
-}): Promise<LocalMissionSessionsPage> {
+}): MissionSessionIndexEntry[] {
   const artifactSessionIds = listMissionArtifactSessionIds(missionsDir).filter(
     (sessionId) => !hiddenSessionIds.has(sessionId)
   );
-  const missionEntries: MissionSessionIndexEntry[] = mergeLocalMissionEntries({
+  return mergeLocalMissionEntries({
     artifactSessionIds,
     readMissionMetadata,
     sessions: [
@@ -98,27 +93,8 @@ export async function listLocalMissionSessionsPage({
       ...(session ?? { sessionId, mtime: 0 }),
       mtime: updatedAtMs,
       mission,
-    }));
-  const sortedEntries = missionEntries.sort((a, b) => b.mtime - a.mtime);
-  const paginatedEntries =
-    endBefore === undefined
-      ? sortedEntries
-      : sortedEntries.filter((entry) => entry.mtime < endBefore * 1000);
-
-  // The page runs through every entry in the second of its last one, plus
-  // one more so the caller can detect another page.
-  const entries: MissionSessionIndexEntry[] = [];
-  let boundarySecond: number | undefined;
-  for (const entry of paginatedEntries) {
-    if (!(await includeSession(entry))) continue;
-    entries.push(entry);
-    const second = Math.floor(entry.mtime / 1000);
-    if (boundarySecond !== undefined && second !== boundarySecond) {
-      return { entries, pageSize: entries.length - 1 };
-    }
-    if (entries.length === limit) boundarySecond = second;
-  }
-  return { entries, pageSize: entries.length };
+    }))
+    .sort(compareSessionListOrder);
 }
 
 /**

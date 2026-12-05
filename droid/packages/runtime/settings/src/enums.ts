@@ -214,6 +214,11 @@ export enum SettingsOrigin {
   UserSettings = 'user-settings',
   UserAgentDir = 'user-agent-dir',
   UserPlugin = 'user-plugin',
+  /**
+   * The member's user servers (cloud) from their Factory account: a User
+   * row below every local one, held in memory and never written to disk.
+   */
+  UserCloud = 'user-cloud',
   Dynamic = 'dynamic',
   Builtin = 'builtin',
 }

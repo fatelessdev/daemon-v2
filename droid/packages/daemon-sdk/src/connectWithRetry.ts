@@ -3,11 +3,12 @@ import {
   type DaemonClient,
   onDaemonClientConnectionChange,
 } from './DaemonClient';
-import { OtelTracing, retry } from './deps';
+import { logWarn, OtelTracing, retry } from './deps';
 import { DaemonClientErrorCode, SpanAttribute, SpanName } from './enums';
 import { DaemonClientError, RelayConnectionError } from './errors';
 import {
   failureReasonFromCloseCode,
+  isComputerOfflineError,
   isRetryableConnectionError,
 } from './session/connection-failure';
 import { waitForPeerClose } from './utils';
@@ -27,12 +28,32 @@ const RETRY_POLL_INTERVAL_MS = 2_000;
  */
 const RETRY_POLL_JITTER_MS = 500;
 
+/** Progress of the one wake after an attempt finds the machine gone. */
+enum SecondWake {
+  Unused = 'unused',
+  Due = 'due',
+  Spent = 'spent',
+}
+
 interface ConnectWithRetryParams {
   client: DaemonClient;
   url: string;
   authParams: DaemonAuthenticateRequestParams;
-  /** Called once before the first connection attempt to wake the machine. */
-  ensureRunning?: () => Promise<void>;
+  /**
+   * Wakes the machine: called before the first connection attempt and, with
+   * `wakeAgainWhenGone`, once more before the attempt after the first one
+   * that finds the machine gone, with the time that attempt failed. Nothing
+   * the machine sent before then shows it is up.
+   */
+  ensureRunning?: (goneAt?: number) => Promise<void>;
+  /**
+   * Whether an attempt that finds the machine gone leads to the second
+   * `ensureRunning` call. Off by default. The relay also loses machines that
+   * are still running, so a caller turns it on only when that call resumes a
+   * paused machine without waiting for its daemon or restarting it: the
+   * attempts after the call do the waiting.
+   */
+  wakeAgainWhenGone?: boolean;
   /**
    * Compute provider of the target machine; stamped on the ensure-running
    * span so provider-segmented reliability dashboards can attribute it.
@@ -150,7 +171,7 @@ export async function connectAndAuthenticate({
   authParams,
 }: Omit<
   ConnectWithRetryParams,
-  'ensureRunning' | 'maxRetries' | 'onAttempts'
+  'ensureRunning' | 'wakeAgainWhenGone' | 'maxRetries' | 'onAttempts'
 >): Promise<void> {
   await connectThenAuthenticate(client, url, () =>
     client.authenticate(authParams)
@@ -161,8 +182,16 @@ export async function connectAndAuthenticate({
  * Ensure a machine is running, then connect and authenticate a DaemonClient,
  * retrying the connect+authenticate cycle on failure.
  *
- * `ensureRunning` is called exactly once before the retry loop — subsequent
- * retries poll at a fixed interval while the machine finishes booting.
+ * `ensureRunning` is called before the retry loop, and retries poll at a
+ * fixed interval while the machine finishes booting. With
+ * `wakeAgainWhenGone`, when an attempt finds the machine gone (relay offline
+ * or disconnected, or the socket closed before authenticating), the next
+ * attempt calls `ensureRunning` again first, with the time of that failure:
+ * a machine paused just before the first call never comes back by polling.
+ * Only once, because a wake can take minutes. A failing first call fails
+ * the connect. A failing second call is logged and the attempts go on: the
+ * relay may have lost the machine only for a moment, and the failure that
+ * led to the wake still decides how the connect ends.
  *
  * Designed for headless callers (backend delegation, CLI) that don't have
  * a higher-level reconnection layer like DaemonSessionController.
@@ -172,20 +201,33 @@ export async function connectWithRetry({
   url,
   authParams,
   ensureRunning,
+  wakeAgainWhenGone = false,
   providerType,
   ensureRunningAttributes,
   maxRetries = DEFAULT_MAX_RETRIES,
   connectAttemptContext,
   onAttempts,
 }: ConnectWithRetryParams): Promise<void> {
-  if (ensureRunning) {
-    await OtelTracing.trace(SpanName.COMPUTER_ENSURE_RUNNING, ensureRunning, {
-      attributes: {
-        ...getComputerSpanIdentity({ provider: providerType }),
-        ...ensureRunningAttributes,
-      },
-    });
-  }
+  let attempts = 0;
+  const wake = ensureRunning
+    ? (goneAt?: number) =>
+        OtelTracing.trace(
+          SpanName.COMPUTER_ENSURE_RUNNING,
+          () => ensureRunning(goneAt),
+          {
+            attributes: {
+              ...getComputerSpanIdentity({ provider: providerType }),
+              ...ensureRunningAttributes,
+              // Tells the second wake's span apart from the first.
+              ...(goneAt !== undefined && {
+                [SpanAttribute.FACTORY_DAEMON_CONNECT_ATTEMPT_INDEX]:
+                  attempts + 1,
+              }),
+            },
+          }
+        )
+    : undefined;
+  await wake?.();
 
   // Include client app + machine context in the authenticate handshake
   // so daemon spans carry it even when the caller's OTLP export is
@@ -199,9 +241,20 @@ export async function connectWithRetry({
     }),
   };
 
-  let attempts = 0;
+  let secondWake = wakeAgainWhenGone ? SecondWake.Unused : SecondWake.Spent;
+  let foundGoneAt: number | undefined;
   const attempt = retry(
     async () => {
+      if (secondWake === SecondWake.Due) {
+        secondWake = SecondWake.Spent;
+        try {
+          await wake?.(foundGoneAt);
+        } catch (error) {
+          logWarn('[Daemon] Wake after the computer went away failed', {
+            cause: error,
+          });
+        }
+      }
       attempts += 1;
       const attemptIndex = attempts;
       await OtelTracing.trace(
@@ -233,6 +286,15 @@ export async function connectWithRetry({
       // will not change by polling, so it fails on the first attempt instead
       // of burning the caller's whole `maxRetries` budget.
       isRetryableError: isRetryableConnectionError,
+      onBeforeRetry: (error) => {
+        if (
+          secondWake === SecondWake.Unused &&
+          (isComputerOfflineError(error) || isTransportNotConnected(error))
+        ) {
+          secondWake = SecondWake.Due;
+          foundGoneAt = Date.now();
+        }
+      },
     }
   );
 

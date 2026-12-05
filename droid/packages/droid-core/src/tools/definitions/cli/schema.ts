@@ -57,6 +57,7 @@ import { parseWorkItemUrl } from '@factory/utils/workItem';
 import { InputJSONSchema } from '../../types';
 import { readinessReportSchema } from '../schema';
 import {
+  DEFAULT_READ_LIMIT,
   EXECUTE_TIMEOUT_LONGER_JOBS,
   EXECUTE_TIMEOUT_MAX_SECONDS,
   SESSION_COMPRESS_GUARDS,
@@ -91,8 +92,10 @@ export const readCliSchema = z.object({
   limit: z
     .number()
     .optional()
-    .default(2400)
-    .describe('The maximum number of lines to read (defaults to 2400)'),
+    .default(DEFAULT_READ_LIMIT)
+    .describe(
+      `The maximum number of lines to read (defaults to ${DEFAULT_READ_LIMIT})`
+    ),
   line_numbers: z
     .boolean()
     .optional()

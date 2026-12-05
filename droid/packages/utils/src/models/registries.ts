@@ -16,6 +16,7 @@ import {
 import { IMAGE_MODEL_REGISTRY } from '../image-models/constants';
 import {
   getAvailableProvidersForModel,
+  getCompiledModelRegistryEntry,
   getLLMConfig,
   resolveApiProviderModelId,
   resolveModelId,
@@ -186,7 +187,8 @@ export function getProxyModelGateFlags(
  * this set and fails closed on a flag missing from it.
  */
 export function listModelGateFlags(
-  inferenceRegion: InferenceRegion
+  inferenceRegion: InferenceRegion,
+  { includeRuntimeLaunches = true }: { includeRuntimeLaunches?: boolean } = {}
 ): FactoryFeatureFlag[] {
   // Decision models share one route gate instead of per-model flags.
   const flags = new Map<string, FactoryFeatureFlag>([
@@ -196,6 +198,11 @@ export function listModelGateFlags(
     ],
   ]);
   for (const modelId of listProxyModelIds()) {
+    // Launch gates name unreleased models; only Factory-managed Prem may
+    // learn them.
+    const isLaunch =
+      !isNonChatModelId(modelId) && !getCompiledModelRegistryEntry(modelId);
+    if (isLaunch && !includeRuntimeLaunches) continue;
     const gateFlags = getProxyModelGateFlags(modelId, inferenceRegion);
     for (const flag of Object.values(gateFlags)) {
       if (flag) flags.set(flag.statsigName, flag);

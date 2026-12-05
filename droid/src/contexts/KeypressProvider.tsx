@@ -880,22 +880,25 @@ export function KeypressProvider({
 /**
  * A keypress context for a subtree that records which of its handlers are
  * text fields, so a pane whose keys come first, such as a transcript taking
- * Ctrl+Home and End, can leave a key to a text field there that has focus.
- * Provide `keypress` around the subtree; `textFieldFocused` is live.
+ * Ctrl+Home and End, can leave a key to a text field there that has focus,
+ * or End to one that holds text. Provide `keypress` around the subtree;
+ * both checks are live.
  */
 export function useTextFieldWatch(): {
   keypress: KeypressContextValue | undefined;
   textFieldFocused: () => boolean;
+  textFieldHoldsText: () => boolean;
 } {
   const keypress = useContext(KeypressContext);
-  const [fields] = useState(() => new Set<KeypressHandler>());
+  const [fields] = useState(() => new Map<KeypressHandler, () => boolean>());
   const watched = useMemo(
     (): KeypressContextValue | undefined =>
       keypress && {
         ...keypress,
         subscribe: (handler, options) => {
-          if (options?.editsText) fields.add(handler);
-          else fields.delete(handler);
+          if (options?.editsText) {
+            fields.set(handler, options.holdsText ?? (() => true));
+          } else fields.delete(handler);
           keypress.subscribe(handler, options);
         },
         unsubscribe: (handler) => {
@@ -905,7 +908,12 @@ export function useTextFieldWatch(): {
       },
     [keypress, fields]
   );
-  return { keypress: watched, textFieldFocused: () => fields.size > 0 };
+  return {
+    keypress: watched,
+    textFieldFocused: () => fields.size > 0,
+    textFieldHoldsText: () =>
+      [...fields.values()].some((holdsText) => holdsText()),
+  };
 }
 
 /**

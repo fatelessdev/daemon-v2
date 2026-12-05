@@ -3,7 +3,6 @@ import * as path from 'path';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
-  canMachineScheduleCrons,
   COMPUTER_LOOP_LIFETIME_MS,
   DaemonDroidMethod,
   MachineType,
@@ -44,7 +43,7 @@ function displayHostName(): string | undefined {
 }
 
 export function createDroidCapability(
-  host: DroidCapabilityHostDeps = {}
+  host: DroidCapabilityHostDeps
 ): DroidCapability {
   return {
     methods: Object.values(DaemonDroidMethod),
@@ -162,10 +161,12 @@ export function createDroidCapability(
               );
           }
         },
-        onSessionPrompt: (cron) =>
-          cronPromptRunner.runSessionPrompt(cron, {
+        onSessionPrompt: (cron, fireId, canSend) =>
+          cronPromptRunner.runSessionPrompt(cron, fireId, canSend, {
             canOpen: loopsOpenSessions,
           }),
+        onFireEnded: (cronId, fireId) =>
+          cronPromptRunner.forgetFire(cronId, fireId),
         canRegister: (cron) =>
           !deps.registry.isSessionHostedElsewhere(cron.scope.sessionId),
         ownsSession: (sessionId) =>
@@ -174,7 +175,15 @@ export function createDroidCapability(
             (loopsOpenSessions && deps.openCronSession !== undefined)),
         isSessionClosing: (sessionId) =>
           deps.registry.isSessionClosing(sessionId),
+        // A Computer woke to run the boundary, however late it resumed.
+        lateDeliveryWindowMs: deps.registry.isComputerHosted()
+          ? COMPUTER_LOOP_LIFETIME_MS
+          : undefined,
       });
+      // Requests served before the host commits its startup sync the runtime
+      // too; it stays stopped, firing nothing a rolled-back start would leave
+      // half done, until the host calls `startCronRuntime()`.
+      cronRuntime.stop();
 
       // The timers read session tags through the handler they are passed to.
       let handler: InstanceType<typeof DroidRequestHandler> | undefined;
@@ -203,8 +212,8 @@ export function createDroidCapability(
           deps.pendingRequests.hasUnansweredRequestInThread(sessionId),
         readTranscript: (sessionId) =>
           readTranscriptTail(sessionTranscriptPath(sessionId)),
-        deliver: (sessionId, admit) =>
-          cronPromptRunner.runPrompt({
+        deliver: async (sessionId, canSend) => {
+          const outcome = await cronPromptRunner.runPrompt({
             key: `check-in:${sessionId}`,
             sessionId,
             // Read from the tag the hidden-reply rule reads, so the prompt
@@ -214,8 +223,10 @@ export function createDroidCapability(
             )
               ? CHECK_IN_MESSAGE_TOOL_MESSAGING
               : CHECK_IN_MESSAGE,
-            admit,
-          }),
+            canSend,
+          });
+          return outcome.status === 'delivered';
+        },
       });
 
       handler = new DroidRequestHandler({
@@ -227,12 +238,6 @@ export function createDroidCapability(
         cronPromptRunner,
         checkInTimers,
       });
-
-      // Check-ins start once the server has restored pending prompts; see
-      // DroidRequestHandler.startCheckInTimers.
-      if (canMachineScheduleCrons(deps.env.machineType)) {
-        cronRuntime.start();
-      }
 
       return handler;
     },

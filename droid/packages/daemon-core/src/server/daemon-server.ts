@@ -246,6 +246,7 @@ export class DaemonServer {
           prepareDroidChildLaunch: config.prepareDroidChildLaunch,
           agentHostFactory: config.agentHostFactory,
           connectSharedSessionPeer: config.connectSharedSessionPeer,
+          listSubagentSessionIds: config.listSubagentSessionIds,
         }),
         createSettingsCapability({
           startConfigPull: config.startConfigPull,
@@ -255,7 +256,12 @@ export class DaemonServer {
         }),
         createManagementCapability({
           onUpdate: idleUpdateHandler
-            ? () => idleUpdateHandler(() => true)
+            ? () =>
+                idleUpdateHandler(
+                  () => true,
+                  (sessionId) =>
+                    this.core?.registry.getSessionHostPid(sessionId)
+                )
             : undefined,
           getDiskPressure: () => ({
             report: this.diskMonitor?.current,
@@ -292,6 +298,7 @@ export class DaemonServer {
               config.machineType === MachineType.Computer
                 ? getSessionHostLockDir(config.homeDir)
                 : undefined,
+            hostAdmission: config.hostAdmission,
             shell: config.shell,
             loginShellEnv: config.loginShellEnv,
             getChildEnvironment: (inherited) =>
@@ -456,6 +463,10 @@ export class DaemonServer {
           this.core?.getActiveAutomationRuns() ?? [],
         isDispatchWithheldByBackend: (automationId) =>
           this.core?.isDispatchWithheldByBackend(automationId) ?? false,
+        isOwnedByAnotherHost: (automationId) =>
+          this.core?.isOwnedByAnotherHost(automationId) ?? false,
+        isAwaitingOwnershipAnswer: (automationId) =>
+          this.core?.isAwaitingOwnershipAnswer(automationId) ?? false,
         onScheduledRunApproaching: () => this.core?.syncBeforeRun(),
         isAutomationsProductEnabled: () =>
           this.core?.isAutomationsProductEnabled(),
@@ -564,6 +575,7 @@ export class DaemonServer {
         } else {
           logInfo('[Daemon] Skipping automation poller on non-local daemon');
         }
+        core.startCronRuntime();
         void sweepOrphanedBtwForkSessions({
           isSessionLoaded: (sessionId) =>
             core.isSessionLoadedOrLoading(sessionId),

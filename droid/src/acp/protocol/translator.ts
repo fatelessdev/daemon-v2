@@ -2,7 +2,6 @@
 import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
 import { z } from 'zod';
-import type { PromptRequest } from '@agentclientprotocol/sdk/unstable';
 import {
   Base64ImageSourceSchema,
   type Base64ImageSource,
@@ -43,9 +42,11 @@ import { todoWriteInputSchema } from '@factory/utils/todo';
 import { getConnectorToolCallSummary } from '@factory/utils/toolCallSummary';
 import { logWarn } from '@factory/logging';
 import type {
+  AcpPromptInput,
   AcpToolCallContentItem,
   AcpToolCallDescriptor,
   AcpToolCallLocation,
+  PromptImageClassification,
 } from '@/acp/protocol/types';
 import { getToolKind } from '@/acp/tools/utils';
 import {
@@ -129,7 +130,38 @@ function formatResourceLink(uri: string): string {
   return uri;
 }
 
-export function formatPromptForExec(prompt: PromptRequest): string {
+/**
+ * Classifies a prompt image or embedded blob once, case-insensitively, so
+ * prompt validation, text formatting, and image extraction agree on supported
+ * vs unsupported `image/*` MIME types (e.g. `Image/PNG` vs `IMAGE/SVG+XML`).
+ */
+export function classifyPromptImage(
+  data: string,
+  mimeType: string | null | undefined,
+  options?: { forceImage?: boolean }
+): PromptImageClassification {
+  const normalizedMimeType = mimeType?.trim().toLowerCase();
+  const isImage =
+    options?.forceImage === true ||
+    Boolean(normalizedMimeType?.startsWith('image/'));
+  if (!isImage) {
+    return { kind: 'other' };
+  }
+  if (!data || !normalizedMimeType) {
+    return { kind: 'unsupported', mimeType: mimeType ?? '' };
+  }
+  const parsed = Base64ImageSourceSchema.safeParse({
+    type: 'base64',
+    data,
+    mediaType: normalizedMimeType,
+  });
+  if (parsed.success) {
+    return { kind: 'supported', image: parsed.data };
+  }
+  return { kind: 'unsupported', mimeType: mimeType ?? '' };
+}
+
+export function formatPromptForExec(prompt: AcpPromptInput): string {
   const primary: string[] = [];
   const contextual: string[] = [];
 
@@ -149,13 +181,12 @@ export function formatPromptForExec(prompt: PromptRequest): string {
             `<context ref="${chunk.resource.uri}">\n${chunk.resource.text}\n</context>`
           );
         } else if ('blob' in chunk.resource) {
-          const image = Base64ImageSourceSchema.safeParse({
-            type: 'base64',
-            data: chunk.resource.blob,
-            mediaType: chunk.resource.mimeType,
-          });
-          if (image.success) {
-            contextual.push(`[Embedded image (${image.data.mediaType})]`);
+          const classified = classifyPromptImage(
+            chunk.resource.blob,
+            chunk.resource.mimeType
+          );
+          if (classified.kind === 'supported') {
+            contextual.push(`[Embedded image (${classified.image.mediaType})]`);
           } else {
             const bytes = Buffer.from(chunk.resource.blob, 'base64');
             const text = isUtf8(bytes) && !bytes.includes(0);
@@ -185,33 +216,23 @@ export function formatPromptForExec(prompt: PromptRequest): string {
 }
 
 export function extractImagesFromPrompt(
-  prompt: PromptRequest
+  prompt: AcpPromptInput
 ): Base64ImageSource[] {
   const images: Base64ImageSource[] = [];
 
   for (const chunk of prompt.prompt) {
-    const source =
+    const classified =
       chunk.type === 'image'
-        ? { data: chunk.data, mimeType: chunk.mimeType }
+        ? classifyPromptImage(chunk.data, chunk.mimeType, { forceImage: true })
         : chunk.type === 'resource' && 'blob' in chunk.resource
-          ? { data: chunk.resource.blob, mimeType: chunk.resource.mimeType }
-          : undefined;
-    if (source?.data && source.mimeType) {
-      const image = Base64ImageSourceSchema.safeParse({
-        type: 'base64',
-        data: source.data,
-        mediaType: source.mimeType,
+          ? classifyPromptImage(chunk.resource.blob, chunk.resource.mimeType)
+          : ({ kind: 'other' } as const);
+    if (classified.kind === 'supported') {
+      images.push(classified.image);
+    } else if (classified.kind === 'unsupported') {
+      logWarn('[Daemon] ACP skipping image with unsupported mime type', {
+        type: classified.mimeType,
       });
-      if (image.success) {
-        images.push(image.data);
-      } else if (
-        chunk.type === 'image' ||
-        source.mimeType.startsWith('image/')
-      ) {
-        logWarn('[Daemon] ACP skipping image with unsupported mime type', {
-          type: source.mimeType,
-        });
-      }
     }
   }
 

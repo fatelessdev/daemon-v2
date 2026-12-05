@@ -1,3 +1,6 @@
+/** Where the processes of one Factory home record the sessions they host. */
+export const SESSION_HOSTS_SUBPATH = 'session-hosts';
+
 /**
  * Factory-dir subdirectories that hold mutable operational state. The
  * whole-process sandbox exposes the Factory dir read-only except for these

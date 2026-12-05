@@ -1,6 +1,11 @@
 import { z } from 'zod';
 
 import {
+  readableListSchema,
+  wireRole,
+} from '@factory/droid-sdk-core/protocol/shared';
+
+import {
   ErrorSchema,
   FrameworkValidationErrorSchema,
 } from '../../v0/errors/schemas';
@@ -18,6 +23,10 @@ import { AuditEventType, AuditLogOrder, AuditScope } from './enums';
  * payload carries a scope, so pairing it with an event type outside
  * `SCOPED_AUDIT_EVENT_TYPES` describes an empty set and is rejected rather
  * than silently returning no events.
+ *
+ * `excludeEventType` leaves one event type out, so a high-volume family such
+ * as org key role reads can be hidden without filtering pages client-side.
+ * Pairing it with `eventType` is rejected for the same reason as `scope`.
  *
  * `organization` widens the log beyond the active org: `AUDIT_LOG_ALL_ORGANIZATIONS`
  * merges the active org's whole subtree, and an org id reads that one org,
@@ -39,6 +48,12 @@ export const AuditLogQuerySchema = z
       .nativeEnum(AuditEventType)
       .optional()
       .describe('Filter by one audit event type.'),
+    excludeEventType: z
+      .nativeEnum(AuditEventType)
+      .optional()
+      .describe(
+        'Leave out one audit event type, for example purpose_bound_api_key_read. Cannot be combined with eventType.'
+      ),
     scope: z
       .nativeEnum(AuditScope)
       .optional()
@@ -68,14 +83,20 @@ export const AuditLogQuerySchema = z
         'Root owners only: all merges the in-region organization subtree; an organization ID selects one organization in that subtree. Omit for the active organization.'
       ),
   })
-  .refine(
-    ({ scope, eventType }) =>
-      !scope || !eventType || SCOPED_AUDIT_EVENT_TYPES.has(eventType),
-    {
-      path: ['scope'],
-      message: `scope can only be combined with these event types: ${[...SCOPED_AUDIT_EVENT_TYPES].join(', ')}`,
-    }
-  );
+  .superRefine(({ scope, eventType, excludeEventType }, context) => {
+    if (scope && eventType && !SCOPED_AUDIT_EVENT_TYPES.has(eventType))
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['scope'],
+        message: `scope can only be combined with these event types: ${[...SCOPED_AUDIT_EVENT_TYPES].join(', ')}`,
+      });
+    if (eventType && excludeEventType)
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['excludeEventType'],
+        message: 'excludeEventType cannot be combined with eventType',
+      });
+  });
 
 export type AuditLogQuery = z.infer<typeof AuditLogQuerySchema>;
 
@@ -164,6 +185,71 @@ export const AuditLogListResponseSchema = z.object({
       'Organizations excluded from a merged view because they are served in another region.'
     ),
 });
+
+/**
+ * Owner-visible payload of an `OrgKeyRoleRead` event: what the key read,
+ * named by route and IDs, with counts. Unknown keys are dropped, so anything
+ * a writer adds later stays hidden until it is reviewed here.
+ */
+export const OrgKeyRoleReadAuditPayloadSchema = wireRole(
+  z.object({
+    purpose: z.string().optional().catch(undefined),
+    permission: z.string().optional().catch(undefined),
+    fieldContract: z.string().optional().catch(undefined),
+    endpoint: z.string().optional().catch(undefined),
+    outcome: z.string().optional().catch(undefined),
+    sessionId: z.string().optional().catch(undefined),
+    associatedSessionIds: readableListSchema(z.string())
+      .optional()
+      .catch(undefined),
+    count: z.number().int().nonnegative().optional().catch(undefined),
+    found: z.boolean().optional().catch(undefined),
+    result: z.string().optional().catch(undefined),
+    apiKeyId: z.string().optional().catch(undefined),
+  }),
+  'read'
+);
+
+/**
+ * Owner-visible payload of an `OrgKeyRoleCommand` event. A command writes
+ * two rows: `attempted` (or `session_not_found`), then an outcome row whose
+ * `attemptEventId` names the attempt. Both name the operation, its target
+ * (`messageId` for a send, `requestId` for an answer) and the idempotency
+ * key's hash, never the message, answer or prompt. `hubUser.id` is whatever
+ * the caller asserted (`evidence: 'asserted'`), not an authenticated identity.
+ * `outcome` stays a string so a future outcome still reaches the Owner.
+ */
+export const OrgKeyRoleCommandAuditPayloadSchema = wireRole(
+  z.object({
+    purpose: z.string().optional().catch(undefined),
+    operation: z.string().optional().catch(undefined),
+    permission: z.string().optional().catch(undefined),
+    sessionId: z.string().optional().catch(undefined),
+    outcome: z.string().optional().catch(undefined),
+    attemptEventId: z.string().optional().catch(undefined),
+    idempotencyKeyHash: z.string().optional().catch(undefined),
+    requestId: z.string().optional().catch(undefined),
+    messageId: z.string().optional().catch(undefined),
+    hubUser: z
+      .object({
+        id: z.string().optional().catch(undefined),
+        evidence: z.string(),
+      })
+      .optional()
+      .catch(undefined),
+    result: z
+      .object({
+        selectedOption: z.string().optional().catch(undefined),
+        confirmationType: z.string().optional().catch(undefined),
+        errorCode: z.string().optional().catch(undefined),
+        status: z.number().int().optional().catch(undefined),
+      })
+      .optional()
+      .catch(undefined),
+    apiKeyId: z.string().optional().catch(undefined),
+  }),
+  'read'
+);
 
 /** The public v0 listing. Agent profile labels are an app display concern and stay out of it. */
 export const PublicAuditLogListResponseSchema =

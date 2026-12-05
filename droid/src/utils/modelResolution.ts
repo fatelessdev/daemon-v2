@@ -193,12 +193,21 @@ export function getModelPolicyRejectionMessage(
  * snapshot: classifies every slot read-only, refreshes org settings at most
  * once when a stale-explainable refusal occurs, re-resolves every raw request
  * against the settled snapshot, and resolves gated `custom:` fallbacks once.
+ * `orgPolicyLoaded`: the caller's own org-policy ask just ran the load that
+ * refresh would run, so a refusal does not refresh: it reads that load's
+ * outcome when the ask finished, or the policy held when the ask ran out its
+ * wait with the load still in flight.
+ * `refuseBlockedCustomModels`: a configured `custom:` model the policy
+ * denies is refused; only a custom model this machine does not configure
+ * takes the gated fallback.
  */
 export async function resolveExplicitModelSlots<Slot extends string>(
   requests: ReadonlyArray<ExplicitModelSlotRequest<Slot>>,
   options?: {
     settingsView?: ModelResolutionSettingsView;
     deferAppliedFallbackLog?: boolean;
+    orgPolicyLoaded?: boolean;
+    refuseBlockedCustomModels?: boolean;
   }
 ): Promise<ExplicitModelSlotsResult<Slot>> {
   if (requests.length === 0) {
@@ -241,7 +250,10 @@ export async function resolveExplicitModelSlots<Slot extends string>(
     (assessment) =>
       assessment.kind === 'unknown' && isCustomModelID(assessment.trimmed)
   );
-  if (needsPolicyRefresh || needsUnknownCustomRefresh) {
+  if (
+    !options?.orgPolicyLoaded &&
+    (needsPolicyRefresh || needsUnknownCustomRefresh)
+  ) {
     const refreshed = needsPolicyRefresh
       ? await settingsView.refreshOrgSettings()
       : await refreshOrgSettingsForUnknownCustomModel(settingsView);
@@ -263,20 +275,22 @@ export async function resolveExplicitModelSlots<Slot extends string>(
     }
     const candidateId =
       assessment.kind === 'unknown' ? assessment.trimmed : assessment.modelId;
-    const fallback = isCustomModelID(candidateId)
-      ? sessionService.resolveGatedCustomModelFallback(
-          candidateId,
-          request.slot,
-          {
-            surface: request.surface,
-            deferAppliedLog: options?.deferAppliedFallbackLog,
-            onAppliedLog: (logApplied) => {
-              pendingAppliedLogs.push(logApplied);
-            },
-            settingsView: options?.settingsView,
-          }
-        )
-      : undefined;
+    const fallback =
+      isCustomModelID(candidateId) &&
+      (assessment.kind === 'unknown' || !options?.refuseBlockedCustomModels)
+        ? sessionService.resolveGatedCustomModelFallback(
+            candidateId,
+            request.slot,
+            {
+              surface: request.surface,
+              deferAppliedLog: options?.deferAppliedFallbackLog,
+              onAppliedLog: (logApplied) => {
+                pendingAppliedLogs.push(logApplied);
+              },
+              settingsView: options?.settingsView,
+            }
+          )
+        : undefined;
     if (!fallback) {
       return {
         kind: assessment.kind,

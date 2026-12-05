@@ -1,20 +1,38 @@
+import chalk from 'chalk';
+
+import { LLM_PROXY_UPSTREAM_ERROR_HEADER } from '@factory/common/api/llm-proxy';
 import { visibleMessageContent } from '@factory/daemon-sdk';
-import { LLMError } from '@factory/droid-core/llms/errors';
+import { ChatFailureReason } from '@factory/droid-core/core/enums';
+import {
+  extractErrorHeaders,
+  getReasoningEffortPolicyRejectionMessage,
+  isProxyInvalidModelError,
+  isTimeoutError,
+  LLMError,
+  LLMHostDurationLimitError,
+} from '@factory/droid-core/llms/errors';
+import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import {
   isVisibleProgressUpdate,
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { ExecOutputFormat as OutputFormat } from '@factory/droid-sdk-core/protocol/shared';
+import { AuthenticationError } from '@factory/logging/errors';
+import { findErrorCause } from '@factory/utils/errors/errorCode';
+import { isCustomModelID } from '@factory/utils/llm';
 import { toolResultText } from '@factory/utils/messages';
 
+import type { ExecCommandOptions } from '@/commands/types';
 import { TurnRecordNotSavedError } from '@/core/errors';
 import {
   AgentEvent,
   agentEventBus,
   subscribeToMultipleAgentEvents,
 } from '@/events/AgentEventBus';
-import { ExecSystemEventSubtype } from '@/exec/enums';
+import { ExecErrorCode, ExecSystemEventSubtype } from '@/exec/enums';
+import { buildExecFailureSummary, getZeroUsage } from '@/exec/exec-summary';
 import type {
   ErrorEvent,
   ExecEvent,
@@ -22,7 +40,9 @@ import type {
   ExecUsage,
   SystemHookSettingsChangedEvent,
 } from '@/exec/types';
+import { getI18n } from '@/i18n';
 import { getSessionService } from '@/services/SessionService';
+import { extractAgentErrorType } from '@/utils/agentErrorLogger';
 import { safeStdoutWrite } from '@/utils/safeStdoutWrite';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
@@ -143,14 +163,220 @@ export function buildExecEventsFromToolMessage(
   return events;
 }
 
+const execErrorCodes = new WeakMap<Error, ExecErrorCode>();
+
+/**
+ * Attaches an explicit {@link ExecErrorCode} to a CLI error without mutating
+ * telemetry metadata schemas.
+ */
+export function withExecErrorCode<T extends Error>(
+  error: T,
+  code: ExecErrorCode
+): T {
+  execErrorCodes.set(error, code);
+  return error;
+}
+
+const MODEL_POLICY_FORBIDDEN_PATTERN =
+  /not available due to your organization['’]s security settings|requires explicit organization opt-in|model blocked by organization policy|this model has been restricted for you by an organization admin/i;
+
+// Matches only model-level policy blocks; reasoning-effort-only 403s are
+// classified separately as `reasoning_effort_policy_blocked`.
+function isModelPolicyForbiddenError(error: unknown): boolean {
+  return (
+    findErrorCause(error, (cause) => {
+      if (!(cause instanceof Error)) return false;
+      const diagnostic = LLMError.getLocalDiagnosticMessage(cause);
+      return (
+        MODEL_POLICY_FORBIDDEN_PATTERN.test(diagnostic) ||
+        MODEL_POLICY_FORBIDDEN_PATTERN.test(cause.message)
+      );
+    }) !== undefined
+  );
+}
+
+function isCustomEndpointError(
+  error: unknown,
+  fallbackIsCustomModel?: boolean
+): boolean {
+  const causeWithSentModel = findErrorCause(
+    error,
+    (cause) =>
+      cause instanceof Error && LLMError.getSentModel(cause) !== undefined
+  );
+  if (causeWithSentModel instanceof Error) {
+    return LLMError.getSentModel(causeWithSentModel)?.isCustomModel === true;
+  }
+  return fallbackIsCustomModel === true;
+}
+
+function getRetainedHttpFailureFacts(error: unknown) {
+  const causeWithFacts = findErrorCause(
+    error,
+    (cause) =>
+      cause instanceof Error &&
+      LLMError.getHttpFailureFacts(cause) !== undefined
+  );
+  return causeWithFacts instanceof Error
+    ? LLMError.getHttpFailureFacts(causeWithFacts)
+    : undefined;
+}
+
+function isRetainedBillingFailure(error: unknown): boolean {
+  const facts = getRetainedHttpFailureFacts(error);
+  return facts?.failureStatus === 402 || facts?.factory402Detail !== undefined;
+}
+
+function isUpstreamForwardedError(error: unknown): boolean {
+  if (getRetainedHttpFailureFacts(error)?.upstreamErrorHeader === true) {
+    return true;
+  }
+  return (
+    extractErrorHeaders(error)?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER) === true
+  );
+}
+
+function isActiveSessionModelCustom(): boolean {
+  try {
+    const activeModel = getSessionService().getActiveModel();
+    return activeModel != null && isCustomModelID(activeModel);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Maps an error (and optional terminal turn reason) to a stable public
+ * {@link ExecErrorCode} for `droid exec` JSON / `stream-json` outputs.
+ * Reuses `extractAgentErrorType` so LLM classification has one owner.
+ */
+export function classifyExecErrorCode(
+  error: unknown,
+  completionReason?: AgentTurnCompletionReason,
+  options?: { isCustomModel?: boolean }
+): ExecErrorCode | undefined {
+  const explicitOrAuthCause = findErrorCause(
+    error,
+    (cause) =>
+      (cause instanceof Error && execErrorCodes.has(cause)) ||
+      cause instanceof AuthenticationError
+  );
+  if (explicitOrAuthCause instanceof Error) {
+    const explicit = execErrorCodes.get(explicitOrAuthCause);
+    if (explicit) return explicit;
+  }
+  if (explicitOrAuthCause instanceof AuthenticationError) {
+    return ExecErrorCode.AuthError;
+  }
+
+  // A UserPromptSubmit hook veto carries author-written prose, never an LLM or
+  // abort error.
+  if (completionReason === AgentTurnCompletionReason.PromptRejected) {
+    return undefined;
+  }
+
+  const isCustomEndpoint = isCustomEndpointError(error, options?.isCustomModel);
+  if (!isCustomEndpoint && isProxyInvalidModelError(error)) {
+    return ExecErrorCode.InvalidModel;
+  }
+
+  const errorType = extractAgentErrorType(error);
+  switch (errorType) {
+    case ChatFailureReason.PaymentRequired:
+    case ChatFailureReason.QuotaExhausted:
+      return ExecErrorCode.UsageLimit;
+    case ChatFailureReason.Throttling: {
+      // Managed Gemini HTTP 403s map to LLMThrottlingError while keeping the
+      // proxy message/detail in the local diagnostic, so classify managed
+      // proxy 403 model-policy denials before falling back to rate_limit.
+      const facts = getRetainedHttpFailureFacts(error);
+      const isNon403HttpFailure =
+        facts?.failureStatus !== undefined && facts.failureStatus !== 403;
+      if (
+        !isCustomEndpoint &&
+        !isNon403HttpFailure &&
+        !isUpstreamForwardedError(error) &&
+        isModelPolicyForbiddenError(error)
+      ) {
+        return ExecErrorCode.ModelPolicyBlocked;
+      }
+      return ExecErrorCode.RateLimit;
+    }
+    case ChatFailureReason.AuthError:
+      return ExecErrorCode.AuthError;
+    case ChatFailureReason.Forbidden:
+      if (!isCustomEndpoint) {
+        if (getReasoningEffortPolicyRejectionMessage(error) !== undefined) {
+          return ExecErrorCode.ReasoningEffortPolicyBlocked;
+        }
+        if (
+          !isUpstreamForwardedError(error) &&
+          isModelPolicyForbiddenError(error)
+        ) {
+          return ExecErrorCode.ModelPolicyBlocked;
+        }
+      }
+      return ExecErrorCode.PermissionDenied;
+    case ChatFailureReason.LLMContextExceeded:
+    case ChatFailureReason.RequestTooLarge:
+    case ChatFailureReason.TextFieldsTooLarge:
+      return ExecErrorCode.ContextTooLarge;
+    case ChatFailureReason.Overloaded:
+      return ExecErrorCode.Overloaded;
+    case ChatFailureReason.NetworkError:
+      return isTimeoutError(error) ||
+        findErrorCause(
+          error,
+          (cause) => cause instanceof LLMHostDurationLimitError
+        ) !== undefined
+        ? ExecErrorCode.Timeout
+        : ExecErrorCode.NetworkError;
+    case ChatFailureReason.InvalidRequest:
+      // Managed Gemini HTTP 402 billing failures are wrapped as
+      // LLMInvalidRequestError while preserving HTTP failure facts on the
+      // error, so check those facts before falling back to invalid_request.
+      return isRetainedBillingFailure(error)
+        ? ExecErrorCode.UsageLimit
+        : ExecErrorCode.InvalidRequest;
+    case ChatFailureReason.ContentModerationError:
+      return ExecErrorCode.InvalidRequest;
+    case 'aborted':
+      return ExecErrorCode.Aborted;
+    default:
+      break;
+  }
+
+  switch (completionReason) {
+    case AgentTurnCompletionReason.ModelAuthenticationFailed:
+      return ExecErrorCode.AuthError;
+    case AgentTurnCompletionReason.ModelUsageExhausted:
+      return ExecErrorCode.UsageLimit;
+    case AgentTurnCompletionReason.ModelRateLimited:
+      return ExecErrorCode.RateLimit;
+    case AgentTurnCompletionReason.PermissionRejected:
+      return ExecErrorCode.PermissionDenied;
+    case AgentTurnCompletionReason.Cancelled:
+      return ExecErrorCode.Aborted;
+    default:
+      return undefined;
+  }
+}
+
 export function buildCliErrorEvent(
   error: unknown,
-  sessionId: string
+  sessionId: string,
+  errorCode?: ExecErrorCode,
+  turnAssistantMessageCount?: number
 ): ErrorEvent {
+  const resolvedCode = errorCode ?? classifyExecErrorCode(error);
   return {
     type: 'error',
     source: 'cli',
     message: error instanceof Error ? error.message : String(error),
+    ...(resolvedCode ? { error_code: resolvedCode } : {}),
+    ...(turnAssistantMessageCount !== undefined && {
+      turnAssistantMessageCount,
+    }),
     timestamp: Date.now(),
     session_id: sessionId,
   };
@@ -172,6 +398,51 @@ export function buildHookSettingsChangedEvent(
 
 export function writeExecEvent(event: ExecEvent): void {
   safeStdoutWrite(`${JSON.stringify(event)}\n`);
+}
+
+/**
+ * Emits the structured stdout failure payload for `json`, `stream-json`, and
+ * `debug` output formats. Returns true when a structured payload was written.
+ */
+function writeStructuredExecErrorOutput(
+  outputFormat: OutputFormat | undefined,
+  sessionId: string,
+  durationMs: number,
+  error: unknown,
+  message: string,
+  usage?: ExecUsage,
+  errorCode?: ExecErrorCode,
+  turnAssistantMessageCount?: number
+): boolean {
+  const resolvedErrorCode = errorCode ?? classifyExecErrorCode(error);
+  if (outputFormat === OutputFormat.Json) {
+    const errorSummary = buildExecFailureSummary(
+      sessionId,
+      durationMs,
+      usage ?? getZeroUsage(),
+      0,
+      message,
+      resolvedErrorCode,
+      turnAssistantMessageCount
+    );
+    safeStdoutWrite(`${JSON.stringify(errorSummary)}\n`);
+    return true;
+  }
+  if (
+    outputFormat === OutputFormat.StreamJson ||
+    outputFormat === OutputFormat.Debug
+  ) {
+    writeExecEvent(
+      buildCliErrorEvent(
+        error,
+        sessionId,
+        resolvedErrorCode,
+        turnAssistantMessageCount
+      )
+    );
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -215,6 +486,9 @@ export function subscribeToStreamJsonEvents(): () => void {
       write(buildExecEventsFromToolMessage(msg, sessionId, toolUseIdMap));
     },
     [AgentEvent.AgentError]: ({ error, sessionId, userMessage }) => {
+      const errorCode = classifyExecErrorCode(error, undefined, {
+        isCustomModel: isActiveSessionModelCustom(),
+      });
       write([
         {
           type: 'error',
@@ -230,6 +504,7 @@ export function subscribeToStreamJsonEvents(): () => void {
               : error instanceof Error
                 ? LLMError.getLocalDiagnosticMessage(error)
                 : String(error)),
+          ...(errorCode ? { error_code: errorCode } : {}),
           timestamp: Date.now(),
           session_id: sessionId,
         },
@@ -283,6 +558,45 @@ export function getExecUsage(): ExecUsage {
   );
 }
 
+/**
+ * Prints a failed run in its output format: the failure summary for json, a
+ * cli error event for stream-json and debug, a line on stderr otherwise.
+ * Usage defaults to the session's own; a run refused before it had a session
+ * passes an empty id and reports none.
+ */
+export function printErrorOutput(
+  outputFormat: ExecCommandOptions['outputFormat'],
+  sessionId: string,
+  startTime: number,
+  error: unknown,
+  message: string,
+  usage?: ExecUsage,
+  errorCode?: ExecErrorCode,
+  turnAssistantMessageCount?: number
+): void {
+  if (
+    writeStructuredExecErrorOutput(
+      outputFormat,
+      sessionId,
+      Date.now() - startTime,
+      error,
+      message,
+      usage ?? (sessionId ? getExecUsage() : getZeroUsage()),
+      errorCode,
+      turnAssistantMessageCount
+    )
+  ) {
+    return;
+  }
+  process.stderr.write(
+    `${chalk.red(
+      getI18n().t('commands:exec.errorDuringExecution', {
+        message: sanitizeTerminalDisplayText(message, { stripSgr: true }),
+      })
+    )}\n`
+  );
+}
+
 /** The stream-json event that closes a successful exec turn. */
 export function buildExecCompletionEvent(
   result: ExecRunResult,
@@ -293,6 +607,7 @@ export function buildExecCompletionEvent(
     type: 'completion',
     finalText: result.finalText,
     numTurns: result.numTurns,
+    turnAssistantMessageCount: result.turnAssistantMessageCount,
     durationMs,
     session_id: result.sessionId,
     timestamp: Date.now(),

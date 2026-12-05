@@ -163,6 +163,10 @@ function createSelectionControls(
         cell: { column: number; row: number };
         dragged: boolean;
         clicks: number;
+        /** The pointer's latest report, the press's until a drag's. */
+        last: MouseEvent;
+        /** The area as the frame drawn last while it is held drew it. */
+        drawn?: MouseSelectionArea;
         /**
          * The cells of each line a double click's word covers, which copy
          * as one run, a wrapped URL as a click opens it.
@@ -459,6 +463,7 @@ function createSelectionControls(
         clicks: count,
         cell: { column: event.column, row: event.row },
         dragged: false,
+        last: event,
       };
       if (count > 1) press.word = selectAt(area, anchor, count);
     },
@@ -471,7 +476,19 @@ function createSelectionControls(
         current.spanned = false;
         current.dragged = true;
         const focus = dragTo(area, current, event);
-        followScroll(area, typeof focus === 'string' ? focus : undefined);
+        // The pointer goes no higher than the screen's top row, so a drag
+        // that comes up onto it scrolls an area starting there, as one past
+        // an area's top does; one along it from a press there only selects.
+        let edge = typeof focus === 'string' ? focus : undefined;
+        if (
+          event.row === 0 &&
+          area.top === 0 &&
+          (current.last.row > 0 || scroll?.edge === MouseSelectionEdge.Top)
+        ) {
+          edge = MouseSelectionEdge.Top;
+        }
+        followScroll(area, edge);
+        current.last = event;
         return true;
       }
       if (event.action !== MouseAction.Release) return false;
@@ -484,8 +501,14 @@ function createSelectionControls(
         !current.dragged &&
         event.column === current.cell.column &&
         event.row === current.cell.row;
-      if (area && !current.spanned && !clicked) dragTo(area, current, event);
-      if (area && frameRef.current) capture(area, frameRef.current);
+      // A later render, such as a held drag's scroll step, may not be drawn
+      // yet, so the release selects to the line the pointer was shown over,
+      // in the frame drawn last, whose lines the paint kept.
+      const shown = current.drawn ?? area;
+      if (shown && !current.spanned && !clicked) dragTo(shown, current, event);
+      if (!current.drawn && area && frameRef.current) {
+        capture(area, frameRef.current);
+      }
       let gesture = MouseSelectionGesture.Drag;
       if (current.spanned) {
         gesture =
@@ -518,7 +541,13 @@ function createSelectionControls(
       const kind = selection?.area ?? press?.area;
       const area = kind === undefined ? undefined : areas.get(kind);
       if (!area) return;
-      if (press) capture(area, { cells, x: box.x, y: box.y });
+      if (press) {
+        capture(area, { cells, x: box.x, y: box.y });
+        press.drawn = area;
+      }
+      // While a held drag scrolls the area under a pointer at rest, the line
+      // under it is the one this frame draws there, which a release copies to.
+      if (press && scroll) dragTo(area, press, press.last);
       const span = selection && getSpan(area, selection);
       if (!span) return;
       paintMouseSelection(

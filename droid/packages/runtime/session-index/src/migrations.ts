@@ -28,6 +28,7 @@ import { SQL_MIGRATIONS } from './migrations.generated';
 const BACKFILLS: Partial<Record<number, readonly BackfillSource[]>> = {
   5: [BackfillSource.SummaryLine],
   8: [BackfillSource.Transcript],
+  10: [BackfillSource.Transcript],
 };
 
 export const CACHE_MIGRATIONS = orderedMigrations(

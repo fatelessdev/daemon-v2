@@ -8,6 +8,7 @@ import { logInfo, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 import { promisePool } from '@factory/utils/promise';
+import { compareTranscriptCopies } from '@factory/utils/session';
 import {
   SESSION_SEARCH_TREE_MAX_DEPTH,
   SESSION_SEARCH_TREE_MAX_SESSIONS,
@@ -324,13 +325,7 @@ function preferred(
   const leftUsable = left.unusableSummary === undefined;
   const rightUsable = right.unusableSummary === undefined;
   if (leftUsable !== rightUsable) return leftUsable ? left : right;
-  if (left.transcriptSize !== right.transcriptSize) {
-    return left.transcriptSize > right.transcriptSize ? left : right;
-  }
-  if (left.transcriptMtimeMs !== right.transcriptMtimeMs) {
-    return left.transcriptMtimeMs > right.transcriptMtimeMs ? left : right;
-  }
-  return left.transcriptPath < right.transcriptPath ? left : right;
+  return compareTranscriptCopies(left, right) < 0 ? left : right;
 }
 
 /**

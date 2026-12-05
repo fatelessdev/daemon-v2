@@ -1,6 +1,7 @@
 import { basename } from 'path';
 
 import {
+  DROID_TOOL_NAMES,
   TOOL_LLM_ID_APPLY_PATCH,
   TOOL_LLM_ID_ASK_USER,
   TOOL_LLM_ID_CREATE,
@@ -42,11 +43,13 @@ import {
   ToolSummaryKey,
 } from '@factory/utils/toolCallGrouping';
 
-import { getNeverRunReason } from '@/components/toolHeaderState';
+import { CallStopKind } from '@/components/enums';
+import { getCallStop, getHookStopText } from '@/components/toolHeaderState';
 import {
   getFileChangeDiffStats,
   getFileChangePresentation,
 } from '@/components/tools/file-change/utils';
+import type { CallStop } from '@/components/types';
 import { MessageType, ToolCallStatus } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
 import { getI18n } from '@/i18n';
@@ -67,6 +70,7 @@ import {
   ToolCallOutcome,
   ToolRowTone,
   ToolRunClauseKind,
+  ToolRunClauseTense,
   ToolSummaryMergeClass,
 } from '@/utils/enums';
 import {
@@ -84,6 +88,7 @@ import {
   getBuiltInNetworkToolInputPreview,
   getNamespacedToolName,
 } from '@/utils/tool-display';
+import { asSearchExecution } from '@/utils/toolGrouping';
 import {
   getCallState,
   isLiveToolExecutionForTranscript,
@@ -109,6 +114,7 @@ import type { ShellSearchDialect } from '@factory/utils/shell';
 import type {
   GroupableToolGroup,
   ToolCallSummaryGroup,
+  ToolSummaryDescriptor,
 } from '@factory/utils/toolCallGrouping';
 
 type TranscriptItem = HistoryMessage | ToolExecution;
@@ -765,7 +771,7 @@ function isUnsummarizedExecuteDone(call: ToolExecution): boolean {
   return (
     call.toolInput?.summary === undefined &&
     !isLiveToolExecutionForTranscript(call) &&
-    (call.result !== undefined || getNeverRunReason(call) !== undefined)
+    (call.result !== undefined || getCallStop(call) !== undefined)
   );
 }
 
@@ -1121,7 +1127,7 @@ function readCallFailure(call: ToolExecution): CallFailure {
   const execute = call.toolName === TOOL_LLM_ID_EXECUTE;
   const code = execute ? getExecuteExitCode(text) : null;
   // A call that never ran gives its reason in its tail.
-  if (!isCallFailed(call) || getNeverRunReason(call) !== undefined) {
+  if (!isCallFailed(call) || getCallStop(call) !== undefined) {
     return { code, line: undefined, riskDenied: false };
   }
   if (execute && isExecuteMissingRiskParamsRejection(text)) {
@@ -1179,13 +1185,19 @@ function getCallFailure(call: ToolExecution): CallFailure {
   return failure;
 }
 
+/** The exit code a failed command's label gives, if any. */
+function getFailedExitCode(call: ToolExecution): number | undefined {
+  if (call.toolName !== TOOL_LLM_ID_EXECUTE) return undefined;
+  const { code } = getCallFailure(call);
+  // A command that exited 0 failed by policy, as a sandbox denial, which its
+  // reason gives; the code explains nothing.
+  return code === null || code === 0 ? undefined : code;
+}
+
 /** What a failed call's row ends with: a command's exit code, where it gave one. */
 export function getFailedTail(call: ToolExecution): string {
   if (call.toolName === TOOL_LLM_ID_EXECUTE) {
-    const { code } = getCallFailure(call);
-    // A command that exited 0 failed by policy, as a sandbox denial, which
-    // its reason gives; the code explains nothing.
-    return getExecuteFailedLabel(code === 0 ? null : code);
+    return getExecuteFailedLabel(getFailedExitCode(call) ?? null);
   }
   return FILE_EDIT_TOOL_NAMES.has(call.toolName)
     ? t('common:toolSummary.errorEditingFile')
@@ -1258,16 +1270,34 @@ function callStateTail(
   state: ToolCallState,
   pendingPermissionToolIds: ReadonlySet<string> | undefined
 ): ToolRowSegment[] {
+  const stop = getCallStop(call);
+  // A hook's stop is no failure, in whatever state the call settled.
+  if (stop?.kind === CallStopKind.HookStop) {
+    return [
+      {
+        text: `  ${getHookStopText(stop.reason, 'tail')}`,
+        tone: ToolRowTone.Muted,
+      },
+    ];
+  }
   switch (state) {
     case ToolCallState.Failed: {
       // A call that never ran is no failure: it gives the reason it holds.
-      const neverRun = getNeverRunReason(call);
       const reason =
-        neverRun === undefined ? '' : describeNeverRunReason(call, neverRun);
+        stop?.kind === CallStopKind.Rejected
+          ? describeNeverRunReason(call, stop.reason)
+          : '';
+      const code = reason ? undefined : getFailedExitCode(call);
       return [
         {
           text: `  ${reason || getFailedTail(call)}`,
           tone: ToolRowTone.Error,
+          keep: true,
+          ...(code === undefined
+            ? {}
+            : {
+                short: `  ${t('common:missionControl.compactOutcome.exitCode', { code })}`,
+              }),
         },
       ];
     }
@@ -1308,6 +1338,16 @@ function editsDiffStat(calls: readonly ToolExecution[]): ToolRowSegment[] {
 }
 
 /** A call's rows: one, or one for each file of a patch. */
+/**
+ * A command's summary is the model's; a failed one also shows what ran,
+ * unless the summary already is the command.
+ */
+function failedCommandDetail(call: ToolExecution): string {
+  if (call.toolName !== TOOL_LLM_ID_EXECUTE || !isCallFailed(call)) return '';
+  const command = cleanText(getStringInput(call.toolInput, 'command') ?? '');
+  return command === getExecuteSummary(call) ? '' : command;
+}
+
 function describeCallRows(
   call: ToolExecution,
   context: ToolSummaryRowContext
@@ -1353,12 +1393,7 @@ function describeCallRows(
   }
 
   const url = getFetchedUrl(call);
-  // A command's summary is the model's; a failed one shows what ran.
-  const command =
-    call.toolName === TOOL_LLM_ID_EXECUTE && isCallFailed(call)
-      ? cleanText(getStringInput(call.toolInput, 'command') ?? '')
-      : '';
-  const detail = url === undefined ? command : cleanText(url);
+  const detail = url === undefined ? failedCommandDetail(call) : cleanText(url);
   const segments: ToolRowSegment[] = [
     { text: getCallTag(call), tone: ToolRowTone.Action, bold: true, shimmer },
     ...(title
@@ -1367,8 +1402,16 @@ function describeCallRows(
           { text: title, tone: ToolRowTone.Text, fit: url === undefined },
         ]
       : []),
-    ...(detail && (url !== undefined || detail !== getExecuteSummary(call))
-      ? [{ text: `  ${detail}`, tone: ToolRowTone.Muted, fit: true }]
+    ...(detail
+      ? [
+          {
+            text: `  ${detail}`,
+            tone: ToolRowTone.Muted,
+            fit: true,
+            // A command is extra to the call's title; a URL is what it names.
+            ...(url === undefined ? { short: '' } : {}),
+          },
+        ]
       : []),
     ...editsDiffStat([call]),
     ...tail,
@@ -1376,28 +1419,110 @@ function describeCallRows(
   return [{ indent: TOOL_SUMMARY_ROW_INDENT, segments }];
 }
 
-/** A group's calls and thoughts, one muted row each, as its live preview lists them. */
+/** The rows a step's row merged, or a call site's calls, each its own row. */
+export function ownRows(
+  row: ToolSummaryRowModel
+): RowOf<ToolSummaryRowModel>[] {
+  if (row.kind === 'block') return row.rows;
+  return row.kind === 'site' ? row.calls.map(callRow) : [];
+}
+
+/**
+ * Of the calls in `items`, a group's settled commands that each ran one
+ * search, by id, as the Grep, Glob or LS call the grouping read it as, the
+ * way scrollback's Expanded rows draw it. A command that ran several searches
+ * stays the command, as does one its search reads apart from: the header
+ * counts the command's outcome, and an older search that found nothing failed
+ * as a command.
+ */
+export function getListedSearches(
+  row: ToolSummaryRowModel,
+  items: readonly TranscriptItem[]
+): ReadonlyMap<string, ToolExecution> {
+  const searches = new Map<string, ToolExecution>();
+  // A running group previews only its newest calls, so only those are read.
+  const shown = new Set<string>();
+  for (const item of items) {
+    if (isToolExecution(item)) shown.add(item.id);
+  }
+  if (shown.size === 0) return searches;
+  const labelCalls =
+    row.kind === 'exploration'
+      ? row.labelCalls
+      : ownRows(row).flatMap(({ row: own }) =>
+          own.kind === 'exploration' ? own.labelCalls : []
+        );
+  const callsPerExecution = new Map<string, number>();
+  for (const { execution } of labelCalls) {
+    if (!shown.has(execution.id)) continue;
+    callsPerExecution.set(
+      execution.id,
+      (callsPerExecution.get(execution.id) ?? 0) + 1
+    );
+  }
+  for (const call of labelCalls) {
+    const { execution } = call;
+    if (
+      call.name === execution.toolName ||
+      callsPerExecution.get(execution.id) !== 1 ||
+      isLiveToolExecutionForTranscript(execution) ||
+      (call.isError === true) !== (execution.isError === true)
+    ) {
+      continue;
+    }
+    searches.set(
+      execution.id,
+      asSearchExecution(execution, {
+        toolName: call.name,
+        input: call.input,
+        result:
+          typeof call.result === 'string' ? call.result : execution.result,
+        isError: call.isError === true,
+      })
+    );
+  }
+  return searches;
+}
+
+/**
+ * A group's calls and thoughts in `items`, one muted row each, each command
+ * in `searches` as its search. A failed search keeps its command's
+ * tail, which gives the exit code. With `ownTitles`, each call is titled as
+ * its own row titles it, as a folded group names its failed calls.
+ */
 export function describeToolSummaryItemRows(
   items: readonly TranscriptItem[],
-  context: ToolSummaryRowContext
+  context: ToolSummaryRowContext,
+  searches: ReadonlyMap<string, ToolExecution>,
+  ownTitles: boolean
 ): ToolRowLine[] {
   return items.map((item, index) => {
     let tag: string;
     let title: string;
+    let detail = '';
     let running: boolean;
     let tail: ToolRowSegment[] = [];
     if (isToolExecution(item)) {
-      tag = getCallTag(item);
-      ({ title } = getCallTitle(item, true));
-      running = isLiveToolExecutionForTranscript(item);
-      const state = getCallState(item);
-      const found = completedWithoutError(item, state)
-        ? describeExplorationOutcome(item)
-        : undefined;
+      const listed = searches.get(item.id) ?? item;
+      tag = getCallTag(listed);
+      ({ title } = getCallTitle(listed, !ownTitles));
+      if (ownTitles) detail = failedCommandDetail(listed);
+      running = isLiveToolExecutionForTranscript(listed);
+      const state = getCallState(listed);
+      // A shell search's output doesn't say whether it lists files or
+      // matching lines, so its search gets no count.
+      const found =
+        listed === item && completedWithoutError(listed, state)
+          ? describeExplorationOutcome(listed)
+          : undefined;
       tail = [
-        ...editsDiffStat([item]),
+        ...editsDiffStat([listed]),
         ...(found ? [{ text: `  ${found}`, tone: ToolRowTone.Muted }] : []),
-        ...callStateTail(item, state, context.pendingPermissionToolIds),
+        ...callStateTail(
+          state === ToolCallState.Failed ? item : listed,
+          state,
+          context.pendingPermissionToolIds
+        ),
       ];
     } else {
       running = item.isStreaming === true;
@@ -1435,13 +1560,23 @@ export function describeToolSummaryItemRows(
           tone: ToolRowTone.Muted,
         },
         { text: title, tone: ToolRowTone.Muted, fit: true },
+        ...(detail
+          ? [
+              {
+                text: `  ${detail}`,
+                tone: ToolRowTone.Muted,
+                fit: true,
+                short: '',
+              },
+            ]
+          : []),
         ...tail,
       ],
     };
   });
 }
 
-type ChipState = ToolCallState | ToolCallOutcome.Rejected;
+type ChipState = ToolCallState | ToolCallOutcome;
 type OutcomeState = ChipState;
 
 const STATE_CHIPS: Record<ChipState, { key: string; tone: ToolRowTone }> = {
@@ -1465,6 +1600,10 @@ const STATE_CHIPS: Record<ChipState, { key: string; tone: ToolRowTone }> = {
     key: 'common:toolSummary.countDone',
     tone: ToolRowTone.Muted,
   },
+  [ToolCallOutcome.HookStopped]: {
+    key: 'common:toolSummary.stoppedByHook',
+    tone: ToolRowTone.Muted,
+  },
   [ToolCallOutcome.Rejected]: {
     key: 'common:toolSummary.rejected',
     tone: ToolRowTone.Muted,
@@ -1478,28 +1617,38 @@ const STATE_CHIPS: Record<ChipState, { key: string; tone: ToolRowTone }> = {
 const OUTCOME_STATES: readonly ChipState[] = [
   ToolCallState.Failed,
   ToolCallState.Interrupted,
+  ToolCallOutcome.HookStopped,
   ToolCallOutcome.Rejected,
 ];
 
 /** A step row counts every state, so its header reads as its progress. */
 const STEP_STATES: readonly ChipState[] = [
   ...Object.values(ToolCallState),
+  ToolCallOutcome.HookStopped,
   ToolCallOutcome.Rejected,
 ];
 
 /**
  * The outcome a call in `state` counts toward, in every view's counts: one
- * that never ran but holds a reason was rejected, which is no failure.
+ * a hook stopped, or one rejected before it ran with a reason of its own,
+ * neither of which is a failure.
  */
 export function getOutcomeState(
   state: ToolCallState,
-  neverRunReason: string | undefined
+  stop: CallStop | undefined
 ): OutcomeState {
-  return neverRunReason ? ToolCallOutcome.Rejected : state;
+  switch (stop?.kind) {
+    case CallStopKind.HookStop:
+      return ToolCallOutcome.HookStopped;
+    case CallStopKind.Rejected:
+      return ToolCallOutcome.Rejected;
+    default:
+      return state;
+  }
 }
 
 function getCallOutcome(call: ToolExecution): OutcomeState {
-  return getOutcomeState(getCallState(call), getNeverRunReason(call));
+  return getOutcomeState(getCallState(call), getCallStop(call));
 }
 
 /**
@@ -1533,9 +1682,7 @@ function stateChips(
   states: readonly ChipState[]
 ): ToolRowSegment[] {
   return stateCounts(
-    calls.map((call) =>
-      getOutcomeState(getCallState(call), getNeverRunReason(call))
-    ),
+    calls.map((call) => getOutcomeState(getCallState(call), getCallStop(call))),
     states
   ).map(({ text, tone }) => ({ text: `  ${text}`, tone }));
 }
@@ -1564,26 +1711,89 @@ function joinClauses(
   return segments;
 }
 
+type ClauseTenseOf = (
+  kind: ToolRunClauseKind,
+  clauseCalls: readonly ToolExecution[]
+) => ToolRunClauseTense;
+
 /**
  * Adds a clause led by a verb: capitalized and bold when it leads the label,
  * lower case after another clause, and animated while it is the live one.
+ * An unrun clause has no verb, so `rest` drops the space it leads with.
  */
 function pushVerbClause(
   clauses: ToolRowSegment[][],
   verbs: { past: string; present: string },
-  present: boolean,
-  rest: ToolRowSegment[]
+  tense: ToolRunClauseTense,
+  [lead, ...more]: [ToolRowSegment, ...ToolRowSegment[]]
 ): void {
-  const first = clauses.length === 0;
-  const verb = t(
-    `common:toolSummary.${first ? '' : 'extra.'}${present ? verbs.present : verbs.past}`
-  );
-  clauses.push([
-    first || present
-      ? actionSegment(verb, present)
-      : { text: verb, tone: ToolRowTone.Text },
-    ...rest,
-  ]);
+  switch (tense) {
+    case ToolRunClauseTense.Unrun:
+      clauses.push([{ ...lead, text: lead.text.trimStart() }, ...more]);
+      return;
+    case ToolRunClauseTense.Past:
+    case ToolRunClauseTense.Present: {
+      const present = tense === ToolRunClauseTense.Present;
+      const first = clauses.length === 0;
+      const verb = t(
+        `common:toolSummary.${first ? '' : 'extra.'}${present ? verbs.present : verbs.past}`
+      );
+      clauses.push([
+        first || present
+          ? actionSegment(verb, present)
+          : { text: verb, tone: ToolRowTone.Text },
+        lead,
+        ...more,
+      ]);
+      return;
+    }
+    default:
+      assertNever(tense);
+  }
+}
+
+/** Counts a group's skills without the verb that says they loaded. */
+function withUnrunSkills(
+  descriptor: ToolSummaryDescriptor
+): ToolSummaryDescriptor {
+  return {
+    ...descriptor,
+    extras: descriptor.extras.map((phrase) =>
+      phrase.key === ToolSummaryKey.ExtraLoadedSkills ||
+      phrase.key === ToolSummaryKey.ExtraLoadingSkills
+        ? { key: ToolSummaryKey.Skills, count: phrase.count }
+        : phrase
+    ),
+  };
+}
+
+/** The lead of a Minimal exploration or connector clause in its tense. */
+function describeExplorationLead(
+  descriptor: ToolSummaryDescriptor,
+  { action, lead }: { action: string; lead: string },
+  tense: ToolRunClauseTense
+): ToolRowSegment[] {
+  switch (tense) {
+    case ToolRunClauseTense.Unrun:
+      // A provider's count lives in its verb, so an unrun one keeps it.
+      return [
+        {
+          text:
+            'providers' in descriptor.lead
+              ? `${t('common:toolSummary.actionsIn', { count: descriptor.action.count ?? 0 })} ${lead}`
+              : lead,
+          tone: ToolRowTone.Text,
+        },
+      ];
+    case ToolRunClauseTense.Past:
+    case ToolRunClauseTense.Present:
+      return [
+        actionSegment(action, tense === ToolRunClauseTense.Present),
+        { text: ` ${lead}`, tone: ToolRowTone.Text },
+      ];
+    default:
+      return assertNever(tense);
+  }
 }
 
 function getFileChangeClauseKind(
@@ -1602,16 +1812,20 @@ function getFileChangeClauseKind(
 function pushFileChangeClauses(
   clauses: ToolRowSegment[][],
   calls: readonly ToolExecution[],
-  activeKind: ToolRunClauseKind | undefined
+  tenseOf: ClauseTenseOf
 ): void {
   const edited = new Map<string, FileChangeEntry[]>();
   const created = new Map<string, FileChangeEntry[]>();
   const appliedEdits = new Set<string>();
   const appliedCreates = new Set<string>();
+  // A patch can both edit and create, so each clause has its own calls.
+  const editCalls = new Set<ToolExecution>();
+  const createCalls = new Set<ToolExecution>();
   for (const call of calls) {
     const state = getCallState(call);
     const completed = completedWithoutError(call, state);
     for (const entry of getFileChangeEntries(call)) {
+      (entry.created ? createCalls : editCalls).add(call);
       const bucket = entry.created ? created : edited;
       const entries = bucket.get(entry.path) ?? [];
       // A patch marks each file it missed; a running edit counts as applying,
@@ -1629,13 +1843,14 @@ function pushFileChangeClauses(
   const pushBucket = (
     bucket: Map<string, FileChangeEntry[]>,
     applied: ReadonlySet<string>,
+    bucketCalls: ReadonlySet<ToolExecution>,
     kind: ToolRunClauseKind,
     verbs: { past: string; present: string }
   ) => {
     if (bucket.size === 0) return;
     const entries = [...bucket.values()].flat();
     const done = applied.size;
-    pushVerbClause(clauses, verbs, activeKind === kind, [
+    pushVerbClause(clauses, verbs, tenseOf(kind, [...bucketCalls]), [
       {
         text: ` ${
           done === bucket.size
@@ -1650,11 +1865,11 @@ function pushFileChangeClauses(
       ),
     ]);
   };
-  pushBucket(edited, appliedEdits, ToolRunClauseKind.Edit, {
+  pushBucket(edited, appliedEdits, editCalls, ToolRunClauseKind.Edit, {
     past: 'edited',
     present: 'editing',
   });
-  pushBucket(created, appliedCreates, ToolRunClauseKind.Create, {
+  pushBucket(created, appliedCreates, createCalls, ToolRunClauseKind.Create, {
     past: 'created',
     present: 'creating',
   });
@@ -1665,10 +1880,9 @@ function describeEditHeader(
   active: boolean
 ): ToolRowSegment[] {
   const clauses: ToolRowSegment[][] = [];
-  pushFileChangeClauses(
-    clauses,
-    calls,
-    active ? getFileChangeClauseKind(calls) : undefined
+  const activeKind = active ? getFileChangeClauseKind(calls) : undefined;
+  pushFileChangeClauses(clauses, calls, (kind) =>
+    kind === activeKind ? ToolRunClauseTense.Present : ToolRunClauseTense.Past
   );
   return joinClauses(clauses, getLocale());
 }
@@ -1904,14 +2118,6 @@ export function isToolSummaryRowActive(
   return live && (growing || items.some(isLiveTranscriptItem));
 }
 
-/** The rows a step's row merged, or a call site's calls, each its own row. */
-export function ownRows(
-  row: ToolSummaryRowModel
-): RowOf<ToolSummaryRowModel>[] {
-  if (row.kind === 'block') return row.rows;
-  return row.kind === 'site' ? row.calls.map(callRow) : [];
-}
-
 /**
  * A row's header with the lines `ended` lists under it on a lane,
  * so it reads as it prints; the last line closes the lane. A line's mark is
@@ -1978,7 +2184,7 @@ export function getToolSummaryRowMembers(
  * or call-site row previews none, so it is never taller than the rows it
  * merges.
  */
-function getToolSummaryRowPreview(
+export function getToolSummaryRowPreview(
   row: Exclude<ToolSummaryRowModel, { kind: 'thinking' | 'call' }>,
   items: readonly TranscriptItem[]
 ): readonly TranscriptItem[] {
@@ -2101,7 +2307,12 @@ export function describeToolSummaryRow(
   const preview = getToolSummaryRowPreview(row, items);
   return [
     ...lines,
-    ...describeToolSummaryItemRows(preview, context).flatMap((line, index) => {
+    ...describeToolSummaryItemRows(
+      preview,
+      context,
+      getListedSearches(row, preview),
+      false
+    ).flatMap((line, index) => {
       const item = preview[index];
       const reason =
         item && isToolExecution(item)
@@ -2304,6 +2515,17 @@ class ToolRunTally {
 
   lastKind: ToolRunClauseKind | undefined;
 
+  /** The kind of the latest group with a call that has started running. */
+  lastRunningKind: ToolRunClauseKind | undefined;
+
+  awaitingReview = false;
+
+  private readonly isAwaiting: (call: ToolExecution) => boolean;
+
+  constructor(isAwaiting: (call: ToolExecution) => boolean) {
+    this.isAwaiting = isAwaiting;
+  }
+
   addRow(row: ToolKindRowModel): void {
     switch (row.kind) {
       case 'thinking':
@@ -2345,6 +2567,13 @@ class ToolRunTally {
   ): void {
     this.calls.push(...calls);
     this.lastKind = kind;
+    for (const call of calls) {
+      if (this.isAwaiting(call)) {
+        this.awaitingReview = true;
+      } else if (call.status === ToolCallStatus.Executing) {
+        this.lastRunningKind = kind;
+      }
+    }
     switch (kind) {
       case ToolRunClauseKind.Exploration:
         this.exploration.push(...(labelCalls ?? calls.map(toGroupableCall)));
@@ -2454,39 +2683,76 @@ function countText(key: string, count: number): ToolRowSegment {
  * summed across the run's groups, so the noun rule applies to the sum, and
  * clauses keep a fixed order: exploration, subagents, checks, edits, creates,
  * commands, then anything else. Only the clause of the group that can still
- * grow reads in the present tense. Failures share one chip at the end, which
- * names the failed calls.
+ * grow reads in the present tense. While a call waits for review the run
+ * cannot grow, so the present tense goes to the latest call that has started,
+ * and a clause whose calls have not started, waiting for review or queued
+ * behind it, has no verb. Failures share one chip at the end, which names the
+ * failed calls.
  */
 export function describeToolRun(
   rows: readonly ToolKindRowModel[],
   context: ToolSummaryRowContext
 ): ToolRunLine | null {
-  const tally = new ToolRunTally();
+  const awaiting = (call: ToolExecution) =>
+    isAwaitingReview(call, context.pendingPermissionToolIds);
+  const tally = new ToolRunTally(awaiting);
   rows.forEach((row) => tally.addRow(row));
-  const activeKind = context.active ? tally.lastKind : undefined;
+  const presentKind = tally.awaitingReview
+    ? tally.lastRunningKind
+    : tally.lastKind;
+  const activeKind = context.active ? presentKind : undefined;
   const isPresent = (kind: ToolRunClauseKind) => activeKind === kind;
+  // A batch dispatches only once its reviews end, so its other calls queue.
+  const unstarted = (call: ToolExecution) =>
+    awaiting(call) || call.status === ToolCallStatus.Pending;
+  const tenseOf: ClauseTenseOf = (kind, calls) => {
+    if (tally.awaitingReview && calls.length > 0 && calls.every(unstarted)) {
+      return ToolRunClauseTense.Unrun;
+    }
+    return isPresent(kind)
+      ? ToolRunClauseTense.Present
+      : ToolRunClauseTense.Past;
+  };
   const locale = getLocale();
   const clauses: ToolRowSegment[][] = [];
 
   if (tally.exploration.length > 0) {
-    const present = isPresent(ToolRunClauseKind.Exploration);
+    // The lead and the skill count each read in the tense of their own calls:
+    // a finished Read beside a connector action says nothing of the action.
+    const callsOf = (match: (call: ToolSummaryGroupableCall) => boolean) =>
+      uniqueExecutions(tally.exploration.filter(match));
+    const isSkill = (call: ToolSummaryGroupableCall) =>
+      call.name === DROID_TOOL_NAMES.Skill;
+    const connectorCalls = callsOf((call) =>
+      isConnectorOrMcpToolName(call.name)
+    );
+    const skillCalls = callsOf(isSkill);
+    const searchCalls = callsOf(
+      (call) => !isSkill(call) && !isConnectorOrMcpToolName(call.name)
+    );
+    const tense = tenseOf(
+      ToolRunClauseKind.Exploration,
+      [connectorCalls, searchCalls, skillCalls].find(
+        (calls) => calls.length > 0
+      ) ?? []
+    );
     const descriptor = describeToolSummaryGroup({
       toolCalls: tally.exploration,
       thinkingCount: tally.thinkingCount,
-      isActive: present,
+      isActive: tense === ToolRunClauseTense.Present,
       countReadsAsFiles: true,
     });
     if (descriptor) {
-      const { action, lead, extras } = renderToolSummaryPhrases(
-        descriptor,
+      const skillsUnrun =
+        tenseOf(ToolRunClauseKind.Exploration, skillCalls) ===
+        ToolRunClauseTense.Unrun;
+      const phrases = renderToolSummaryPhrases(
+        skillsUnrun ? withUnrunSkills(descriptor) : descriptor,
         translateSummary,
         locale
       );
-      clauses.push([
-        actionSegment(action, present),
-        { text: ` ${lead}`, tone: ToolRowTone.Text },
-      ]);
-      for (const extra of extras) {
+      clauses.push(describeExplorationLead(descriptor, phrases, tense));
+      for (const extra of phrases.extras) {
         clauses.push([{ text: extra, tone: ToolRowTone.Text }]);
       }
     }
@@ -2497,7 +2763,7 @@ export function describeToolRun(
     pushVerbClause(
       clauses,
       { past: 'ran', present: 'running' },
-      isPresent(ToolRunClauseKind.SubagentGroup),
+      tenseOf(ToolRunClauseKind.SubagentGroup, tally.groupedSubagents),
       [{ text: ` ${formatList(types, locale)}`, tone: ToolRowTone.Text }]
     );
   }
@@ -2518,18 +2784,18 @@ export function describeToolRun(
     pushVerbClause(
       clauses,
       { past: 'checkedOn', present: 'checkingOn' },
-      isPresent(ToolRunClauseKind.TaskCheck),
+      tenseOf(ToolRunClauseKind.TaskCheck, [...tally.checks.values()]),
       [countText('subagents', tally.checks.size)]
     );
   }
 
-  pushFileChangeClauses(clauses, tally.fileChanges, activeKind);
+  pushFileChangeClauses(clauses, tally.fileChanges, tenseOf);
 
   if (tally.commands.length > 0) {
     pushVerbClause(
       clauses,
       { past: 'ran', present: 'running' },
-      isPresent(ToolRunClauseKind.Command),
+      tenseOf(ToolRunClauseKind.Command, tally.commands),
       [countText('commands', tally.commands.length)]
     );
   }
@@ -2537,7 +2803,7 @@ export function describeToolRun(
     pushVerbClause(
       clauses,
       { past: 'fetched', present: 'fetching' },
-      isPresent(ToolRunClauseKind.Fetch),
+      tenseOf(ToolRunClauseKind.Fetch, tally.fetches),
       [countText('pages', tally.fetches.length)]
     );
   }
@@ -2545,7 +2811,7 @@ export function describeToolRun(
     pushVerbClause(
       clauses,
       { past: 'used', present: 'using' },
-      isPresent(ToolRunClauseKind.Other),
+      tenseOf(ToolRunClauseKind.Other, tally.others),
       [countText('tools', tally.others.length)]
     );
   }

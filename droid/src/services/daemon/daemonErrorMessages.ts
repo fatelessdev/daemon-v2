@@ -12,21 +12,28 @@ import {
 } from '@factory/daemon-sdk/session';
 import { isAuthenticationError } from '@factory/droid-core/llms/errors';
 import {
+  CredentialRefusalErrorDataSchema,
   InternalErrorDataSchema,
+  JsonRpcErrorCode,
   JsonRpcInternalErrorReason,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { EnvironmentVariable } from '@factory/environment';
 import { assertNever, findErrorCause } from '@factory/utils/errors';
-import { isDaemonSessionLimitRefusal } from '@factory/utils/session';
+import {
+  getSessionInUseRefusal,
+  isDaemonSessionLimitRefusal,
+} from '@factory/utils/session';
 
 import { getI18n } from '@/i18n';
 import {
+  credentialRefusalMessage,
   expiredLoginMessage,
   invalidApiKeyMessage,
   notAuthenticatedMessage,
 } from '@/i18n/authMessages';
 import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
 import { FailedSendState } from '@/services/daemon/enums';
+import { sessionInUseMessage } from '@/services/daemon/sessionHostExclusion';
 import {
   MachineKind,
   MachineReadinessFailureReason,
@@ -44,9 +51,13 @@ function appMessage(key: string, fallback: string): string {
  *
  * A connection attempt reports its own reason, but once the daemon connection
  * is already established the auth check happens on the token lookup instead and
- * surfaces as a bare `AuthenticationError` (CLI-1483).
+ * surfaces as a bare `AuthenticationError` (CLI-1483). A session worker that
+ * refused the credential it started on says why in `error.data.reason`. The
+ * text is written here from that reason: the worker's own message is in the
+ * worker's language, which can differ from this TUI's (project or runtime
+ * settings, another machine).
  */
-function getAuthenticationFailureMessage(error: unknown): string | null {
+export function getAuthenticationFailureMessage(error: unknown): string | null {
   if (error instanceof ConnectionFailureError) {
     switch (error.reason) {
       case ConnectionFailureReason.NoToken:
@@ -58,6 +69,15 @@ function getAuthenticationFailureMessage(error: unknown): string | null {
       default:
         return null;
     }
+  }
+
+  if (
+    error instanceof JsonRpcRequestError &&
+    error.error.code === JsonRpcErrorCode.AUTHENTICATION_ERROR
+  ) {
+    const reason = CredentialRefusalErrorDataSchema.safeParse(error.error.data)
+      .data?.reason;
+    if (reason) return credentialRefusalMessage(reason);
   }
 
   return isAuthenticationError(error) ? notAuthenticatedMessage() : null;
@@ -210,6 +230,16 @@ export function getSessionCreationErrorMessage(error: unknown): string {
       'Failed to create session. Check the logs for details.'
     )
   );
+}
+
+/**
+ * What the user is told about a daemon's refusal of a session another
+ * process on its machine hosts: which process that is. Undefined for any
+ * other error.
+ */
+export function getSessionInUseMessage(error: unknown): string | undefined {
+  const refusal = getSessionInUseRefusal(error);
+  return refusal ? sessionInUseMessage(refusal.holder) : undefined;
 }
 
 /** Why a settings change did not land, such as the organization's model policy. */

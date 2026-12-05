@@ -90,7 +90,7 @@ export class DroidScreenSwitches {
    * were abandoned after it, such as with Esc; either way that switch
    * doesn't end the picking.
    */
-  isLastOpenSuperseded(): boolean {
+  private isLastOpenSuperseded(): boolean {
     return (
       this.newestPending() !== undefined ||
       this.openedPick <= this.abandonedThrough
@@ -201,7 +201,18 @@ export class DroidScreenSwitches {
    */
   switchTo(request: DroidScreenSwitchRequest): Promise<boolean> {
     if (this.abandoning > 0) return Promise.resolve(false);
-    return this.start(request, false);
+    const opened = this.start(request, false);
+    // A pick of a session still loading joins its switch and takes over its
+    // place among picks, so only the newest caller of a shared switch won.
+    const pick = this.latestPick;
+    const { onWon } = request;
+    if (!onWon) return opened;
+    return opened.then((shown) => {
+      if (shown && this.openedPick === pick && !this.isLastOpenSuperseded()) {
+        onWon();
+      }
+      return shown;
+    });
   }
 
   /**

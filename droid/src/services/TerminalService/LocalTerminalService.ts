@@ -154,6 +154,11 @@ watch_owner() {
     sleep 2 &
     wait "$!"
   done
+  # TERM first, as for a background command: a Git that is killed outright
+  # leaves its lock files behind. The trap above would end this watcher on it.
+  trap '' TERM
+  kill -TERM -- -$$ 2>/dev/null
+  sleep 1
   kill -KILL -- -$$ 2>/dev/null || true
 }
 

@@ -26,6 +26,7 @@ import {
   McpOAuthVaultConnectDelivery,
   McpOAuthVaultConnectionStatus,
   McpOAuthVaultIneligibleReason,
+  McpOAuthVaultServerOrigin,
 } from './enums';
 
 /**
@@ -77,15 +78,30 @@ const McpOAuthVaultServerStatusResponseSchema = z.object({
   reason: IneligibleReasonReadSchema,
   /** When the stored access token expires. */
   accessExpiresAt: TimestampReadSchema,
+  /** Absent from a Prem that lists only organization servers. */
+  origin: z.nativeEnum(McpOAuthVaultServerOrigin).optional().catch(undefined),
 });
 
-/** The caller's own connection to each organization MCP server. */
+/**
+ * The caller's own connection to each server in their catalog: the
+ * organization servers and their user servers (cloud).
+ */
 export const McpOAuthVaultStatusListResponseSchema = z.object({
   servers: readableListSchema(McpOAuthVaultServerStatusResponseSchema),
 });
 
+/** `includePersonal=true` adds the member's user servers (cloud). */
+export const McpOAuthVaultServersQuerySchema = z.object({
+  includePersonal: z.string().optional(),
+});
+
 export const McpOAuthVaultConnectStartRequestSchema = z.object({
   serverName: ServerNameRequestSchema,
+  /**
+   * The server URL the caller showed. Prem refuses the connect when its
+   * catalog now has another URL under the name. Older clients omit it.
+   */
+  serverUrl: ServerUrlRequestSchema.optional(),
   /**
    * The web callback page URL of the caller's deployment. Prem refuses a URI
    * it does not allow and later exchanges the code with this exact URI.
@@ -203,6 +219,15 @@ const ScopeRequestSchema = z
 /** The path of one organization server's client; `serverKey` is the server name. */
 export const McpOAuthClientParamsSchema = z.object({
   serverKey: ServerNameRequestSchema,
+});
+
+/**
+ * The server URL the admin saw with the server name. A save or remove is
+ * refused once the catalog lists another URL for that name, so a client
+ * meant for one provider never lands on its replacement.
+ */
+export const McpOAuthClientQuerySchema = z.object({
+  serverUrl: ServerUrlRequestSchema,
 });
 
 /**

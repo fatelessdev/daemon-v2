@@ -38,6 +38,7 @@ import type { MetricLabels } from '@factory/logging/metrics/types';
 const SESSION_START_METHODS: ReadonlySet<string> = new Set([
   DroidServerMethod.INITIALIZE_SESSION,
   DroidServerMethod.LOAD_SESSION,
+  DroidServerMethod.LOAD_SESSION_PAGE,
 ]);
 const SessionIdentitySchema = InitializeSessionResultSchema.pick({
   sessionId: true,
@@ -425,7 +426,10 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
       SESSION_START_METHODS.has(message.method)
     ) {
       this.sessionStartRequest = { id: message.id, method: message.method };
-      if (message.method === DroidServerMethod.LOAD_SESSION) {
+      if (
+        message.method === DroidServerMethod.LOAD_SESSION ||
+        message.method === DroidServerMethod.LOAD_SESSION_PAGE
+      ) {
         // The load response carries no top-level sessionId, so keep the
         // validated ID from the request for telemetry attribution.
         const load = LoadSessionRequestParamsSchema.safeParse(message.params);

@@ -9,6 +9,7 @@ import { QueuePlacement } from '@factory/droid-sdk-core/protocol/droid';
 import {
   type ContentBlock,
   type FactoryDroidMessage,
+  MessageContentBlockType,
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logWarn } from '@factory/logging';
@@ -287,6 +288,40 @@ export function planPromptOwnedRowId({
     const id = promptOwnedRowId(baseId, revision);
     if (!isTaken(id)) return id;
   }
+}
+
+/**
+ * The id this turn writes a prompt's `event` hook context under, planned as
+ * {@link planPromptOwnedRowId} plans: a revision is superseded by a later
+ * prompt's hook row or compaction's SessionStart row, since hook output is
+ * not planned and the newer stands.
+ */
+export function planHookContextRowId({
+  userMessageId,
+  event,
+  text,
+  retained,
+  isTaken,
+}: {
+  userMessageId: string;
+  event: (typeof HOOK_CONTEXT_EVENTS)[number];
+  text: string;
+  retained: readonly FactoryDroidMessage[];
+  isTaken: (id: string) => boolean;
+}): string | undefined {
+  const promptOwnedIds = promptOwnedRowIds(userMessageId);
+  return planPromptOwnedRowId({
+    baseId: hookContextMessageId(userMessageId, event),
+    blocks: [{ type: MessageContentBlockType.Text, text }],
+    retained,
+    superseded: (_, after) =>
+      after.some(
+        (row) =>
+          (isHookContextRow(row) && !isPromptOwnedRow(row, promptOwnedIds)) ||
+          isCompactionContextRow(row)
+      ),
+    isTaken,
+  });
 }
 
 /**

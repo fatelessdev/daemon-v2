@@ -732,6 +732,9 @@ export async function authenticateUser(
       userId: clientUser.userId,
       orgId: clientUser.orgId,
       apiKey: credential,
+      ...(clientUser.principalKind && {
+        principalKind: clientUser.principalKind,
+      }),
       ...(attributedTo && { attributedTo }),
     };
   }

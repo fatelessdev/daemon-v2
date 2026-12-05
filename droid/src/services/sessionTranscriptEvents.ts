@@ -15,6 +15,7 @@ import {
   type MessageReactionEvent,
 } from '@factory/common/session';
 import { SessionSummaryEventSchema } from '@factory/common/session/summary';
+import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import { type ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
   applyMessageReactionChange,
@@ -1038,10 +1039,15 @@ export async function readLastTranscriptRecord<T extends { type: string }>({
 function toAgentTurnOutcomeEvent(
   persisted: AgentTurnOutcomeRecord
 ): AgentTurnOutcomeEvent {
+  const reason = toKnownAgentTurnCompletionReason(persisted.reason);
   const base = {
     type: persisted.type,
     turnId: persisted.turnId,
-    reason: toKnownAgentTurnCompletionReason(persisted.reason),
+    reason,
+    ...(reason === AgentTurnCompletionReason.ModelUsageExhausted &&
+      persisted.usageLimit !== undefined && {
+        usageLimit: persisted.usageLimit,
+      }),
   };
   switch (persisted.resultKind) {
     case 'structured':

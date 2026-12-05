@@ -106,12 +106,17 @@ export function ServerListView({
       const sourceLabel =
         entry.server.source === SettingsLevel.Org
           ? t('mcpViews.serverList.orgBadge')
-          : entry.server.isManaged
-            ? t('mcpViews.serverList.projectBadge')
-            : '';
+          : entry.server.isUserCloud
+            ? t('mcpViews.cloudBadge')
+            : entry.server.isManaged
+              ? t('mcpViews.serverList.projectBadge')
+              : '';
+      const overrideLabel = entry.server.overridesUserCloudServer
+        ? t('mcpViews.serverList.overridesUserCloudBadge')
+        : '';
       labelByEntryIndex.set(
         index,
-        `${entry.server.displayName ?? entry.server.name}${sourceLabel}`
+        `${entry.server.displayName ?? entry.server.name}${sourceLabel}${overrideLabel}`
       );
     }
   });

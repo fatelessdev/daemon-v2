@@ -9,7 +9,10 @@ import {
   fetchConnectorToolsCatalog,
   fetchConnectorToolsRevision,
 } from '@/tools/executors/client/connectors/client';
-import { ConnectorCatalogOwner } from '@/tools/executors/client/connectors/connector-catalog-owner';
+import {
+  ConnectorCatalogOwner,
+  readConnectorCatalogClock,
+} from '@/tools/executors/client/connectors/connector-catalog-owner';
 import {
   ConnectorCatalogCacheStatus,
   ConnectorCatalogWaitOutcome,
@@ -96,6 +99,26 @@ interface ConnectorToolsSelection {
    * nothing, including the live catalog a disk-ahead answer ran ahead of.
    */
   sequence: number;
+  /**
+   * The {@link readConnectorCatalogClock} reading of the newest work that has
+   * claimed this selection. A reset claims it as it happens, and a seed as of
+   * its listing's dispatch, so work sent earlier does not count as newer for
+   * answering first.
+   */
+  claimedAt: number;
+  /**
+   * The {@link readConnectorCatalogClock} reading of the newest work that
+   * claimed each backend's listings without claiming the selection. A catalog
+   * publication the backend confirmed claims them as of when the request that
+   * confirmed it was sent: it can land after a hook moved connectors to
+   * another backend, whose listings it is not newer than. An invalidation
+   * that spoke for a backend while another was in effect claims them as it
+   * lands: a listing already sent to the backend in effect lists other
+   * connections than it speaks for. A listing sent to its backend before
+   * either is still older, should the agent return to that backend before
+   * the listing answers.
+   */
+  backendClaims: Map<string, number>;
   turnResolutions: Map<string, ConnectorToolsTurnResolution>;
   /**
    * Backends whose catalog an invalidation declared stale while this agent
@@ -115,16 +138,51 @@ function createSelection(): ConnectorToolsSelection {
     scopeResolution: null,
     generation: 0,
     sequence: 0,
+    claimedAt: 0,
+    backendClaims: new Map(),
     turnResolutions: new Map(),
     staleBackends: new Set(),
   };
 }
 
+/**
+ * Publishes a catalog resolution's answer into `selection`. An answer the
+ * backend confirmed (see {@link ConnectorCatalogResolution.confirmedAt})
+ * claims that backend's listings as of when the request that confirmed it
+ * was sent (see `backendClaims`): a listing dispatched to it before then is
+ * older, and one dispatched after it is newer, even when it answers after
+ * this publication lands. A listing another backend answers is neither: a
+ * hook can move connectors while the request is in flight. Any other answer
+ * claims nothing, so a listing that answers after it still replaces what it
+ * published: an uncacheable listing may be partial (a connector's listing can
+ * fail while the rest answer), and a replay of a catalog confirmed earlier
+ * says nothing of apps connected since.
+ */
+function publishSelectedTools(
+  selection: ConnectorToolsSelection,
+  resolvedTools: SelectedConnectorTools | null,
+  confirmedAt: number | undefined
+): void {
+  selection.resolvedTools = resolvedTools;
+  if (resolvedTools !== null && confirmedAt !== undefined) {
+    const { backend } = resolvedTools;
+    selection.backendClaims.set(
+      backend,
+      Math.max(selection.backendClaims.get(backend) ?? 0, confirmedAt)
+    );
+  }
+}
+
+/** A null `claimedAt` fences the selection's work without claiming it. */
 function resetSelection(
   selection: ConnectorToolsSelection,
-  resolvedTools: SelectedConnectorTools | null | undefined
+  resolvedTools: SelectedConnectorTools | null | undefined,
+  claimedAt: number | null = readConnectorCatalogClock()
 ): void {
   selection.generation += 1;
+  if (claimedAt !== null) {
+    selection.claimedAt = Math.max(selection.claimedAt, claimedAt);
+  }
   selection.resolvedTools = resolvedTools;
   selection.pendingSelection = null;
 }
@@ -205,8 +263,10 @@ function getSelection(): ConnectorToolsSelection {
 
 /**
  * The identity a request's headers were formed for, read beside the headers
- * as the transport forms them: absent while the transport has not asked for
- * them, null when they could not be formed.
+ * as the transport forms them: absent until that read lands, null when they
+ * could not be formed. A request abandoned while its headers are being read
+ * (the client settles one as soon as its signal aborts) was never sent, so it
+ * names no identity.
  */
 interface ConnectorRequestFormation {
   key?: string | null;
@@ -267,11 +327,16 @@ function createCatalogOwner(
     const api: FactoryApiConfig = {
       ...getConnectorApiConfig({ devApiKey }),
       getHeaders: async () => {
-        // Formed for no one until the read lands, so a read that fails
-        // retires the owner instead of leaving the request looking unformed.
-        formed.key = null;
-        const read = await readConnectorToolsScope(identity);
+        // A read that fails retires the owner instead of leaving the request
+        // looking unformed.
+        const read = await readConnectorToolsScope(identity).catch(
+          (error: unknown) => {
+            formed.key = null;
+            throw error;
+          }
+        );
         if (read === null) {
+          formed.key = null;
           throw new AuthenticationError('Connector credential unavailable');
         }
         formed.key = read.identity.key;
@@ -475,10 +540,14 @@ async function publishSettledCatalog(
     return unavailable;
   }
   if (!holdsLiveOwner(scope)) {
-    selection.resolvedTools = null;
+    publishSelectedTools(selection, null, undefined);
     return unavailable;
   }
-  selection.resolvedTools = selectTools(result.tools, scope);
+  publishSelectedTools(
+    selection,
+    selectTools(result.tools, scope),
+    result.confirmedAt
+  );
   return { cacheStatus: result.cacheStatus, published: result.tools };
 }
 
@@ -544,7 +613,11 @@ async function resolveSelectionCatalog(
       }),
     };
   }
-  selection.resolvedTools = selectTools(result.tools, scope);
+  publishSelectedTools(
+    selection,
+    selectTools(result.tools, scope),
+    result.confirmedAt
+  );
   if (result.settles === undefined) {
     selection.pendingSelection = null;
     return { cacheStatus: result.cacheStatus, published: result.tools };
@@ -871,12 +944,19 @@ export function whenConnectorCatalogSettles(): Promise<
  * backend, else that of the scope its ensure bound, whose work in flight
  * would otherwise resume under whatever configuration the agent moved to.
  * One for a backend it serves nothing of leaves its tools and its work in
- * flight standing.
+ * flight standing. One for a backend no longer in effect claims only that
+ * backend's listings (see `backendClaims`), so a listing already sent to the
+ * backend in effect still answers for it.
+ */
+/**
+ * `claimedAt` is as {@link resetSelection} takes it: omitted, the reset claims
+ * the selection as it happens; null, it replaces the catalog without claiming.
  */
 function invalidateSelectionCatalog(
   selection: ConnectorToolsSelection,
   backend: string,
-  tools: ConnectorTool[] | null
+  tools: ConnectorTool[] | null,
+  claimedAt?: number | null
 ): void {
   const { ensured, resolvedTools } = selection;
   if (
@@ -889,11 +969,16 @@ function invalidateSelectionCatalog(
   } else {
     selection.staleBackends.add(backend);
   }
-  if (
-    backend === getConnectorBackendScope() ||
-    backend === (resolvedTools?.backend ?? ensured?.backend)
-  ) {
-    resetSelection(selection, tools === null ? null : { tools, backend });
+  const current = backend === getConnectorBackendScope();
+  if (!current) {
+    selection.backendClaims.set(backend, readConnectorCatalogClock());
+  }
+  if (current || backend === (resolvedTools?.backend ?? ensured?.backend)) {
+    resetSelection(
+      selection,
+      tools === null ? null : { tools, backend },
+      current ? claimedAt : null
+    );
   }
 }
 
@@ -915,25 +1000,66 @@ export async function refreshConnectorToolsCache(): Promise<void> {
   await resolveConnectorCatalog(getSelection());
 }
 
+/** A moment in an agent's selection; see {@link seedConnectorToolsCache}. */
+interface ConnectorToolsSelectionMark {
+  selection: ConnectorToolsSelection;
+  at: number;
+}
+
+/** This agent's selection, marked now. */
+export function markConnectorToolsSelection(): ConnectorToolsSelectionMark {
+  const selection = getSelection();
+  return { selection, at: readConnectorCatalogClock() };
+}
+
 /**
  * A direct authenticated tools listing is useful immediately but lacks turn
  * revision context, so it remains memory-only until the next validation.
  * `backend` is {@link getConnectorBackendScope} as the caller read it when it
  * dispatched the listing: a reply for a backend no longer in effect lists
  * another backend's connections, so it neither replaces the selection nor
- * invalidates the owner serving the current one.
+ * invalidates the owner serving the current one. `since` marks the agent's
+ * selection at that dispatch. A reset since then (an invalidation, a scope
+ * move), a catalog `backend` confirmed through a request sent since then,
+ * a seed from a listing dispatched since then, and an invalidation of this
+ * listing's backend that landed while another was in effect are newer than
+ * this listing, so it neither replaces what they published nor supersedes
+ * them. A catalog confirmed through a request sent earlier, or a seed from
+ * a listing dispatched earlier, is older, even when it landed first, and
+ * this listing replaces it, as it replaces an answer that confirmed nothing
+ * (an uncacheable listing, a replay of a catalog confirmed earlier, a
+ * fallback, a disk-ahead snapshot, no catalog). A resolution
+ * still in flight when this listing answers is superseded by it: the listing
+ * reports what the backend holds, and the next validation reconciles the two.
+ * Once {@link closeConnectorToolsSelection} has run, nothing is seeded: a
+ * listing's write can land after its call answered. An answer the backend
+ * marked uncacheable (`cacheable` false) can be missing a connector whose
+ * listing failed, so it replaces the catalog but claims nothing, as an
+ * uncacheable catalog publication does: a listing dispatched before it that
+ * answers after it still replaces it.
  */
 export function seedConnectorToolsCache(
   tools: ConnectorTool[],
-  backend: string
+  backend: string,
+  since: ConnectorToolsSelectionMark,
+  cacheable = true
 ): void {
+  const { selection } = since;
   if (
     getRuntimeAuthConfig().airgapEnabled ||
-    backend !== getConnectorBackendScope()
+    backend !== getConnectorBackendScope() ||
+    closed ||
+    selection.claimedAt > since.at ||
+    (selection.backendClaims.get(backend) ?? 0) > since.at
   ) {
     return;
   }
-  invalidateSelectionCatalog(getSelection(), backend, [...tools]);
+  invalidateSelectionCatalog(
+    selection,
+    backend,
+    [...tools],
+    cacheable ? since.at : null
+  );
 }
 
 /**

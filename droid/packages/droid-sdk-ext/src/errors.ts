@@ -106,11 +106,13 @@ export class ContextApiError extends ProtocolError {
 }
 
 /**
- * Droid refused to connect or to open a session with the caller's API key: it
+ * Either the SDK found no API key, so it started or launched nothing, or droid
+ * refused to connect or to open a session with the caller's API key: it
  * answered JSON-RPC `AUTHENTICATION_ERROR`. A refused connection says only that
- * the daemon refused it, so the key may be missing, invalid or revoked, or the
- * daemon may have no confirmed identity of its own. `cause` is the error that
- * carried the refusal.
+ * the daemon refused it, so the key may be invalid or revoked, or the daemon
+ * may have no confirmed identity of its own. `metadata.code` is
+ * `AUTHENTICATION_ERROR` in both cases, though droid never answered when no
+ * key was found. `cause` is the error that carried a refusal.
  */
 export class AuthenticationError extends ProtocolError {
   constructor(message: string, metadata?: Record<string, unknown>) {

@@ -10,6 +10,7 @@ import { assertNever } from '@factory/utils/errors';
 import { getSessionController } from '@/controllers/SessionController';
 import { getExecSessionToolRestrictionWrites } from '@/entrypoints/exec/oneShotJsonRpcOptions';
 import {
+  ExecErrorCode,
   ExecSystemEventSubtype,
   OwedCompletionDrainAbandonReason,
 } from '@/exec/enums';
@@ -299,7 +300,9 @@ export async function runStreamingExec(params: {
           result.isError
             ? buildCliErrorEvent(
                 result.finalText || 'Exec failed',
-                currentSessionId
+                currentSessionId,
+                result.errorCode,
+                result.turnAssistantMessageCount
               )
             : buildExecCompletionEvent(
                 result,
@@ -334,7 +337,11 @@ export async function runStreamingExec(params: {
       // publishes cancelled tool results that must not follow it.
       unsubscribeStreamJson();
       writeExecEvent(
-        buildCliErrorEvent(interruptionMessage(reason), sessionId || '')
+        buildCliErrorEvent(
+          interruptionMessage(reason),
+          sessionId || '',
+          ExecErrorCode.Aborted
+        )
       );
       turnStop.stop(reason);
 

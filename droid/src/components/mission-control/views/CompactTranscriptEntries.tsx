@@ -39,7 +39,7 @@ import {
   ASSISTANT_MESSAGE_MARKER,
 } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
-import { ToolHeaderState } from '@/components/enums';
+import { CallStopKind, ToolHeaderState } from '@/components/enums';
 import {
   COMPACT_TRANSCRIPT_MESSAGE_MAX_LINES,
   MC_COLORS,
@@ -66,8 +66,10 @@ import {
 } from '@/components/mission-control/utils/text';
 import {
   describeToolHeaderActivity,
+  getCallStop,
   getCompactRowState,
-  getNeverRunReason,
+  getHookStopText,
+  splitLabelAndTail,
 } from '@/components/toolHeaderState';
 import {
   getFileChangeDiffStats,
@@ -337,10 +339,12 @@ export function CompactToolEntry({
   );
 
   // --- Build → result sub-lines ---
-  const resultSummary = getCompactResultSummary(
-    tool.result || undefined,
-    tool.isError
-  );
+  // A hook's stop is no failure: it gives the hook's reason, as every view does.
+  const stop = getCallStop(tool);
+  const hookStopped = stop?.kind === CallStopKind.HookStop;
+  const resultSummary = hookStopped
+    ? getCompactResultSummary(getHookStopText(stop.reason, 'tail'), false)
+    : getCompactResultSummary(tool.result || undefined, tool.isError);
   const resultTextLines =
     resultLinesCount > 0 && resultSummary
       ? splitTextForLines(
@@ -352,7 +356,13 @@ export function CompactToolEntry({
   const subLines = resultTextLines.map((line, lineIdx) => (
     <Text
       key={`${tool.id}-r${lineIdx}`}
-      color={tool.isError ? MC_COLORS.fail : MC_COLORS.info}
+      color={
+        hookStopped
+          ? MC_COLORS.secondary
+          : tool.isError
+            ? MC_COLORS.fail
+            : MC_COLORS.info
+      }
       wrap="truncate-end"
     >
       {TOOL_CARD_RESULT_GUTTER}
@@ -392,10 +402,24 @@ export const OPEN_TOOL_ROW_MARK = '▾'
 const TOOL_RESULT_GUTTER = `${' '.repeat(TOOL_RESULT_INDENT)}↳ `;
 
 /**
+ * The folder a call's header names its file from: only a file change's
+ * scrollback header uses the session's; other tools' still use this agent's.
+ */
+function getHeaderWorkingDirectory(
+  tool: ToolExecution,
+  workingDirectory: string | undefined
+): string | undefined {
+  return FILE_CHANGE_TOOLS.has(tool.toolName) ? workingDirectory : undefined;
+}
+
+/**
  * A file's path as scrollback's header names it, a command's first line,
  * an AskUser call's topics, or the compact params.
  */
-function getToolTarget(tool: ToolExecution): { text: string; path?: true } {
+function getToolTarget(
+  tool: ToolExecution,
+  workingDirectory: string | undefined
+): { text: string; path?: true } {
   const input = tool.toolInput;
   if (tool.toolName === TOOL_LLM_ID_ASK_USER) {
     return {
@@ -410,7 +434,10 @@ function getToolTarget(tool: ToolExecution): { text: string; path?: true } {
   }
   const path = input.file_path ?? input.path;
   if (typeof path === 'string' && path) {
-    const shown = truncateFilePath(path);
+    const shown = truncateFilePath(
+      path,
+      getHeaderWorkingDirectory(tool, workingDirectory)
+    );
     if (shown) return { text: toDisplayText(shown), path: true };
   }
   if (typeof input.command === 'string') {
@@ -488,7 +515,14 @@ function getToolOutcome(
       : undefined;
   }
   if (state === ToolCallState.Interrupted) {
-    return { text: t('common:toolSummary.interruptedTail'), failed: false };
+    const stop = getCallStop(tool);
+    return {
+      text:
+        stop?.kind === CallStopKind.HookStop
+          ? getHookStopText(stop.reason, 'tail')
+          : t('common:toolSummary.interruptedTail'),
+      failed: false,
+    };
   }
   const callFailed = state === ToolCallState.Failed;
   if (tool.toolName === TOOL_LLM_ID_ASK_USER && !callFailed) {
@@ -529,7 +563,9 @@ function getToolOutcome(
  * A tool's call row as the main chat's header lays it out: the name at the
  * tool rows' indent, then its target, with a short successful outcome at its
  * end and a failed one on a red `↳` row under it, at the main chat's result
- * indent. The target is cut so the outcome fits. A finished tool with no
+ * indent. The target is cut so the outcome fits, unless the outcome is too
+ * long for the row, as a hook's reason can be: then the target keeps at
+ * least half the row and the outcome is cut. A finished tool with no
  * target, file change or outcome keeps its name, so the call can still be
  * opened to its output and hooks. A Missions agent tool's `mission` row says
  * what it did to which agent, then the first line it carried.
@@ -557,7 +593,14 @@ function getToolRows(
   const activity = describeToolHeaderActivity(tool);
   const shimmer = animateRunningTools && !waiting && activity.animate;
   const muted = waiting || activity.headerState === ToolHeaderState.NotExecuted;
-  const neverRunReason = getNeverRunReason(tool);
+  // A call that never ran is no failure, with or without a reason; a hook's
+  // stop gives its reason as the outcome instead.
+  const stop = getCallStop(tool);
+  const neverRan =
+    stop?.kind === CallStopKind.Rejected ||
+    stop?.kind === CallStopKind.Interrupted;
+  const rejection =
+    stop?.kind === CallStopKind.Rejected ? stop.reason : undefined;
   const name = toDisplayText(
     mission?.line ??
       getDisplayNameForTool(tool.toolName, {
@@ -569,7 +612,7 @@ function getToolRows(
   // A failed Missions agent call's text is its reason, which goes on its red
   // row in full rather than cut short in its target.
   const missionReason =
-    mission && state === ToolCallState.Failed && neverRunReason === undefined
+    mission && state === ToolCallState.Failed && !neverRan
       ? normalizeToSingleLine(
           toDisplayText(
             mission.text.split('\n').find((line) => line.trim() !== '') ?? ''
@@ -583,32 +626,32 @@ function getToolRows(
             ? normalizeToSingleLine(toDisplayText(mission.text))
             : '',
       }
-    : getToolTarget(tool);
+    : getToolTarget(tool, options.workingDirectory);
   const stats = FILE_CHANGE_TOOLS.has(tool.toolName)
     ? getFileChangeStats(tool)
     : undefined;
   // Any call that was interrupted says so, even one whose row is condensed.
   const outcome =
     waiting ||
-    neverRunReason ||
+    rejection ||
     (state !== ToolCallState.Interrupted &&
       (mission || CONDENSED_TOOLS.has(tool.toolName)))
       ? undefined
       : getToolOutcome(tool, state);
   // A call that never ran is no failure: under its muted name is the reason
   // it holds, if any, as every view gives it.
-  const failure = neverRunReason
+  const failure = rejection
     ? normalizeToSingleLine(
         toDisplayText(
-          neverRunReason.split('\n').find((line) => line.trim() !== '') ?? ''
+          rejection.split('\n').find((line) => line.trim() !== '') ?? ''
         )
       )
     : outcome?.failed && outcome.text
       ? outcome.text
-      : state === ToolCallState.Failed && neverRunReason === undefined
+      : state === ToolCallState.Failed && !neverRan
         ? missionReason || getFailedTail(tool)
         : undefined;
-  const trailing: CompactTranscriptPart[] = [
+  const statsParts: CompactTranscriptPart[] = [
     // As scrollback and the Concise rows count, a count of 0 goes unnamed.
     ...(stats && (stats.additions > 0 || stats.deletions > 0)
       ? [{ text: ' ' }]
@@ -619,13 +662,11 @@ function getToolRows(
     ...(stats && stats.deletions > 0
       ? [{ text: ` -${stats.deletions}`, color: 'fail' as const }]
       : []),
-    ...(outcome?.text && !outcome.failed
-      ? [{ text: `  ${outcome.text}`, color: 'tertiary' as const }]
-      : []),
-    ...(waiting && isAwaitingReview(tool, waitingToolIds)
-      ? [{ text: `  ${getWaitingTail(tool)}`, color: 'warning' as const }]
-      : []),
   ];
+  const waitingParts: CompactTranscriptPart[] =
+    waiting && isAwaitingReview(tool, waitingToolIds)
+      ? [{ text: `  ${getWaitingTail(tool)}`, color: 'warning' as const }]
+      : [];
   const head: CompactTranscriptPart[] = [
     { text: TOOL_ROW_GUTTER },
     {
@@ -635,13 +676,28 @@ function getToolRows(
       ...(shimmer ? { shimmer } : {}),
     },
   ];
-  const targetWidth =
+  // What the target and an outcome's tail share, after the space before
+  // the target.
+  const room =
     width -
-    [...head, ...trailing].reduce(
+    [...head, ...statsParts, ...waitingParts].reduce(
       (total, part) => total + displayWidth(part.text),
       0
     ) -
     1;
+  const fullTail = outcome?.text && !outcome.failed ? `  ${outcome.text}` : '';
+  const widths = splitLabelAndTail(
+    room,
+    displayWidth(target.text ?? ''),
+    displayWidth(fullTail)
+  );
+  const targetWidth = widths.label;
+  const tail = truncateEndByDisplayWidth(fullTail, widths.tail);
+  const trailing: CompactTranscriptPart[] = [
+    ...statsParts,
+    ...(tail ? [{ text: tail, color: 'tertiary' as const }] : []),
+    ...waitingParts,
+  ];
   const callRow: CompactTranscriptRow = {
     key: `${tool.id}:0`,
     parts: [
@@ -718,6 +774,7 @@ function getItemRowInputs(
     animateRunningTools,
     waitingToolIds,
     shellSearchDialect,
+    workingDirectory,
   }: CompactTranscriptOptions,
   mission: MissionToolRow | undefined
 ): unknown[] {
@@ -740,6 +797,7 @@ function getItemRowInputs(
     mission?.line,
     // The search rollout can change while the call's own fields do not.
     isExecuteStreamingPossibleSearch(tool, shellSearchDialect),
+    getHeaderWorkingDirectory(tool, workingDirectory),
   ];
 }
 

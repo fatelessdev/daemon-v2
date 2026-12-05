@@ -9,6 +9,7 @@ import migration6 from './migrations/cache/0006_spans_and_search.sql?raw' with {
 import migration7 from './migrations/cache/0007_term_prefixes.sql?raw' with { type: 'text' };
 import migration8 from './migrations/cache/0008_whole_transcript_records.sql?raw' with { type: 'text' };
 import migration9 from './migrations/cache/0009_vector_bookkeeping.sql?raw' with { type: 'text' };
+import migration10 from './migrations/cache/0010_event_times_in_date_range.sql?raw' with { type: 'text' };
 
 import type { Migration } from './types';
 
@@ -57,5 +58,10 @@ export const SQL_MIGRATIONS: readonly Migration[] = Object.freeze([
     version: 9,
     name: 'vector-bookkeeping',
     sql: migration9,
+  },
+  {
+    version: 10,
+    name: 'event-times-in-date-range',
+    sql: migration10,
   },
 ]);

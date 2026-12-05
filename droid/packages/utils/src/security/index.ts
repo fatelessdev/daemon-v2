@@ -1,4 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2';
+import { bytesToHex } from '@noble/hashes/utils';
 
 import { S3_FILE_TRANSFER_URLS } from '@factory/common/security';
 
@@ -6,6 +7,11 @@ import { S3_FILE_TRANSFER_URLS } from '@factory/common/security';
 export * from './csp-config';
 // eslint-disable-next-line no-restricted-syntax -- PLT-76: migrated from file-level disable
 export * from './types';
+
+/** Lower-case SHA-256 hex of UTF-8 text, identical across supported runtimes. */
+export function textSha256(text: string): string {
+  return bytesToHex(sha256(new TextEncoder().encode(text)));
+}
 
 // Hashes UTF-16 code units rather than UTF-8: UTF-8 encodes every unpaired
 // surrogate as U+FFFD, so distinct strings would compare equal. Platform byte

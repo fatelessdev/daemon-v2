@@ -38,7 +38,6 @@ export enum LoopIntervalParseFailureReason {
 }
 
 export enum ApiKeyValidationFailureReason {
-  ApiKeyRejected = 'api_key_rejected',
   FactoryApiUnavailable = 'factory_api_unavailable',
   FactoryApiValidationFailed = 'factory_api_validation_failed',
 }

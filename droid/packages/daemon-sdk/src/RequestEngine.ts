@@ -56,7 +56,9 @@ import type {
   WatchedPendingRequestSnapshot,
 } from './types';
 
-function normalizeZodIssuePath(path: z.ZodIssue['path']): string | undefined {
+export function normalizeZodIssuePath(
+  path: z.ZodIssue['path']
+): string | undefined {
   if (path.length === 0) {
     return undefined;
   }

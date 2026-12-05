@@ -29,7 +29,8 @@ import type {
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { convertAttachmentsToBase64Images } from '@/exec/imageAttachments';
 import { STEERING_CONTINUITY_REMINDER } from '@/hooks/constants';
-import { MessageRole } from '@/hooks/enums';
+import { HookEventName, MessageRole } from '@/hooks/enums';
+import type { StateAction } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { isAskUserAnswerRecord } from '@/services/askUser/queuedAskUser';
 import { consumeCancelledSessionTurnDelivery } from '@/services/daemon/sessionTurnDelivery';
@@ -37,7 +38,11 @@ import { getMessageReminders } from '@/services/mission-v2/messages';
 import { getSessionService } from '@/services/SessionService';
 import type { ImageAttachment, UserMessageContentBlock } from '@/types/types';
 import { HarnessReminder } from '@/utils/messages/enums';
-import { persistLlmOnlyReminder } from '@/utils/messages/persistSystem';
+import {
+  buildLlmOnlyReminder,
+  persistLlmOnlyReminder,
+} from '@/utils/messages/persistSystem';
+import { planHookContextRowId } from '@/utils/messageUtils';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import { generateUUID } from '@/utils/uuid';
 
@@ -302,7 +307,8 @@ export function isUserRequest({
  * continuity reminder when any visible user steering was delivered to a turn
  * that was not stopped. A message marked `literalText` is neither steering
  * nor a request of the user's. A message `admitUserMessage` refuses never
- * reaches the transcript or the turn. A message whose append fails goes to
+ * reaches the transcript or the turn, and the save of one it admits includes
+ * its hook context. A message whose append fails goes to
  * `onMessageNotSaved` at once; the rest are still attempted. One failure
  * leaves the drain for the turn to record: the first save failure once the
  * drain ends, or an error that ended the drain in its place. Every other
@@ -327,6 +333,7 @@ export async function injectQueuedUserMessages({
   onLedgerReminderPersisted,
   getOpenFileReminder,
   admitUserMessage,
+  getHistoryInView,
   onMessageNotSaved,
   isTurnStopped,
 }: QueuedUserMessageInjectionParams): Promise<QueuedUserMessageInjection> {
@@ -339,26 +346,27 @@ export async function injectQueuedUserMessages({
   const authors: MessageAuthor[] = [];
 
   try {
-    for (const {
-      text,
-      content: pendingContent,
-      images: pendingImages,
-      files: pendingFiles,
-      messageId: drainedMessageId,
-      role: drainedRole,
-      visibility: drainedVisibility,
-      requestId: drainedRequestId,
-      userMessageSource: drainedUserMessageSource,
-      sender: drainedSender,
-      author: drainedAuthor,
-      mentions: drainedMentions,
-      docCommentThread: drainedDocCommentThread,
-      literalText,
-      boundSessionId,
-      replyTo: drainedReplyTo,
-      skipAgentLoop,
-      activeFile: drainedActiveFile,
-    } of drained) {
+    for (const queued of drained) {
+      const {
+        text,
+        content: pendingContent,
+        images: pendingImages,
+        files: pendingFiles,
+        messageId: drainedMessageId,
+        role: drainedRole,
+        visibility: drainedVisibility,
+        requestId: drainedRequestId,
+        userMessageSource: drainedUserMessageSource,
+        sender: drainedSender,
+        author: drainedAuthor,
+        mentions: drainedMentions,
+        docCommentThread: drainedDocCommentThread,
+        literalText,
+        boundSessionId,
+        replyTo: drainedReplyTo,
+        skipAgentLoop,
+        activeFile: drainedActiveFile,
+      } = queued;
       if (
         drainedMessageId &&
         consumeCancelledSessionTurnDelivery({
@@ -412,12 +420,9 @@ export async function injectQueuedUserMessages({
         ...(literalText ? { literalText } : {}),
         ...(drainedReplyTo ? { replyTo: drainedReplyTo } : {}),
       };
-      if (!(await admitUserMessage(drainedMessage, drainedRequestId))) {
-        continue;
-      }
-      if (contentBlocks.length === 0) {
-        continue;
-      }
+      if (contentBlocks.length === 0) continue;
+      const admission = await admitUserMessage(drainedMessage, queued);
+      if (!admission) continue;
       mergedUserMessageSource = mergeUserMessageSourceForTurn(
         mergedUserMessageSource,
         drainedUserMessageSource
@@ -432,33 +437,68 @@ export async function injectQueuedUserMessages({
       if (leftBoundSession()) {
         continue;
       }
-      // As on a submitted turn, the user's message follows its own open-file
-      // reminder row. A reminder that fails to persist is left out.
+      // As on a submitted turn, the user's message follows its hook context
+      // and its own open-file reminder rows. The hook context is model input
+      // the message is never sent without, so it is saved as the message is
+      // and a refused write leaves the message unsaved. Once saved, it and
+      // the reminder after it join history with the message, or alone when
+      // the message's save fails. A reminder that fails to persist is left
+      // out.
+      let hookContextRow: ReturnType<typeof buildLlmOnlyReminder> | undefined;
+      if (admission.hookContext !== undefined) {
+        const inView = getHistoryInView();
+        const id = planHookContextRowId({
+          userMessageId: queuedMessageId,
+          event: HookEventName.UserPromptSubmit,
+          text: admission.hookContext,
+          retained: inView,
+          isTaken: (rowId) =>
+            inView.some((row) => row.id === rowId) ||
+            sessionService.hasPersistedMessage(rowId),
+        });
+        if (id !== undefined) {
+          hookContextRow = buildLlmOnlyReminder(admission.hookContext, { id });
+        }
+      }
       const openFileReminder =
         queuedMessageRole === MessageRole.User
           ? getOpenFileReminder(drainedActiveFile)
           : null;
-      if (openFileReminder) {
-        await persistLlmOnlyReminder(updateAction, openFileReminder, {
-          compactionSummaryId,
-        });
-      }
-      const drainedParentId = sessionService.getParentMessageId() ?? undefined;
-      if (leftBoundSession()) {
-        continue;
-      }
 
       // A queued message must be durable before it is published or added to
       // the in-memory context. Otherwise a failed append can still look
       // accepted and be lost on process restart. Each message is attempted on
       // its own; only the ones whose append failed are reported unsent.
+      let drainedParentId: string | undefined;
+      const keptActions: StateAction[] = [];
+      const publishReminder = hookContextRow
+        ? (action: StateAction) => {
+            keptActions.push(action);
+          }
+        : updateAction;
       try {
+        if (hookContextRow) {
+          await sessionService.appendMessage(hookContextRow.message, {
+            compactionSummaryId,
+          });
+          keptActions.push(hookContextRow.action);
+        }
+        if (openFileReminder) {
+          await persistLlmOnlyReminder(publishReminder, openFileReminder, {
+            compactionSummaryId,
+          });
+        }
+        drainedParentId = sessionService.getParentMessageId() ?? undefined;
+        if (leftBoundSession()) {
+          continue;
+        }
         await sessionService.appendMessage(drainedMessage, {
           compactionSummaryId,
           requestId: drainedRequestId,
           isUserSubmission: drainedUserMessageSource !== undefined,
         });
       } catch (error) {
+        if (keptActions.length > 0) updateAction(keptActions);
         const unsaved = new SubmittedMessageNotSavedError(
           getI18n().t('errors:agent.submittedMessageNotSaved'),
           {
@@ -474,6 +514,7 @@ export async function injectQueuedUserMessages({
       if (leftBoundSession()) {
         continue;
       }
+      if (keptActions.length > 0) updateAction(keptActions);
       updateAction({
         type: 'ADD_USER_MESSAGE',
         content: contentBlocks,

@@ -156,11 +156,14 @@ interface ToolSummaryRowProps {
   live: boolean;
   /** See ToolSummaryRowContext. */
   printed: boolean;
-  /** The row may still take the next call, so it reads in the present tense. */
+  /** The turn is adding calls to the row, so it reads in the present tense. */
   growing: boolean;
   joinsPreviousRow?: boolean;
   pendingPermissionToolIds?: ReadonlySet<string>;
-  /** Ends the header with the Ctrl+O hint when it fits; see getLiveHintUnitId. */
+  /**
+   * Ends the header with the Ctrl+O hint when it fits and the row is still
+   * running; see getLiveHintUnitId.
+   */
   liveHint?: boolean;
 }
 
@@ -180,9 +183,10 @@ export function ToolSummaryRow({
   pendingPermissionToolIds,
   liveHint = false,
 }: ToolSummaryRowProps) {
+  const active = isToolSummaryRowActive(items, live, growing);
   const lines = describeToolSummaryRow(row, items, {
     live,
-    active: isToolSummaryRowActive(items, live, growing),
+    active,
     printed,
     pendingPermissionToolIds: live ? pendingPermissionToolIds : undefined,
   });
@@ -206,7 +210,7 @@ export function ToolSummaryRow({
           key={lineIndex}
           line={line}
           contentWidth={contentWidth}
-          liveHint={liveHint && lineIndex === 0}
+          liveHint={liveHint && active && lineIndex === 0}
         />
       ))}
     </Box>
@@ -221,7 +225,10 @@ interface RunLineRowProps {
   live: boolean;
   growing: boolean;
   pendingPermissionToolIds?: ReadonlySet<string>;
-  /** Ends the line with the Ctrl+O hint when it fits; see getLiveHintUnitId. */
+  /**
+   * Ends the line with the Ctrl+O hint when it fits and the run is still
+   * running; see getLiveHintUnitId.
+   */
   liveHint?: boolean;
 }
 
@@ -236,9 +243,10 @@ export function RunLineRow({
   pendingPermissionToolIds,
   liveHint = false,
 }: RunLineRowProps) {
+  const active = isToolSummaryRowActive(items, live, growing);
   const line = describeToolRun(rows, {
     live,
-    active: isToolSummaryRowActive(items, live, growing),
+    active,
     pendingPermissionToolIds: live ? pendingPermissionToolIds : undefined,
   });
   if (!line) {
@@ -259,7 +267,7 @@ export function RunLineRow({
       <ToolRunLineText
         line={line}
         contentWidth={contentWidth}
-        liveHint={liveHint}
+        liveHint={liveHint && active}
       />
     </Box>
   );

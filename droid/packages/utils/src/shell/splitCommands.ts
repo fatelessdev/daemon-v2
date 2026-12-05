@@ -2,32 +2,56 @@ import { dequoteShellWord } from './normalizeExecutableToken';
 
 import type { HeredocDelimiter, ShellCommandSegment } from './types';
 
+/**
+ * Which characters of `text` the shell reads as syntax: outside every quote,
+ * not escaped, and not a quote mark. A backslash takes the next character
+ * with it everywhere except inside `'…'`, where bash has no escapes; inside
+ * `$'…'` it does, so `$'\''` is one quoted `'`.
+ */
+export function* shellSyntaxIndices(
+  text: string,
+  from = 0
+): Generator<number, undefined> {
+  let quote: '' | "'" | "$'" | '"' = '';
+
+  for (let i = from; i < text.length; i++) {
+    const char = text.charAt(i);
+    if (char === '\\' && quote !== "'") {
+      i++;
+    } else if (quote) {
+      if (char === (quote === '"' ? '"' : "'")) quote = '';
+    } else if (char === '$' && /[$?!#*@0-9-]/.test(text.charAt(i + 1))) {
+      // A special or positional parameter consumes its next character. In
+      // particular the second `$` in `$$` cannot introduce an ANSI-C quote.
+      yield i;
+      yield ++i;
+    } else if (char === '$' && text[i + 1] === "'") {
+      quote = "$'";
+      i++;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+    } else {
+      yield i;
+    }
+  }
+}
+
+export function shellSyntaxMask(text: string): boolean[] {
+  const syntax = Array<boolean>(text.length).fill(false);
+  for (const index of shellSyntaxIndices(text)) syntax[index] = true;
+  return syntax;
+}
+
 /** The rules extractor opts into whole-word quote handling; legacy splitting is unchanged. */
 export function* findHeredocDelimiters(
   line: string,
   resolveQuotedWords = false
 ): Generator<HeredocDelimiter> {
-  let inSingleQuotes = false;
-  let inDoubleQuotes = false;
-
-  for (let i = 0; i < line.length - 1; i++) {
-    const char = line[i];
-    if (char === '\\' && !inSingleQuotes) {
-      i++;
-      continue;
-    }
-    if (char === "'" && !inDoubleQuotes) {
-      inSingleQuotes = !inSingleQuotes;
-      continue;
-    }
-    if (char === '"' && !inSingleQuotes) {
-      inDoubleQuotes = !inDoubleQuotes;
-      continue;
-    }
+  let next = 0;
+  for (const i of shellSyntaxIndices(line)) {
     if (
-      inSingleQuotes ||
-      inDoubleQuotes ||
-      char !== '<' ||
+      i < next ||
+      line[i] !== '<' ||
       line[i + 1] !== '<' ||
       line[i + 2] === '<'
     ) {
@@ -82,7 +106,7 @@ export function* findHeredocDelimiters(
         end: cursor,
       };
     }
-    i = cursor;
+    next = cursor + 1;
   }
 }
 
@@ -123,11 +147,10 @@ export function splitCommandsWithOperators(
   const commandWithoutHeredocBodies = maskHeredocs
     ? maskHeredocBodies(command)
     : command;
+  const syntax = shellSyntaxMask(commandWithoutHeredocBodies);
   const commands: ShellCommandSegment[] = [];
   let currentCommand = '';
   let separator = '';
-  let inSingleQuotes = false;
-  let inDoubleQuotes = false;
   let i = 0;
 
   function append(nextSeparator: string) {
@@ -146,23 +169,7 @@ export function splitCommandsWithOperators(
     const char = commandWithoutHeredocBodies[i];
     const nextChar = commandWithoutHeredocBodies[i + 1];
 
-    if (
-      char === '\\' &&
-      !inSingleQuotes &&
-      i < commandWithoutHeredocBodies.length - 1
-    ) {
-      currentCommand += char + commandWithoutHeredocBodies[i + 1];
-      i += 2;
-      continue;
-    }
-
-    if (char === "'" && !inDoubleQuotes) {
-      inSingleQuotes = !inSingleQuotes;
-    } else if (char === '"' && !inSingleQuotes) {
-      inDoubleQuotes = !inDoubleQuotes;
-    }
-
-    if (!inSingleQuotes && !inDoubleQuotes) {
+    if (syntax[i]) {
       if (
         (char === '&' && nextChar === '&') ||
         (char === '|' && nextChar === '|')

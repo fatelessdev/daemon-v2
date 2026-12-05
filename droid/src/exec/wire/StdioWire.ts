@@ -8,11 +8,28 @@ import {
   JsonRpcErrorCode,
   JsonRpcMessageSchema,
   LfLineDecoder,
+  type JsonRpcBaseResponseFailure,
+  type JsonRpcError,
   type JsonRpcMessage,
 } from '@factory/droid-sdk-core/protocol/shared';
 
+import { REFUSE_FIRST_REQUEST_TIMEOUT_MS } from '@/exec/wire/constants';
 import { JsonRpcWireCloseReason } from '@/exec/wire/enums';
 import type { JsonRpcWire, JsonRpcWireCloseEvent } from '@/exec/wire/types';
+
+export function failureResponse(
+  id: string | null,
+  error: JsonRpcError
+): JsonRpcBaseResponseFailure {
+  return {
+    jsonrpc: JSONRPC_VERSION,
+    type: 'response',
+    factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+    factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+    id,
+    error,
+  };
+}
 
 export class StdioWire implements JsonRpcWire {
   private readonly messageHandlers = new Set<
@@ -67,7 +84,16 @@ export class StdioWire implements JsonRpcWire {
     };
   }
 
-  write(message: JsonRpcMessage): void {
+  /**
+   * `onWritten` runs once stdout has taken the line or reported that it
+   * could not. It never runs for a message this wire drops, its output
+   * closed or the wire disposed, nor for a write that throws: that one closes
+   * the output, which the close handlers hear of instead.
+   */
+  write(
+    message: JsonRpcMessage,
+    onWritten?: (error: Error | null | undefined) => void
+  ): void {
     if (this.outputClosed || this.disposed) {
       return;
     }
@@ -75,7 +101,7 @@ export class StdioWire implements JsonRpcWire {
     this.ensureOutputListener();
     const serialized = escapeJsonLineSeparators(JSON.stringify(message));
     try {
-      process.stdout.write(`${serialized}\n`);
+      process.stdout.write(`${serialized}\n`, onWritten);
     } catch (error) {
       this.closeOutput(error);
     }
@@ -118,7 +144,8 @@ export class StdioWire implements JsonRpcWire {
   }
 
   private readonly handleLine = (line: string): void => {
-    if (!line.trim()) return;
+    // A closed input drops the rest of the chunk it was closed in too.
+    if (!this.inputListening || !line.trim()) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -137,14 +164,9 @@ export class StdioWire implements JsonRpcWire {
   };
 
   private emitParseError(message: string): void {
-    this.write({
-      jsonrpc: JSONRPC_VERSION,
-      type: 'response',
-      factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-      factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-      id: null,
-      error: { code: JsonRpcErrorCode.PARSE_ERROR, message },
-    });
+    this.write(
+      failureResponse(null, { code: JsonRpcErrorCode.PARSE_ERROR, message })
+    );
   }
 
   private readonly handleInputData = (chunk: string | Buffer): void => {
@@ -158,6 +180,9 @@ export class StdioWire implements JsonRpcWire {
     for (const line of this.inputDecoder.finish()) {
       this.handleLine(line);
     }
+    // A handler that closed the input on its last line had stopped reading
+    // before the end: as when it closes on any earlier line, none is reported.
+    if (!this.inputListening) return;
     this.closeInput();
     this.emitClose({ reason: JsonRpcWireCloseReason.InputClosed });
   };
@@ -250,4 +275,38 @@ export class StdioWire implements JsonRpcWire {
       handler(event);
     }
   }
+}
+
+/**
+ * For a process that will not serve the protocol: answers the first request
+ * on stdin with `error`, so its client reads why instead of only an exit
+ * code. Settles once stdout has taken that answer, the wire closes, or the
+ * timeout passes, and releases stdin either way. The end of stdin closes the
+ * wire only while no request has been accepted. Resolves whether stdout
+ * still holds the answer then: its peer does not read it, and Node keeps the
+ * process alive for a pending stdout write, destroyed stdout included.
+ */
+export async function refuseFirstRequest(
+  error: JsonRpcError
+): Promise<boolean> {
+  const wire = new StdioWire();
+  const settled = Promise.withResolvers<void>();
+  let answerPending = false;
+  wire.onClose(() => settled.resolve());
+  wire.onMessage((message) => {
+    if (message.type !== 'request') return;
+    // At once: a later request in the same chunk must go unanswered.
+    wire.closeInput();
+    answerPending = true;
+    wire.write(failureResponse(message.id, error), () => {
+      answerPending = false;
+      settled.resolve();
+    });
+  });
+  const timeout = setTimeout(settled.resolve, REFUSE_FIRST_REQUEST_TIMEOUT_MS);
+  await settled.promise;
+  clearTimeout(timeout);
+  wire.dispose();
+  process.stdin.destroy();
+  return answerPending;
 }

@@ -595,10 +595,14 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
           { McpSettingsManager, SettingsManager },
           { getFolderTrustService },
           { getSettingsService },
+          { credentialModeOf },
+          { normalizeServerName },
         ] = await Promise.all([
           import('@factory/runtime/settings'),
           import('@/services/FolderTrustService'),
           import('@/services/SettingsService'),
+          import('@/services/mcp/McpService'),
+          import('@factory/utils/mcp'),
         ]);
         // Without an authoritative org policy, an org-blocked server would
         // look allowed, so the check must not start any server.
@@ -612,11 +616,11 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
         }
         await getSettingsService().initialize();
         const mcpSettings = McpSettingsManager.getInstance();
-        const [all, policy, attribution] = await Promise.all([
-          mcpSettings.getMcpServers(),
-          mcpSettings.getMcpPolicy(),
-          mcpSettings.getMcpServerAttribution(),
-        ]);
+        const {
+          servers: all,
+          mcpPolicy: policy,
+          owners,
+        } = await mcpSettings.getMcpServerIdentities();
         // Doctor cannot show the trust prompt, so like any non-interactive
         // start it does not run configuration from an untrusted folder.
         const folderUntrusted = getFolderTrustService().needsTrustDecision();
@@ -625,10 +629,12 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
           McpServerEntry & { reason: McpServerSkipReason }
         > = [];
         for (const [name, config] of Object.entries(all)) {
-          const source = attribution[name]?.source;
+          const owner = owners.get(normalizeServerName(name));
+          const source = owner?.source;
           const entry: McpServerEntry = {
             name,
             config,
+            credentialMode: credentialModeOf(name, owner),
             ...(source ? { source } : {}),
             ...(config.disabled ? { disabled: true } : {}),
           };
@@ -653,7 +659,7 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
     // One hub per server, so each server gets its own deadline and a slow
     // remote server does not delay the others. No catalog or auth callback
     // is attached, and the OAuth driver cannot start a sign-in.
-    connect: ({ name, config }, timeoutMs) => {
+    connect: ({ name, config, credentialMode }, timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
       return Effect.gen(function* () {
         // Shared initialization must remain interruptible. Mask only the
@@ -705,6 +711,7 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
                   createNonInteractiveOAuthDriver({
                     serverName,
                     config: serverConfig,
+                    mode: credentialMode,
                     storage,
                   }),
               });

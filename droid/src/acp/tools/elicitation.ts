@@ -1,17 +1,18 @@
 import { CreateElicitationResponse } from '@agentclientprotocol/sdk/unstable';
 
 import type {
-  CreateElicitationRequest,
-  ElicitationPropertySchema,
-  EnumOption,
-} from '@agentclientprotocol/sdk/unstable';
+  AskUserPropertySchema,
+  FormAskUserElicitation,
+} from '@/acp/types';
+
+import type { EnumOption } from '@agentclientprotocol/sdk/unstable';
 import type { PendingAskUserRequest } from '@factory/daemon-sdk';
 import type { AskUserResult } from '@factory/droid-sdk-core/protocol/droid';
 
 export function buildAskUserElicitation(
   request: PendingAskUserRequest
-): CreateElicitationRequest {
-  const properties: Record<string, ElicitationPropertySchema> = {};
+): FormAskUserElicitation {
+  const properties: Record<string, AskUserPropertySchema> = {};
   const required: string[] = [];
   for (const question of request.questions) {
     const key = `question_${question.index}`;

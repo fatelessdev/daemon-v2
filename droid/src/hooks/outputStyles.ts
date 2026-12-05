@@ -68,6 +68,7 @@ const OUTPUT_STYLE_SOURCE_KINDS: Record<SettingsOrigin, OutputStyleSourceKind> =
     [SettingsOrigin.UserSettings]: OutputStyleSourceKind.User,
     [SettingsOrigin.UserAgentDir]: OutputStyleSourceKind.User,
     [SettingsOrigin.UserPlugin]: OutputStyleSourceKind.Plugin,
+    [SettingsOrigin.UserCloud]: OutputStyleSourceKind.Remote,
     [SettingsOrigin.Dynamic]: OutputStyleSourceKind.Remote,
     [SettingsOrigin.Builtin]: OutputStyleSourceKind.BuiltIn,
   };

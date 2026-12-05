@@ -119,7 +119,10 @@ export function isTopLevelDroidEnabled(): boolean {
 /**
  * Whether Workstreams are on here decides first, then the organization's
  * Workstream Access policy, which must be verified. Mission Access governs
- * Missions 1.0 only, so it plays no part here.
+ * Missions 1.0 only, so it plays no part here. Workstream Access lists
+ * people: a service account, which runs an agent profile's workstreams, its
+ * API key and automations, has no person to check here; whoever started the
+ * workstream was checked where they started it.
  */
 async function resolveMissionV2Access(
   enabled: boolean
@@ -131,15 +134,20 @@ async function resolveMissionV2Access(
       : MissionV2EntryAvailability.Disabled;
   }
   const orgAccess = await getSettingsService().getOrgAccessSettings();
-  if (!orgAccess.verified) {
-    return MissionV2EntryAvailability.Unverified;
-  }
-  const policy = orgAccess.workstreamPolicy;
-  if (policy?.restrictedAccess !== true) {
+  if (
+    orgAccess.verified &&
+    orgAccess.workstreamPolicy?.restrictedAccess !== true
+  ) {
     return MissionV2EntryAvailability.Allowed;
   }
   const user = await getAuthedUser(getRuntimeAuthConfig());
-  return isMissionPolicyUserAllowed(policy, user?.userId)
+  if (user?.principalKind === 'service') {
+    return MissionV2EntryAvailability.Allowed;
+  }
+  if (!orgAccess.verified) {
+    return MissionV2EntryAvailability.Unverified;
+  }
+  return isMissionPolicyUserAllowed(orgAccess.workstreamPolicy, user?.userId)
     ? MissionV2EntryAvailability.Allowed
     : MissionV2EntryAvailability.Restricted;
 }
@@ -252,8 +260,7 @@ export async function assertWorkstreamReachableHere(
   if (!identity) return;
   const unreachable =
     getMissionV2SpaceId(tags) !== undefined ||
-    // A multi-machine workstream names its lead's computer on every agent,
-    // including those on the lead's own machine.
+    // An agent can carry its lead's computer even on the lead's own machine.
     (identity.kind === MissionV2SessionKind.Agent &&
       identity.orchestratorComputerId !== undefined &&
       !isSavedHere(identity.missionId)) ||

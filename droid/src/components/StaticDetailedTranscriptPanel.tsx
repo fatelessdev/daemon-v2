@@ -5,33 +5,39 @@ import { ToolOutputDisplay } from '@factory/common/cli';
 
 import {
   AskedQuestionMessage,
-  AskUserContextMessage,
   claimAskedQuestionImages,
 } from '@/components/askUser/AskUserContext';
+import { ASSISTANT_MESSAGE_INSET } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
+import { renderDetailedUnit } from '@/components/DetailedTranscriptUnit';
+import type { LeadChatToolGroups } from '@/components/fullscreen-chat/types';
+import {
+  getMainChatToolGrouping,
+  stacksUnderUnitsAbove,
+} from '@/components/fullscreen-chat/utils';
 import { Header } from '@/components/Header';
-import { HookDisplay } from '@/components/HookDisplay';
 import {
   ImageCellsProvider,
   mentionedImageScope,
   useImageScopeVersion,
 } from '@/components/InlineImages';
-import { MessageItem } from '@/components/MessageItem';
-import { ParallelHooksDisplay } from '@/components/ParallelHooksDisplay';
-import { UnifiedToolDisplay } from '@/components/UnifiedToolDisplay';
+import { LeadChatUnitBody } from '@/components/transcript-rows/LeadChatSegmentRows';
+import type { LeadChatUnit } from '@/components/transcript-rows/types';
+import {
+  getOpenTranscriptFolds,
+  getTranscriptOpenIds,
+  planMainChatUnits,
+  withGroupHookDetails,
+} from '@/components/transcript-rows/utils';
 import { filterMainChatMessages } from '@/components/useUiMessages';
-import { HookExecutionStatus, MessageType } from '@/hooks/enums';
+import { MessageType } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
+import { areSearchToolsRolledIntoExecute } from '@/services/ExecRuntimeConfigService';
 import { getSettingsService } from '@/services/SettingsService';
 import { getThemeEngine } from '@/theme/ThemeEngine';
-import type {
-  AssociatedHookExecution,
-  AssociatedHooksByPlacement,
-  ToolExecution,
-} from '@/types/types';
+import type { ToolExecution } from '@/types/types';
 import { TranscriptViewLevel } from '@/utils/enums';
-import { SEARCH_TOOL_NAMES } from '@/utils/explorationResults';
 import { buildLanedTranscriptUnits } from '@/utils/scriptLanes';
 import { getOrComputeStaticRenderCache } from '@/utils/staticRenderCache';
 import {
@@ -43,6 +49,7 @@ import { isToolExecution } from '@/utils/transcriptLiveness';
 import {
   awaitsMentionedImages,
   buildTranscriptRenderUnits,
+  collectAssociatedHooks,
   filterUserVisibleTranscriptItems,
   getUnitMentionClaims,
   renderTranscriptUnit,
@@ -60,6 +67,7 @@ import type {
 } from '@/utils/types';
 
 import type { AskUserQuestion } from '@factory/droid-sdk-core/protocol/droid';
+import type { ShellSearchDialect } from '@factory/utils/shell';
 
 interface StaticDetailedTranscriptPanelProps {
   messages: Array<HistoryMessage | ToolExecution>;
@@ -75,6 +83,11 @@ interface StaticDetailedTranscriptPanelProps {
   level?: TranscriptViewLevel;
   /** The muted line above the rows naming the turns shown. */
   windowHeader?: string;
+  /**
+   * The chat's tool output mode. Under Concise and Minimal, the two-level
+   * view draws the chat's groups, opened as far as its level opens them.
+   */
+  toolOutputMode?: ToolOutputDisplay;
   /** The Expanded level shows thinking as the chat does. */
   showThinking?: boolean;
   /** The question an open AskUser form shows, drawn last with its context. */
@@ -102,238 +115,6 @@ function imageScopeCacheKey(scope: ImageScope | undefined): string {
   return `remote:${id}`;
 }
 
-function AssociatedHooksDetails({
-  hooks,
-  contentWidth,
-}: {
-  hooks?: readonly AssociatedHookExecution[];
-  contentWidth: number;
-}) {
-  if (!hooks || hooks.length === 0) {
-    return null;
-  }
-  if (!getSettingsService().getShowHookOutput()) {
-    return null;
-  }
-
-  return (
-    <Box flexDirection="column">
-      {hooks.map((hook) => {
-        if (hook.isParallelExecution && hook.hookCommands.length > 1) {
-          return (
-            <ParallelHooksDisplay
-              key={hook.id}
-              hookEventName={hook.hookEventName}
-              hookMatcher={hook.hookMatcher}
-              hooks={hook.hookCommands.map((cmd, index) => ({
-                id: `${hook.id}-${index}`,
-                command: cmd.command,
-                timeout: cmd.timeout,
-                status: hook.hookStatus || HookExecutionStatus.Executing,
-                result: hook.hookResults?.[index],
-                startTime: hook.startTime,
-                endTime: hook.endTime,
-              }))}
-              contentWidth={contentWidth}
-            />
-          );
-        }
-
-        return (
-          <HookDisplay
-            key={hook.id}
-            hookEventName={hook.hookEventName}
-            hookMatcher={hook.hookMatcher}
-            hookCommands={hook.hookCommands}
-            hookStatus={hook.hookStatus}
-            hookResults={hook.hookResults}
-            contentWidth={contentWidth}
-          />
-        );
-      })}
-    </Box>
-  );
-}
-
-export function renderDetailedTool(
-  toolExec: ToolExecution,
-  contentWidth: number,
-  {
-    suppressProposalBody,
-    hideHeader,
-    showInputOnlyResult,
-    showHeaderInput,
-    listAllResults,
-  }: {
-    suppressProposalBody?: boolean;
-    /** Only the tool's body, under a row that already names it. */
-    hideHeader?: boolean;
-    /** A tool whose detailed view draws only its input draws its result too. */
-    showInputOnlyResult?: boolean;
-    /** Under `hideHeader`, still draws the call's input, for a row that doesn't. */
-    showHeaderInput?: boolean;
-    /** Lists every result a search's value holds, not the first ones and how many more. */
-    listAllResults?: boolean;
-  } = {}
-) {
-  return (
-    <UnifiedToolDisplay
-      toolName={toolExec.toolName}
-      toolInput={toolExec.toolInput}
-      status={toolExec.status}
-      result={toolExec.detailedContent || toolExec.result}
-      images={toolExec.images}
-      isError={toolExec.isError}
-      executionPhase={toolExec.executionPhase}
-      _startTime={toolExec.startTime}
-      _endTime={toolExec.endTime}
-      contentWidth={contentWidth}
-      progressUpdates={toolExec.progressUpdates}
-      suppressProposalBody={suppressProposalBody}
-      hideHeader={hideHeader}
-      showInputOnlyResult={showInputOnlyResult}
-      isScriptOwned={toolExec.scriptExecution !== undefined}
-      listAllResults={listAllResults}
-      showHeaderInput={showHeaderInput}
-      isDetailedView
-    />
-  );
-}
-
-function getHooksForDetailedTool(
-  hooks: AssociatedHooksByPlacement | undefined,
-  toolId: string
-): AssociatedHooksByPlacement | undefined {
-  if (!hooks) {
-    return undefined;
-  }
-
-  const placedHooks = {
-    before: hooks.before.filter((hook) => hook.hookToolCallId === toolId),
-    after: hooks.after.filter((hook) => hook.hookToolCallId === toolId),
-  };
-  return placedHooks.before.length > 0 || placedHooks.after.length > 0
-    ? placedHooks
-    : undefined;
-}
-
-export function renderDetailedUnit(
-  unit: TranscriptRenderUnit,
-  contentWidth: number
-): React.ReactElement | null {
-  switch (unit.kind) {
-    case 'item': {
-      const item = unit.item;
-      if (isToolExecution(item)) {
-        return (
-          <Box
-            key={unit.unitId}
-            width="100%"
-            flexDirection="column"
-            marginBottom={1}
-          >
-            <AssociatedHooksDetails
-              hooks={unit.associatedHooks?.before}
-              contentWidth={contentWidth}
-            />
-            {renderDetailedTool(item, contentWidth, {
-              suppressProposalBody: unit.suppressProposalBody,
-              showInputOnlyResult: SEARCH_TOOL_NAMES.has(item.toolName),
-            })}
-            <AssociatedHooksDetails
-              hooks={unit.associatedHooks?.after}
-              contentWidth={contentWidth}
-            />
-          </Box>
-        );
-      }
-
-      return (
-        <Box key={unit.unitId} marginBottom={1}>
-          <MessageItem
-            message={item}
-            contentWidth={contentWidth}
-            isDetailedView
-            showThinking
-          />
-        </Box>
-      );
-    }
-
-    case 'collapsed-group':
-      return (
-        <Box key={unit.unitId} width="100%" flexDirection="column">
-          {unit.group.tools.map((tool) => {
-            const hooks = getHooksForDetailedTool(
-              unit.group.associatedHooks,
-              tool.id
-            );
-            return (
-              <Box
-                key={tool.id}
-                width="100%"
-                flexDirection="column"
-                marginBottom={1}
-              >
-                <AssociatedHooksDetails
-                  hooks={hooks?.before}
-                  contentWidth={contentWidth}
-                />
-                {renderDetailedTool(tool, contentWidth, {
-                  // A search's Concise row does not open, so Detailed is
-                  // where its list is.
-                  showInputOnlyResult: SEARCH_TOOL_NAMES.has(tool.toolName),
-                })}
-                <AssociatedHooksDetails
-                  hooks={hooks?.after}
-                  contentWidth={contentWidth}
-                />
-              </Box>
-            );
-          })}
-        </Box>
-      );
-
-    case 'associated-hooks':
-      return (
-        <Box key={unit.unitId} width="100%" flexDirection="column">
-          <AssociatedHooksDetails
-            hooks={unit.associatedHooks}
-            contentWidth={contentWidth}
-          />
-        </Box>
-      );
-
-    case 'proposal-body':
-      return (
-        <Box key={unit.unitId} marginBottom={1}>
-          {renderTranscriptUnit(unit, {
-            contentWidth,
-            showThinking: true,
-          })}
-        </Box>
-      );
-
-    case 'ask-user-context':
-      return (
-        <Box key={unit.unitId} marginBottom={1}>
-          <AskUserContextMessage
-            question={unit.question}
-            opensMessage={unit.opensMessage}
-            contentWidth={contentWidth}
-            claims={unit.mentionClaims}
-          />
-        </Box>
-      );
-
-    case 'header':
-      return null;
-
-    default:
-      return null;
-  }
-}
-
 /** Printed tool and hook bodies wrap inside the physical row. */
 function printsToolOrHook(unit: TranscriptRenderUnit): boolean {
   switch (unit.kind) {
@@ -348,6 +129,186 @@ function printsToolOrHook(unit: TranscriptRenderUnit): boolean {
     default:
       return false;
   }
+}
+
+/** A Detailed entry, its tool or hook body wrapping at the terminal's width. */
+function toDetailedEntry(
+  unit: TranscriptRenderUnit,
+  contentWidth: number,
+  viewportWidth: number
+): DetailedEntry | undefined {
+  const renderedUnit = renderDetailedUnit(unit, contentWidth);
+  if (!renderedUnit) return undefined;
+  return {
+    element: printsToolOrHook(unit) ? (
+      // Ink sizes a Static item by what it draws, so a tool's or a hook's
+      // body wraps only at a width its item sets.
+      <Box key={unit.unitId} width={viewportWidth} flexDirection="column">
+        {renderedUnit}
+      </Box>
+    ) : (
+      renderedUnit
+    ),
+    claims: getUnitMentionClaims(unit),
+  };
+}
+
+/** An Expanded entry, drawn as the Expanded chat draws the unit. */
+function toExpandedEntry(
+  unit: TranscriptRenderUnit,
+  contentWidth: number,
+  showThinking: boolean
+): DetailedEntry | undefined {
+  const renderedUnit = renderTranscriptUnit(unit, {
+    contentWidth,
+    showThinking,
+    renderRegion: 'static',
+  });
+  return renderedUnit
+    ? { element: renderedUnit, claims: getUnitMentionClaims(unit) }
+    : undefined;
+}
+
+/**
+ * A group's drawn units as the chat draws them, set apart as it sets them.
+ * At the Detailed level they print each hook whole; see
+ * `withGroupHookDetails`.
+ */
+function drawGroupUnits(
+  drawn: readonly LeadChatUnit[],
+  width: number
+): React.ReactElement[] {
+  return drawn.map((groupUnit, index) => (
+    <Box
+      key={groupUnit.key}
+      flexDirection="column"
+      marginTop={index > 0 && groupUnit.gapBefore ? 1 : 0}
+    >
+      <LeadChatUnitBody
+        unit={groupUnit}
+        width={width}
+        awaitingApproval={false}
+        printed
+      />
+    </Box>
+  ));
+}
+/**
+ * A Concise or Minimal chat's entries in the two-level view, planned as the
+ * chat plans them, with its groups and run lines opened as the fullscreen
+ * chat's Ctrl+O opens them: the Expanded level is its first press, and the
+ * Detailed level its second, which also opens each call that has a body. A
+ * printed view has no click to open a search, so there each finished one
+ * opens to what it found too. The rest draws as the level draws it.
+ */
+function buildGroupedEntries(
+  messages: Array<HistoryMessage | ToolExecution>,
+  {
+    mode,
+    level,
+    contentWidth,
+    viewportWidth,
+    showThinking,
+    images,
+    hookRowsShown,
+    shellSearchDialect,
+  }: {
+    mode: LeadChatToolGroups['mode'];
+    level: TranscriptViewLevel;
+    contentWidth: number;
+    viewportWidth: number;
+    showThinking: boolean;
+    images: ImageScope | undefined;
+    hookRowsShown: boolean;
+    shellSearchDialect: ShellSearchDialect;
+  }
+): DetailedEntry[] {
+  const detailed = level === TranscriptViewLevel.Detailed;
+  const folds = detailed
+    ? getOpenTranscriptFolds(mode)
+    : { level: 1, clicked: new Map<string, boolean>() };
+  const groupUnits: LeadChatUnit[] = [];
+  const hookPlacements = detailed
+    ? collectAssociatedHooks(filterMainChatMessages([...messages])).byToolId
+    : undefined;
+  const { chatUnits, drawGroup } = planMainChatUnits({
+    items: messages,
+    includeHeader: false,
+    toolOutputMode: mode,
+    groupTools: getMainChatToolGrouping(mode, {
+      folds,
+      addingCalls: false,
+      waitingToolIds: new Set(),
+      promptActive: false,
+      printed: true,
+    }),
+    units: groupUnits,
+    expandedIds: getTranscriptOpenIds(folds, mode),
+    measure: undefined,
+    showThinking,
+    hookRowsShown,
+    quietHooks: detailed,
+    // No row of a printed view opens while a step forms around it, so its
+    // Script steps draw as the chat's do.
+    scriptRows: true,
+    images,
+    shellSearchDialect,
+  });
+  // The lead chat's units take the chat's inset off themselves, so this
+  // wraps them where the chat's own rows wrap.
+  const groupWidth = contentWidth + ASSISTANT_MESSAGE_INSET;
+  const entries: DetailedEntry[] = [];
+  // The units of the group entry just above, which a joining row stacks under
+  // as the chat decides.
+  let drawnAbove: LeadChatUnit[] = [];
+  for (const unit of chatUnits) {
+    if (unit.kind === 'summary-group' || unit.kind === 'run-line') {
+      drawGroup?.(unit, entries.length === 0);
+      const drawn = groupUnits.splice(0);
+      // A run of thoughts alone draws nothing, as in the chat.
+      if (drawn.length === 0) continue;
+      const stacks =
+        unit.kind === 'summary-group' &&
+        unit.joinsPreviousRow &&
+        stacksUnderUnitsAbove(drawnAbove);
+      drawnAbove = drawn;
+      entries.push({
+        element: (
+          <Box
+            key={unit.unitId}
+            width={groupWidth}
+            flexDirection="column"
+            // Set apart as the chat sets its group rows, or at the Detailed
+            // level as its other entries are.
+            marginTop={detailed || stacks ? 0 : 1}
+            marginBottom={detailed ? 1 : 0}
+          >
+            {drawGroupUnits(
+              hookPlacements
+                ? withGroupHookDetails(drawn, {
+                    key: unit.unitId,
+                    calls: unit.items,
+                    placements: hookPlacements,
+                    measure: undefined,
+                  })
+                : drawn,
+              groupWidth
+            )}
+          </Box>
+        ),
+        claims: getUnitMentionClaims(unit),
+      });
+      continue;
+    }
+    const entry = detailed
+      ? toDetailedEntry(unit, contentWidth, viewportWidth)
+      : toExpandedEntry(unit, contentWidth, showThinking);
+    if (entry) {
+      entries.push(entry);
+      drawnAbove = [];
+    }
+  }
+  return entries;
 }
 
 /**
@@ -398,6 +359,7 @@ export const StaticDetailedTranscriptPanel = React.memo(
     remoteImageScope,
     level,
     windowHeader,
+    toolOutputMode,
     showThinking = false,
     askedQuestion,
   }: StaticDetailedTranscriptPanelProps) => {
@@ -409,13 +371,21 @@ export const StaticDetailedTranscriptPanel = React.memo(
     const { width: viewportWidth } = useTerminalDimensions();
     const hookRowsShown = getSettingsService().getShowHookOutput();
     const shellSearchDialect = useTranscriptShellSearchDialect();
+    const grouped =
+      level !== undefined &&
+      (toolOutputMode === ToolOutputDisplay.Concise ||
+        toolOutputMode === ToolOutputDisplay.Minimal)
+        ? { level, mode: toolOutputMode }
+        : undefined;
     const cacheScopeKey = [
       'static-detailed-transcript',
       `level=${level ?? 'single'}`,
+      // Group rows name a search by how the session runs searches.
+      `groups=${grouped ? `${grouped.mode}:${areSearchToolsRolledIntoExecute() ? 1 : 0}` : ''}`,
       `width=${contentWidth}`,
       `printedWidth=${expanded ? '' : viewportWidth}`,
       `theme=${getThemeEngine().getActiveThemeName()}`,
-      `showThinking=${expanded && !showThinking ? 0 : 1}`,
+      `showThinking=${(expanded || grouped) && !showThinking ? 0 : 1}`,
       `hookRows=${hookRowsShown ? 1 : 0}`,
       `images=${imageScopeCacheKey(images)}`,
       `shell=${shellSearchDialect}`,
@@ -461,8 +431,23 @@ export const StaticDetailedTranscriptPanel = React.memo(
           });
         }
 
+        if (grouped) {
+          items.push(
+            ...buildGroupedEntries(messages, {
+              ...grouped,
+              contentWidth,
+              viewportWidth,
+              showThinking,
+              images,
+              hookRowsShown,
+              shellSearchDialect,
+            })
+          );
+          return items;
+        }
+
         if (expanded) {
-          // As the Expanded chat draws the same rows, whatever the chat's mode.
+          // As the Expanded chat draws the same rows.
           buildLanedTranscriptUnits(filterMainChatMessages(messages), {
             includeHeader: false,
             reskin: true,
@@ -472,17 +457,8 @@ export const StaticDetailedTranscriptPanel = React.memo(
             hookRowsShown,
             shellSearchDialect,
           }).forEach((unit) => {
-            const renderedUnit = renderTranscriptUnit(unit, {
-              contentWidth,
-              showThinking,
-              renderRegion: 'static',
-            });
-            if (renderedUnit) {
-              items.push({
-                element: renderedUnit,
-                claims: getUnitMentionClaims(unit),
-              });
-            }
+            const entry = toExpandedEntry(unit, contentWidth, showThinking);
+            if (entry) items.push(entry);
           });
           return items;
         }
@@ -496,26 +472,8 @@ export const StaticDetailedTranscriptPanel = React.memo(
           shellSearchDialect,
         });
         units.forEach((unit) => {
-          const renderedUnit = renderDetailedUnit(unit, contentWidth);
-          if (!renderedUnit) {
-            return;
-          }
-          items.push({
-            element: printsToolOrHook(unit) ? (
-              // Ink sizes a Static item by what it draws, so a tool's or a
-              // hook's body wraps only at a width its item sets.
-              <Box
-                key={unit.unitId}
-                width={viewportWidth}
-                flexDirection="column"
-              >
-                {renderedUnit}
-              </Box>
-            ) : (
-              renderedUnit
-            ),
-            claims: getUnitMentionClaims(unit),
-          });
+          const entry = toDetailedEntry(unit, contentWidth, viewportWidth);
+          if (entry) items.push(entry);
         });
 
         return items;

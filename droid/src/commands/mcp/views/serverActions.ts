@@ -1,4 +1,3 @@
-import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { getMcpServerUiState } from '@factory/utils/mcp';
 
 import { AuthStatus, ServerAction } from '@/commands/mcp/views/enums';
@@ -18,12 +17,9 @@ export function buildServerActions(
   const actions: ServerActionItem[] = [];
   let actionNum = 1;
 
-  const isOrgServer = server.source === SettingsLevel.Org;
   const canToggleServer = server.memberCanToggle && !server.blockedByPolicy;
-  const canRemoveServer =
-    !isOrgServer && !server.isManaged && server.source === SettingsLevel.User;
   const uiState = getMcpServerUiState(server, { isConnecting });
-  const canShowAuthOptions = !uiState.isConnecting;
+  const canShowAuthOptions = !uiState.isConnecting && server.memberCanSignIn;
 
   const t = getI18n().t;
 
@@ -82,7 +78,7 @@ export function buildServerActions(
     }
   } else if (
     !server.isConnected &&
-    server.authStatus === AuthStatus.NotApplicable
+    (server.authStatus === AuthStatus.NotApplicable || !server.memberCanSignIn)
   ) {
     // Server doesn't need auth but is disconnected
     actions.push({
@@ -121,8 +117,7 @@ export function buildServerActions(
     }
   }
 
-  // Only allow removal for personal (user-level) servers.
-  if (canRemoveServer) {
+  if (server.memberCanRemove) {
     actions.push({
       label: `${actionNum++}. ${t('common:mcpViews.serverActions.removeServer')}`,
       action: ServerAction.Remove,

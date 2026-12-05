@@ -77,7 +77,7 @@ import {
 
 import { BackendClient } from '@/api/BackendClient';
 import { isPrAutofixAvailable } from '@/api/prAutofix';
-import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
+import { getRuntimeAuthConfig } from '@/environment';
 import { isSearchSessionsToolEnabled } from '@/feature-flags/service';
 import {
   isReplLifecycleToolAvailable,
@@ -410,12 +410,7 @@ registerBuiltinTuiTool({
 });
 
 function isPrAutofixToolEnabled(): boolean {
-  return (
-    isMissionsV2FlagEnabled() &&
-    getFlag(FactoryFeatureFlags.PrAutofix) &&
-    !isAirgapEnabled() &&
-    isPrAutofixAvailable(new BackendClient())
-  );
+  return isMissionsV2FlagEnabled() && isPrAutofixAvailable(new BackendClient());
 }
 
 registerBuiltinTuiTool({

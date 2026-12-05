@@ -630,6 +630,18 @@ export const PullRequestFeedQuerySchema = z.object({
   refresh: z.string().optional(),
 });
 
+/** Query contract of `GET /api/v1/pull-requests/viewer-actions`. */
+export const PullRequestViewerActionsQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  /**
+   * Only the literal string `'true'` answers for this pull request alone:
+   * off, with `read_only`, for a viewer who may only read it. Without it the
+   * answer is the viewer's identity on the code host, which clients that
+   * predate this parameter share across every pull request on the host.
+   */
+  perPullRequest: z.string().optional(),
+});
+
 const PullRequestReadIdSchema = z.string().min(1).max(64);
 
 function pullRequestFeedReadSchema<Kind extends PullRequestReadKind>(
@@ -679,6 +691,8 @@ export const PullRequestReadSchema = z.discriminatedUnion('kind', [
   z.object({
     id: PullRequestReadIdSchema,
     kind: z.literal(PullRequestReadKind.ViewerActions),
+    /** Like the route's `perPullRequest=true`. */
+    perPullRequest: z.boolean().optional(),
   }),
   z.object({
     id: PullRequestReadIdSchema,
@@ -2111,6 +2125,13 @@ export const PullRequestListAvailableSchema = z.object({
   nextCursor: z.string().optional(),
   /** How many pull requests the provider matched, where it says. */
   totalCount: z.number().optional(),
+  /**
+   * Matches on this page GitHub refused to the user's credential because
+   * their organization enforces SAML single sign-on the credential is not
+   * authorized for. They are not in `pullRequests`. Absent when none were
+   * refused for that.
+   */
+  refusedCount: z.number().int().nonnegative().optional(),
 });
 
 /**

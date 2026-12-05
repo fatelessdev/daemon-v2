@@ -14,6 +14,8 @@ import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
 import { AskUserQuestionText } from '@/components/askUser/AskUserQuestionView';
 import { ABORT_NOTICE_DISPLAY_TEXT } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
+import { CallStopKind } from '@/components/enums';
+import { getHookStopText } from '@/components/toolHeaderState';
 import type { ToolHeaderRenderMode } from '@/components/tools/registry/enums';
 import {
   ToolComponent,
@@ -148,17 +150,24 @@ function askedQuestions(input: Record<string, unknown>) {
  * the person, shows nothing here unless `listWaiting` asks for its questions.
  */
 function renderAnswers(
-  { input, result, isError, contentWidth, neverRunReason }: ToolComponentProps,
+  { input, result, isError, contentWidth, callStop }: ToolComponentProps,
   listWaiting: boolean
 ) {
-  if (neverRunReason === '') {
+  if (
+    callStop?.kind === CallStopKind.HookStop ||
+    callStop?.kind === CallStopKind.Interrupted
+  ) {
     const asked = askedQuestions(input);
     return (
       <Box flexDirection="column">
         {asked.length > 0 && (
           <AskUserQuestionList entries={asked} contentWidth={contentWidth} />
         )}
-        <Text color={COLORS.text.muted}>{ABORT_NOTICE_DISPLAY_TEXT}</Text>
+        <Text color={COLORS.text.muted}>
+          {callStop.kind === CallStopKind.HookStop
+            ? `⎿ ${getHookStopText(callStop.reason, 'notice')}`
+            : ABORT_NOTICE_DISPLAY_TEXT}
+        </Text>
       </Box>
     );
   }

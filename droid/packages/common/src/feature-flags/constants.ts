@@ -55,8 +55,10 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   // off, the organization MCP server editor is hidden, members receive no
   // organization servers, the vault and user servers (cloud) routes answer
   // 404, so the CLI uses local sign-in, and the catalog route answers 404, so
-  // clients use the catalog compiled into them. Turning it off does not
-  // delete stored servers, entries or grants.
+  // clients use the catalog compiled into them. While Global cannot read it,
+  // the vault and user servers routes answer 503 instead, so clients keep
+  // their last answer. Turning it off does not delete stored servers,
+  // entries or grants.
   McpCloud: {
     displayName: 'MCP Cloud',
     statsigName: 'mcp_cloud',
@@ -110,6 +112,14 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   EnterpriseServiceAccountSeatMetering: {
     displayName: 'Enterprise Service Account Seat Metering',
     statsigName: 'enterprise_service_account_seat_metering',
+    defaultValue: false,
+  },
+  // Admits an org's WorkOS seat sync on a contract seat price; plan-price
+  // subscriptions sync regardless. The sync only raises the billed quantity,
+  // so turning this off stops increases but does not lower a written count.
+  EnterpriseContractSeatSync: {
+    displayName: 'Enterprise Contract Seat Sync',
+    statsigName: 'enterprise_contract_seat_sync',
     defaultValue: false,
   },
   RepositoryCheckoutCollisionHandling: {
@@ -271,6 +281,14 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   McpOAuthIssValidationEnabled: {
     displayName: 'MCP OAuth Iss Validation Enabled',
     statsigName: 'mcp_oauth_iss_validation_enabled',
+    defaultValue: false,
+  },
+  // Opt-in rollout gate for ACP v2 protocol negotiation. Read once at ACP
+  // daemon startup before building the protocol router; off or missing serves
+  // v1 only and downgrades v2 initialize requests to v1.
+  AcpV2: {
+    displayName: 'ACP v2',
+    statsigName: 'acp_v2',
     defaultValue: false,
   },
   LocalSignalsIssueTrackerContext: {
@@ -665,6 +683,18 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   ConfigurableOpenComputeComputerSizes: {
     displayName: 'Configurable OpenCompute computer sizes',
     statsigName: 'configurable_opencompute_computer_sizes',
+    defaultValue: false,
+  },
+  /**
+   * Importing sessions from Claude Code, Codex and Cursor into Factory. Off
+   * (and missing) means: no import entry in the app, every
+   * `daemon.external_import.*` request is refused, `droid import` is an
+   * unknown command, and the import library starts no run. Sessions imported
+   * while it was on stay as they are.
+   */
+  ExternalImport: {
+    displayName: 'External Import',
+    statsigName: 'external_import',
     defaultValue: false,
   },
   /**
@@ -1331,12 +1361,6 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'automation_run_outcome_rule',
     defaultValue: false,
   },
-  // Forwards GitHub events on agent-created PRs back to the creating session.
-  PrAutofix: {
-    displayName: 'PR Auto-fix',
-    statsigName: 'pr_autofix',
-    defaultValue: false,
-  },
   TriageAutomation: {
     displayName: 'Triage Automation',
     statsigName: 'triage_automation',
@@ -1413,8 +1437,7 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
    * delegated opted out, the woken turns reply in the thread, and the Slack
    * prompt says Droid keeps watching the PR. Evaluated per organization and
    * the delegating person's email. Off subscribes nothing and prompts
-   * exactly as before. Independent of `pr_autofix`, which gates mission
-   * agents.
+   * exactly as before.
    */
   SlackDelegationPrAutofix: {
     displayName: 'Slack Delegation PR Auto-fix',
@@ -1456,6 +1479,18 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   GithubTriggers: {
     displayName: 'GitHub Triggers',
     statsigName: 'github_triggers',
+    defaultValue: false,
+  },
+  /**
+   * Server-only. On, the GitHub Actions token exchange and PR risk reports
+   * refuse an OIDC token unless GitHub reports the job it names as running
+   * (see assertWorkflowRunLive). Off or unreadable, the check still runs and
+   * every refusal it would make is logged with its reason. Read for the
+   * default Statsig user, since the exchange knows no Factory organization.
+   */
+  GithubTokenExchangeEnforceLiveRun: {
+    displayName: 'GitHub Token Exchange Enforce Live Run',
+    statsigName: 'github_token_exchange_enforce_live_run',
     defaultValue: false,
   },
   /**
@@ -1749,8 +1784,9 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   /**
    * Desktop: a session on a computer loads `localhost` in the browser panel
    * at its real URL, from a browser partition whose loopback traffic goes to
-   * that computer through the relay. Off = localhost links in those sessions
-   * are rewritten to the `/browser-proxy/...` preview URL.
+   * that computer through the relay, and offers to forward the computer's
+   * ports to this machine. Off = localhost links in those sessions are
+   * rewritten to the `/browser-proxy/...` preview URL.
    */
   ComputerLocalhostTunnel: {
     displayName: 'Computer Localhost Tunnel',

@@ -1,6 +1,7 @@
 import { MetaError } from '@factory/logging/errors';
 import { findErrorCause } from '@factory/utils/errors';
 
+import type { StoppedPromptDisposition } from '@/core/enums';
 import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
 
 /**
@@ -69,6 +70,39 @@ export class SubmittedMessageNotSavedError extends SubmittedMessageRefusedError 
     this.name = 'SubmittedMessageNotSavedError';
     Object.setPrototypeOf(this, SubmittedMessageNotSavedError.prototype);
     this.refusal = options.refusal;
+  }
+}
+
+/**
+ * The session's UserPromptSubmit hooks blocked the message, or a stop reached
+ * it while they decided; the user already saw `message`. `decision` says
+ * which: a block, with the hooks' reason, or a stop, with what the stop does
+ * with the prompt as it does with one still queued (hand its text back, or
+ * drop it). A resend may pass the hooks, so the refusal is no outcome of its
+ * id.
+ */
+export class SubmittedPromptRefusedError extends SubmittedMessageRefusedError {
+  readonly decision:
+    | { kind: 'blocked'; reason: string }
+    | {
+        kind: 'stopped';
+        disposition:
+          | StoppedPromptDisposition.HandBack
+          | StoppedPromptDisposition.Drop;
+      };
+
+  constructor(
+    message: string,
+    options: {
+      messageId: string;
+      requestId: string | undefined;
+      decision: SubmittedPromptRefusedError['decision'];
+    }
+  ) {
+    super(message, { ...options, resendable: true });
+    this.name = 'SubmittedPromptRefusedError';
+    Object.setPrototypeOf(this, SubmittedPromptRefusedError.prototype);
+    this.decision = options.decision;
   }
 }
 

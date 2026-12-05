@@ -40,3 +40,28 @@ export const MCP_VAULT_GUIDANCE_REASONS: Record<McpVaultGuidanceState, string> =
  */
 export const MCP_VAULT_RECONNECT_ON_WEB_MESSAGE =
   'Reconnect this server on the web.';
+
+/**
+ * Guidance when the vault holds no grant for a server that exists only in
+ * the member's Factory account. Only the vault may hold its credential: a
+ * device sign-in would leave a token that outlives the account entry.
+ */
+export const MCP_VAULT_CONNECT_IN_ACCOUNT_MESSAGE =
+  'Connect this server in your Factory account.';
+
+export const MCP_VAULT_CONNECT_IN_ACCOUNT_REASON = 'vault_connect_in_account';
+
+/**
+ * Guidance when Prem refuses the vault itself to the member, as when the
+ * organization turns MCP Cloud off. A server that exists only in the
+ * member's Factory account then gets no request at all, not one without a
+ * token.
+ */
+export const MCP_VAULT_NOT_SERVED_MESSAGE =
+  'Factory does not serve the servers in your Factory account here right now.';
+
+export const MCP_VAULT_NOT_SERVED_REASON = 'vault_not_served';
+
+/** The Reconnect guidance for such a server, which offers no sign-in here. */
+export const MCP_VAULT_RECONNECT_IN_ACCOUNT_MESSAGE =
+  'Reconnect this server in your Factory account.';

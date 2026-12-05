@@ -1,7 +1,4 @@
-import {
-  AZURE_PUBLIC_ENTRA_ORIGIN,
-  REGISTRY_SERVERS,
-} from '@factory/common/settings';
+import { AZURE_PUBLIC_ENTRA_ORIGIN } from '@factory/common/settings';
 import {
   FactoryRegion,
   PROD_FACTORY_API_BASE_URL,
@@ -18,7 +15,6 @@ import {
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 import { getWorkOSApiBaseUrl } from '@factory/runtime/auth';
 import { resolveFactoryOtlpEndpoint } from '@factory/utils/environment';
-import { formatList } from '@factory/utils/format';
 import {
   CREDENTIAL_SOURCE_BASE_URLS,
   PROVIDER_PUBLIC_BASE_URLS,
@@ -46,7 +42,7 @@ const FACTORY_API_SENDS =
 const FACTORY_PREM_SENDS =
   'Session sync, organization policy, user preferences, synced skills and plugins, shared workstream documents, customer-key usage reports and, for organizations placed on this host, model requests routed through Factory. Session sync, shared documents and model requests carry prompts, code and file content.';
 const FACTORY_TELEMETRY_CONSENT =
-  "Follows Factory telemetry consent. A value the organization sets wins in either direction; without one, `telemetry.enabled=false` in settings denies consent. Until the organization's policy is resolved, consent is unknown rather than denied, whatever the user setting says. A later exit can retry an unexpired batch for the same organization. Unknown consent does not itself block replay; denied consent or customer Prem blocks Factory replay.";
+  "Follows Factory telemetry consent. A value the organization sets wins in either direction; without one, `telemetry.enabled=false` in settings denies consent. Until the organization's policy is resolved, consent is unknown rather than denied, whatever the user setting says. A later exit can retry an unexpired batch for the same organization, and only allowed consent sends it. While consent is unknown, that retry loads the organization's policy: it sends the batch if the policy allows it, drops it if the policy denies it, and keeps it queued for a later retry if it cannot read the organization or load that organization's policy. Denied consent or customer Prem also blocks Factory replay.";
 const FACTORY_RELAY_SENDS =
   'A long-lived WebSocket for Remote Control and Droid Computers: an authentication frame, then commands and replies that can carry session, terminal and file data. The daemon connects when Remote Control is on, and the CLI connects when a user operates a remote Computer, as `droid computer ssh` does.';
 const FACTORY_RELAY_OFF =
@@ -55,14 +51,6 @@ const FACTORY_DOCS_OFF =
   '`"hideChangelog": true` at the root of `settings.json`, the default, stops the release notes request; excluding the FetchUrl tool stops the rest.';
 const PYPI_OFF =
   "Droid's features contact it only for such an MCP server. `UV_DEFAULT_INDEX` in the environment uv runs in sends the requests to that index instead.";
-
-/** The registry presets whose server Droid starts with `command`, named. */
-const presetsStartedWith = (command: string): string => {
-  const names = REGISTRY_SERVERS.flatMap((server) =>
-    'command' in server && server.command === command ? [server.name] : []
-  );
-  return `the ${formatList(names, 'en')} preset${names.length === 1 ? '' : 's'}`;
-};
 
 const BROWSER_SIGN_IN_OFF =
   'Authenticate with `FACTORY_API_KEY` instead of signing in through the browser.';
@@ -89,11 +77,10 @@ const SSO_REGION =
  * `github.com` checkout, the AWS SDK's SSO, sign-in and regional STS hosts,
  * its `aws-instance-metadata` and `aws-container-credentials` addresses,
  * and the Azure CLI's public Entra authority. The relay is the one row whose address
- * the server supplies. The MCP presets a user adds from
- * the registry are listed by `REGISTRY_SERVERS`, not here. Other destinations
+ * the server supplies. Other destinations
  * the server or the operator supplies are not rows: signed storage URLs for
  * wiki media, datasets, Slack uploads and update files, and the model base
- * URLs, MCP servers, source control and telemetry receivers that settings
+ * URLs, MCP servers (registry presets included), source control and telemetry receivers that settings
  * name. Nor are the destinations the whole-process sandbox's network check
  * dials to confirm that the sandbox blocks them.
  *
@@ -336,14 +323,14 @@ export const DROID_HOSTS = {
   'npm-registry': {
     origin: 'https://registry.npmjs.org',
     required: false,
-    sends: `npm's package metadata and download requests when Droid installs or updates a plugin whose source is an \`npm\` package that names no \`registry\`, and when Droid starts an MCP server whose command is \`npx\`, as ${presetsStartedWith('npx')} do with \`npx -y\`: npx fetches the server's package from the registry. Requests name the package and version, and carry no prompts, code or files.`,
+    sends: `npm's package metadata and download requests when Droid installs or updates a plugin whose source is an \`npm\` package that names no \`registry\`, and when Droid starts an MCP server whose command is \`npx\`: npx fetches the server's package from the registry. Requests name the package and version, and carry no prompts, code or files.`,
     off: "Set `npm_config_registry` in the environment npm runs in to use another registry for package installs. A `registry` on a plugin source redirects that plugin's install.",
   },
   // uv's own default index, used by `uvx` for an MCP server it starts.
   pypi: {
     origin: 'https://pypi.org',
     required: false,
-    sends: `uv's package index requests when Droid starts an MCP server whose command is \`uvx\`, as ${presetsStartedWith('uvx')} does: uvx looks up the server's package and its dependencies here. Requests name the packages and versions, and carry no prompts, code or files.`,
+    sends: `uv's package index requests when Droid starts an MCP server whose command is \`uvx\`: uvx looks up the server's package and its dependencies here. Requests name the packages and versions, and carry no prompts, code or files.`,
     off: PYPI_OFF,
   },
   // Where the PyPI index points uv for the files it downloads.

@@ -13,19 +13,19 @@ import { scrubSecrets } from '@factory/utils/secretScrubber';
 
 import { getDroidShieldConfirmationOptions } from '@/agent/tool-confirmation';
 import { classifyDroidShieldContexts } from '@/api/droidShield';
+import { untilAborted } from '@/sandbox/sandboxGuard';
 import { SECRET_SCANNER_MAX_BUFFER } from '@/tools/executors/client/shell/constants';
 import { ScanUnavailableError } from '@/tools/executors/client/shell/errors';
-import { scopeGitCommands } from '@/tools/executors/client/shell/git-scope-planner';
-import {
-  replayedIndexIdentity,
-  scanGitCommandForSecretContexts,
-} from '@/tools/executors/client/shell/secret-scanner';
-import type { ScopedGitCommand } from '@/tools/executors/client/shell/types';
+import { scanGitCommandForSecretContexts } from '@/tools/executors/client/shell/secret-scanner';
+import type {
+  FailedGitExec,
+  HookVerdict,
+  ScopedGitCommand,
+} from '@/tools/executors/client/shell/types';
 import type { CliClientSpecificToolDependencies } from '@/tools/types';
 
 import type { DroidShieldClassifyResult } from '@factory/common/droid-shield';
 import type {
-  PreExecContext,
   SecretFinding,
   SecretScanContext,
   SecretScanWithContextsResult,
@@ -34,8 +34,20 @@ import type {
 interface CliHookOptions {
   fullCommand: string;
   toolCallId: string;
+  sessionId?: string;
   requestPermissionFn?: CliClientSpecificToolDependencies['requestPermissionFn'];
-  isBackground?: boolean;
+}
+
+// The deadline covers both waiting on Git and scanning what it returns. When
+// Git took less than half of it, the amount of content is what ran it out.
+function scanUsedDeadline(exec: FailedGitExec | undefined): boolean {
+  return exec?.waitedMs !== undefined && exec.waitedMs < exec.timeoutMs / 2;
+}
+
+// The scanner counts decoded characters, which are not bytes for non-ASCII
+// content, so the amount is reported in the unit it was measured in.
+function millionCharacters(characters = 0): string {
+  return `${Math.max(1, Math.round(characters / 1_000_000))} million characters`;
 }
 
 function scanUnavailableGuidance(
@@ -55,7 +67,9 @@ function scanUnavailableGuidance(
     case 'gitTimeout':
       return [
         `Droid-Shield ran out of time while scanning Git content: ${error.message}`,
-        'Retry when Git history reads are faster; the scanner has its own time limit, independent of the Execute command timeout',
+        scanUsedDeadline(error.exec)
+          ? `Git was fast, but the ${millionCharacters(error.exec?.outputLength)} it returned were too much to scan in that time, so a retry will run out of time again. Split the change into smaller commits or pushes, or leave large generated files out of it`
+          : 'Retry when Git history reads are faster; the scanner has its own time limit, independent of the Execute command timeout',
       ];
     default: {
       const exhaustiveReason: never = error.reason;
@@ -66,8 +80,8 @@ function scanUnavailableGuidance(
 
 /**
  * The one place a failed Git execution is reported: where the scan is
- * declared unavailable. Reads the scanner tolerates (staging replays, line
- * remaps, base-material probes) never reach it.
+ * declared unavailable. Reads the scanner tolerates (line remaps,
+ * base-material probes) never reach it.
  */
 function reportScanUnavailable({ reason, exec }: ScanUnavailableError): void {
   if (!exec) return;
@@ -89,6 +103,7 @@ function reportScanUnavailable({ reason, exec }: ScanUnavailableError): void {
         // `delay` (time waiting on Git) means the scan used up the deadline.
         length: exec.outputLength,
         delay: exec.waitedMs,
+        state: scanUsedDeadline(exec) ? 'scan_slow' : 'git_slow',
       });
       return;
     case 'gitFailure':
@@ -244,10 +259,7 @@ The user can also:
 2. Run the commit/push themselves outside of Droid if these are false positives
 3. Disable Droid Shield via /settings (not recommended)`;
 
-const STAGED_CONTENT_CHANGED_MESSAGE =
-  'Files changed while Droid-Shield was reviewing this commit, so the command has been blocked. Retry the command so Droid-Shield scans the current content.';
-
-const CANCELLED_INSTRUCTIONS = `Command cancelled by Droid-Shield. No command was run.
+const CANCELLED_INSTRUCTIONS = `Droid-Shield stopped this commit or push, so Git did not complete it.
 Tell the user that Droid-Shield could not verify this change is safe and show them the details above. The user can:
 1. Approve the Droid-Shield confirmation prompt after reviewing the warning
 2. Replace secrets with placeholder values (e.g. YOUR_API_KEY_HERE, changeme, xxxxxxxx)
@@ -258,10 +270,12 @@ async function requestDroidShieldApproval({
   options,
   message,
   warningCount,
+  signal,
 }: {
   options: CliHookOptions;
   message: string;
   warningCount: number;
+  signal: AbortSignal;
 }): Promise<boolean> {
   const { requestPermissionFn, fullCommand, toolCallId } = options;
   if (!requestPermissionFn) {
@@ -285,10 +299,17 @@ async function requestDroidShieldApproval({
   };
 
   try {
-    const response = await requestPermissionFn({
-      toolUses: [toolUse],
-      options: getDroidShieldConfirmationOptions(),
-    });
+    // The signal withdraws the prompt where the transport supports it; the
+    // race ends the wait where it does not, so an answer that arrives after
+    // the hook stopped waiting neither lets Git continue nor logs an approval.
+    const response = await untilAborted(
+      requestPermissionFn(
+        { toolUses: [toolUse], options: getDroidShieldConfirmationOptions() },
+        signal
+      ),
+      signal
+    );
+    signal.throwIfAborted();
     const approved =
       response.approvedToolIds.includes(toolUseId) &&
       response.outcome === ToolConfirmationOutcome.ProceedOnce;
@@ -301,7 +322,7 @@ async function requestDroidShieldApproval({
     return approved;
   } catch (error) {
     throw new MetaError(
-      'Droid-Shield approval could not be completed, so the command has been blocked.',
+      'Droid-Shield approval could not be completed, so Git did not complete this commit or push.',
       { cause: error }
     );
   }
@@ -309,7 +330,6 @@ async function requestDroidShieldApproval({
 
 interface ScopeScanOutcome {
   warning?: { message: string; count: number };
-  indexIdentity?: string;
 }
 
 /**
@@ -320,11 +340,12 @@ interface ScopeScanOutcome {
  */
 async function scanScopedGitCommand(
   scope: ScopedGitCommand,
-  ctx: PreExecContext,
-  droidShield20Enabled: boolean
+  sessionId: string | undefined,
+  droidShield20Enabled: boolean,
+  signal: AbortSignal
 ): Promise<ScopeScanOutcome> {
   try {
-    const scanResult = await scanGitCommandForSecretContexts(scope);
+    const scanResult = await scanGitCommandForSecretContexts(scope, signal);
     const toApiInput = ({ id, input }: SecretScanContext) => ({ id, input });
     const { results } = droidShield20Enabled
       ? await classifyDroidShieldContexts(
@@ -332,7 +353,7 @@ async function scanScopedGitCommand(
             risk: scanResult.riskContexts.map(toApiInput),
             downgrade: scanResult.downgradeContexts.map(toApiInput),
           },
-          { sessionId: ctx.sessionId }
+          { sessionId, signal }
         )
       : { results: [] };
     const verdict = judge(scanResult, results);
@@ -366,110 +387,76 @@ async function scanScopedGitCommand(
         warningCount > 0
           ? { message: formatWarnings(verdict), count: warningCount }
           : undefined,
-      indexIdentity: scanResult.indexIdentity,
     };
   } catch (error) {
-    if (error instanceof MetaError) {
-      throw error; // bubble up to block execution
+    if (!(error instanceof ScanUnavailableError) || signal.aborted) {
+      throw error;
     }
-    if (error instanceof ScanUnavailableError) {
-      // Unreadable content, including a diff larger than the scanner buffer,
-      // is never treated as secret-free: it needs the user's explicit approval.
-      reportScanUnavailable(error);
-      const [headline, remedy] = scanUnavailableGuidance(error);
-      const message = `\n${headline}\nDroid-Shield cannot verify that this change is secret-free; review it yourself before proceeding. ${remedy}.\n`;
-      return { warning: { message, count: 1 } };
-    }
-    // Non-fatal issue while scanning; warn and allow
-    logWarn('Secret scanning failed; allowing command to proceed', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return {};
-  }
-}
-
-interface ReviewedStage {
-  scope: ScopedGitCommand;
-  indexIdentity: string;
-}
-
-// The replayed `git add` runs for real only after the scan; the classifier
-// and the approval prompt can wait long enough for selected files to change.
-async function assertStagedContentUnchanged(
-  reviewed: ReviewedStage[]
-): Promise<void> {
-  for (const { scope, indexIdentity } of reviewed) {
-    if (scope.operation.kind !== 'commit') continue;
-    const current = await replayedIndexIdentity(scope, scope.operation).catch(
-      (error: unknown) => {
-        if (!(error instanceof ScanUnavailableError)) return undefined;
-        reportScanUnavailable(error);
-        const [headline, remedy] = scanUnavailableGuidance(error);
-        throw new MetaError(
-          `${headline}\nDroid-Shield could not confirm that the staged content is unchanged since it was scanned, so the command has been blocked. ${remedy}.`,
-          { reason: error.reason }
-        );
-      }
-    );
-    if (current !== indexIdentity) {
-      throw new MetaError(STAGED_CONTENT_CHANGED_MESSAGE);
-    }
+    // Unreadable content, including a diff larger than the scanner buffer,
+    // is never treated as secret-free: it needs the user's explicit approval.
+    reportScanUnavailable(error);
+    const [headline, remedy] = scanUnavailableGuidance(error);
+    const message = `\n${headline}\nDroid-Shield cannot verify that this change is secret-free; review it yourself before proceeding. ${remedy}.\n`;
+    return { warning: { message, count: 1 } };
   }
 }
 
 /**
- * Scan every protected Git operation the command reaches, in the repository
- * it actually targets.
+ * Review the commit or push a Droid-Shield hook is holding: scan every
+ * operation, block on a deterministic finding, and ask the user once about
+ * any warning while Git waits.
  */
-export async function runPreExecutionHooks(
-  _extractedCommands: string[],
-  ctx: PreExecContext,
-  options: CliHookOptions
-): Promise<void> {
-  if (!ctx.droidShieldEnabled) {
-    return;
-  }
+export async function reviewGitOperations(
+  scopes: ScopedGitCommand[],
+  options: CliHookOptions,
+  signal: AbortSignal
+): Promise<HookVerdict> {
+  if (scopes.length === 0) return { allow: true };
   const droidShield20Enabled = await getFlag(FactoryFeatureFlags.DroidShield20);
-  // Background execution is scanned only when Shield 2.0 is enabled.
-  if (options.isBackground && !droidShield20Enabled) {
-    return;
-  }
-  const scopes = await scopeGitCommands(options.fullCommand, ctx.cwd);
-  if (scopes.length === 0) return;
   // The operation count is safe to log; command text remains local.
-  logInfo('Pre-execution hook matched command(s)', {
-    count: scopes.length,
-    droidShieldEnabled: ctx.droidShieldEnabled,
-  });
+  logInfo('Droid Shield hook review started', { count: scopes.length });
   const warnings: string[] = [];
   let warningCount = 0;
-  const reviewed: ReviewedStage[] = [];
-  for (const scope of scopes) {
-    const { warning, indexIdentity } = await scanScopedGitCommand(
-      scope,
-      ctx,
-      droidShield20Enabled
-    );
-    if (indexIdentity !== undefined) reviewed.push({ scope, indexIdentity });
-    if (!warning) continue;
-    warningCount += warning.count;
-    warnings.push(
-      (scopes.length > 1 ? `\nRepository: ${scope.cwd}` : '') + warning.message
-    );
-  }
-  if (warnings.length > 0) {
-    // Nothing deterministic is left standing: every finding was cleared as
-    // a false positive, the risk model raised a warning, and/or a scan could
-    // not complete. The user may proceed past these with one approval
-    // covering every operation.
-    const message = warnings.join('');
-    if (
-      !(await requestDroidShieldApproval({ options, message, warningCount }))
-    ) {
-      throw new MetaError(`${message}\n${CANCELLED_INSTRUCTIONS}`, {
-        count: warningCount,
-      });
+  try {
+    for (const scope of scopes) {
+      const { warning } = await scanScopedGitCommand(
+        scope,
+        options.sessionId,
+        droidShield20Enabled,
+        signal
+      );
+      if (!warning) continue;
+      warningCount += warning.count;
+      warnings.push(warning.message);
     }
+  } catch (error) {
+    if (error instanceof MetaError) {
+      return { allow: false, message: error.message };
+    }
+    throw error;
   }
-  if (droidShield20Enabled) await assertStagedContentUnchanged(reviewed);
+  if (warnings.length === 0) return { allow: true };
+  // Nothing deterministic is left standing: every finding was cleared as a
+  // false positive, the risk model raised a warning, and/or a scan could not
+  // complete. One approval covers every operation the hook holds.
+  const message = warnings.join('');
+  signal.throwIfAborted();
+  try {
+    if (
+      await requestDroidShieldApproval({
+        options,
+        message,
+        warningCount,
+        signal,
+      })
+    ) {
+      return { allow: true };
+    }
+  } catch (error) {
+    if (error instanceof MetaError && !signal.aborted) {
+      return { allow: false, message: error.message };
+    }
+    throw error;
+  }
+  return { allow: false, message: `${message}\n${CANCELLED_INSTRUCTIONS}` };
 }

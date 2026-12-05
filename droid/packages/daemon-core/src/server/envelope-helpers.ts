@@ -1,4 +1,5 @@
 import {
+  DaemonDroidEvent,
   DaemonDroidMethod,
   DaemonListListeningPortsRequestSchema,
   DaemonReportSessionPresenceNotificationSchema,
@@ -31,7 +32,11 @@ function hasMessageList(
   return 'messages' in value && Array.isArray(value.messages);
 }
 
-function describeMessageWindow(method: string | undefined, result: unknown) {
+function describeMessageWindow(
+  method: string | undefined,
+  result: unknown,
+  frame: (windowed: object) => JsonRpcMessage
+) {
   if (typeof result !== 'object' || result === null) return undefined;
   if (
     method === DaemonDroidMethod.LOAD_SESSION ||
@@ -47,11 +52,12 @@ function describeMessageWindow(method: string | undefined, result: unknown) {
     const { session } = result;
     return {
       messages: session.messages,
-      withMessages: (window: FactoryDroidMessage[]) => ({
-        ...result,
-        session: { ...session, messages: window },
-        hasOlderMessages: true,
-      }),
+      withMessages: (window: FactoryDroidMessage[]) =>
+        frame({
+          ...result,
+          session: { ...session, messages: window },
+          hasOlderMessages: true,
+        }),
     };
   }
   if (
@@ -62,16 +68,41 @@ function describeMessageWindow(method: string | undefined, result: unknown) {
       messages: result.messages.toReversed(),
       withMessages: (window: FactoryDroidMessage[]) => {
         const page = window.toReversed();
-        return {
+        return frame({
           ...result,
           messages: page,
           hasMore: true,
           nextCursor: page.at(-1)?.id,
-        };
+        });
       },
     };
   }
   return undefined;
+}
+
+/** The message window of a frame that carries one: a reply's result, or a page. */
+function describeFrameWindow(message: JsonRpcMessage, method?: string) {
+  if ('result' in message) {
+    return describeMessageWindow(method, message.result, (result) => ({
+      ...message,
+      result,
+    }));
+  }
+  if (
+    !('method' in message) ||
+    message.method !== DaemonDroidEvent.SESSION_PAGE ||
+    typeof message.params !== 'object' ||
+    message.params === null ||
+    !('page' in message.params)
+  )
+    return undefined;
+  // A page is a load's result sent as a notification.
+  const { params } = message;
+  return describeMessageWindow(
+    DaemonDroidMethod.LOAD_SESSION,
+    params.page,
+    (page) => ({ ...message, params: { ...params, page } })
+  );
 }
 
 /** External frame codec, including the existing bounded history-window policy. */
@@ -80,20 +111,16 @@ export function serializeDaemonMessage(
   method?: string
 ): string {
   const serialized = JSON.stringify(message);
-  if (
-    Buffer.byteLength(serialized, 'utf8') <= CLIENT_FRAME_TARGET_BYTES ||
-    !('result' in message)
-  )
+  if (Buffer.byteLength(serialized, 'utf8') <= CLIENT_FRAME_TARGET_BYTES)
     return serialized;
-  const windowed = describeMessageWindow(method, message.result);
+  const windowed = describeFrameWindow(message, method);
   if (!windowed || windowed.messages.length <= 1) return serialized;
   const serializeWithCount = (count: number): string =>
-    JSON.stringify({
-      ...message,
-      result: windowed.withMessages(
+    JSON.stringify(
+      windowed.withMessages(
         getClientMessageWindow(windowed.messages, count).messages
-      ),
-    });
+      )
+    );
   let lo = 1;
   let hi = windowed.messages.length - 1;
   let fitted: string | undefined;
@@ -108,8 +135,8 @@ export function serializeDaemonMessage(
     }
   }
   logWarn('[Daemon] Shrunk oversized response to fit client frame target', {
-    method,
-    requestId: message.id ?? undefined,
+    method: method ?? ('method' in message ? message.method : undefined),
+    requestId: ('id' in message ? message.id : undefined) ?? undefined,
     totalCount: windowed.messages.length,
     count: fitted ? lo - 1 : 1,
     limit: CLIENT_FRAME_TARGET_BYTES,

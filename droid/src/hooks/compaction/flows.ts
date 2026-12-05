@@ -320,6 +320,9 @@ async function compactSession(
       // handoff child owes nothing: their results return to this session.
       markPendingCompactionRosterAnnouncement(sessionId, compactionSummaryId);
       if (sessionService.getCurrentSessionId() === sessionId) {
+        // The live conversation is this session's, and keeps its display
+        // boundary as it keeps the one the loop's own compactions set.
+        getConversationStateManager().setUiRenderCutoff(hiddenThroughMessageId);
         sessionService.clearEffectiveFactoryRouterModel();
         const now = Date.now();
         const notice = buildCompactionNotice(

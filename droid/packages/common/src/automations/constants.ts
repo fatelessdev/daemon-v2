@@ -547,6 +547,15 @@ export const AUTOMATION_RUN_EXECUTION_LOCATIONS = ['local', 'remote'] as const;
 export const MAX_NEXT_AUTOMATION_IDS = 5;
 
 /**
+ * The message a daemon refuses to start a local automation with when
+ * another machine owns it. A dispatch refusal carries it under the
+ * `not_found` code older backends already parse, so a backend that knows it
+ * tells this host condition apart from automation files gone missing.
+ */
+export const AUTOMATION_OWNED_BY_ANOTHER_HOST_MESSAGE =
+  'Automation runs on another machine';
+
+/**
  * Maximum number of automations one chain may run in sequence over
  * `nextAutomationIds` edges, counting the automation that starts it. Bounds
  * how far a single trigger can cascade through chain dispatches.
@@ -673,6 +682,16 @@ export const AUTOMATION_RUN_FAILURE_REASONS = [
   // out of, so "the daemon is unreachable" is not read as "the connect was
   // slow" or "the session refused the run".
   'daemon_unresponsive',
+  // The computer's daemon refused the run's session because it already runs
+  // as many sessions as its limit allows (its own refusal reason, which the
+  // backend may see only in the JSON-RPC error's data). Split from
+  // `session_creation_failed`, `target_session_delivery_failed` and the
+  // local dispatch classes so a full computer is not read as a broken one.
+  // The owner's capacity, not a platform fault, so the warehouse's GA
+  // exclusion list (data-eng
+  // `fct_scheduled_automation_session_funnel.ga_excluded_reason`) carries it;
+  // it still counts in the strict KPI and toward auto-pause.
+  'daemon_session_limit',
   'session_creation_failed',
   // A per-run script failed: Factory-written code an automation type runs on
   // the computer outside the agent's session. It exited non-zero, did not
@@ -1520,8 +1539,8 @@ export const EXAMPLE_VISUAL_HTML = `<!DOCTYPE html>
 //   (<closed reason>)". A label departs from its code only where the bare
 //   code would not make sense to an owner (`host_resources`,
 //   `computer_missing_external_id`, `daemon_unresponsive`,
-//   `daemon_restarted`) or would name our hosting provider instead of
-//   Factory (`vercel_rate_limited`).
+//   `daemon_session_limit`, `daemon_restarted`) or would name our hosting
+//   provider instead of Factory (`vercel_rate_limited`).
 // - `description` says what happened, then a short call to action when the
 //   owner can do something, or a brief reassurance when they cannot.
 // - Trigger-neutral: a run can start from a schedule, a webhook request, or a
@@ -1615,6 +1634,12 @@ export const AUTOMATION_RUN_FAILURE_COPY: Record<
     label: 'Computer unresponsive',
     description:
       'Droid on the computer did not respond in time, even after waiting and retrying. The next run will try again; if this keeps happening, restart the computer, or fork or recreate the automation on a different computer.',
+    notifiesOwner: true,
+  },
+  daemon_session_limit: {
+    label: 'Computer at session limit',
+    description:
+      "Droid on the computer was already running as many sessions as it allows at once, so the run could not start. Archive sessions you no longer need on that computer, wait for running ones to finish, or raise its session limit in Droid's settings if it was lowered; idle sessions close on their own within 30 minutes. The next run will try again; if this keeps happening, run automations on this computer less often, or fork or recreate some on another computer.",
     notifiesOwner: true,
   },
   session_creation_failed: {
@@ -1958,6 +1983,11 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     label: 'Computer offline',
     description:
       'A run was skipped because the self-hosted computer this automation runs on was offline. Factory cannot wake a self-hosted computer, so runs start again once it is back online. Open Factory on that computer and check that Remote Control is turned on, or run droid daemon --remote-control on that computer.',
+  },
+  [AutomationSkippedReason.OwnedByAnotherHost]: {
+    label: 'Copy on another machine',
+    description:
+      "Another machine also has this automation's files. A local automation runs on one machine only, so that machine does not run it, and Factory ignores its run reports. If it runs an older version of droid, update droid there so it stops running the automation. To run the automation on that machine instead, delete it and create it again there.",
   },
   // Chain skips: another automation finished and would have started this
   // one, but the platform chose not to. Never a failure of this automation.

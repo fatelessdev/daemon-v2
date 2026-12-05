@@ -21,6 +21,8 @@ import type {
   KeyboardMatchableChordId,
   MatchableKeyboardChordDefinition,
 } from '@/keyboard/types';
+import { answersOnlyAsVt100 } from '@/utils/terminalCapabilityProbe';
+import { getTerminalInfo } from '@/utils/terminalInfo';
 
 const CTRL_LETTER_CHORD_IDS = {
   b: 'ctrl-b',
@@ -624,6 +626,15 @@ export function matchKeyboardChord(
   return chord && isMatchableChord(chord) ? chord.matcher(event) : false;
 }
 
+/**
+ * Terminal.app keeps PgUp, PgDn and End for its own scrollback and sends the
+ * app none of them, nor the transcript jump chord. Over SSH, where
+ * TERM_PROGRAM doesn't cross, only its probe replies name it.
+ */
+export function terminalSendsTranscriptPagingKeys(): boolean {
+  return getTerminalInfo().name !== 'Apple_Terminal' && !answersOnlyAsVt100();
+}
+
 /** `Alt/Option` → `Option` on macOS and `Alt` elsewhere; other parts pass through. */
 function pickPlatformKeyName(part: string, platform: NodeJS.Platform): string {
   const alternatives = /^(\w+)\/(\w+)$/.exec(part);
@@ -642,6 +653,29 @@ export function formatChordLabelForHelp(
     .split('+')
     .map((part) => pickPlatformKeyName(part, platform))
     .join(' + ');
+}
+
+/**
+ * Help-pane spelling of two chords: `Alt/Option+Shift+↑` and
+ * `Alt/Option+Shift+↓` → `Option + Shift + ↑/↓` on macOS when only their last
+ * keys differ, else both in full with ` / ` between.
+ */
+export function formatChordPairLabelForHelp(
+  first: string,
+  second: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const firstLabel = formatChordLabelForHelp(first, platform);
+  const secondLabel = formatChordLabelForHelp(second, platform);
+  const firstParts = firstLabel.split(' + ');
+  const secondParts = secondLabel.split(' + ');
+  const modifiers = firstParts.slice(0, -1);
+  const sharesModifiers =
+    secondParts.length === firstParts.length &&
+    modifiers.every((part, index) => part === secondParts[index]);
+  return sharesModifiers
+    ? [...modifiers, `${firstParts.at(-1)}/${secondParts.at(-1)}`].join(' + ')
+    : `${firstLabel} / ${secondLabel}`;
 }
 
 const MAC_MODIFIER_GLYPHS: Readonly<Record<string, string>> = {

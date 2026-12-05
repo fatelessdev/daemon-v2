@@ -120,9 +120,12 @@ export function prependPromptToComposerStore(
   const before = store.getState().active;
   const draftHadText = before.text.trim().length > 0;
   const next = prependPromptToChatDraft(before, prompt);
-  store.setText(next.text, next.text.length);
-  store.setAttachments(next.attachments);
-  const { id } = store.getState().active;
+  const { id } = before;
+  store.updatePulled(id, (draft) => ({
+    ...draft,
+    ...next,
+    cursor: next.text.length,
+  }));
   // The take-back can wait for a draft that is gone for good; it keeps the
   // image ids, not the images.
   const taken = {
@@ -130,7 +133,7 @@ export function prependPromptToComposerStore(
     images: prompt.images?.map((image) => ({ id: image.id })),
   };
   return () => {
-    store.updateDraftWhenHeld(id, (draft) => {
+    store.updatePulled(id, (draft) => {
       const back = withdrawPromptFromChatDraft(draft, taken, draftHadText);
       return { ...draft, ...back, cursor: back.text.length };
     });

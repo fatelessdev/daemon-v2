@@ -40,6 +40,7 @@ import {
   parseSkillFileContent,
   validateSkillDefinition,
 } from '../frontmatter/parseSkillFrontmatter';
+import { textSha256 } from '../security';
 import { sanitizeSkillName } from '../skills/skillNames';
 import { exceedsUtf8Bytes, utf8ByteLength } from '../text/unicode';
 import {
@@ -51,7 +52,6 @@ import {
   splitAutomationPath,
   splitAutomationRelativePath,
   sumAutomationMemoryInlineBytes,
-  textSha256,
 } from './memoryEdits';
 
 import type {

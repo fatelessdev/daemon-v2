@@ -3,7 +3,7 @@ import { InvalidArgumentError, Option } from 'commander';
 import { readProtocolVersion } from '@factory/droid-sdk-core/protocol/shared';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
-import type { LaunchPathReader } from '@/utils/types';
+import type { CompoundLaunchPath, LaunchPathReader } from '@/utils/types';
 
 import type { Argument, Command } from 'commander';
 
@@ -72,6 +72,29 @@ export function readResolvedPath(value: string): string {
   return value;
 }
 
+/**
+ * With a leading `~` the home directory, through `path.resolve`, which
+ * reads an empty value as the working directory itself.
+ */
+export function readResolvedHomePath(value: string): string {
+  return expandTilde(value);
+}
+
+/**
+ * The `<path>` of `<key>=<path>`, with a leading `~` the home directory;
+ * a value without a path after the first `=` names no path.
+ */
+export function readKeyedHomePath(
+  value: string
+): CompoundLaunchPath | undefined {
+  const separator = value.indexOf('=');
+  if (separator < 0 || separator === value.length - 1) return undefined;
+  return {
+    prefix: value.slice(0, separator + 1),
+    path: expandTilde(value.slice(separator + 1)),
+  };
+}
+
 /** With a leading `~` the home directory; an empty value names no path. */
 export function readHomePath(value: string): string | undefined {
   return value === '' ? undefined : expandTilde(value);
@@ -93,7 +116,8 @@ const declaredReaders = new WeakMap<Option | Argument, LaunchPathReader>();
  * from, and returns it. A run can leave that directory before its
  * entrypoint reads the value (`--cwd`, `--worktree`), so dispatch makes
  * every such value absolute first, in the parsed option or the argument the
- * action is handed, every value of a variadic one included, and in the argv
+ * action is handed, every value of a variadic or repeatable one included
+ * (a repeatable option collects its values into an array), and in the argv
  * a sealed child or an update restart is re-executed with. An unmarked
  * declaration is never rewritten. The value must be the path as typed:
  * dispatch anchors the token, so an argument parser that changes the value

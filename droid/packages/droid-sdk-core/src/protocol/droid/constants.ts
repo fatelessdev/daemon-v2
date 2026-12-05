@@ -4,12 +4,21 @@ import {
   ToolConfirmationOutcome,
 } from './enums';
 
+import type { SettingsUpdatedNotification } from './types';
+
 /** Internal tool id shared by restricted sessions and the CLI skill tool. */
 export const SKILL_CLI_TOOL_ID = 'skill';
 
 const seconds = (value: number) => value * 1_000;
 const minutes = (value: number) => seconds(value * 60);
 const hours = (value: number) => minutes(value * 60);
+
+/**
+ * How long a client waits for `initialize_session` or `load_session` to
+ * answer. The clock starts before the daemon spawns the worker, so a wait the
+ * worker makes while answering has to end well inside it.
+ */
+export const SESSION_INIT_TIMEOUT = seconds(120);
 
 export const LOOP_INTERVAL_POLICY = {
   minMs: minutes(1),
@@ -84,3 +93,21 @@ export const TERMINAL_TASK_INVOCATION_STATUSES: ReadonlySet<TaskInvocationStatus
     TaskInvocationStatus.Failed,
     TaskInvocationStatus.Cancelled,
   ]);
+
+/**
+ * The settings droid states in every `settings_updated` notification from
+ * the session's current state, and leaves out when unset, so a notification
+ * that leaves one out clears it. A notification leaving out any other
+ * setting says nothing about it. The SDK handle derives which omissions
+ * clear from this list; the CLI emitter, daemon-sdk's reader and the CLI's
+ * `syncSettingsFromDaemon` still state the set themselves (CLI-5367).
+ */
+export const SETTINGS_UPDATED_STATED_FIELDS = [
+  'fusion',
+  'migrationDirectory',
+  'missionSettings',
+  'routedModelId',
+  'routedReasoningEffort',
+  'specModeModelId',
+  'specModeReasoningEffort',
+] as const satisfies readonly (keyof SettingsUpdatedNotification['settings'])[];

@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 
+import { chunk } from 'lodash-es';
+
+import { MAX_COMPUTER_LIST_HOST_IDS } from '@factory/common/api/v0/computers';
 import { RelayConnectionError } from '@factory/daemon-sdk';
 import {
   ConnectionFailureError,
@@ -10,17 +13,18 @@ import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import { MetaError, HttpStatusCode } from '@factory/logging/errors';
 import { getAuthedUser } from '@factory/runtime/auth';
-import { getErrorCode, toError } from '@factory/utils/errors';
+import { toError } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import { promisePool } from '@factory/utils/promise';
 
 import {
   getComputerById,
+  isComputerListAvailable,
   listAvailableComputerProviders,
   listComputers,
+  listComputersOnHosts,
   recordComputerActivity,
 } from '@/api/computer';
-import { getHttpStatus } from '@/api/schemas';
 import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { getI18n } from '@/i18n';
 import { rebootComputer } from '@/services/computer/ensureComputerRunning';
@@ -43,7 +47,9 @@ import {
 } from '@/services/machines/enums';
 import { MachineReadinessError } from '@/services/machines/errors';
 import type {
+  ComputerAdmission,
   ComputerRebootResult,
+  ComputerReference,
   ForceRebootResult,
   MachineEntry,
   MachineFolderList,
@@ -53,6 +59,7 @@ import type {
 } from '@/services/machines/types';
 import {
   classifyComputer,
+  describeFailure,
   computerMachineState,
   getLocalMachineIdentity,
   getLocalMachineName,
@@ -67,6 +74,8 @@ import {
   isTransientDialFailure,
   listDisconnectedMachineFolders,
   mergeMachineFolders,
+  planComputerReads,
+  selectUnplacedReferences,
 } from '@/services/machines/utils';
 import { createChangeSignal } from '@/utils/changeSignal';
 
@@ -121,6 +130,9 @@ interface ConnectFailure {
   at: number;
 }
 
+/** What a read of computers answered: them, or the failure it ended in. */
+type ComputerRead = Computer[] | { failure: unknown };
+
 /** A call with `intent` can do no better than an earlier one with `earlier`. */
 function isCoveredBy(
   intent: ComputerConnectIntent,
@@ -129,6 +141,19 @@ function isCoveredBy(
   return (
     intent === ComputerConnectIntent.Discover ||
     earlier === ComputerConnectIntent.Wake
+  );
+}
+
+/** A computer the inventory lists as a remote machine: not this host, and allowed. */
+function isRemoteMachine({
+  computer,
+  localIdentity,
+  providers,
+  callerPrincipal,
+}: ComputerAdmission & { computer: Computer }): boolean {
+  return (
+    !isThisMachine(computer, localIdentity) &&
+    isComputerAllowed({ computer, providers, callerPrincipal })
   );
 }
 
@@ -166,8 +191,8 @@ function isPassiveDroppedRedialEligible(error: unknown): boolean {
 
 /**
  * The machines the Droids view knows: this machine, plus the caller's
- * computers the organization allows, unlisted ones such as template
- * computers included so their droids survive a restart. A computer
+ * listed computers the organization allows, and the unlisted ones, such as
+ * template computers, that this TUI created or looked up. A computer
  * registered for this host is shown as this machine, and dialed only by
  * name, for the sessions its Remote Control daemon runs. Remote
  * computers are dialed without waking to learn their state, unless their
@@ -207,6 +232,21 @@ export class MachineInventory {
    * take it out.
    */
   private readonly forgotten = new Set<string>();
+
+  /**
+   * The read that asked the backend about each host, else computer id, since
+   * the last load began. A lookup sends no second read for one, whatever the
+   * first answered, and joins it. A load forgets them all, so only a lookup
+   * that names one again asks again.
+   */
+  private readonly asked = new Map<string, Promise<ComputerRead>>();
+
+  /**
+   * What the last load that listed admitted computers by; nothing else reads
+   * it from the backend. A lookup and a user action's read admit by it too,
+   * as the list they add to was, and read nothing before a load has it.
+   */
+  private admission: ComputerAdmission | undefined;
 
   private holdsConnections = false;
 
@@ -350,6 +390,83 @@ export class MachineInventory {
   readonly isLoaded = (): boolean => this.loaded;
 
   /**
+   * Tries to read the computers these references name on another machine
+   * that the list can't place a session on, such as the template computer a
+   * droid or mission agent runs on, and holds the unlisted ones it would
+   * list, each as its own read answers. Between two loads each is read at
+   * most once, whoever asks and whatever the answer: a caller asks as often
+   * as it draws. After a load, the next lookup reads again one that holds
+   * no computer. Reads nothing until a load has listed: it admits by what
+   * that load read. Settles once the reads have, whether or not they read
+   * the computers. Never rejects.
+   */
+  async lookUpComputers(
+    references: readonly ComputerReference[]
+  ): Promise<void> {
+    await this.ensureLoaded();
+    if (!this.admission) return;
+    await this.readComputers(
+      this.selectUnplaced(references, this.admission),
+      // A read joined may have answered before its computer was forgotten.
+      (read) => this.take(read.filter(({ id }) => !this.forgotten.has(id)))
+    );
+  }
+
+  /**
+   * Whether the inventory holds no live computer for one of these references
+   * to another machine, or no load has listed yet. It stays true for a
+   * computer the organization does not admit, since a read of one holds
+   * nothing. One that names only a computer the backend no longer has is not
+   * counted, and none is where no computer list is served.
+   */
+  readonly lacksComputers = (
+    references: readonly ComputerReference[]
+  ): boolean =>
+    isComputerListAvailable() &&
+    (!this.admission ||
+      this.selectUnplaced(references, this.admission).length > 0);
+
+  private selectUnplaced(
+    references: readonly ComputerReference[],
+    { localIdentity }: ComputerAdmission
+  ): ComputerReference[] {
+    return selectUnplacedReferences({
+      references,
+      localIdentity,
+      // A deleted computer places nothing: another may be registered on its
+      // host since.
+      live: this.dialableComputers().filter(({ id }) => !this.deleted.has(id)),
+    }).filter(
+      ({ hostId, computerId }) =>
+        hostId || !computerId || !this.forgotten.has(computerId)
+    );
+  }
+
+  /**
+   * Holds those of these computers that are unlisted, that it would list
+   * and doesn't hold yet: a listed one is the list's to name, and one the
+   * list leaves out, such as a service account's, is not the caller's to
+   * target. They are admitted by what the latest load read, which may be a
+   * load that ended since their read went out.
+   */
+  private take(computers: readonly Computer[]): void {
+    const { admission } = this;
+    if (!admission) return;
+    const taken = computers.filter(
+      (computer) =>
+        computer.isListed === false &&
+        !this.findDialable(computer.id) &&
+        isRemoteMachine({ computer, ...admission })
+    );
+    if (taken.length === 0) return;
+    this.remoteComputers = [...this.remoteComputers, ...taken].sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    this.syncHeldConnections();
+    this.emit();
+  }
+
+  /**
    * Dial remote computers that aren't connected, without waking them. Dials
    * are shared, and a failure, or a provider state that says the computer
    * isn't running, holds off discovery unless `retry`. Unlisted computers,
@@ -422,13 +539,9 @@ export class MachineInventory {
     this.deps
       .recordComputerActivity(computerId, this.deps.now())
       .catch((error) => {
-        // Not the error itself: a refused request's message carries the
-        // response's text.
         logWarn('[MachineInventory] Cannot record computer activity', {
           computerId,
-          statusCode: getHttpStatus(error),
-          errorName: error instanceof Error ? error.name : typeof error,
-          errnoCode: getErrorCode(error),
+          ...describeFailure(error),
         });
       });
   }
@@ -550,6 +663,25 @@ export class MachineInventory {
           ComputerConnectionPhase.Connected)
     ) {
       await this.reloadComputers();
+    }
+    // The list names no unlisted computer, such as a template's, so one it
+    // still lacks is read by id, in the read a lookup of it shares.
+    if (
+      !this.findDialable(machineId) &&
+      this.admission &&
+      isComputerListAvailable()
+    ) {
+      const read = await this.readById(machineId);
+      // A read that fails says nothing about whether the computer exists.
+      if (!Array.isArray(read)) {
+        throw new MachineReadinessError(
+          MachineReadinessFailureReason.Offline,
+          machineId,
+          undefined,
+          read.failure
+        );
+      }
+      this.take(read);
     }
     const computer = this.findDialable(machineId);
     const machine = computer ? this.buildComputerEntry(computer) : undefined;
@@ -1156,6 +1288,12 @@ export class MachineInventory {
     this.droppedRedials.delete(machineId);
   }
 
+  /**
+   * Lists the listed computers, and reads again the unlisted ones it holds
+   * and the one this host is: the backend lists an unlisted computer only by
+   * its host or id. Reads nothing for what a lookup asked about that holds
+   * no computer, whether that read failed or found none.
+   */
   private async load(): Promise<void> {
     // The local machine is already in buildState(); there is no computer
     // service to query in Airgap.
@@ -1167,14 +1305,25 @@ export class MachineInventory {
       return;
     }
     const deletedBefore = new Set(this.deleted.keys());
+    // A read in flight still answers the lookups that joined it.
+    this.asked.clear();
+    const held = this.dialableComputers().flatMap(({ id, hostId, isListed }) =>
+      isListed === false ? [{ hostId, computerId: id }] : []
+    );
+    const identity = this.deps.getLocalIdentity();
     try {
-      const [computers, providers, identity, callerPrincipal] =
+      const [directory, referenced, localIdentity, providers, callerPrincipal] =
         await Promise.all([
           this.deps.listComputers(),
+          identity.then((local) => this.readComputers([...held, local])),
+          identity,
           this.deps.listAvailableProviders(),
-          this.deps.getLocalIdentity(),
           this.deps.getCallerPrincipal(),
         ]);
+      const admission = { localIdentity, providers, callerPrincipal };
+      this.admission = admission;
+      // The listed copy of a computer both reads hold wins.
+      const computers = [...referenced, ...directory];
       const previous = new Map(
         this.dialableComputers().map((computer) => [computer.id, computer])
       );
@@ -1182,13 +1331,20 @@ export class MachineInventory {
         const kept = previous.get(computer.id);
         return kept && isDeepStrictEqual(kept, computer) ? kept : computer;
       };
-      this.thisMachine = computers.find((computer) =>
-        isThisMachine(computer, identity)
+      // No list names every unlisted computer, so the ones held stay until
+      // a read by id finds the backend has none. Held now, not when the reads
+      // went out: one forgotten meanwhile stays out, one looked up stays in.
+      const unlisted = this.dialableComputers().filter(
+        ({ id, isListed }) => isListed === false && !this.forgotten.has(id)
+      );
+      this.thisMachine = [...computers, ...unlisted].find((computer) =>
+        isThisMachine(computer, admission.localIdentity)
       );
       if (this.thisMachine) this.thisMachine = same(this.thisMachine);
       const computersById = new Map([
         ...this.sessionComputers,
         ...this.deleted,
+        ...unlisted.map((computer) => [computer.id, computer] as const),
       ]);
       for (const computer of computers) {
         // A deletion found while the list was in flight is newer than it.
@@ -1199,11 +1355,7 @@ export class MachineInventory {
         this.deleted.delete(computer.id);
       }
       this.remoteComputers = [...computersById.values()]
-        .filter(
-          (computer) =>
-            !isThisMachine(computer, identity) &&
-            isComputerAllowed({ computer, providers, callerPrincipal })
-        )
+        .filter((computer) => isRemoteMachine({ computer, ...admission }))
         .sort((a, b) => a.name.localeCompare(b.name));
       // A computer listed again later must not count as dropped.
       const listed = new Set(this.remoteComputers.map(({ id }) => id));
@@ -1216,6 +1368,103 @@ export class MachineInventory {
     }
     this.loaded = true;
     this.emit();
+  }
+
+  /**
+   * Reads the computers these references name. Each reference waits for its
+   * own reads alone: the list of every computer on its host,
+   * `MAX_COMPUTER_LIST_HOST_IDS` hosts to a request, and, where that list
+   * answered without its computer, the computer by id, as a session can
+   * record a host its computer's record doesn't name; one named without a
+   * host is read by id. Nothing follows a list that failed. Sends no read
+   * for what {@link asked} holds and joins the one that asked. A computer
+   * the backend no longer has is forgotten, and answers as gone from then
+   * on without a request. Hands `hold` what each read answers, once, as it
+   * answers, a read it joined included. Reads nothing where no computer
+   * list is served, as on a customer deployment, which has no remote
+   * computers to hold.
+   */
+  private async readComputers(
+    references: readonly ComputerReference[],
+    hold?: (read: Computer[]) => void
+  ): Promise<Computer[]> {
+    if (references.length === 0 || !isComputerListAvailable()) return [];
+    const plan = planComputerReads(references);
+    const unlisted = plan.hostIds.filter((hostId) => !this.asked.has(hostId));
+    for (const batch of chunk(unlisted, MAX_COMPUTER_LIST_HOST_IDS)) {
+      const listed = this.settleRead(() =>
+        this.deps.listComputersOnHosts(batch)
+      );
+      for (const hostId of batch) this.asked.set(hostId, listed);
+    }
+    const answered = new Set<Promise<ComputerRead>>();
+    const found: Computer[] = [];
+    // A read answers many references: a batch lists every host sent with it.
+    const answer = async (read: Promise<ComputerRead>) => {
+      const first = !answered.has(read);
+      answered.add(read);
+      const computers = await read;
+      if (first && Array.isArray(computers)) {
+        hold?.(computers);
+        found.push(...computers);
+      }
+      return computers;
+    };
+    const onHosts = new Map(
+      plan.hostIds.flatMap((hostId) => {
+        const listed = this.asked.get(hostId);
+        return listed ? [[hostId, answer(listed)] as const] : [];
+      })
+    );
+    await Promise.all([
+      ...plan.computerIds.map((computerId) =>
+        answer(this.readById(computerId))
+      ),
+      ...references.map(async ({ hostId, computerId }) => {
+        const onHost = hostId ? await onHosts.get(hostId) : undefined;
+        if (
+          computerId &&
+          Array.isArray(onHost) &&
+          !onHost.some(({ id }) => id === computerId)
+        ) {
+          await answer(this.readById(computerId));
+        }
+      }),
+    ]);
+    return found;
+  }
+
+  /** Reads one computer by id, in the read {@link asked} holds for it. */
+  private readById(computerId: string): Promise<ComputerRead> {
+    const asked = this.asked.get(computerId);
+    if (asked) return asked;
+    const read = this.settleRead(async () => {
+      if (this.forgotten.has(computerId)) return [];
+      const computer = await this.deps.getComputer(computerId);
+      if (computer) return [computer];
+      this.forgotten.add(computerId);
+      return [];
+    });
+    this.asked.set(computerId, read);
+    return read;
+  }
+
+  /**
+   * Runs one read. A failure, whatever it is, holds nothing: the next
+   * lookup after a load asks again.
+   */
+  private async settleRead(
+    read: () => Promise<Computer[]>
+  ): Promise<ComputerRead> {
+    try {
+      return await read();
+    } catch (error) {
+      logWarn(
+        '[MachineInventory] Cannot read computers',
+        describeFailure(error)
+      );
+      return { failure: error };
+    }
   }
 
   private buildState(): MachineInventoryState {
@@ -1309,8 +1558,9 @@ let inventory: MachineInventory | null = null;
 
 export function getMachineInventory(): MachineInventory {
   inventory ??= new MachineInventory({
-    listComputers: async () =>
-      (await listComputers({ includeUnlisted: true })).computers,
+    listComputers: async () => (await listComputers()).computers,
+    listComputersOnHosts: async (hostIds) =>
+      (await listComputersOnHosts(hostIds)).computers,
     getComputer: getComputerById,
     rebootComputer,
     recordComputerActivity,

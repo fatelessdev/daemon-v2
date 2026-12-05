@@ -1,3 +1,15 @@
+/**
+ * A strict SDK start's org-policy ask, from its model check to its create:
+ * `Asked` when the check's ask ran a load; `Owed` when the check skipped the
+ * ask (a start naming no model, moving to another folder, or adopting a
+ * transcript, whose load decides instead) or its ask ran no load, and the
+ * create asks.
+ */
+export enum OrgPolicyAsk {
+  Asked = 'asked',
+  Owed = 'owed',
+}
+
 export enum VSCodeExtensionStatus {
   CHECKING = 'checking',
   INSTALLED = 'installed',
@@ -133,6 +145,30 @@ export enum ProcessExitReason {
   Exited = 'exited',
   /** killProcess confirmed it terminated the process. */
   Killed = 'killed',
+}
+
+/** What ended a background Execute, as its completion turn names it. */
+export enum BackgroundExecuteStoppedBy {
+  /** The command ended on its own, or something outside droid ended it. */
+  Process = 'process',
+  /** The user stopped it. */
+  User = 'user',
+  /**
+   * No cause was recorded: the command was running when Droid stopped to
+   * restart on an update.
+   */
+  UnknownAtUpdateStop = 'unknown',
+}
+
+/**
+ * Where a tracked background command stands with an update of Droid that
+ * stops it, as the command's row in the store records it.
+ */
+export enum UpdateStop {
+  /** If an update stops the command, its session is owed the completion. */
+  OwesCompletion = 'owes_completion',
+  /** A daemon exiting for an update is stopping the process that owns it. */
+  Underway = 'underway',
 }
 
 /** Validity of a coordinated process-memory observation. */

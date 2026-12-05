@@ -20,3 +20,30 @@ export const AutomationRunContextTagMetadataSchema = z.object({
 export type AutomationRunContextTagMetadata = z.infer<
   typeof AutomationRunContextTagMetadataSchema
 >;
+
+/**
+ * Metadata on the `external-import` session tag. Every value is a string, as
+ * on every tag. A persisted-read schema: no limits, and unknown keys are
+ * dropped so a newer writer's fields do not break an older reader.
+ */
+export const ExternalImportTagMetadataSchema = z.object({
+  /** The source tool: `claude-code`, `codex` or `cursor`; open for later tools. */
+  source: z.string(),
+  /** The id the source tool gave the session. */
+  sourceSessionId: z.string(),
+  /** ISO 8601 time at which this file pair was written. */
+  importedAt: z.string(),
+  /** Decimal string of the importer's format version. */
+  importerVersion: z.string(),
+  /** `full` or `transcript_only`; open for later values. */
+  fidelity: z.string(),
+  /**
+   * Comma-separated `ExternalImportSessionFlag` values the session was
+   * written with, such as `folder_missing` or `remote`; absent when none.
+   */
+  flags: z.string().optional(),
+});
+
+export type ExternalImportTagMetadata = z.infer<
+  typeof ExternalImportTagMetadataSchema
+>;

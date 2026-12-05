@@ -1,8 +1,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { SESSION_TAG_REVIEW_GUIDELINES_CONTEXT } from '@factory/common/session';
 import { type Skill } from '@factory/common/settings';
-import { AGENTS_MD_FILE_NAMES } from '@factory/droid-core/core/constants';
+import {
+  AGENTS_MD_FILE_NAMES,
+  REVIEW_MD_FILE_NAMES,
+} from '@factory/droid-core/core/constants';
 import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
@@ -17,14 +21,20 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import { getProcessEnvironment } from '@factory/runtime/environment';
 import { loadSkillFile } from '@factory/runtime/frontmatter';
 import { hasPluginDeclarationsInSettingsFolder } from '@factory/runtime/settings';
-import { findGitRoot, resolveWriteTarget } from '@factory/runtime/shell';
+import {
+  findChildGitReposAsync,
+  findGitRoot,
+  resolveWriteTarget,
+} from '@factory/runtime/shell';
 import {
   arePathsEqual,
   isPathEqualOrDescendant,
 } from '@factory/runtime/shell/path-comparison';
+import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 import { isStandaloneSystemReminderText } from '@factory/utils/session';
 
+import { getCurrentSessionTagsFromSource } from '@/agent/turnContext';
 import { getI18n } from '@/i18n';
 import {
   getAgentScopedService,
@@ -34,6 +44,10 @@ import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescri
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import { getSandboxService } from '@/services/SandboxService';
 import { SkillBucket, SkillStatus } from '@/skills/enums';
+import {
+  isDeniedReviewGuidelineDir,
+  resolveReviewGuidelineRoot,
+} from '@/skills/review/reviewMdSource';
 import { renderSkillEntriesWithinBudget } from '@/skills/skillListingRenderer';
 import {
   formatSkippedGuidelineNote,
@@ -60,6 +74,7 @@ import {
   GuidelineReadStatus,
   GuidelineSkipReason,
   GuidelineTag,
+  NestedRepositoryDiscoveryStatus,
 } from '@/utils/enums';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import {
@@ -83,6 +98,11 @@ const MAX_BOUNDARY_CACHE_ENTRIES = 1024;
 const MAX_PLUGIN_ROOT_CACHE_ENTRIES = 1024;
 const NEGATIVE_CACHE_TTL_MS = 30_000;
 
+// How long a skill listing waits for the repositories below a non-git session
+// folder. A first plugin install can take longer; it registers its skills when
+// it finishes.
+const NESTED_REPOSITORY_DISCOVERY_WAIT_MS = 10_000;
+
 interface TimedCacheEntry<V> {
   value: V;
   cachedAt: number;
@@ -91,6 +111,10 @@ interface TimedCacheEntry<V> {
 /** True when `child` equals `parent` or lives inside it. */
 function isPathWithin(parent: string, child: string): boolean {
   return isPathEqualOrDescendant(child, parent);
+}
+
+function getLoadedGuidelineKey(tag: GuidelineTag, filePath: string): string {
+  return `${tag}:${normalizeGuidelinePath(filePath)}`;
 }
 
 /**
@@ -178,14 +202,17 @@ function isSandboxReadPolicyActive(): boolean {
 
 /** A guideline to report to the model: its content, or why it was refused. */
 type DiscoveredGuideline =
-  | { filePath: string; content: string }
+  | { filePath: string; content: string; tag?: GuidelineTag }
   | { filePath: string; skipReason: GuidelineSkipReason };
 
 /** A guideline's section of the discovery reminder. */
 function formatDiscoveredGuideline(guideline: DiscoveredGuideline): string {
   const body =
     'content' in guideline
-      ? wrapGuidelineContent(GuidelineTag.Coding, guideline.content.trimEnd())
+      ? wrapGuidelineContent(
+          guideline.tag ?? GuidelineTag.Coding,
+          guideline.content.trimEnd()
+        )
       : formatSkippedGuidelineNote(
           guideline.skipReason,
           path.basename(guideline.filePath)
@@ -204,10 +231,10 @@ function getDiscoveredGuidelineSize(guideline: DiscoveredGuideline): number {
     : formatDiscoveredGuideline(guideline).length;
 }
 
-/** Distinct for a refusal and a later load of the same path. */
+/** Distinct for a refusal and a later load of the same path, and per guideline tag. */
 function getDiscoveredGuidelineKey(guideline: DiscoveredGuideline): string {
   return 'content' in guideline
-    ? `loaded:${normalizeGuidelinePath(guideline.filePath)}`
+    ? `loaded:${getLoadedGuidelineKey(guideline.tag ?? GuidelineTag.Coding, guideline.filePath)}`
     : `skipped:${getSkippedGuidelineIdentity(guideline.filePath)}`;
 }
 
@@ -328,6 +355,9 @@ export class DynamicContextDiscovery {
     return this.cwdGeneration;
   }
 
+  // Previous review-discovery state, used only to clear negative dir cache on false -> true.
+  private wasReviewGuidelineDiscoveryEnabled = false;
+
   private loadedGuidelinePaths = new Set<string>();
 
   private seededGuidelinePaths = new Set<string>();
@@ -389,6 +419,13 @@ export class DynamicContextDiscovery {
   private failedPluginRoots = new Map<string, number>();
 
   private pluginDiscoveryChain: Promise<void> = Promise.resolve();
+
+  private nestedRepositoryDiscovery: {
+    generation: number;
+    ready: Promise<NestedRepositoryDiscoveryStatus>;
+  } | null = null;
+
+  private dynamicSkillsAddedListeners = new Set<() => void>();
 
   private lastSkillScanCompactionIdBySession = new Map<string, string>();
 
@@ -465,6 +502,7 @@ export class DynamicContextDiscovery {
     this.cwdGeneration += 1;
     this.cwd = resolved;
     this.gitRoot = this.findSessionGitRoot();
+    this.wasReviewGuidelineDiscoveryEnabled = false;
     this.boundaryCache.clear();
     this.clearPathFacts();
     this.guidelineScannedDirs.clear();
@@ -490,9 +528,11 @@ export class DynamicContextDiscovery {
    */
   seedLoadedGuidelines(
     filePaths: string[],
-    skippedFilePaths: string[] = []
+    skippedFilePaths: string[] = [],
+    tag: GuidelineTag = GuidelineTag.Coding
   ): void {
-    for (const identity of filePaths.map(normalizeGuidelinePath)) {
+    for (const filePath of filePaths) {
+      const identity = getLoadedGuidelineKey(tag, filePath);
       this.seededGuidelinePaths.add(identity);
       this.loadedGuidelinePaths.add(identity);
     }
@@ -500,6 +540,15 @@ export class DynamicContextDiscovery {
       this.seededSkippedGuidelinePaths.add(identity);
       this.reportedSkippedGuidelinePaths.add(identity);
     }
+  }
+
+  /** Derived per call from the current session's tags. */
+  private isReviewGuidelineDiscoveryEnabled(): boolean {
+    const tags = getCurrentSessionTagsFromSource();
+    return (
+      tags?.some((tag) => tag.name === SESSION_TAG_REVIEW_GUIDELINES_CONTEXT) ??
+      false
+    );
   }
 
   seedLoadedSkillDirs(dirPaths: string[]): void {
@@ -510,6 +559,18 @@ export class DynamicContextDiscovery {
 
   getDynamicSkills(): Skill[] {
     return this.dynamicSkills;
+  }
+
+  /**
+   * Runs `listener` whenever skills join the dynamic registry, including
+   * plugin skills whose install finishes after a caller stopped waiting.
+   * Returns a function that removes the listener.
+   */
+  onDynamicSkillsAdded(listener: () => void): () => void {
+    this.dynamicSkillsAddedListeners.add(listener);
+    return () => {
+      this.dynamicSkillsAddedListeners.delete(listener);
+    };
   }
 
   enqueuePendingGuidelines(guidelines: DiscoveredGuideline[]): void {
@@ -553,6 +614,20 @@ export class DynamicContextDiscovery {
       ...this.dynamicSkills.map((skill) => read.get(skill.filePath) ?? skill),
       ...skills.filter((skill) => !registered.has(skill.filePath)),
     ];
+    if (skills.length > 0) {
+      for (const listener of this.dynamicSkillsAddedListeners) {
+        try {
+          listener();
+        } catch (error) {
+          logWarn(
+            '[DynamicContextDiscovery] A dynamic skills listener failed',
+            {
+              error,
+            }
+          );
+        }
+      }
+    }
     return skills;
   }
 
@@ -939,7 +1014,25 @@ export class DynamicContextDiscovery {
     generation: number
   ): Promise<DiscoveredGuideline[]> {
     const results: DiscoveredGuideline[] = [];
-    let totalSize = 0;
+    // Track coding (AGENTS.md) and review (REVIEW.md) budgets separately so
+    // large parent REVIEW.md files never crowd out deeper AGENTS.md rules.
+    const tagTotals: Record<GuidelineTag, number> = {
+      [GuidelineTag.Coding]: 0,
+      [GuidelineTag.Design]: 0,
+      [GuidelineTag.Review]: 0,
+    };
+
+    const reviewDiscoveryEnabled = this.isReviewGuidelineDiscoveryEnabled();
+    if (reviewDiscoveryEnabled && !this.wasReviewGuidelineDiscoveryEnabled) {
+      this.guidelineScannedDirs.clear();
+    }
+    this.wasReviewGuidelineDiscoveryEnabled = reviewDiscoveryEnabled;
+    const reviewRepoRoot = reviewDiscoveryEnabled
+      ? resolveReviewGuidelineRoot(this.cwd, {
+          gitRoot: this.gitRoot,
+          homeDir: this.homeDir,
+        })
+      : null;
 
     for (const dir of dirs) {
       if (this.hasFreshNegativeCacheEntry(this.guidelineScannedDirs, dir)) {
@@ -957,32 +1050,60 @@ export class DynamicContextDiscovery {
         ) ?? dir;
 
       const realpaths = new Map<string, string>();
+      const scans: Array<{
+        dir: string;
+        fileNames: readonly string[];
+        tag: GuidelineTag;
+      }> = candidateDirs.map((candidateDir) => ({
+        dir: candidateDir,
+        fileNames: AGENTS_MD_FILE_NAMES,
+        tag: GuidelineTag.Coding,
+      }));
+      if (reviewRepoRoot && isPathWithin(reviewRepoRoot, dir)) {
+        const relativeDir = path.relative(reviewRepoRoot, dir);
+        // Root REVIEW.md is injected eagerly at review activation; skip root & denied dirs.
+        if (
+          relativeDir &&
+          relativeDir !== '.' &&
+          !isDeniedReviewGuidelineDir(relativeDir)
+        ) {
+          scans.push({
+            dir,
+            fileNames: REVIEW_MD_FILE_NAMES,
+            tag: GuidelineTag.Review,
+          });
+        }
+      }
 
       let skippedForBudget = false;
       let permissionDenied = false;
-      for (const candidateDir of candidateDirs) {
+      for (const entry of scans) {
         const scan = await this.checkDirForGuidelines(
-          candidateDir,
+          entry.dir,
           dir,
           projectRoot,
           realpaths,
           scopedAllowReadPaths,
-          scope
+          scope,
+          entry.fileNames,
+          entry.tag
         );
         if (generation !== this.generation) return [];
         permissionDenied ||= scan.permissionDenied;
         for (const g of scan.guidelines) {
           const size = getDiscoveredGuidelineSize(g);
-          if (totalSize + size > MAX_DYNAMIC_GUIDELINES_SIZE) {
+          if (tagTotals[entry.tag] + size > MAX_DYNAMIC_GUIDELINES_SIZE) {
             skippedForBudget = true;
             continue;
           }
           results.push(g);
-          totalSize += size;
+          tagTotals[entry.tag] += size;
           // Only mark loaded on actual inclusion: a budget-skipped guideline
           // must stay eligible for a later call with fresh budget.
           if ('content' in g) {
-            this.loadedGuidelinePaths.add(normalizeGuidelinePath(g.filePath));
+            this.loadedGuidelinePaths.add(
+              getLoadedGuidelineKey(entry.tag, g.filePath)
+            );
           } else {
             this.reportedSkippedGuidelinePaths.add(
               getSkippedGuidelineIdentity(g.filePath)
@@ -1005,7 +1126,9 @@ export class DynamicContextDiscovery {
     projectRoot: string,
     realpaths: Map<string, string>,
     scopedAllowReadPaths: string[],
-    scope: DiscoveryTrustScope
+    scope: DiscoveryTrustScope,
+    fileNames: readonly string[],
+    tag: GuidelineTag
   ): Promise<GuidelineDirectoryScan> {
     const found: DiscoveredGuideline[] = [];
     const seenPaths = new Set<string>();
@@ -1018,7 +1141,7 @@ export class DynamicContextDiscovery {
     );
     if (!guidelineScope) return { guidelines: found, permissionDenied };
 
-    for (const fileName of AGENTS_MD_FILE_NAMES) {
+    for (const fileName of fileNames) {
       const candidate = path.join(dir, fileName);
       // Resolve once under the symlink policy, then check and read that same
       // real path: a link out of the project is refused before its target is
@@ -1040,7 +1163,8 @@ export class DynamicContextDiscovery {
 
       if (seenPaths.has(canonicalCandidate)) continue;
       seenPaths.add(canonicalCandidate);
-      if (this.loadedGuidelinePaths.has(canonicalCandidate)) continue;
+      if (this.loadedGuidelinePaths.has(`${tag}:${canonicalCandidate}`))
+        continue;
       // Both refusals leave the folder uncached, so granting access or
       // trust later loads the file.
       if (
@@ -1058,7 +1182,7 @@ export class DynamicContextDiscovery {
       );
       if (read.status !== GuidelineReadStatus.Loaded) continue;
 
-      found.push({ filePath: candidate, content: read.content });
+      found.push({ filePath: candidate, content: read.content, tag });
     }
 
     return { guidelines: found, permissionDenied };
@@ -1182,7 +1306,10 @@ export class DynamicContextDiscovery {
     scopedAllowReadPaths: string[]
   ): Promise<void> {
     if (this.isAgentHomeConfigPath(targetDir)) return Promise.resolve();
-    if (isPathWithin(this.gitRoot ?? this.cwd, targetDir)) {
+    // The session repository's plugins load with its settings at startup. A
+    // session folder that is not a repository loads no project settings, so
+    // the repositories below it are discovered here like siblings.
+    if (this.gitRoot !== null && isPathWithin(this.gitRoot, targetDir)) {
       return Promise.resolve();
     }
     const resolved = this.resolveTargetBoundary(targetDir);
@@ -1234,6 +1361,7 @@ export class DynamicContextDiscovery {
       resolveDecision,
       waitForInstallTurn: () => predecessor,
       generation,
+      scopedAllowReadPaths,
     }).finally(releaseInstallTurn);
     return decision;
   }
@@ -1263,11 +1391,13 @@ export class DynamicContextDiscovery {
     resolveDecision,
     waitForInstallTurn,
     generation,
+    scopedAllowReadPaths,
   }: {
     repoRoot: string;
     resolveDecision: () => void;
     waitForInstallTurn: () => Promise<void>;
     generation: number;
+    scopedAllowReadPaths: string[];
   }): Promise<void> {
     try {
       const { discoverPluginsForRepository } =
@@ -1281,7 +1411,8 @@ export class DynamicContextDiscovery {
         waitForInstallTurn,
       });
       if (generation !== this.generation) return;
-      this.registerPluginSkills(result.skills);
+      await this.registerPluginSkills(result.skills, scopedAllowReadPaths);
+      if (generation !== this.generation) return;
       if (!result.setupComplete) {
         this.checkedPluginRoots.delete(repoRoot);
         this.failedPluginRoots.set(repoRoot, Date.now());
@@ -1296,10 +1427,119 @@ export class DynamicContextDiscovery {
     }
   }
 
-  registerPluginSkills(skills: Skill[]): void {
+  /**
+   * Discover the skills and plugins of the repositories below a session folder
+   * that is not itself a repository, such as a cloud computer's home with its
+   * clones under `repos/`. Startup reads project settings only from the
+   * session repository, so without this their skills appear only after a tool
+   * touches each repository. Runs once per working directory, and every caller
+   * shares one wait of at most {@link NESTED_REPOSITORY_DISCOVERY_WAIT_MS}:
+   * once it lapses, callers read what has registered so far at once, and
+   * skills found later register when their discovery finishes.
+   */
+  waitForNestedRepositoryDiscovery(): Promise<NestedRepositoryDiscoveryStatus> {
+    if (this.gitRoot !== null) {
+      return Promise.resolve(NestedRepositoryDiscoveryStatus.NotApplicable);
+    }
+    if (this.nestedRepositoryDiscovery?.generation !== this.generation) {
+      const generation = this.generation;
+      this.nestedRepositoryDiscovery = {
+        generation,
+        ready: this.boundNestedRepositoryDiscovery(
+          this.discoverNestedRepositories(generation)
+        ),
+      };
+    }
+    return this.nestedRepositoryDiscovery.ready;
+  }
+
+  private async boundNestedRepositoryDiscovery(
+    discovery: Promise<void>
+  ): Promise<NestedRepositoryDiscoveryStatus> {
+    try {
+      await withTimeout(discovery, NESTED_REPOSITORY_DISCOVERY_WAIT_MS);
+      return NestedRepositoryDiscoveryStatus.Complete;
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error;
+      logWarn(
+        '[DynamicContextDiscovery] Nested repository discovery passed its deadline; skills it finds later register when it finishes',
+        { timeout: NESTED_REPOSITORY_DISCOVERY_WAIT_MS }
+      );
+      return NestedRepositoryDiscoveryStatus.DeadlineExceeded;
+    }
+  }
+
+  private async discoverNestedRepositories(generation: number): Promise<void> {
+    try {
+      // Enumerated before joining the discovery chain, so a stalled child
+      // mount holds only this scan and not tool-triggered discovery.
+      const childRepoRoots = await findChildGitReposAsync(this.cwd);
+      const discover = async (): Promise<void> => {
+        if (generation !== this.generation) return;
+        const scope: DiscoveryTrustScope = {
+          realSessionBoundary: this.resolveFolderCached(this.cwd),
+          untrustedFolders: new Set(),
+        };
+        const repoRoots = childRepoRoots.filter(
+          (repoRoot) =>
+            !this.isAgentHomeConfigPath(repoRoot) &&
+            this.isRealLocationAllowed(
+              this.resolveFolderCached(repoRoot),
+              scope,
+              (p) => this.findGitRootCached(p)
+            )
+        );
+        const skills = await this.discoverSkills(
+          repoRoots,
+          [],
+          scope,
+          generation
+        );
+        if (generation !== this.generation) return;
+        if (skills.length > 0) this.enqueuePendingSkills(skills);
+        await Promise.all(
+          repoRoots.map((repoRoot) =>
+            this.maybeQueuePluginDiscovery(repoRoot, [])
+          )
+        );
+      };
+      const run = this.discoveryChain.then(discover, discover);
+      this.discoveryChain = run.catch(() => {});
+      await run;
+      await this.pluginDiscoveryChain;
+    } catch (error) {
+      logWarn('[DynamicContextDiscovery] Nested repository discovery failed', {
+        error,
+      });
+    }
+  }
+
+  /**
+   * Registers a plugin's skills, except one whose prompt file the session's
+   * sandbox read policy denies: the plugin loader reads prompts itself, so
+   * the policy file tools enforce is applied here, at its real location.
+   */
+  async registerPluginSkills(
+    skills: Skill[],
+    scopedAllowReadPaths: string[] = []
+  ): Promise<void> {
+    const generation = this.generation;
+    const readable = await Promise.all(
+      skills.map(async (skill) => {
+        if (this.loadedDynamicSkillPaths.has(skill.filePath)) return false;
+        try {
+          const canonical = await fs.promises.realpath(skill.filePath);
+          return isSandboxReadAllowed(canonical, scopedAllowReadPaths);
+        } catch {
+          return false;
+        }
+      })
+    );
+    if (generation !== this.generation) return;
     const added = this.addDynamicSkills(
       skills.filter(
-        (skill) => !this.loadedDynamicSkillPaths.has(skill.filePath)
+        (skill, index) =>
+          readable[index] && !this.loadedDynamicSkillPaths.has(skill.filePath)
       )
     );
     if (added.length === 0) return;
@@ -1435,6 +1675,9 @@ export async function prepareDynamicDiscoveryReminder(
   visibleHistoryTextMatches: (predicate: (text: string) => boolean) => boolean
 ): Promise<PreparedDynamicDiscoveryReminder | null> {
   const discovery = DynamicContextDiscovery.getInstance();
+  // Nothing may have queued the skills of the repositories below a non-git
+  // session folder yet, as on a session's first plain-text prompt.
+  await discovery.waitForNestedRepositoryDiscovery();
   const generation = discovery.generation;
   const guidelines = discovery.peekPendingGuidelines();
   const pending = discovery.peekPendingSkills();

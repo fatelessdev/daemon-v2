@@ -111,6 +111,13 @@ export class AgentRuntimeScope {
 
   readonly useSharedIdeContext: boolean;
 
+  /**
+   * Whether the agent's launch requires its organization's policy before
+   * any of its session's work. A runtime built ahead of its session is told
+   * by the launch that claims it, before the bind.
+   */
+  requireOrgPolicy: boolean;
+
   private boundDaemonConnection: DroidAgentDaemonConnection | undefined;
 
   private daemonConnectionPending: boolean;
@@ -151,6 +158,7 @@ export class AgentRuntimeScope {
       options.runtimeSettingsPath
     );
     this.useSharedIdeContext = options.useSharedIdeContext ?? false;
+    this.requireOrgPolicy = options.requireOrgPolicy ?? false;
     this.daemonConnectionPending = options.daemonConnection === 'pending';
     this.boundDaemonConnection =
       options.daemonConnection === 'pending'

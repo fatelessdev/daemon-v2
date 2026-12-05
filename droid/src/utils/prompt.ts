@@ -1,10 +1,18 @@
 import readline from 'readline';
 
+import { PromptClosedError, PromptInterruptedError } from '@/utils/errors';
+
 interface PromptForYesNoOptions {
   defaultValue?: boolean;
   invalidAnswerMessage?: string;
 }
 
+/**
+ * The line typed at `prompt`, trimmed. Rejects with
+ * {@link PromptInterruptedError} on Ctrl-C and {@link PromptClosedError} when
+ * the input ends first; without that, readline drops the question and the
+ * promise never settles.
+ */
 export async function promptLine(prompt: string): Promise<string> {
   const rl = readline.createInterface({
     input: process.stdin,
@@ -12,7 +20,13 @@ export async function promptLine(prompt: string): Promise<string> {
   });
 
   try {
-    return await new Promise<string>((resolve) => {
+    return await new Promise<string>((resolve, reject) => {
+      rl.once('SIGINT', () => {
+        reject(new PromptInterruptedError());
+      });
+      rl.once('close', () => {
+        reject(new PromptClosedError());
+      });
       rl.question(prompt, (answer) => {
         resolve(answer.trim());
       });

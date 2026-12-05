@@ -34,6 +34,7 @@ import { getI18n } from '@/i18n';
 import type { KeyEvent } from '@/keyboard/types';
 import {
   renderTwoSidedTerminalRow,
+  segmentsWidth,
   textSegment,
   truncateSegments,
 } from '@/utils/terminalSegments';
@@ -74,6 +75,27 @@ function TitleLine({
       </Text>
     </Box>
   );
+}
+
+/**
+ * How the line over the composer says to answer its sets: Enter, and Ctrl+X
+ * while it skips one and the whole status fits beside the title.
+ */
+function queuedLineStatus(
+  title: readonly AnswerCardTitlePart[],
+  width: number,
+  skips: boolean
+): string {
+  const answer = getI18n().t('common:workstreamControl.answerCard.answerHere');
+  if (!skips) return answer;
+  const full = [answer, getI18n().t('common:askUser.hint.skip')].join(' · ');
+  const fullWidth = segmentsWidth([textSegment(full)]);
+  const titleWidth = segmentsWidth(title.map(({ text }) => textSegment(text)));
+  // TitleLine gives a status at most half the line.
+  return fullWidth <= Math.floor(width / 2) &&
+    titleWidth + 1 + fullWidth <= width
+    ? full
+    : answer;
 }
 
 /**
@@ -176,9 +198,11 @@ const HostedPrompt = memo(function HostedPrompt({
             {hosted.kind === AnswerCardHostedKind.Confirmation ? (
               <BatchToolConfirmationMessage
                 // It drops its pending choice as it answers, so a failed
-                // send starts it over.
+                // send draws it anew; the shared draft brings back what was
+                // chosen, as the main chat's form does.
                 key={failedSends}
                 confirmationDetails={hosted.details}
+                draft={hosted.draft}
                 isFocused={focused}
                 width={width}
                 defaultAutonomyLevel={hosted.defaultAutonomyLevel}
@@ -251,6 +275,7 @@ export function AnswerCard({
   shown,
   focused,
   enterAnswers,
+  lineSkips,
 }: {
   card: AnswerCardController;
   width: number;
@@ -259,6 +284,8 @@ export function AnswerCard({
   focused: boolean;
   /** Enter shows the queued form the line counts. */
   enterAnswers: boolean;
+  /** Ctrl+X skips the set Enter would show first. */
+  lineSkips: boolean;
 }) {
   const {
     view,
@@ -298,9 +325,7 @@ export function AnswerCard({
           status={
             enterAnswers
               ? {
-                  text: getI18n().t(
-                    'common:workstreamControl.answerCard.answerHere'
-                  ),
+                  text: queuedLineStatus(view.title, width, lineSkips),
                   color: COLORS.text.muted,
                 }
               : undefined

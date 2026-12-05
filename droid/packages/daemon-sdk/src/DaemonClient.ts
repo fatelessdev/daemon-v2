@@ -19,6 +19,8 @@ import {
   DaemonLogoutResultSchema,
   DaemonInitializeSessionRequestSchema,
   DaemonInitializeSessionResultSchema,
+  DaemonCommandAckResultSchema,
+  DaemonLoadSessionPageRequestSchema,
   DaemonLoadSessionRequestSchema,
   DaemonLoadSessionResultSchema,
   DaemonAddUserMessageRequestSchema,
@@ -274,6 +276,10 @@ import {
   DaemonGetMissionAgentRosterResultSchema,
   DaemonRecordMissionAgentTitleRequestSchema,
   DaemonRecordMissionAgentTitleResultSchema,
+  DaemonListSubagentSessionIdsRequestSchema,
+  DaemonListSubagentSessionIdsResultSchema,
+  DaemonObserveSessionRequestSchema,
+  DaemonObserveSessionResultSchema,
   DaemonGetCheckoutMetadataRequestSchema,
   DaemonGetCheckoutMetadataResultSchema,
   DaemonListGitBranchesResultSchema,
@@ -399,6 +405,7 @@ import {
   SEARCH_SESSIONS_CANCEL_PROTOCOL_VERSION,
   SESSION_REQUEST_TIMEOUT,
   SESSION_SEND_REQUEST_TIMEOUT,
+  SUBAGENTS_INHERIT_SYSTEM_PROMPT_PROTOCOL_VERSION,
 } from './constants';
 import { logInfo, logWarn, OtelTracing } from './deps';
 import { SpanAttribute, SpanName } from './enums';
@@ -1065,6 +1072,35 @@ export class DaemonClient {
     );
   }
 
+  private requireSubagentsInheritSystemPromptSupport(
+    enabled: boolean | undefined,
+    sessionId: string | undefined
+  ): void {
+    if (enabled !== true || !this.transport.isConnected()) {
+      return;
+    }
+    const kind = this.transport.getTransportKind();
+    if (
+      kind === DaemonClientTransportKind.Ipc ||
+      kind === DaemonClientTransportKind.InProcess ||
+      isProtocolVersionAtLeast(
+        this.peerProtocolVersion,
+        SUBAGENTS_INHERIT_SYSTEM_PROMPT_PROTOCOL_VERSION
+      )
+    ) {
+      return;
+    }
+    throw new MetaError(
+      `subagentsInheritSystemPrompt requires daemon protocol ${SUBAGENTS_INHERIT_SYSTEM_PROMPT_PROTOCOL_VERSION} or newer. Update the Droid daemon; an older daemon would silently ignore it.`,
+      {
+        sessionId,
+        minimumFactoryProtocolVersion:
+          SUBAGENTS_INHERIT_SYSTEM_PROMPT_PROTOCOL_VERSION,
+        peerFactoryProtocolVersion: this.peerProtocolVersion,
+      }
+    );
+  }
+
   // Session methods
   initializeSession(
     params: DaemonInitializeSessionRequestParams,
@@ -1098,7 +1134,16 @@ export class DaemonClient {
             },
             DaemonInitializeSessionResultSchema,
             timeout,
-            { ...options, beforeDispatch: sizesAdmission }
+            {
+              ...options,
+              beforeDispatch: () => {
+                this.requireSubagentsInheritSystemPromptSupport(
+                  validated.params.subagentsInheritSystemPrompt,
+                  params.sessionId
+                );
+                return sizesAdmission();
+              },
+            }
           ),
       }),
     });
@@ -1190,6 +1235,50 @@ export class DaemonClient {
       SESSION_REQUEST_TIMEOUT,
       options
     );
+  }
+
+  /**
+   * Asks for a load whose result arrives first, as `daemon.session_page`
+   * naming `requestId`, and resolves once the daemon has acknowledged the
+   * load. A daemon from before the method refuses it as an unknown method,
+   * as one its authenticate pipeline does not list, or as one a shared
+   * session connection may not call. The last two are `INVALID_REQUEST`, so
+   * that code too rejects with {@link DaemonMethodUnsupportedError}, except
+   * for a shared-session viewer refusal (which only a daemon that knows the
+   * method sends), and the caller's `loadSession` gives the answer that
+   * stands.
+   */
+  async loadSessionPage(
+    params: z.infer<typeof DaemonLoadSessionPageRequestSchema>['params'],
+    { requestId, ...admission }: DispatchAdmission & { requestId: string }
+  ): Promise<void> {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.LOAD_SESSION_PAGE,
+      id: requestId,
+      params,
+    } satisfies Pick<
+      z.input<typeof DaemonLoadSessionPageRequestSchema>,
+      'method' | 'id' | 'params'
+    >);
+    try {
+      await this.sendRequest(
+        DaemonLoadSessionPageRequestSchema.parse(request),
+        DaemonCommandAckResultSchema,
+        SESSION_REQUEST_TIMEOUT,
+        admission
+      );
+    } catch (error) {
+      throw DaemonClient.isUnsupportedMethodFailure(error) ||
+        (error instanceof JsonRpcRequestError &&
+          error.error.code === JsonRpcErrorCode.INVALID_REQUEST &&
+          !error.isSharedSessionViewerRefusal &&
+          !error.isSharedSessionViewerSessionNotRunning)
+        ? new DaemonMethodUnsupportedError(
+            DaemonDroidMethod.LOAD_SESSION_PAGE,
+            { cause: error }
+          )
+        : error;
+    }
   }
 
   addUserMessage(
@@ -1559,9 +1648,24 @@ export class DaemonClient {
    * only counts when the rejected field is the `method` discriminator: a peer
    * that knows the method but rejects a param it predates does support it,
    * and must not be reported as an older peer.
+   *
+   * Pass `method` when the daemon forwards the session droid's answer for
+   * it: a droid that lacks its side of the method answers `METHOD_NOT_FOUND`
+   * too, naming `droid.<name>`. Then only a `METHOD_NOT_FOUND` whose message
+   * names `method`, the daemon's own `Method not found: <method>`, counts. An
+   * `INVALID_PARAMS` answer names no method, so it does not.
    */
-  static isUnsupportedMethodFailure(error: unknown): boolean {
+  static isUnsupportedMethodFailure(
+    error: unknown,
+    options?: { method: DaemonDroidMethod }
+  ): boolean {
     if (!(error instanceof JsonRpcRequestError)) return false;
+    if (options !== undefined) {
+      return (
+        error.error.code === JsonRpcErrorCode.METHOD_NOT_FOUND &&
+        error.error.message.includes(options.method)
+      );
+    }
     if (error.error.code === JsonRpcErrorCode.METHOD_NOT_FOUND) return true;
     if (error.error.code !== JsonRpcErrorCode.INVALID_PARAMS) return false;
     const data = RequestValidationErrorDataSchema.safeParse(error.error.data);
@@ -3796,6 +3900,41 @@ export class DaemonClient {
     return this.sendRequest(
       DaemonRecordMissionAgentTitleRequestSchema.parse(request),
       DaemonRecordMissionAgentTitleResultSchema
+    );
+  }
+
+  listSubagentSessionIds(
+    params: z.infer<typeof DaemonListSubagentSessionIdsRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.LIST_SUBAGENT_SESSION_IDS,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    return this.sendRequest(
+      DaemonListSubagentSessionIdsRequestSchema.parse(request),
+      DaemonListSubagentSessionIdsResultSchema
+    );
+  }
+
+  /**
+   * `options.beforeDispatch` withdraws the request before it is sent: an
+   * observation and its release belong to the connection they started on.
+   */
+  observeSession(
+    params: z.infer<typeof DaemonObserveSessionRequestSchema>['params'],
+    options?: DispatchAdmission
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.OBSERVE_SESSION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    return this.sendRequest(
+      DaemonObserveSessionRequestSchema.parse(request),
+      DaemonObserveSessionResultSchema,
+      undefined,
+      { beforeDispatch: options?.beforeDispatch }
     );
   }
 

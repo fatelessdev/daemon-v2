@@ -242,6 +242,8 @@ export function mapGoogleError(
       errorMessage = error.message;
     } else if (nestedError && 'message' in nestedError) {
       errorMessage = String(nestedError.message);
+    } else if ('detail' in error && typeof error.detail === 'string') {
+      errorMessage = error.detail;
     }
   }
 

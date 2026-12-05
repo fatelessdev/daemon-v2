@@ -313,17 +313,26 @@ export function parseProcStat(content: string): ProcessTableEntry | undefined {
 let linuxBootId: string | undefined;
 
 /**
+ * What names this boot of a Linux machine. The identity of every process it
+ * runs starts with it, so a process of another boot is known to be gone
+ * without looking its pid up.
+ */
+export function readLinuxBootId(): string {
+  linuxBootId ??= readFileSync(
+    '/proc/sys/kernel/random/boot_id',
+    'utf8'
+  ).trim();
+  return linuxBootId;
+}
+
+/**
  * What tells the Linux process that started `startTicks` clock ticks after
  * this boot from every other process the machine has run. Both parts are
  * fixed by the kernel, so every reader prints it alike; see
  * `readProcessIdentity`.
  */
 export function linuxProcessIdentity(startTicks: number): string {
-  linuxBootId ??= readFileSync(
-    '/proc/sys/kernel/random/boot_id',
-    'utf8'
-  ).trim();
-  return `${linuxBootId}-${startTicks}`;
+  return `${readLinuxBootId()}-${startTicks}`;
 }
 
 /** Why a `/proc/<pid>/stat` read fails when no process this reader can see holds the pid. */
@@ -341,7 +350,10 @@ const NO_SUCH_PROCESS_CODES: ReadonlySet<string | undefined> = new Set([
  * undefined under Node, which has no `bun:ffi`.
  */
 function readOfProcess<Read>(
-  unreadable: 'process_identity_unreadable' | 'process_parent_unreadable',
+  unreadable:
+    | 'process_identity_unreadable'
+    | 'process_parent_unreadable'
+    | 'process_state_unreadable',
   read: () => Read | undefined
 ): Read | undefined {
   if (process.platform !== 'linux' && !('bun' in process.versions)) {
@@ -394,6 +406,20 @@ export function readProcessIdentity(pid: number): string | undefined {
         return undefined;
     }
   });
+}
+
+/**
+ * Whether the Linux process holding `pid` has exited and only waits to be
+ * reaped. False off Linux, and when its state cannot be read.
+ */
+export function isUnreapedProcess(pid: number): boolean {
+  if (process.platform !== 'linux') return false;
+  return (
+    readOfProcess(
+      'process_state_unreadable',
+      () => parseProcStat(readFileSync(`/proc/${pid}/stat`, 'utf8'))?.zombie
+    ) ?? false
+  );
 }
 
 /**

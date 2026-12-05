@@ -7,6 +7,7 @@ import {
 import {
   ChatCompletionReasoningField,
   ReasoningEffort,
+  type RouterID,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
   FactoryDroidMessage,
@@ -57,6 +58,7 @@ interface DoSendParams {
     expectsProgress?: boolean;
     outputFormat?: OutputFormat;
     maxTokensOverride?: number;
+    routerId?: RouterID;
   }) => Promise<StreamingResult>;
   setState: React.Dispatch<React.SetStateAction<AgentState>>;
   setWorkingState: (state: DroidWorkingState) => void;
@@ -120,6 +122,8 @@ interface DoSendParams {
    */
   llmAttempt?: number;
   maxTokensOverride?: number;
+  /** Router whose pick `modelId` is, reported with the send's usage. */
+  routerId?: RouterID;
 }
 
 interface DoSendCallbacks {
@@ -181,6 +185,7 @@ export function createDoSendFunction({
   outputFormat,
   llmAttempt,
   maxTokensOverride,
+  routerId,
 }: DoSendParams) {
   const assistantMessageId = generateUUID();
   let servedReasoningEffort = reasoningEffort;
@@ -633,6 +638,7 @@ export function createDoSendFunction({
       expectsProgress: true,
       outputFormat,
       maxTokensOverride,
+      routerId,
     });
 
   const doSend = async (

@@ -3,12 +3,12 @@ import {
   type CompactionStateEvent,
   CompactionSummaryKind,
   type DroidMessageEvent,
-  SessionListingEventTimestampSchema,
   SessionListingMessageEventSchema,
   SessionListingTextBlockSchema,
 } from '@factory/common/session';
 import {
   filterMessagesForUI as filterMessagesForUIImpl,
+  isBashResultMessage,
   isPersistedHookMessage as isPersistedHookMessageImpl,
   stripHiddenUserTextTags,
 } from '@factory/daemon-sdk';
@@ -16,11 +16,15 @@ import {
   SYSTEM_REMINDER_START,
   SYSTEM_NOTIFICATION_START,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { readSessionEventTimestampMs } from '@factory/droid-sdk-core/protocol/session';
 import {
   FactoryDroidMessage,
+  MessageContentBlockType,
   MessageRole,
   MessageVisibility,
+  type SerializeOptions,
   isSystemNotice,
+  serializeConversation,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import {
@@ -94,23 +98,6 @@ export function deriveSessionListingFallbackTitle(
   return isSessionListingPlaceholderTitle(sanitized) ? undefined : sanitized;
 }
 
-function readTimestampMs(
-  value: string | number | undefined
-): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value !== 'string') return undefined;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? undefined : parsed;
-}
-
-/** Read an optional event timestamp for session-listing recency projection. */
-export function projectSessionListingEventTimestamp(
-  value: unknown
-): number | undefined {
-  const parsed = SessionListingEventTimestampSchema.safeParse(value);
-  return parsed.success ? readTimestampMs(parsed.data.timestamp) : undefined;
-}
-
 /**
  * Validate and reduce one persisted message event to listing-specific facts.
  *
@@ -126,7 +113,7 @@ export function projectSessionListingMessage(value: unknown): {
   if (!parsed.success) return null;
 
   const { message } = parsed.data;
-  const timestampMs = projectSessionListingEventTimestamp(parsed.data);
+  const timestampMs = readSessionEventTimestampMs(parsed.data);
   const isUserVisible =
     message.hiddenFromUserViews !== true &&
     message.isUserVisible !== false &&
@@ -138,7 +125,8 @@ export function projectSessionListingMessage(value: unknown): {
     isUserVisible &&
     message.role === MessageRole.User &&
     !isSystemNotice(message) &&
-    (message.visibility ?? MessageVisibility.Both) === MessageVisibility.Both
+    (message.visibility ?? MessageVisibility.Both) === MessageVisibility.Both &&
+    !isBashResultMessage(message)
   ) {
     if (typeof message.content === 'string') {
       visibleUserText = cleanMessage(message.content) || undefined;
@@ -359,6 +347,36 @@ export function isHiddenSystemMessage(
   return (
     msg.role === MessageRole.System &&
     msg.visibility === MessageVisibility.LLMOnly
+  );
+}
+
+/**
+ * A transcript of `messages` for a model to read in place of them. Text only
+ * the user sees is never sent to a model, so it is not written for one. A
+ * user-only row that holds a tool call or a result stays: a Script run's
+ * nested rows are stored that way, and so is the record of a call settled
+ * without running, which a request sends as that call's result.
+ *
+ * `neutralLabels` has no default. A stored transcript is read by whichever
+ * model the session later runs on and is not written again for it, so pass
+ * `true` unless the reader is known and accepts machine markers (see
+ * `SerializeOptions.neutralLabels`).
+ */
+export function serializeTranscriptForModel(
+  messages: readonly FactoryDroidMessage[],
+  { neutralLabels }: Required<Pick<SerializeOptions, 'neutralLabels'>>
+): string {
+  return serializeConversation(
+    messages.filter(
+      (message) =>
+        shouldBeVisibleToLLM(message) ||
+        message.content.some(
+          (block) =>
+            block.type === MessageContentBlockType.ToolUse ||
+            block.type === MessageContentBlockType.ToolResult
+        )
+    ),
+    { neutralLabels }
   );
 }
 

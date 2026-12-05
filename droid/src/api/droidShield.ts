@@ -28,9 +28,9 @@ import type {
 } from '@factory/common/droid-shield';
 import type { TokenLogprob } from '@factory/droid-core/llms/client/types';
 
-// The verdict comes from the token logprobs, not the JSON body; the body only
-// contributes the human-readable reason.
+// The action comes from the verdict token's logprobs, not the sampled label.
 const DroidShieldModelOutputSchema = z.object({ reason: z.string().min(1) });
+const VERDICT_PREFIX = /^\s*\{\s*"verdict"\s*:\s*"[SB]"/;
 
 // The downgrade finetune was trained with every reason opening in the sampled
 // verdict's voice ("Clear false positive: ..." / "Should remain blocked
@@ -84,25 +84,36 @@ function normalizeVerdictToken(token: string): DroidShieldVerdict | undefined {
 }
 
 /**
- * Compute P(B) from the top-logprobs of the verdict token. The model outputs
- * a JSON object whose first token is the verdict string ("S" or "B"). We
- * find that token in the logprobs stream, extract both S and B
- * alternatives, and compute a softmax over their logprobs.
+ * Align the logprobs to the first JSON field, the verdict. A token in the
+ * free-text reason can also have S and B alternatives, but they don't score
+ * the verdict.
  */
-function getProbabilityB(logprobs: TokenLogprob[]): number | undefined {
-  for (const entry of logprobs) {
+function getProbabilityB(
+  content: string,
+  logprobs: TokenLogprob[]
+): number | undefined {
+  const prefix = VERDICT_PREFIX.exec(content)?.[0];
+  if (prefix === undefined) return undefined;
+
+  const verdictOffset = prefix.length - 2; // Label before the closing quote.
+  let offset = 0;
+  for (const { token, topLogprobs } of logprobs) {
+    if (!content.startsWith(token, offset)) return undefined;
+    offset += token.length;
+    if (offset <= verdictOffset) continue;
+    if (!normalizeVerdictToken(token)) return undefined;
+
     const alternatives = new Map(
-      entry.topLogprobs.flatMap(({ token, logprob }) => {
-        const v = normalizeVerdictToken(token);
+      topLogprobs.flatMap(({ token: alternative, logprob }) => {
+        const v = normalizeVerdictToken(alternative);
         return v ? [[v, logprob] as const] : [];
       })
     );
     const s = alternatives.get(DroidShieldVerdict.Safe);
     const b = alternatives.get(DroidShieldVerdict.Block);
-    if (s !== undefined && b !== undefined) {
-      const max = Math.max(s, b);
-      return Math.exp(b - max) / (Math.exp(s - max) + Math.exp(b - max));
-    }
+    if (s === undefined || b === undefined) return undefined;
+    const max = Math.max(s, b);
+    return Math.exp(b - max) / (Math.exp(s - max) + Math.exp(b - max));
   }
   return undefined;
 }
@@ -124,7 +135,8 @@ function parseModelReason(content: string): string | undefined {
 async function classifyOne(
   input: DroidShieldClassifyInput,
   task: DroidShieldTask,
-  sessionId?: string
+  sessionId?: string,
+  abortSignal?: AbortSignal
 ): Promise<DroidShieldClassifyResult> {
   try {
     const client = createOneShotSendMessageClient({
@@ -138,6 +150,7 @@ async function classifyOne(
       userContent: JSON.stringify(input.input, null, 2),
       maxTokensOverride: getShieldModel(SHIELD_MODEL_IDS[task]).maxOutputTokens,
       sessionId: sessionId ?? '',
+      abortSignal,
       extraRequestParams: {
         temperature: 0,
         response_format: DROID_SHIELD_RESPONSE_FORMAT,
@@ -160,7 +173,7 @@ async function classifyOne(
     }
 
     const probabilityB = tokenLogprobs
-      ? getProbabilityB(tokenLogprobs)
+      ? getProbabilityB(content, tokenLogprobs)
       : undefined;
     if (probabilityB === undefined) {
       logWarn('[Droid Shield] Missing verdict logprobs; using fallback', {
@@ -185,7 +198,7 @@ async function classifyOne(
 
 export async function classifyDroidShieldContexts(
   body: DroidShieldClassifyRequest,
-  options?: { sessionId?: string }
+  options?: { sessionId?: string; signal?: AbortSignal }
 ): Promise<DroidShieldClassifyResponse> {
   if (body.risk.length === 0 && body.downgrade.length === 0) {
     return { results: [] };
@@ -206,7 +219,7 @@ export async function classifyDroidShieldContexts(
     inputs.map(
       ({ task, input }) =>
         () =>
-          classifyOne(input, task, options?.sessionId)
+          classifyOne(input, task, options?.sessionId, options?.signal)
     ),
     DROID_SHIELD_CLASSIFY_CONCURRENCY
   );

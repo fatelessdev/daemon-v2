@@ -1,4 +1,8 @@
-import { JsonRpcErrorCode } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  InternalErrorDataSchema,
+  JsonRpcErrorCode,
+  JsonRpcInternalErrorReason,
+} from '@factory/droid-sdk-core/protocol/shared';
 
 import { DaemonClientErrorCode } from './enums';
 
@@ -342,6 +346,20 @@ export class JsonRpcRequestError extends DaemonClientError {
       code === JsonRpcErrorCode.INVALID_REQUEST &&
       message ===
         JsonRpcRequestError.SHARED_SESSION_VIEWER_SESSION_FOLDER_IS_HOME_MESSAGE
+    );
+  }
+
+  /**
+   * Whether the daemon refused the request because its host ran out of
+   * resources, named by `data.reason`. The daemon gives that reason when it
+   * refuses work on a full disk and when an operation fails for a full disk,
+   * a read-only filesystem, out of memory or a process limit, and does not
+   * say which.
+   */
+  get isHostResourcesExhausted(): boolean {
+    return (
+      InternalErrorDataSchema.safeParse(this.error.data).data?.reason ===
+      JsonRpcInternalErrorReason.HostResourcesExhausted
     );
   }
 }

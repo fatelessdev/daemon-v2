@@ -93,5 +93,7 @@ export const MESSAGE_REACTION_EMOJI_PATTERN =
 /**
  * The header a top-level session's message carries in stored text. It keeps
  * the header's earlier name, the only one older readers recognise.
+ * TODO(DLG-796): Switch stored fallback writes to '[From Personal Partner]'
+ * once daemons below protocol 1.372.0 age out.
  */
 export const STORED_TOP_LEVEL_SENDER_HEADER = '[From Top-Level Droid]';

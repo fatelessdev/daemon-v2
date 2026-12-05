@@ -11,9 +11,15 @@ import {
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
+import {
+  fetchFeatureFlags,
+  getFlag,
+  waitForFeatureFlagsRefresh,
+} from '@factory/runtime/feature-flags';
 
 import { ExecCommandOptions } from '@/commands/types';
+import { ExecErrorCode } from '@/exec/enums';
+import { withExecErrorCode } from '@/exec/streamJsonEventHelpers';
 import { getI18n } from '@/i18n';
 import {
   assertFusionContextEligible,
@@ -67,8 +73,10 @@ async function assertValidFusionOptions(
   }
   try {
     // Exec warms flags in the background; judging eligibility before they
-    // arrive would reject on the default value.
+    // arrive would reject on the default value, and a disk snapshot still
+    // being refreshed would miss a gate that was just enabled.
     await fetchFeatureFlags();
+    await waitForFeatureFlagsRefresh();
   } catch (error) {
     logWarn('[exec] Feature flag fetch failed before the Fusion check', {
       cause: error,
@@ -451,13 +459,19 @@ export async function resolveModelOptions(
 
   const result = await resolveExplicitModelSlots(requests);
   if (result.kind === 'unknown') {
-    throw new MetaError(await getInvalidModelErrorMessage(result.requested));
+    throw withExecErrorCode(
+      new MetaError(await getInvalidModelErrorMessage(result.requested)),
+      ExecErrorCode.InvalidModel
+    );
   }
   if (result.kind === 'policy_blocked') {
     const blockedByPolicyKey = MODEL_FLAGS.find(
       ([field]) => field === result.slot
     )![1];
-    throw new MetaError(getI18n().t(blockedByPolicyKey));
+    throw withExecErrorCode(
+      new MetaError(getI18n().t(blockedByPolicyKey)),
+      ExecErrorCode.ModelPolicyBlocked
+    );
   }
 
   for (const [field] of MODEL_FLAGS) {

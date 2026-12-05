@@ -3,11 +3,13 @@ import { JsonRpcErrorCode } from '@factory/droid-sdk-core/protocol/shared';
 import { MetaError } from '@factory/logging/errors';
 
 import type {
+  PreloadToolIdsRefusal,
   SessionInventoryFailure,
   SharedSessionViewerRefusal,
 } from './enums';
 import type {
   DaemonCheckoutGitBranchConflictData,
+  DaemonInitializeSessionToolListConflictData,
   DaemonSessionTransferProgressNotificationParams,
   DaemonSessionTransferRefusalReason,
   DaemonSharedFolderRefusalReason,
@@ -37,13 +39,46 @@ export class ManagedWorktreeBranchConflictError extends MetaError {
 /**
  * A retry's load was not sent: the lifetime of the initialize it joined has
  * ended, or no connected worker serves the session. Thrown only where the
- * load decides whether to go out, before it sends the worker anything.
+ * load decides whether to go out, before it sends the worker anything. A
+ * retry with no answer of its attempt to give reaches its caller with it, as
+ * a conflict.
  */
 export class SessionLoadNotDispatchedError extends MetaError {
   constructor(sessionId: string) {
-    super('Session load not dispatched', { sessionId });
+    super('The session stopped before this initialize could join it', {
+      sessionId,
+    });
     Object.setPrototypeOf(this, SessionLoadNotDispatchedError.prototype);
     this.name = 'SessionLoadNotDispatchedError';
+  }
+}
+
+/**
+ * An initialize that would join a running session whose tools go beyond a
+ * list it named. A join cannot narrow the session another client opened, so
+ * it is refused before the worker hears of it. `refusal` is the refused
+ * request's answer. Its ids, and the message that names them, are a
+ * customer's own strings: telemetry records `telemetryMessage` in place of
+ * the message, and the logged metadata holds only the session and the list.
+ */
+export class JoinToolListRefusedError extends MetaError {
+  constructor(
+    message: string,
+    sessionId: string,
+    readonly refusal: DaemonInitializeSessionToolListConflictData & {
+      option: NonNullable<
+        DaemonInitializeSessionToolListConflictData['option']
+      >;
+    }
+  ) {
+    super(message, { sessionId, reason: refusal.option });
+    Object.setPrototypeOf(this, JoinToolListRefusedError.prototype);
+    this.name = 'JoinToolListRefusedError';
+  }
+
+  /** What telemetry records in place of `message` (`getOmittedMessage`). */
+  get telemetryMessage(): string {
+    return `Join refused for its ${this.refusal.option} (tool ids omitted)`;
   }
 }
 
@@ -168,6 +203,21 @@ export class RuntimeSettingsRefusalError extends MetaError {
     // which would break instanceof checks for this subclass.
     Object.setPrototypeOf(this, RuntimeSettingsRefusalError.prototype);
     this.name = 'RuntimeSettingsRefusalError';
+  }
+}
+
+/**
+ * An initialize refused because the start it would join cannot load the tools
+ * it names in `preloadToolIds` (`INVALID_PARAMS`). The message is one of fixed
+ * sentences: the tool names are the customer's content.
+ */
+export class PreloadToolIdsRefusalError extends MetaError {
+  constructor(refusal: PreloadToolIdsRefusal, sessionId: string) {
+    super(refusal, { code: JsonRpcErrorCode.INVALID_PARAMS, sessionId });
+    // MetaError's constructor pins the prototype to MetaError.prototype,
+    // which would break instanceof checks for this subclass.
+    Object.setPrototypeOf(this, PreloadToolIdsRefusalError.prototype);
+    this.name = 'PreloadToolIdsRefusalError';
   }
 }
 

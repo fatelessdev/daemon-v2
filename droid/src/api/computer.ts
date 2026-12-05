@@ -144,31 +144,13 @@ export async function registerByomComputer({
   return result.data;
 }
 
-interface ListComputersOptions {
-  /**
-   * List a service account's computers instead of the caller's own. The
-   * backend admits this only for a human who may use the account
-   * (`resolveEffectiveOwner`);
-   * anyone else gets a 403.
-   */
-  serviceAccountId?: string;
-  /** Also list unlisted computers, such as those created from a template. */
-  includeUnlisted?: boolean;
-}
-
 /**
- * List the caller's computers, or a service account's when asked. The request
- * runs inside its phase span, so the backend's spans join this trace.
+ * The request runs inside its phase span, so the backend's spans join this
+ * trace.
  */
-export async function listComputers(
-  options: ListComputersOptions = {}
+async function requestComputerList(
+  params: URLSearchParams
 ): Promise<ComputerListResponse> {
-  const params = new URLSearchParams();
-  if (options.serviceAccountId) {
-    params.set('serviceAccountId', options.serviceAccountId);
-  }
-  const includeUnlisted = options.includeUnlisted === true;
-  if (includeUnlisted) params.set('includeUnlisted', 'true');
   return await OtelTracing.trace(
     SpanName.COMPUTER_LIST,
     async () => {
@@ -215,9 +197,60 @@ export async function listComputers(
     {
       sanitizeErrors: true,
       attributes: {
-        [SpanAttribute.FACTORY_COMPUTER_LIST_INCLUDE_UNLISTED]: includeUnlisted,
+        [SpanAttribute.FACTORY_COMPUTER_LIST_INCLUDE_UNLISTED]:
+          params.get('includeUnlisted') === 'true',
       },
     }
+  );
+}
+
+interface ListComputersOptions {
+  /**
+   * List a service account's computers instead of the caller's own. The
+   * backend admits this only for a human who may use the account
+   * (`resolveEffectiveOwner`); anyone else gets a 403.
+   */
+  serviceAccountId?: string;
+  /** Also list unlisted computers, such as those created from a template. */
+  includeUnlisted?: boolean;
+}
+
+/**
+ * List the caller's listed computers, or a service account's when asked.
+ * Unlisted ones, such as those created from a template, are read by host
+ * ({@link listComputersOnHosts}) or by id.
+ */
+export async function listComputers(
+  options: ListComputersOptions = {}
+): Promise<ComputerListResponse> {
+  const params = new URLSearchParams();
+  if (options.serviceAccountId) {
+    params.set('serviceAccountId', options.serviceAccountId);
+  }
+  if (options.includeUnlisted) params.set('includeUnlisted', 'true');
+  return await requestComputerList(params);
+}
+
+/**
+ * Whether this deployment lists computers: a customer deployment serves one
+ * computer's record to its own daemon, and no list.
+ */
+export function isComputerListAvailable(): boolean {
+  return new BackendClient().isRouteAvailable(BackendRoute.ListComputers);
+}
+
+/**
+ * Every computer the caller owns on these hosts, listed or not; at most
+ * `MAX_COMPUTER_LIST_HOST_IDS` hosts, sent as one comma-separated `hostId`.
+ * No hosts, no request. The list route has no Prem path, so this reaches
+ * only Factory's backend: on a customer deployment it throws unsent.
+ */
+export async function listComputersOnHosts(
+  hostIds: readonly string[]
+): Promise<ComputerListResponse> {
+  if (hostIds.length === 0) return { computers: [] };
+  return await requestComputerList(
+    new URLSearchParams({ hostId: hostIds.join(','), includeUnlisted: 'true' })
   );
 }
 

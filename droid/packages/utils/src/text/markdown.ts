@@ -1336,35 +1336,61 @@ export function getMarkdownPlainText(
   return fragments.join('').replace(/\s+/g, ' ').trim();
 }
 
-/** Splits a real Markdown section without mistaking code examples for headings. */
-export function splitMarkdownSection(markdown: string, title: string) {
-  const nodes = parseMarkdown(markdown).children;
-  const index = nodes.findIndex((node) => {
+/**
+ * Splits a top-level Markdown section into raw source slices. A string title
+ * matches the first heading by case-insensitive rendered text. `exactHeading`
+ * instead requires one heading matching the entire raw heading (including the
+ * ATX marker and its depth); a duplicate makes the section ambiguous.
+ */
+export function splitMarkdownSection(
+  markdown: string,
+  title: string | { exactHeading: string }
+) {
+  // The Markdown parser consumes an initial BOM without counting it in
+  // source offsets. Parse the suffix and translate slices back explicitly.
+  const bom = markdown.startsWith('\ufeff') ? 1 : 0;
+  const source = markdown.slice(bom);
+  const nodes = parseMarkdown(source).children;
+  const matches = (node: (typeof nodes)[number]) => {
     if (node.type !== 'heading') return false;
+    if (typeof title !== 'string') {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      return (
+        node.position?.start.column === 1 &&
+        start !== undefined &&
+        end !== undefined &&
+        source.slice(start, end) === title.exactHeading
+      );
+    }
     return (
       getMarkdownNodeText(node).trim().toLowerCase() === title.toLowerCase()
     );
-  });
+  };
+  const index = nodes.findIndex(matches);
   const heading = nodes[index];
   if (heading?.type !== 'heading') return undefined;
+  if (typeof title !== 'string' && nodes.slice(index + 1).some(matches)) {
+    return undefined;
+  }
   const start = heading.position?.start.offset;
   const bodyStart = heading.position?.end.offset;
   if (start === undefined || bodyStart === undefined) return undefined;
   const next = nodes
     .slice(index + 1)
     .find((node) => node.type === 'heading' && node.depth <= heading.depth);
-  const end = next?.position?.start.offset ?? markdown.length;
+  const end = next?.position?.start.offset ?? source.length;
   // Each piece is rendered separately, so retain document-wide link definitions.
   const definitions = nodes
     .filter((node) => node.type === 'definition')
     .map((node) =>
-      markdown.slice(node.position?.start.offset, node.position?.end.offset)
+      source.slice(node.position?.start.offset, node.position?.end.offset)
     )
     .join('\n\n');
   return {
-    before: markdown.slice(0, start),
-    body: markdown.slice(bodyStart, end),
-    after: markdown.slice(end),
+    before: markdown.slice(0, start + bom),
+    body: source.slice(bodyStart, end),
+    after: source.slice(end),
     definitions,
   };
 }

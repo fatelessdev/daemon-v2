@@ -3,9 +3,9 @@ import path from 'node:path';
 
 import {
   DOC_COMMENTS_PREFIX,
-  DocCommentEventSchema,
+  DocCommentsFolderEventRefusal,
   isDocCommentPath,
-  parseDocCommentEventPath,
+  parseDocCommentsFolderEvent,
 } from '@factory/droid-sdk-core/protocol/context';
 import {
   DAEMON_WORKSPACE_FILE_READ_MAX_BYTES,
@@ -379,10 +379,20 @@ function refuseCommentEvent(message: string, sessionId: string) {
   );
 }
 
+const REFUSALS: Record<DocCommentsFolderEventRefusal, string> = {
+  [DocCommentsFolderEventRefusal.NotEventPath]:
+    'The path is not a comment or review event path',
+  [DocCommentsFolderEventRefusal.InvalidEvent]: 'The event is not valid',
+  [DocCommentsFolderEventRefusal.IdsMismatch]:
+    'The event ids do not match its path',
+};
+
 /**
- * Holds a write under `.comments/` to Prem's rules for comment events: a
- * new file only, at an event path, holding a valid event whose ids match
- * that path. Agents write the folder directly, so this binds clients only.
+ * Holds a write under `.comments/` to the rules Prem keeps for comment and
+ * review events: a new file only, at an event path, holding a valid event
+ * whose ids match that path. A local folder records no writer, so Prem's
+ * writer checks have nothing to check here. Agents write the folder
+ * directly, so this binds clients only.
  */
 function assertCommentEventWrite({
   relativePath,
@@ -398,30 +408,25 @@ function assertCommentEventWrite({
   if (!createOnly) {
     throw refuseCommentEvent('Comment events are only created', sessionId);
   }
-  const ids = parseDocCommentEventPath(relativePath);
-  if (!ids) {
-    throw refuseCommentEvent('The path is not a comment event path', sessionId);
-  }
-  let event: unknown;
-  try {
-    event = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  } catch (error) {
-    // The parse error can quote the content, so only its kind is kept.
-    throw refuseCommentEvent(
-      error instanceof SyntaxError
-        ? 'The comment event is not JSON'
-        : 'The comment event is not UTF-8',
-      sessionId
-    );
-  }
-  const parsed = DocCommentEventSchema.safeParse(event);
-  if (
-    !parsed.success ||
-    parsed.data.documentId !== ids.documentId ||
-    parsed.data.threadId !== ids.threadId ||
-    parsed.data.eventId !== ids.eventId
-  ) {
-    throw refuseCommentEvent('The comment event is not valid', sessionId);
+
+  const parsed = parseDocCommentsFolderEvent(relativePath, () => {
+    try {
+      return JSON.parse(
+        new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      );
+    } catch (error) {
+      // The parse error can quote the content, so only its kind is kept.
+      throw refuseCommentEvent(
+        error instanceof SyntaxError
+          ? 'The event is not JSON'
+          : 'The event is not UTF-8',
+        sessionId
+      );
+    }
+  });
+
+  if (parsed.kind === 'refused') {
+    throw refuseCommentEvent(REFUSALS[parsed.reason], sessionId);
   }
 }
 
@@ -541,7 +546,7 @@ export async function writeSharedFolderFile({
         isInCommentsFolder(foldersFromRoot(realRoot, folder))
       ) {
         throw refuseCommentEvent(
-          'The path is not a comment event path',
+          REFUSALS[DocCommentsFolderEventRefusal.NotEventPath],
           sessionId
         );
       }

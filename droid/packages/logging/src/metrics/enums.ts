@@ -44,6 +44,11 @@ export enum McpInvocationReportDropReason {
 }
 
 export enum Metric {
+  DEPENDENCY_REQUEST_COUNT = 'dependency_request_count',
+  DEPENDENCY_REQUEST_ERROR = 'dependency_request_error',
+  DEPENDENCY_REQUEST_SUCCESS = 'dependency_request_success',
+  DEPENDENCY_REQUEST_LATENCY = 'dependency_request_latency',
+
   /** Counters */
   STORAGE_LIST_SKIPPED_COUNT = 'storage_list_skipped_count',
   DAEMON_SECURE_CHANNEL_FAILURE_COUNT = 'daemon_secure_channel_failure_count',
@@ -115,6 +120,22 @@ export enum Metric {
   ORB_SWEEPER_BATCH_FAILURE_COUNT = 'orb_sweeper_batch_failure_count',
   ORB_SWEEPER_PENDING_EVENTS = 'orb_sweeper_pending_events',
   ORB_SWEEPER_OLDEST_PENDING_AGE_MS = 'orb_sweeper_oldest_pending_age_ms',
+  /**
+   * Worst-case end-to-end event freshness (`now - event.timestamp`, in ms)
+   * observed across usage events claimed by a sweeper run, labelled by
+   * low-cardinality `usageSource`. Surfaces upstream queue lag (such as Prem)
+   * hours before events cross Orb's 12-hour grace period.
+   */
+  ORB_SWEEPER_MAX_EVENT_AGE_MS = 'orb_sweeper_max_event_age_ms',
+
+  // Prem outbound usage-reporting queue gauges (`flush-usage-reports` legacy
+  // queue and `flush-global-replication` usage domain outbox). Emitted on
+  // every cron tick, including dry runs, labelled by `store` (`legacy_usage`
+  // or `replication_outbox`) so backlog depth and oldest unreported event age
+  // page hours before Orb's 12-hour grace cliff.
+  PREM_USAGE_QUEUE_PENDING_EVENTS = 'prem_usage_queue_pending_events',
+  PREM_USAGE_QUEUE_OLDEST_PENDING_AGE_MS = 'prem_usage_queue_oldest_pending_age_ms',
+  PREM_USAGE_QUEUE_OLDEST_EVENT_AGE_MS = 'prem_usage_queue_oldest_event_age_ms',
 
   /** Histograms */
   CHAT_TOKEN_USAGE_COUNT = 'chat_token_usage_count',
@@ -314,6 +335,16 @@ export enum Metric {
   LLM_PROXY_FAILURE_COUNT = 'llm_proxy_failure_count',
   LLM_PROXY_RATE_LIMIT_WARNING_COUNT = 'llm_proxy_rate_limit_warning_count',
   LLM_PROXY_TOKEN_EXTRACTION_FAILURE_COUNT = 'llm_proxy_token_extraction_failure_count',
+
+  /* Factory-managed provider pricebook */
+  PROVIDER_PRICE_LOOKUP_COUNT = 'provider_price_lookup_count',
+  PROVIDER_PRICE_CACHE_AGE_MS = 'provider_price_cache_age_ms',
+  PROVIDER_PRICE_REFRESH_COUNT = 'provider_price_refresh_count',
+  PROVIDER_PRICE_SOURCE_CHECK_COUNT = 'provider_price_source_check_count',
+  PROVIDER_PRICE_SOURCE_CHECKED_AT_SECONDS = 'provider_price_source_checked_at_seconds',
+  PROVIDER_PRICE_REVIEW_REASON_COUNT = 'provider_price_review_reason_count',
+  PROVIDER_PRICE_ALERT_REASON_COUNT = 'provider_price_alert_reason_count',
+  PROVIDER_PRICE_MISSING_OFFERING_COUNT = 'provider_price_missing_offering_count',
 
   /* Adaptive provider routing */
   ADAPTIVE_ROUTING_DECISION_COUNT = 'adaptive_routing_decision_count',
@@ -519,9 +550,10 @@ export enum Metric {
    * initialize response and the turn start. `phase` carries the CLI's closed
    * `PreTurnStep` (the startup label is reused rather than adding a `step`
    * field to the shared schema). Steps overlap, so their sum is not the
-   * turn's wait: `cloud_defaults` is recorded inside `org_policy_join`, and
-   * `mcp_readiness` (the whole gate, including its wait on configuration)
-   * runs alongside `config_pull` and `config_refresh`. It is not
+   * turn's wait: `cloud_defaults` and `user_cloud_mcp_servers` are
+   * recorded inside `org_policy_join`, and `mcp_readiness` (the whole
+   * gate, including its wait on configuration) runs alongside `config_pull`
+   * and `config_refresh`. It is not
    * `mcp_readiness_gate_hold_ms`, which excludes configuration-only waiting.
    * `outcome` (`released`, `cached`, `timed_out`, `degraded`) is present
    * only on steps that can settle on last-known data and is absent on a step

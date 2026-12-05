@@ -113,6 +113,9 @@ export function recordStandardModelsToRestore(
  * Enterprise per-user caps must be filtered by the caller because Core cannot
  * bypass them. Each swapped slot's previous model is recorded so
  * {@link restoreStandardModels} can return it once Standard usage is back.
+ * The swap leaves every level where it is and records it beside the model,
+ * so a record without a level means its slot has none saved: the restore
+ * removes a level the slot gained since.
  */
 export async function swapEligibleModelsToDroidCore(
   args: DroidCoreSwapArgs & {
@@ -159,7 +162,7 @@ export async function swapEligibleModelsToDroidCore(
   if (isEligibleSlotModel(previousMainModelId)) {
     // The configured choice, so an Auto Model slot routes again on return.
     sessionRestore.model = sessionService.getDisplayModel();
-    sessionRestore.reasoningEffort = sessionService.getDisplayReasoningEffort();
+    sessionRestore.reasoningEffort = sessionService.getSavedReasoningEffort();
     sessionService.setModel(coreModelId);
     logModelTransition({
       sessionId,
@@ -178,8 +181,8 @@ export async function swapEligibleModelsToDroidCore(
     if (isEligibleSlotModel(previousSpecModelId)) {
       sessionRestore.specModeModel = sessionService.getDisplaySpecModeModel();
       sessionRestore.specModeReasoningEffort =
-        sessionService.getDisplaySpecModeReasoningEffort();
-      sessionService.setSpecModeModel(coreModelId, coreEffort);
+        sessionService.getSavedSpecModeReasoningEffort();
+      sessionService.setSpecModeModel(coreModelId);
       logModelTransition({
         sessionId,
         source: ModelTransitionSource.DetectorRecovery,
@@ -225,7 +228,7 @@ export async function swapEligibleModelsToDroidCore(
     try {
       const patch = missionV2AgentModelSettingsPatch(tags, {
         agentModel: coreModelId,
-        agentReasoningEffort: coreEffort,
+        agentReasoningEffort: missionV2Identity.agentReasoningEffort,
       });
       if (patch) sessionService.patchTags(patch);
       logInfo('[Agent] Moved Workstreams agents to Droid Core', {

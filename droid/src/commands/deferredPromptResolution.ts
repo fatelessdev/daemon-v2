@@ -1,3 +1,4 @@
+import { SlashCommandName } from '@factory/common/slash-commands';
 import { stripHiddenUserTextTags } from '@factory/daemon-sdk';
 import { logException } from '@factory/logging';
 
@@ -20,6 +21,7 @@ import {
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
+import { DynamicContextDiscovery } from '@/utils/dynamicContextDiscovery';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
 interface DeferredPromptCommandDiscovery {
@@ -220,6 +222,7 @@ function startRefreshGeneration(
 
 interface DeferredPromptSettingsSubscription {
   invalidationListeners: Set<() => void>;
+  stopDynamicSkillsListener: () => void;
 }
 
 /**
@@ -229,13 +232,35 @@ interface DeferredPromptSettingsSubscription {
  * replacement manager. The presentation catalog, also cwd-scoped, follows
  * through `onDeferredPromptCommandsInvalidated` so it joins the generation
  * started here instead of starting a second one.
+ *
+ * Skills that join the dynamic registry later, such as a plugin whose install
+ * outlasted the first discovery's wait, start an executable generation: a
+ * listing reads the registry afresh, so a command it shows must expand too.
  */
 function subscribeToSettingsChanges(): DeferredPromptSettingsSubscription {
   const state = getDeferredPromptCommandState();
   const isAgentLive = captureAgentLiveness();
   const subscription: DeferredPromptSettingsSubscription = {
     invalidationListeners: new Set(),
+    stopDynamicSkillsListener: () => {},
   };
+  subscription.stopDynamicSkillsListener =
+    DynamicContextDiscovery.getInstance().onDynamicSkillsAdded(
+      bindAgentRuntimeScope(() => {
+        if (!isAgentLive()) return;
+        const generation = startRefreshGeneration(state);
+        state.executablePromise = generation;
+        void generation.catch((error: unknown) => {
+          logException(
+            error,
+            '[Commands] Failed to refresh commands after skills were discovered'
+          );
+        });
+        for (const listener of subscription.invalidationListeners) {
+          listener();
+        }
+      })
+    );
   getAgentSettingsManager().on(
     'settings-changed',
     bindAgentRuntimeScope(() => {
@@ -262,6 +287,7 @@ const settingsSubscriptionDescriptor = createAgentServiceDescriptor({
   name: 'DeferredPromptSettingsSubscription',
   lifecycle: 'cwd',
   create: subscribeToSettingsChanges,
+  dispose: (subscription) => subscription.stopDynamicSkillsListener(),
 });
 
 function getSettingsSubscription(): DeferredPromptSettingsSubscription {
@@ -284,6 +310,7 @@ export function resetDeferredPromptCommandsForTesting(): void {
     processDeferredPromptCommandState,
     createDeferredPromptCommandState()
   );
+  processSettingsSubscription?.stopDynamicSkillsListener();
   processSettingsSubscription = null;
 }
 
@@ -350,16 +377,43 @@ export async function isLeadingPromptCommandRegistered(
   return isLeadingPromptCommandInRegistry(text);
 }
 
+// TUI-only builtins that open an interactive overlay in the TUI but have a
+// same-named builtin skill for exec, Desktop, and embedded prompt resolution.
+const TUI_ONLY_BUILTINS_WITH_SKILL_FALLBACK = new Set<string>([
+  SlashCommandName.Review,
+]);
+
 async function resolveEmbeddedSkillPrompts(
   rawText: string,
   context: DeferredPromptResolveContext
 ): Promise<DeferredPromptResolutionResult> {
-  const skillCommands = commandRegistry
-    .getCommands()
+  const registrations = commandRegistry.getCommands();
+  const skillCommands = registrations
     .map((registration) => registration.command)
     .filter(
       (command) => command.resolveDeferredPrompt && isSkillSlashCommand(command)
     );
+  for (const registration of registrations) {
+    if (
+      registration.source !== SlashCommandSource.Builtin ||
+      registration.command.resolveDeferredPrompt ||
+      !TUI_ONLY_BUILTINS_WITH_SKILL_FALLBACK.has(
+        registration.command.name.toLowerCase()
+      )
+    ) {
+      continue;
+    }
+    const skillFallback = commandRegistry.getSourceCommand(
+      SlashCommandSource.Skill,
+      registration.command.name
+    )?.command;
+    if (
+      skillFallback?.resolveDeferredPrompt &&
+      isSkillSlashCommand(skillFallback)
+    ) {
+      skillCommands.push(skillFallback);
+    }
+  }
   const resolution = await resolveEmbeddedSkillCommands({
     commands: skillCommands,
     context,

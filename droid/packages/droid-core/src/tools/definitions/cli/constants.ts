@@ -59,6 +59,9 @@ export const MAX_GENERATE_IMAGE_INPUT_DIMENSION_PX = 2048;
  */
 export const MAX_PDF_PAGES = 100;
 
+/** Lines a model's Read returns when it names no `limit`; a program's Read has no default. */
+export const DEFAULT_READ_LIMIT = 2400;
+
 export const EXECUTE_CLI_TOOL_ID = 'execute-cli';
 
 /**

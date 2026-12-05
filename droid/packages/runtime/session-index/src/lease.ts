@@ -1,6 +1,6 @@
 import { logWarnOnce } from '@factory/logging';
 
-import { isProcessAlive } from '../../file-lock/src';
+import { isProcessAlive } from '../../host/src/hostProcess';
 import {
   DELIBERATE_BUSY_TIMEOUT_MS,
   REFRESH_LEASE_KEY,

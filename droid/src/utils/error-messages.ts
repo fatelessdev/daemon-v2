@@ -10,7 +10,7 @@ import {
   ToolCallReader,
 } from '@factory/utils/toolCallGrouping';
 
-import { ERROR_PREFIX } from '@/constants/constants';
+import { ERROR_PREFIX, TOOL_CANCELLED_PREFIX } from '@/constants/constants';
 import { HOOK_STOP_ERROR_NAME } from '@/hooks/constants';
 import { getI18n } from '@/i18n/index';
 
@@ -31,6 +31,18 @@ export function stoppedToolResultText(
     default:
       return assertNever(reason);
   }
+}
+
+/**
+ * The answer a call gets when a hook's stop cut it off. The cancel prefix is
+ * literal, not translated: tool rows match it to show the call as stopped by
+ * the hook instead of failed.
+ */
+export function hookStopResultText(reason: string): string {
+  return `${TOOL_CANCELLED_PREFIX} ${getI18n().t(
+    'common:toolExecution.cancelledByHookStop',
+    { reason }
+  )}`;
 }
 
 export function isUserCancellationMessage(errorText: string): boolean {

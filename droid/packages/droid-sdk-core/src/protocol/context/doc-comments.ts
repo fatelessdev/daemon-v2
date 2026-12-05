@@ -9,6 +9,9 @@ import {
   DOC_COMMENT_TOOL_CALL_ID_MAX_LENGTH,
   DOC_COMMENTS_PREFIX,
 } from './constants';
+import { DocCommentsFolderEventRefusal } from './enums';
+
+import type { DocCommentsFolderEventParse } from './types';
 
 const IdSchema = z.string().uuid();
 
@@ -223,6 +226,132 @@ export const StoredDocCommentEventSchema = wireRole(
   'read'
 );
 
+const DocReviewNameWriteSchema = TextSchema.pipe(z.string().min(1).max(256));
+
+/** Prem principal ids are opaque strings, not always UUIDs. */
+const DocReviewUserIdWriteSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[\x21-\x7e]+$/);
+
+const DOC_REVIEW_REVIEWERS_MAX = 20;
+
+function docReviewEventSchema<
+  TUserId extends z.ZodTypeAny,
+  TName extends z.ZodTypeAny,
+  TDocVersion extends z.ZodTypeAny,
+  TAuthorEmail extends z.ZodTypeAny,
+  TReviewers extends z.ZodTypeAny,
+>(fields: {
+  userId: TUserId;
+  name: TName;
+  docVersion: TDocVersion;
+  authorEmail: TAuthorEmail;
+  reviewers: TReviewers;
+}) {
+  const base = {
+    v: z.literal(1),
+    /** Must match the event's path, as must documentId. */
+    eventId: IdSchema,
+    documentId: IdSchema,
+    /** The doc version the writer was looking at; opaque, compared for equality only. */
+    docVersion: fields.docVersion,
+    /**
+     * The writer's principal id; Prem refuses any other. Prem also records
+     * the writer, but a local folder records none, and comment events there
+     * carry only an email. This id is how a folder's readers tell that the
+     * signed-in person approved and look them up in the org.
+     */
+    userId: fields.userId,
+    /**
+     * The writer's display name when written, for a reader that cannot look
+     * them up, as in a local folder or for someone who has left the org.
+     */
+    name: fields.name,
+    authorEmail: fields.authorEmail,
+  };
+
+  return z.discriminatedUnion('type', [
+    z.object({
+      ...base,
+      type: z.literal('review.requested'),
+      /** The asking agent's session; null for a person. */
+      sessionId: IdSchema.nullable(),
+      reviewers: fields.reviewers,
+    }),
+    z.object({
+      ...base,
+      type: z.literal('review.approved'),
+      /** Only a person approves. */
+      sessionId: z.null(),
+    }),
+  ]);
+}
+
+/**
+ * A review action as a writer submits it, at `docReviewEventPath`, never
+ * changed. As with comment events, Prem refuses an event that fails this
+ * schema, so a new review event type ships in Prem first.
+ */
+export const DocReviewEventSchema = wireRole(
+  docReviewEventSchema({
+    userId: DocReviewUserIdWriteSchema,
+    name: DocReviewNameWriteSchema.nullable(),
+    docVersion: z.string().min(1).max(128),
+    authorEmail: z.string().min(1).max(320).nullable(),
+    // Zod checks every item even past max(), so the length is checked first:
+    // a huge array of reviewers would otherwise cost work per item.
+    reviewers: z
+      .custom<unknown[]>(
+        (value) =>
+          Array.isArray(value) &&
+          value.length >= 1 &&
+          value.length <= DOC_REVIEW_REVIEWERS_MAX,
+        {
+          message: `A review request names 1 to ${DOC_REVIEW_REVIEWERS_MAX} reviewers.`,
+        }
+      )
+      .pipe(
+        z.array(
+          z.object({
+            userId: DocReviewUserIdWriteSchema,
+            name: DocReviewNameWriteSchema.nullable(),
+          })
+        )
+      )
+      .refine(
+        (reviewers) =>
+          new Set(reviewers.map(({ userId }) => userId)).size ===
+          reviewers.length,
+        { message: 'A reviewer is named twice.' }
+      ),
+  }),
+  'write'
+);
+
+/**
+ * A stored review event as readers parse it, without writer limits. An event
+ * this reader cannot read, such as a newer type or version, parses as null
+ * and is skipped.
+ *
+ * @public
+ */
+export const StoredDocReviewEventSchema = wireRole(
+  docReviewEventSchema({
+    userId: z.string(),
+    name: z.string().nullable(),
+    docVersion: z.string(),
+    authorEmail: z.string().nullable(),
+    reviewers: z.array(
+      z.object({ userId: z.string(), name: z.string().nullable() })
+    ),
+  })
+    .nullable()
+    .catch(null),
+  'read'
+);
+
 /**
  * `POST /context/spaces/:spaceId/doc-comments/purge`: erases a deleted
  * comment's text from the event files that carried it, its first event and
@@ -241,9 +370,46 @@ export const PurgeDocCommentResponseSchema = z.object({
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
+/**
+ * Every event path: a thread event's folder is its thread id, and the doc's
+ * review events share the folder `review`, which is never a UUID.
+ */
 const EVENT_PATH = new RegExp(
-  `^\\.comments/(?<documentId>${UUID})/(?<threadId>${UUID})/(?<writtenAt>\\d{8}T\\d{9}Z)-(?<eventId>${UUID})\\.json$`
+  `^\\.comments/(?<documentId>${UUID})/(?<folder>${UUID}|review)/(?<writtenAt>\\d{8}T\\d{9}Z)-(?<eventId>${UUID})\\.json$`
 );
+
+const REVIEW_FOLDER = 'review';
+
+/** The parts of an event path, thread or review. */
+function parseEventPath(
+  path: string
+):
+  | { documentId: string; folder: string; eventId: string; writtenAt: string }
+  | undefined {
+  const groups = EVENT_PATH.exec(path)?.groups;
+
+  if (
+    !groups?.documentId ||
+    !groups.folder ||
+    !groups.eventId ||
+    !groups.writtenAt
+  ) {
+    return undefined;
+  }
+
+  return {
+    documentId: groups.documentId,
+    folder: groups.folder,
+    eventId: groups.eventId,
+    writtenAt: groups.writtenAt,
+  };
+}
+
+function eventFileName(event: { eventId: string; writtenAt: Date }): string {
+  const time = event.writtenAt.toISOString().replace(/[-:.]/g, '');
+
+  return `${time}-${event.eventId}.json`;
+}
 
 /**
  * `.comments/<documentId>/<threadId>/<time>-<eventId>.json`. The time is when
@@ -257,9 +423,7 @@ export function docCommentEventPath(event: {
   eventId: string;
   writtenAt: Date;
 }): string {
-  const time = event.writtenAt.toISOString().replace(/[-:.]/g, '');
-
-  return `${DOC_COMMENTS_PREFIX}${event.documentId}/${event.threadId}/${time}-${event.eventId}.json`;
+  return `${DOC_COMMENTS_PREFIX}${event.documentId}/${event.threadId}/${eventFileName(event)}`;
 }
 
 /**
@@ -274,21 +438,92 @@ export function parseDocCommentEventPath(path: string):
       writtenAt: string;
     }
   | undefined {
-  const groups = EVENT_PATH.exec(path)?.groups;
+  const parts = parseEventPath(path);
 
-  if (
-    !groups?.documentId ||
-    !groups.threadId ||
-    !groups.eventId ||
-    !groups.writtenAt
-  ) {
-    return undefined;
+  if (!parts || parts.folder === REVIEW_FOLDER) return undefined;
+
+  const { folder: threadId, ...ids } = parts;
+
+  return { ...ids, threadId };
+}
+
+/**
+ * `.comments/<documentId>/review/<time>-<eventId>.json`, beside the doc's
+ * thread folders. `review` is never a thread id, which is a UUID, so readers
+ * that only know threads skip it. The time works as in `docCommentEventPath`.
+ *
+ * @public
+ */
+export function docReviewEventPath(event: {
+  documentId: string;
+  eventId: string;
+  writtenAt: Date;
+}): string {
+  return `${DOC_COMMENTS_PREFIX}${event.documentId}/${REVIEW_FOLDER}/${eventFileName(event)}`;
+}
+
+/** The ids in a review event path, and the time in its name as written. */
+export function parseDocReviewEventPath(
+  path: string
+): { documentId: string; eventId: string; writtenAt: string } | undefined {
+  const parts = parseEventPath(path);
+
+  if (parts?.folder !== REVIEW_FOLDER) return undefined;
+
+  const { folder: _folder, ...ids } = parts;
+
+  return ids;
+}
+
+function refused(
+  reason: DocCommentsFolderEventRefusal
+): DocCommentsFolderEventParse {
+  return { kind: 'refused', reason };
+}
+
+function namesPathIds(
+  event: { documentId: string; eventId: string },
+  parts: { documentId: string; eventId: string }
+): boolean {
+  return (
+    event.documentId === parts.documentId && event.eventId === parts.eventId
+  );
+}
+
+/**
+ * The event a new file under `.comments/` holds, checked against its path:
+ * a review path takes a review event and a thread path a comment event, with
+ * the ids the path names. Every host that stores these files refuses what
+ * this refuses, then adds its own checks of the writer. `readJson` runs only
+ * for an event path, so a host refuses any other path before it decodes the
+ * body, and an error it throws passes through.
+ */
+export function parseDocCommentsFolderEvent(
+  path: string,
+  readJson: () => unknown
+): DocCommentsFolderEventParse {
+  const parts = parseEventPath(path);
+
+  if (!parts) return refused(DocCommentsFolderEventRefusal.NotEventPath);
+
+  if (parts.folder === REVIEW_FOLDER) {
+    const parsed = DocReviewEventSchema.safeParse(readJson());
+
+    if (!parsed.success)
+      return refused(DocCommentsFolderEventRefusal.InvalidEvent);
+
+    return namesPathIds(parsed.data, parts)
+      ? { kind: 'review', event: parsed.data }
+      : refused(DocCommentsFolderEventRefusal.IdsMismatch);
   }
 
-  return {
-    documentId: groups.documentId,
-    threadId: groups.threadId,
-    eventId: groups.eventId,
-    writtenAt: groups.writtenAt,
-  };
+  const parsed = DocCommentEventSchema.safeParse(readJson());
+
+  if (!parsed.success)
+    return refused(DocCommentsFolderEventRefusal.InvalidEvent);
+
+  return namesPathIds(parsed.data, parts) &&
+    parsed.data.threadId === parts.folder
+    ? { kind: 'thread', event: parsed.data }
+    : refused(DocCommentsFolderEventRefusal.IdsMismatch);
 }

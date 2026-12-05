@@ -75,6 +75,21 @@ export class CustomerMetrics {
   }
 
   /**
+   * The exporter stamps `session.id` once per batch on the reader's timer,
+   * outside any agent runtime scope, so it cannot see the session of an
+   * in-process agent. Keying the point by session at record time also stops
+   * the SDK from folding increments from several sessions in one process
+   * (a daemon, or a parent and its subagents) into one series.
+   */
+  private static withSessionId(attributes: Attributes): Attributes {
+    if (attributes[AttributeName.SESSION_ID] !== undefined) return attributes;
+    const sessionId = getCustomerTelemetrySessionId();
+    return sessionId === null
+      ? attributes
+      : { ...attributes, [AttributeName.SESSION_ID]: sessionId };
+  }
+
+  /**
    * Increment a counter metric
    * Use for: counts, totals (e.g., request count, error count)
    * Automatically includes user.id and organization.id attributes
@@ -105,7 +120,7 @@ export class CustomerMetrics {
         CustomerMetrics.counters.set(metric, counter);
       }
 
-      counter.add(value, attributes);
+      counter.add(value, CustomerMetrics.withSessionId(attributes));
     } catch (error) {
       logWarn('[CustomerMetrics] Failed to record counter', {
         cause: error,
@@ -234,7 +249,7 @@ export class CustomerMetrics {
         CustomerMetrics.gauges.set(metric, gauge);
       }
 
-      gauge.record(value, attributes);
+      gauge.record(value, CustomerMetrics.withSessionId(attributes));
     } catch (error) {
       logWarn('[CustomerMetrics] Failed to record gauge', {
         cause: error,
@@ -272,7 +287,7 @@ export class CustomerMetrics {
         CustomerMetrics.histograms.set(metric, histogram);
       }
 
-      histogram.record(value, attributes);
+      histogram.record(value, CustomerMetrics.withSessionId(attributes));
     } catch (error) {
       logWarn('[CustomerMetrics] Failed to record histogram', {
         cause: error,

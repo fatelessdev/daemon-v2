@@ -6,17 +6,13 @@ import { getLiveRemoteSessionStore } from '@/services/droids-view/LiveRemoteSess
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { getRoutableMachines } from '@/services/machines/utils';
 import {
-  listLocalMissionRoster,
   listMissionRoster,
+  locateMissionLead,
   readMissionAgentCwds,
   readMissionLead,
 } from '@/services/mission-v2/agents';
-import { MissionStorageMode } from '@/services/mission-v2/enums';
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
-import {
-  canListMissionSessionsElsewhere,
-  getMissionStorageMode,
-} from '@/services/mission-v2/mode';
+import { canListMissionSessionsElsewhere } from '@/services/mission-v2/mode';
 import {
   loadMissionPreviews,
   saveMissionPreviews,
@@ -113,14 +109,15 @@ const getAdapterRosterStores = scopedToOwner(
       local: new Map(),
     };
     return new MissionRosterStores({
-      listRoster: (identity, sessionMachineId) =>
-        listMissionRoster(identity, { machineId: sessionMachineId, fallback }),
+      listRoster: (identity, sessionMachineId, onLocalListing) =>
+        listMissionRoster(identity, {
+          machineId: sessionMachineId,
+          fallback,
+          onLocalListing,
+        }),
       readLead: readMissionLead,
-      listLocalRoster: listLocalMissionRoster,
       readAgentCwds: readMissionAgentCwds,
-      listsOnSessionMachine: (identity) =>
-        getMissionStorageMode(identity) ===
-        MissionStorageMode.SyncOffSingleMachine,
+      locateLead: locateMissionLead,
       getLocalComputerId: getMissionLocalComputerId,
       registerSession: (sessionId, machineId) =>
         adapter.registerMissionSession(sessionId, machineId),

@@ -95,10 +95,10 @@ const CronRecordBaseSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   /**
-   * When the cron expires on its own. Set for recurring session crons on a
-   * Computer, which wakes for every boundary, and renewed when the user
-   * resumes, reschedules, or edits the cron; absent, the cron runs until it is
-   * stopped.
+   * When the cron expires on its own. Set for recurring session crons other
+   * than standing automations on a Computer, which wakes for every boundary,
+   * and renewed when the user resumes, reschedules, or edits the cron; absent,
+   * the cron runs until it is stopped.
    */
   expiresAt: z.string().optional(),
   heldAt: z.string().optional(),

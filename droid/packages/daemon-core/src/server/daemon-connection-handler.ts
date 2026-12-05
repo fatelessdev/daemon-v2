@@ -91,6 +91,7 @@ import type {
   IAuthedDaemonConnection,
   UnauthedDaemonConnection,
 } from './types';
+import type { DroidClient } from '@factory/droid-sdk';
 import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 const AuthenticateRequestContextSchema = z
@@ -406,21 +407,31 @@ export class DaemonConnectionHandler {
     this.droidHandler.startCheckInTimers();
   }
 
-  async openCronSession(sessionId: string): Promise<boolean> {
-    if (this.droidRegistry.isSessionHostedElsewhere(sessionId)) return false;
+  /**
+   * The target session's connected client, opened if it is not loaded, or
+   * `null` when another host owns the session. Rejects when it cannot be
+   * opened: with `SessionNotFoundError` when the session is gone.
+   */
+  async openCronSession(sessionId: string): Promise<DroidClient | null> {
+    if (this.droidRegistry.isSessionHostedElsewhere(sessionId)) return null;
     const context = await this.buildHeadlessDispatchContext({
       type: 'cron',
       sessionId,
     });
     if (!context) {
-      logWarn('[Daemon] No usable identity to open cron session', {
-        sessionId,
-      });
-      return false;
+      throw new MetaError(
+        'No usable daemon identity to open the scheduled session; sign in on this machine',
+        { sessionId }
+      );
     }
-    await this.droidHandler.connectedTargetSessionClient(context, sessionId);
+    const client = await this.droidHandler.connectedTargetSessionClient(
+      context,
+      sessionId
+    );
     // An ordinary load may succeed after another process won loop ownership.
-    return !this.droidRegistry.isSessionHostedElsewhere(sessionId);
+    return this.droidRegistry.isSessionHostedElsewhere(sessionId)
+      ? null
+      : client;
   }
 
   /**

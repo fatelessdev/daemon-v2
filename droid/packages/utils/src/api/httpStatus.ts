@@ -10,3 +10,11 @@ export function isRedirectHttpStatus(status: number): boolean {
 export function isNonRetryableHttpStatus(status: number): boolean {
   return status >= 400 && status < 500 && status !== 429;
 }
+
+/**
+ * A Prem status that says nothing about the resource asked for: the Factory
+ * sign-in failed (401), or Prem is slow, throttled or down.
+ */
+export function isPremOutageHttpStatus(status: number): boolean {
+  return status === 401 || status === 408 || status === 429 || status >= 500;
+}

@@ -5,7 +5,10 @@ import {
   DaemonSearchSessionsResultSchema,
   MachineType,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  ApiProvider,
+  ReasoningEffort,
+} from '@factory/droid-sdk-core/protocol/llm';
 import {
   GoogleChatSpaceTypeSchema,
   MicrosoftTeamsConversationTypeSchema,
@@ -46,7 +49,6 @@ import {
 
 import { DeploymentEnv } from '../../environment/enums';
 import { ApiKeyExpiresAtSchema } from '../../factoryApiKeys/schemas';
-import { ProxyModelIdSchema } from '../../llm/schemas';
 import { WorkosMembershipRole } from '../../organization/enums';
 import {
   DroidExecutionStatus,
@@ -100,7 +102,9 @@ import {
   CLOUD_SYNC_MESSAGE_REACTIONS_MAX,
   CLOUD_SYNC_SESSION_METADATA_MAX_TAGS,
   CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES,
+  CLOUD_SYNC_SESSION_READ_MAX_MESSAGES,
   CLOUD_SYNC_SESSION_TAG_METADATA_VALUE_MAX_LENGTH,
+  POSTGRES_TEXT_MESSAGE,
   PREM_AUTH_ENDPOINT_PATHS,
   PREM_FEDERATED_AUTH_PROTOCOL_VERSION,
   USER_PREFERENCES_REQUEST_MAX_BYTES,
@@ -114,6 +118,7 @@ import {
   PremDeploymentMode,
   PremUserAuthProvider,
 } from './enums';
+import { SessionTitleSchema } from './session-title.schemas';
 
 const PREM_ID_MAX_LENGTH = 128;
 const CLOUD_SYNC_QUERY_MAX_LENGTH = 500;
@@ -156,7 +161,9 @@ export const CloudSyncUpdateWorkItemResponseSchema = z
  */
 export const PremChatUsageRequestSchema = z
   .object({
-    modelId: ProxyModelIdSchema,
+    // May be a runtime launch id, which only the reader's live registry can
+    // tell from an unknown id, so the route resolves it.
+    modelId: z.string().min(1),
     reasoningEffort: z.nativeEnum(ReasoningEffort),
   })
   .strict();
@@ -606,12 +613,37 @@ export const CloudSyncSessionListQuerySchema = SessionFilterParamsSchema.omit({
   .strip();
 
 /**
- * Query contract for reading one session. `lite` omits the messages for
- * callers that only need the session's metadata. Unknown params are stripped.
+ * Query contract for reading a session's Slack context. `lite` omits the
+ * messages for callers that only need the session's metadata. Unknown params
+ * are stripped.
  */
-export const CloudSyncSessionReadQuerySchema = z.object({
+export const CloudSyncSlackContextQuerySchema = z.object({
   lite: optionalQueryBooleanSchema.default(false),
 });
+
+/**
+ * Query contract for reading one session: the Slack context's, plus paging.
+ * With any of the three paging params the read returns one page with
+ * `messagesPagination`; with none it returns the whole transcript. At most
+ * one anchor may be given.
+ */
+export const CloudSyncSessionReadQuerySchema =
+  CloudSyncSlackContextQuerySchema.extend({
+    /** Most messages to return in one page. */
+    messagesLimit: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(CLOUD_SYNC_SESSION_READ_MAX_MESSAGES)
+      .optional(),
+    /**
+     * Return the messages just before this message id, exclusive. With
+     * neither anchor, the page is the newest messages.
+     */
+    messagesBefore: z.string().min(1).optional(),
+    /** Return the messages just after this message id, exclusive. */
+    messagesAfter: z.string().min(1).optional(),
+  });
 
 /**
  * Trims literal and terms_any queries before checking their length; a regex
@@ -1241,15 +1273,8 @@ export const CloudSyncLaneWriteResponseSchema = z.object({
  * surrogates, which would fail the write on every retry.
  */
 function jsonbText(schema: z.ZodString) {
-  return schema.refine(
-    isPostgresText,
-    'Must not contain NUL characters or unpaired surrogates'
-  );
+  return schema.refine(isPostgresText, POSTGRES_TEXT_MESSAGE);
 }
-
-const cloudSyncSessionTitleSchema = jsonbText(
-  z.string().min(1).max(SESSION_TITLE_MAX_LENGTH)
-);
 
 /**
  * Idempotent create projection emitted by the current CLI CloudSyncService.
@@ -1307,7 +1332,7 @@ export const CloudSyncUpdateDroidStatusResponseSchema = z.object({
 });
 
 export const CloudSyncUpdateTitleRequestSchema = z.object({
-  title: cloudSyncSessionTitleSchema,
+  title: SessionTitleSchema,
   /**
    * Sticky when true: later automatic title updates must not clear an
    * explicit user rename.
@@ -1460,6 +1485,8 @@ export const CloudSyncSessionReadResponseSchema = CloudSyncSessionSchema.extend(
     droidStatus: z.string().nullish(),
     mission: pinnedSessionReadSchema.shape.mission,
     artifacts: CloudSyncSessionArtifactsReadSchema.optional(),
+    /** Present only when the read asked for a page. */
+    messagesPagination: PaginationMetaSchema.optional(),
   }
 ).strip();
 
@@ -2103,7 +2130,7 @@ export const CloudSyncSessionMetadataSchema = z
         `Tags must not exceed ${CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES} serialized bytes`
       )
       .optional(),
-    title: cloudSyncSessionTitleSchema.optional(),
+    title: SessionTitleSchema.optional(),
     /** Whether a person set `title`; kept and cleared with it. */
     titleManuallySet: z.boolean().optional(),
     /** When a person set `title`; a newer one replaces an older one. */
@@ -2589,6 +2616,28 @@ export const CapacitySweepResultSchema = z
 export const CapacitySweepResponseSchema = CapacitySweepResultSchema.extend({
   status: z.literal('success'),
 }).strict();
+
+/** Check one provider; omitting `liveRun` previews without writes. */
+export const ProviderPriceCheckQuerySchema = z.object({
+  provider: z.nativeEnum(ApiProvider),
+  liveRun: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+});
+
+/** Cron summary without raw pricing documents or served model identities. */
+export const ProviderPriceCheckResponseSchema = z.object({
+  success: z.boolean(),
+  liveRun: z.boolean(),
+  status: z.string(),
+  runId: z.string().optional(),
+  changes: z.number(),
+  reviewCount: z.number(),
+  alertCount: z.number().optional(),
+  missingOfferings: z.number().optional(),
+  missingFlaggedOfferings: z.number().optional(),
+});
 
 /**
  * Outcome of one prem-eu trigger of an EU backend cron. Strings rather than
