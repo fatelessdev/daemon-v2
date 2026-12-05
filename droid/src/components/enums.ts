@@ -29,6 +29,18 @@ export enum FileRestoreChoice {
   Select = "select",
 }
 
+export enum FolderTrustPromptState {
+  DeclineSelected = "decline-selected",
+  Error = "error",
+  Saving = "saving",
+  TrustSelected = "trust-selected",
+}
+
+export enum FooterNoticeTone {
+  Muted = "muted",
+  Warning = "warning",
+}
+
 export enum LegacyModelWarningOption {
   KeepUsingLegacy = "keep-using-legacy",
   SwitchToLatest = "switch-to-latest",
@@ -45,14 +57,27 @@ export enum MissionsListStartRow {
   NewMission = "new-mission",
 }
 
+export enum MissionsListTab {
+  Active = "active",
+  Archived = "archived",
+  Legacy = "legacy",
+}
+
 export enum MissionsPaneView {
   List = "list",
   MissionDefaults = "mission-defaults",
   NewMission = "new-mission",
 }
 
+export enum NeverRunRowKind {
+  HostAnswer = "host-answer",
+  Interrupted = "interrupted",
+  OwnRow = "own-row",
+}
+
 export enum SettingsRowId {
   ActiveOrganization = "active-organization-setting",
+  AnthropicConversationCacheMode = "anthropic-conversation-cache-mode-setting",
   AutonomyLevel = "autonomy-level-setting",
   AwaitingInputSound = "awaiting-input-sound-setting",
   CloudSessionSync = "cloud-session-sync-setting",
@@ -72,6 +97,7 @@ export enum SettingsRowId {
   IdeAutoConnect = "ide-auto-connect-setting",
   ImageGenerationModel = "image-generation-model-setting",
   IncludeCoauthoredByDroid = "include-coauthored-by-droid-setting",
+  InlineImages = "inline-images-setting",
   InteractionMode = "interaction-mode-setting",
   LightTask = "light-task-setting",
   LogoAnimation = "logo-animation-setting",
@@ -85,7 +111,6 @@ export enum SettingsRowId {
   MissionWorkerModel = "mission-worker-model-setting",
   Model = "model-setting",
   NerdFont = "nerd-font-setting",
-  OneHourAnthropicCaching = "one-hour-anthropic-caching-setting",
   OpenSettingsFile = "open-settings-file",
   OutputStyle = "output-style-setting",
   Reasoning = "reasoning-setting",
@@ -103,6 +128,7 @@ export enum SettingsRowId {
   SubagentSound = "subagent-sound-setting",
   Theme = "theme-setting",
   ToolResultDisplay = "tool-result-display-setting",
+  TuiDisplay = "tui-display-setting",
   VimMode = "vim-mode-setting",
 }
 

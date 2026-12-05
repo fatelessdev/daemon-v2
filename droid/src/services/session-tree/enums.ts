@@ -3,6 +3,7 @@
 
 export enum SessionTreeFilterMode {
   All = "all",
+  LabeledOnly = "labeled_only",
   NoTools = "no_tools",
   UserOnly = "user_only",
 }

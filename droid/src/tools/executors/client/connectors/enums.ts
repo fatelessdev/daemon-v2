@@ -2,10 +2,17 @@
 
 
 export enum ConnectorCatalogCacheStatus {
+  DiskAhead = "disk_ahead",
   DiskHit = "disk_hit",
   MemoryHit = "memory_hit",
   Refreshed = "refreshed",
   StaleFallback = "stale_fallback",
+  Unavailable = "unavailable",
+  Unstable = "unstable",
+}
+
+export enum ConnectorCatalogRequestSkipReason {
+  RateLimited = "rate_limited",
   Unavailable = "unavailable",
   Unstable = "unstable",
 }

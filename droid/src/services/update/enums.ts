@@ -2,6 +2,7 @@
 
 
 export enum AutoUpdateReason {
+  AdministratorDistributed = "administrator-distributed",
   Airgap = "airgap",
   Allowed = "allowed",
   BuildDisabled = "build-disabled",

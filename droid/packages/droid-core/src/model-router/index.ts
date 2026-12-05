@@ -7,5 +7,5 @@ export { ClassifierSource } from './constants';
 export { defineCustomCandidate } from './defineCandidate';
 export { FactoryRouterUnavailableError } from './errors';
 export { Router } from './router';
-export { buildFallbackOptions, defaultModelSelector, resolveFallbackRoutingReason } from './selector';
+export { buildFallbackDecision, defaultModelSelector } from './selector';
 export { buildClassifierSignalsFromHistory } from './signals';

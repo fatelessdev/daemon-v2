@@ -15,6 +15,11 @@ export enum ExecSummaryType {
   Result = "result",
 }
 
+export enum ExecSystemEventSubtype {
+  HookSettingsChanged = "hook_settings_changed",
+  Init = "init",
+}
+
 export enum MissingApproverSource {
   AskUser = "ask-user request",
   PickOptions = "pick-options request",
@@ -60,6 +65,12 @@ export enum StableTurnAdmission {
   Completed = "completed",
   PendingLocal = "pendingLocal",
   Unknown = "unknown",
+}
+
+export enum TurnPhase {
+  Admitted = "admitted",
+  None = "none",
+  Running = "running",
 }
 
 export enum WorkerShutdownMode {

@@ -1,0 +1,13 @@
+diff --git a/src/ascii/grid.ts b/src/ascii/grid.ts
+index 0f4f6147a..ab55d5418 100644
+--- a/src/ascii/grid.ts
++++ b/src/ascii/grid.ts
+@@ -505,7 +505,7 @@ export function createMapping(graph: AsciiGraph): void {
+           highestPosition = edgeDir === 'LR' ? gc.y : gc.x
+         } else {
+           // Same direction: use level tracker
+-          highestPosition = highestPositionPerLevel[childLevel]!
++          highestPosition = highestPositionPerLevel[childLevel] ?? 0
+         }
+ 
+         const requested: GridCoord = edgeDir === 'LR'

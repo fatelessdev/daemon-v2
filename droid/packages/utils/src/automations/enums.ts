@@ -13,3 +13,7 @@ function unrecovered(name: string): never {
   throw new Error(`${name} (packages/utils/src/automations/enums.ts) was not in the Droid release this tree was rebuilt from`);
 }
 export const AutomationResumeIdleBucket: any = new Proxy(function () {}, { apply: () => unrecovered('AutomationResumeIdleBucket'), construct: () => unrecovered('AutomationResumeIdleBucket'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('AutomationResumeIdleBucket') });
+export const ChainSourceRejection: any = new Proxy(function () {}, { apply: () => unrecovered('ChainSourceRejection'), construct: () => unrecovered('ChainSourceRejection'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('ChainSourceRejection') });
+export const ChainTargetRejection: any = new Proxy(function () {}, { apply: () => unrecovered('ChainTargetRejection'), construct: () => unrecovered('ChainTargetRejection'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('ChainTargetRejection') });
+export const ChainedShapeRejection: any = new Proxy(function () {}, { apply: () => unrecovered('ChainedShapeRejection'), construct: () => unrecovered('ChainedShapeRejection'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('ChainedShapeRejection') });
+export const WorkstreamArchiveVerdict: any = new Proxy(function () {}, { apply: () => unrecovered('WorkstreamArchiveVerdict'), construct: () => unrecovered('WorkstreamArchiveVerdict'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('WorkstreamArchiveVerdict') });

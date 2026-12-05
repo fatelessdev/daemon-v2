@@ -1,10 +1,10 @@
 {
   "name": "droid",
-  "version": "1.0.0",
+  "version": "1.27.0",
   "private": true,
   "type": "module",
   "description": "Factory Droid CLI 1.0.0, rebuilt from its recovered source, with daemon's changes on top.",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "engines": {
     "bun": "1.4.4"
   },
@@ -21,7 +21,7 @@
     "parity": "bun scripts/parity.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.5.0",
+    "@agentclientprotocol/sdk": "2.12.1",
     "@alcalzone/ansi-tokenize": "0.2.5",
     "@anthropic-ai/sandbox-runtime": "0.0.54",
     "@anthropic-ai/sdk": "0.128.0",
@@ -41,8 +41,11 @@
     "@factory/updater": "workspace:*",
     "@factory/utils": "workspace:*",
     "@json-render/ink": "0.19.0",
-    "@modelcontextprotocol/client": "2.3.1",
-    "@modelcontextprotocol/core": "2.3.1",
+    "@mathjax/mathjax-newcm-font": "4.1.3",
+    "@mathjax/mathjax-tex-font": "4.1.3",
+    "@mathjax/src": "4.1.3",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "0.6.0",
     "@opentelemetry/api": "1.9.1",
@@ -55,15 +58,19 @@
     "@opentelemetry/sdk-metrics": "2.12.0",
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@opentelemetry/semantic-conventions": "1.40.0",
-    "@sentry/node": "10.42.0",
-    "acorn": "8.16.0",
+    "@resvg/resvg-wasm": "2.6.2",
+    "@sentry/node": "10.75.1",
+    "acorn": "8.19.0",
     "acorn-walk": "8.3.4",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
     "ansi-escapes": "7.2.0",
     "atomically": "2.0.3",
     "beautiful-mermaid": "1.1.3",
-    "bun-pty": "0.4.8",
+    "bun-pty": "0.4.11",
     "chalk": "5.6.2",
     "commander": "14.0.3",
+    "cross-spawn": "7.0.6",
     "dotenv": "16.4.7",
     "effect": "4.0.0",
     "fzf": "0.5.2",
@@ -71,7 +78,7 @@
     "hast-util-from-html": "2.0.3",
     "highlight.js": "11.11.1",
     "i18next": "25.8.13",
-    "image-size": "2.0.2",
+    "image-size": "2.0.4",
     "ink": "8.0.0",
     "jpeg-js": "0.4.4",
     "js-yaml": "4.3.2",
@@ -83,6 +90,7 @@
     "mdast-util-math": "3.0.0",
     "micromark-extension-math-extended": "3.2.2",
     "mime": "4.0.7",
+    "omggif": "1.0.10",
     "open": "10.2.0",
     "openai": "7.23.0",
     "pele": "1.3.0",
@@ -92,7 +100,7 @@
     "react": "19.3.0",
     "react-devtools-core": "6.1.5",
     "react-i18next": "16.5.4",
-    "semver": "7.7.3",
+    "semver": "7.8.6",
     "shell-quote": "1.11.0",
     "smol-toml": "1.9.0",
     "string-width": "8.1.1",
@@ -122,10 +130,10 @@
       "@opentelemetry/api-logs": "0.208.0",
       "@opentelemetry/instrumentation": "0.208.0"
     },
-    "@hono/node-server": "1.19.17",
+    "@hono/node-server": "2.1.7",
     "@json-render/core": {
       ".": "0.16.0",
-      "zod": "4.3.6"
+      "zod": "4.6.7"
     },
     "@json-render/ink": {
       "marked": "17.0.5"
@@ -133,10 +141,12 @@
     "@kwsites/file-exists": "1.1.1",
     "@kwsites/promise-deferred": "1.1.1",
     "@modelcontextprotocol/client": {
-      "zod": "4.6.5"
+      "zod": "4.6.7",
+      ".": "2.4.0"
     },
     "@modelcontextprotocol/core": {
-      "zod": "4.6.5"
+      "zod": "4.6.7",
+      ".": "2.4.0"
     },
     "@opentelemetry/instrumentation-amqplib": "0.58.0",
     "@opentelemetry/redis-common": "0.38.2",
@@ -145,10 +155,17 @@
     "@opentelemetry/sql-common": "0.41.2",
     "@pinojs/redact": "0.4.0",
     "@pondwader/socks5-server": "1.0.10",
-    "@sentry/node-core": "10.42.0",
+    "@sentry/node": {
+      ".": "10.75.1",
+      "@sentry/core": "10.75.0"
+    },
+    "@sentry/node-core": "10.75.0",
     "@sentry/opentelemetry": {
-      ".": "10.43.0",
-      "@sentry/core": "10.42.0"
+      ".": "10.75.1",
+      "@sentry/core": "10.75.0"
+    },
+    "@sentry/server-utils": {
+      "@sentry/core": "10.75.0"
     },
     "@smithy/config-resolver": "4.4.17",
     "@smithy/core": "3.36.1",
@@ -192,7 +209,7 @@
     "cross-spawn": "7.0.6",
     "debug": "4.4.3",
     "decode-named-character-reference": "1.0.2",
-    "default-browser": "5.5.0",
+    "default-browser": "5.5.1",
     "default-browser-id": "5.0.0",
     "define-lazy-prop": "3.0.0",
     "devlop": "1.1.0",
@@ -204,7 +221,7 @@
     "eventsource-parser": "3.1.1",
     "fast-sha256": "1.3.0",
     "fast-uri": "3.1.9",
-    "fast-xml-parser": "5.7.3",
+    "fast-xml-parser": "5.12.0",
     "forwarded-parse": "2.1.2",
     "has-flag": "4.0.0",
     "hast-util-from-parse5": "8.0.3",
@@ -213,7 +230,8 @@
     "html-parse-stringify": "3.0.1",
     "import-in-the-middle": "3.0.0",
     "ink": {
-      "string-width": "8.1.1"
+      "string-width": "8.1.1",
+      "@alcalzone/ansi-tokenize": "0.3.1"
     },
     "is-docker": "3.0.0",
     "is-in-ci": "2.0.0",
@@ -254,7 +272,7 @@
     "mimic-fn": "2.1.0",
     "module-details-from-path": "1.0.4",
     "ms": "2.1.3",
-    "node-forge": "1.4.0",
+    "node-forge": "1.4.3",
     "on-exit-leak-free": "2.1.2",
     "onetime": "5.1.2",
     "parse5": "8.0.0",
@@ -301,12 +319,21 @@
     "yoga-layout": "3.2.1"
   },
   "patchedDependencies": {
+    "@alcalzone/ansi-tokenize@0.3.1": "patches/@alcalzone%2Fansi-tokenize@0.3.1.patch",
     "@anthropic-ai/sandbox-runtime@0.0.54": "patches/@anthropic-ai%2Fsandbox-runtime@0.0.54.patch",
     "@ff-labs/fff-bun@0.10.3": "patches/@ff-labs%2Ffff-bun@0.10.3.patch",
+    "@modelcontextprotocol/client@2.4.0": "patches/@modelcontextprotocol%2Fclient@2.4.0.patch",
+    "@modelcontextprotocol/sdk@1.32.2": "patches/@modelcontextprotocol%2Fsdk@1.32.2.patch",
     "ansi-escapes@7.2.0": "patches/ansi-escapes@7.2.0.patch",
     "ansi-escapes@7.3.0": "patches/ansi-escapes@7.3.0.patch",
+    "atomically@2.0.3": "patches/atomically@2.0.3.patch",
+    "beautiful-mermaid@1.1.3": "patches/beautiful-mermaid@1.1.3.patch",
+    "bun-pty@0.4.11": "patches/bun-pty@0.4.11.patch",
+    "diff@8.0.3": "patches/diff@8.0.3.patch",
     "ink@8.0.0": "patches/ink@8.0.0.patch",
+    "micromark-extension-gfm-autolink-literal@2.1.0": "patches/micromark-extension-gfm-autolink-literal@2.1.0.patch",
     "string-width@8.1.1": "patches/string-width@8.1.1.patch",
+    "stubborn-fs@1.2.5": "patches/stubborn-fs@1.2.5.patch",
     "tree-kill@1.2.2": "patches/tree-kill@1.2.2.patch",
     "wrap-ansi@10.0.2": "patches/wrap-ansi@10.0.2.patch"
   }

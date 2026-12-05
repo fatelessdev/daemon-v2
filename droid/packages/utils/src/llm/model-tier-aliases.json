@@ -1,0 +1,63 @@
+{
+  "openai-latest-premium": [
+    "gpt-6-astra",
+    "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-5.6-sol",
+    "gpt-5.5"
+  ],
+  "openai-latest-balanced": [
+    "gpt-6.1-sol",
+    "gpt-6-sol",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra"
+  ],
+  "openai-latest-medium": [
+    "gpt-5.6-terra",
+    "gpt-6-luna"
+  ],
+  "openai-latest-fast": [
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+    "gpt-5.4-mini"
+  ],
+  "anthropic-latest-premium": [
+    "claude-fable-5.2",
+    "claude-fable-5.1",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-fable-5",
+    "claude-opus-4-8"
+  ],
+  "anthropic-latest-balanced": [
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6"
+  ],
+  "anthropic-latest-medium": [
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6"
+  ],
+  "anthropic-latest-fast": [
+    "claude-haiku-5-5",
+    "claude-haiku-4-5-20251001",
+    "claude-sonnet-5"
+  ],
+  "oss-latest-premium": [
+    "kimi-k3",
+    "glm-5.3",
+    "glm-5.2"
+  ],
+  "oss-latest-balanced": [
+    "glm-5.3",
+    "glm-5.2",
+    "kimi-k3"
+  ],
+  "oss-latest-fast": [
+    "glm-5.3-flash",
+    "deepseek-v4.1-flash",
+    "minimax-m3"
+  ]
+}

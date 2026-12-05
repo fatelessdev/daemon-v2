@@ -1,0 +1,146 @@
+diff --git a/lib/syntax.js b/lib/syntax.js
+index dffbaf151..fd80950bc 100644
+--- a/lib/syntax.js
++++ b/lib/syntax.js
+@@ -1,5 +1,5 @@
+ /**
+- * @import {Code, ConstructRecord, Event, Extension, Previous, State, TokenizeContext, Tokenizer} from 'micromark-util-types'
++ * @import {Code, Construct, ConstructRecord, Effects, Event, Extension, Previous, State, TokenizeContext, Tokenizer} from 'micromark-util-types'
+  */
+ 
+ import { asciiAlpha, asciiAlphanumeric, asciiControl, markdownLineEndingOrSpace, unicodePunctuation, unicodeWhitespace } from 'micromark-util-character';
+@@ -15,10 +15,6 @@ const path = {
+   tokenize: tokenizePath,
+   partial: true
+ };
+-const trail = {
+-  tokenize: tokenizeTrail,
+-  partial: true
+-};
+ const emailDomainDotTrail = {
+   tokenize: tokenizeEmailDomainDotTrail,
+   partial: true
+@@ -454,6 +450,7 @@ function tokenizeWwwPrefix(effects, ok, nok) {
+  * @type {Tokenizer}
+  */
+ function tokenizeDomain(effects, ok, nok) {
++  const trailCheck = trailCheckFactory(this);
+   /** @type {boolean | undefined} */
+   let underscoreInLastSegment;
+   /** @type {boolean | undefined} */
+@@ -477,7 +474,7 @@ function tokenizeDomain(effects, ok, nok) {
+     // marker, optionally followed by more trailing markers, and then
+     // followed by an end.
+     if (code === 46 || code === 95) {
+-      return effects.check(trail, domainAfter, domainAtPunctuation)(code);
++      return trailCheck(effects, domainAfter, domainAtPunctuation)(code);
+     }
+ 
+     // GH documents that only alphanumerics (other than `-`, `.`, and `_`) can
+@@ -550,6 +547,7 @@ function tokenizeDomain(effects, ok, nok) {
+  * @type {Tokenizer}
+  */
+ function tokenizePath(effects, ok) {
++  const trailCheck = trailCheckFactory(this);
+   let sizeOpen = 0;
+   let sizeClose = 0;
+   return pathInside;
+@@ -582,7 +580,7 @@ function tokenizePath(effects, ok) {
+     // followed by more trailing markers, and then followed
+     // by an end.
+     if (code === 33 || code === 34 || code === 38 || code === 39 || code === 41 || code === 42 || code === 44 || code === 46 || code === 58 || code === 59 || code === 60 || code === 63 || code === 93 || code === 95 || code === 126) {
+-      return effects.check(trail, ok, pathAtPunctuation)(code);
++      return trailCheck(effects, ok, pathAtPunctuation)(code);
+     }
+     if (code === null || markdownLineEndingOrSpace(code) || unicodeWhitespace(code)) {
+       return ok(code);
+@@ -611,6 +609,58 @@ function tokenizePath(effects, ok) {
+   }
+ }
+ 
++/**
++ * Create a function to check for a trail.
++ *
++ * When a check finds that something is not a trail, the place where that was
++ * found is stored.
++ * Later checks before that place would find the same, so they are skipped.
++ * Without that, a long run of trailing punctuation that is followed by
++ * something else would take quadratic time.
++ *
++ * @param {TokenizeContext} self
++ *   Context.
++ * @returns {(effects: Effects, ok: State, nok: State) => State}
++ *   Check.
++ */
++function trailCheckFactory(self) {
++  let notTrailBefore = -1;
++  /** @type {Construct} */
++  const construct = {
++    tokenize: tokenizeTrailCheck,
++    partial: true
++  };
++  return check;
++
++  /**
++   * @param {Effects} effects
++   *   Effects.
++   * @param {State} ok
++   *   State when this is a trail.
++   * @param {State} nok
++   *   State when this is not a trail.
++   * @returns {State}
++   *   Start state.
++   */
++  function check(effects, ok, nok) {
++    return self.now().offset < notTrailBefore ? nok : effects.check(construct, ok, nok);
++  }
++
++  /**
++   * @this {TokenizeContext}
++   * @type {Tokenizer}
++   */
++  function tokenizeTrailCheck(effects, ok, nok) {
++    return tokenizeTrail.call(this, effects, ok, notTrail);
++
++    /** @type {State} */
++    function notTrail(code) {
++      notTrailBefore = self.now().offset;
++      return nok(code);
++    }
++  }
++}
++
+ /**
+  * Trail.
+  *
+@@ -838,17 +888,19 @@ function previousUnbalanced(events) {
+       break;
+     }
+ 
+-    // If we’ve seen this token, and it was marked as not having any unbalanced
+-    // bracket before it, we can exit.
+-    if (token._gfmAutolinkLiteralWalkedInto) {
+-      result = false;
+-      break;
+-    }
++    // Factory patch: a walk leaves what it found on the token it started at,
++    // in the field 2.1.0 already keeps there: `true` when no unclosed bracket
++    // came before it, otherwise the index where it met one.
++    const walked = token._gfmAutolinkLiteralWalkedInto;
++    if (walked === true) break;
++
++    // That bracket may have closed since, so the walk goes on from it and
++    // tests it again. `index` never grows: a bracket that was the last event
++    // when it was met left its own index on itself.
++    if (walked !== undefined) index = Math.min(index, walked + 1);
+   }
+-  if (events.length > 0 && !result) {
+-    // Mark the last token as “walked into” w/o finding
+-    // anything.
+-    events[events.length - 1][1]._gfmAutolinkLiteralWalkedInto = true;
++  if (events.length > 0) {
++    events[events.length - 1][1]._gfmAutolinkLiteralWalkedInto = result ? index : true;
+   }
+   return result;
+ }
+\ No newline at end of file

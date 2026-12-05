@@ -49,25 +49,31 @@ droid/
 
 ## Build
 
-Droid 1.0.0 was compiled with Bun 1.4.4, and the build refuses any other
-version (`bun upgrade --version 1.4.4`).
+Droid 1.27.0 was compiled with Bun 1.4.5, and the build refuses any other
+version (`bun upgrade --version 1.4.5`).
 
 ```bash
 bun install
-bun scripts/natives.ts "<droid-re>/extracted/1.0.0"
+bun scripts/natives.ts "<droid-re>/runtime/bin/1.27.0-linux/droid"
+bun scripts/reconstruct.ts "<droid-re>/extracted/1.27.0"   # after importing a release
+bun scripts/check-dependencies.ts "<droid-re>/extracted/1.27.0"
 bun scripts/build.ts
 ```
 
 `natives.ts` copies the native binaries Droid embeds (ripgrep, keytar, the
-Script runtime, agent-browser, bun-pty) out of the extracted release. Run it
-again after a fresh `bun install`, since part of it lands in `node_modules`.
-`build.ts` writes `dist/droid.exe`.
+Script runtime, agent-browser, the Linux seccomp helper, bun-pty) out of a
+release. Given Factory's binary it reads them from its module graph, which
+holds that platform's natives (the Linux build carries a real
+`apply-seccomp`); given an extracted release it reads its `bun/` folder.
+Run it again after a fresh `bun install`, since part of it lands in
+`node_modules`, and before `reconstruct.ts`, which would otherwise stub the
+missing natives. `build.ts` writes `dist/droid`.
 
 `bun src/index.ts` runs Droid from source without building.
 
 ### How this build differs from Factory's
 
-`scripts/build.ts` uses the build-time values compiled into Factory's 1.0.0
+`scripts/build.ts` uses the build-time values compiled into Factory's 1.27.0
 (`FACTORY_RELEASE_DEFINES`), except for three in `HARNESS_DEFINES`:
 
 - **Auto-update off.** Otherwise Factory's updater would replace this build

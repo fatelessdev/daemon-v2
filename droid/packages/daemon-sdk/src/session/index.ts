@@ -9,4 +9,4 @@ export { useMissionStoreSnapshot } from './hooks/useMissionStoreSnapshot';
 export { MultiSessionStateManager } from './state/MultiSessionStateManager';
 export { DEFAULT_SETTINGS_STORE_SESSION_ID, PENDING_SETTINGS_STORE_SESSION_ID } from './state/constants';
 export { SessionStateEvent } from './state/enums';
-export { trustedIdentityFromComputerResponse } from './trusted-identity';
+export { resolveTrustedIdentityFromComputerResponse } from './trusted-identity';

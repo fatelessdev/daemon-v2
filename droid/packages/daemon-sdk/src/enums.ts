@@ -2,6 +2,7 @@
 
 
 export enum ComputerConnectAttemptTrigger {
+  CatalogDiscovery = "catalog_discovery",
   DelegatedSession = "delegated_session",
   Unknown = "unknown",
 }
@@ -21,9 +22,97 @@ export enum DaemonClientErrorCode {
   ComputeLimitExceeded = "COMPUTE_LIMIT_EXCEEDED",
   ConnectionClosed = "unknown",
   JsonRpcError = "JSONRPC_ERROR",
-  MethodUnsupported = ",\"METHOD_UNSUPPORTED\");this.method=A;this.name=\"DaemonMethodUnsupportedError\",this.cause=s?.cause,Object.setPrototypeOf(this,qw.prototype)}}class ee extends QA{constructor(A,s){super(A,\"COMPUTE_LIMIT_EXCEEDED\");this.name=\"ComputeLimitExceededError\",this.cause=s,Object.setPrototypeOf(this,ee.prototype)}}class te extends Error{constructor(A=\"The operation was aborted\"){super(A);Object.setPrototypeOf(this,te.prototype),this.name=\"AbortError\"}}function FE(A){return new Promise((s)=>setTimeout(s,A))}function Gc({delay:A,exponentialBackoff:s,backoffFactor:e,jitter:o,maxDelay:i,getDelay:n,getRetryAfter:a},g,B){let h=s?A*e**B:A,E=i===void 0?h:Math.min(h,i),S=n?n(g,B,E):o?E*0.5+Math.random()*E*0.5:E,f=a?.(g);return f===void 0?S:Math.max(S,f)}function DV(A,s,e){let{retries:o}=A,i=typeof o===\"function\"?o(s):o;return e>=i?null:Gc(A,s,e)}function n7(A,{retries:s=3,delay:e=250,exponentialBackoff:o=!1,backoffFactor:i=2,jitter:n=!1,maxDelay:a,onRetry:g,onBeforeRetry:B,logRetryWarnings:h=!0,onSuccess:E,onAllError:S,isRetryableError:f,signal:F,getDelay:N,getRetryAfter:G}={},x=()=>{}){let T={retries:s,delay:e,exponentialBackoff:o,backoffFactor:i,jitter:n,maxDelay:a,getDelay:N,getRetryAfter:G};return async function(...AA){let sA=0,X=Error(\"No error captured\");while(typeof s===\"function\"||sA<s){try{let lA=await A(...AA);if(E)E(sA);return lA}catch(lA){if(X=lA,sA+=1,f&&!f(X))break;if(g)g(X,sA);if(h)x(\"Retry attempt failed\",{cause:lA})}let vA=typeof s===\"function\"?s(X):s;if(sA>=vA)break;if(F?.aborted)throw new te;B?.(X);let Z=Gc(T,X,sA);if(F?.aborted)throw new te;if(F)await new Promise((lA,MA)=>{let PA=new AbortController,$A=setTimeout(()=>{PA.abort(),lA()},Z);F.addEventListener(\"abort\",()=>{clearTimeout($A),MA(new te)},{once:!0,signal:PA.signal})});else await FE(Z)}if(F?.aborted)throw new te;if(S)return S(X);throw X}}var vE={addEvent(){},setAttributes(){}},In={getValue(){return},setValue(){return In},deleteValue(){return In}},Pc={logger:{error(){},exception(){},info(){},warn(){}},metrics:{addToCounter(){},recordHistogram(){}},tracing:{trace(A,s,e){return s(vE,e?.parentContext??In)},getCurrentContext(){return In},injectContext(A){return A},extractContext(){return},setActiveSpanAttributes(){}},helpers:Tc},nA=Pc;function dMH(A){nA={logger:{...nA.logger,...A.logger},metrics:{...nA.metrics,...A.metrics},tracing:{...nA.tracing,...A.tracing},helpers:{...nA.helpers,...A.helpers}}}function r7(...A){return nA.helpers.getPermissionToolInputForDisplay(...A)}function Jw(...A){return nA.helpers.buildUserMessageContentBlocks(...A)}function o7(...A){return nA.helpers.inspectJsonRpcEnvelope(...A)}function i7(...A){return nA.helpers.hasDecoupledInteractionSettings(...A)}function cn(A){return nA.helpers.filterMessagesForUI(A)}function s7(A){return nA.helpers.sumTokenUsage(A)}function Lc(A,s){return nA.helpers.areToolStreamingUpdatesEqual(A,s)}function B0(...A){return nA.helpers.getSubagentCallingMetadata(...A)}function Gr(...A){return nA.helpers.hasSubagentSessionTag(...A)}function a7(A){return nA.helpers.summarizeSessionToolUsage(A)}function Rr(A){return nA.helpers.machineTypeToMachineConnectionType(A)}function jw(A){return nA.helpers.getToolResultBlocks(A)}function Yw(...A){return nA.helpers.getToolResultToolUseId(...A)}function cV(...A){return nA.helpers.isPendingToolResultMarker(...A)}function IV(...A){return nA.helpers.isPersistedHookMessage(...A)}function se(A){return nA.helpers.toError(A)}function Cn(A,s){return n7(A,s,(e,o)=>nA.logger.warn(e,o))}function bA(A,s,e){nA.logger.error(A,s)}function WA(A,s,e,o){nA.logger.exception(A,s,e)}function kH(A,s,e){nA.logger.info(A,s)}function re(A,s,e){nA.logger.warn(A,s)}class xA{static addToCounter(A,s,e,o){nA.metrics.addToCounter(A,s,e,o)}static recordHistogram(A,s,e,o){nA.metrics.recordHistogram(A,s,e,o)}}function YA(){return{metrics:{record:(A)=>{let s={};for(let[e,o]of Object.entries(A.attributes??{}))s[e]=o??void 0;nA.metrics.addToCounter(A.name,A.value,s)}},logger:{log:(A)=>nA.logger.warn(A.message,A.attributes)}}}class kn{static trace(A,s,e){return nA.tracing.trace(A,s,e)}static getCurrentContext(){return nA.tracing.getCurrentContext()}static injectContext(A,s){return nA.tracing.injectContext(A,s)}static extractContext(A){return nA.tracing.extractContext(A)}static setActiveSpanAttributes(A){nA.tracing.setActiveSpanAttributes(A)}}function kr(A){return A instanceof gn||A instanceof Error&&A.name===\"AuthenticationError\"}var Se={Backend:\"backend\",CliAcp:\"cli_acp\",CliExec:\"cli_exec\",CliTui:\"cli_tui\",Daemon:\"daemon\",Desktop:\"desktop\",Relay:\"relay\",Sdk:\"sdk\",Web:\"web\"},HA={InProcess:\"in_process\",Ipc:\"ipc\",WsDirect:\"ws_direct\",WsLocalhost:\"ws_localhost\",WsRelay:\"ws_relay\"};import{randomUUID as UE}from\"crypto\";var wr={randomUUID:UE};import{randomFillSync as NE}from\"crypto\";var Bn=new Uint8Array(256),dn=Bn.length;function Mr(){if(dn>Bn.length-16)NE(Bn),dn=0;return Bn.slice(dn,dn+=16)}var EA=[];for(let A=0;A<256;++A)EA.push((A+256).toString(16).slice(1));function JsH(A,s=0){return(EA[A[s+0]]+EA[A[s+1]]+EA[A[s+2]]+EA[A[s+3]]+\"-\"+EA[A[s+4]]+EA[A[s+5]]+\"-\"+EA[A[s+6]]+EA[A[s+7]]+\"-\"+EA[A[s+8]]+EA[A[s+9]]+\"-\"+EA[A[s+10]]+EA[A[s+11]]+EA[A[s+12]]+EA[A[s+13]]+EA[A[s+14]]+EA[A[s+15]]).toLowerCase()}function bE(A,s,e){if(wr.randomUUID&&!s&&!A)return wr.randomUUID();A=A||{};let o=A.random??A.rng?.()??Mr();if(o.length<16)throw Error(\"Random bytes length must be >= 16\");if(o[6]=o[6]&15|64,o[8]=o[8]&63|128,s){if(e=e||0,e<0||e+16>s.length)throw RangeError(",
+  MethodUnsupported = ",\"METHOD_UNSUPPORTED\");this.method=e;this.name=\"DaemonMethodUnsupportedError\",this.cause=i?.cause,Object.setPrototypeOf(this,d0.prototype)}}class hA extends Te{detail;errorType;constructor(e,i,s){super(e,\"COMPUTE_LIMIT_EXCEEDED\");this.name=\"ComputeLimitExceededError\",this.cause=i,this.detail=s?.detail,this.errorType=s?.errorType,Object.setPrototypeOf(this,hA.prototype)}}class MA extends me{constructor(){super(\"Tunnel connection closed while connecting\");this.name=\"TunnelClosedError\"}}class XeH extends me{constructor(e,i){super(e,{...i,reason:\"mission_machine_sizes_unsupported\"});this.name=\"WorkstreamMachineSizesUnsupportedError\"}}class o4 extends Error{constructor(){super(\"Connection setup superseded by a newer setup\");Object.setPrototypeOf(this,o4.prototype),this.name=\"ConnectAttemptSupersededError\"}}class aA extends Error{constructor(e=\"The operation was aborted\"){super(e);Object.setPrototypeOf(this,aA.prototype),this.name=\"AbortError\"}}var fa=3,Da=250,_a=2;function wa(e){return new Promise((i)=>{setTimeout(i,e)})}function ka(e,i){if(!i)return wa(e);if(i.aborted)return Promise.reject(new aA);return new Promise((s,n)=>{let o=new AbortController,a=setTimeout(()=>{o.abort(),s()},e);i.addEventListener(\"abort\",()=>{clearTimeout(a),n(new aA)},{once:!0,signal:o.signal})})}function an({delay:e,exponentialBackoff:i,backoffFactor:s,jitter:n,maxDelay:o,getDelay:a,getRetryAfter:g},I,C){let B=i?e*s**C:e,E=o===void 0?B:Math.min(B,o),p=a?a(I,C,E):n?E*0.5+Math.random()*E*0.5:E,f=g?.(I);return f===void 0?p:Math.max(p,f)}function zm(e,i,s){let{retries:n}=e,o=typeof n===\"function\"?n(i):n;return s>=o?null:an(e,i,s)}function BDH(e,{retries:i=fa,delay:s=Da,exponentialBackoff:n=!1,backoffFactor:o=_a,jitter:a=!1,maxDelay:g,onRetry:I,onBeforeRetry:C,logRetryWarnings:B=!0,onSuccess:E,onAllError:p,isRetryableError:f,signal:_,getDelay:v,getRetryAfter:F,onRetryScheduled:b}={},G=()=>{}){let O={retries:i,delay:s,exponentialBackoff:n,backoffFactor:o,jitter:a,maxDelay:g,getDelay:v,getRetryAfter:F};return async function(...X){let Ae=0,Be=Error(\"No error captured\");while(typeof i===\"function\"||Ae<i){try{let x=await e(...X);if(E)E(Ae);return x}catch(x){if(Be=x,Ae+=1,f&&!f(Be))break;if(I)I(Be,Ae);if(B)G(\"Retry attempt failed\",{cause:x})}let se=typeof i===\"function\"?i(Be):i;if(Ae>=se)break;if(_?.aborted)throw new aA;C?.(Be);let Ie=an(O,Be,Ae);if(_?.aborted)throw new aA;b?.(Be,Ae,Ie),await ka(Ie,_)}if(_?.aborted)throw new aA;if(p)return p(Be);throw Be}}var Ma={addEvent(){},setAttributes(){}},Jt={getValue(){return},setValue(){return Jt},deleteValue(){return Jt}},gn={logger:{error(){},exception(){},info(){},warn(){}},metrics:{addToCounter(){},recordHistogram(){}},tracing:{trace(e,i,s){return i(Ma,s?.parentContext??Jt)},getCurrentContext(){return Jt},injectContext(e){return e},extractContext(){return},setActiveSpanAttributes(){}},helpers:rn};var ue=gn;function Ti(){return ue}function Ote(e){ue={logger:{...ue.logger,...e.logger},metrics:{...ue.metrics,...e.metrics},tracing:{...ue.tracing,...e.tracing},helpers:{...ue.helpers,...e.helpers}}}function UDH(...e){return ue.helpers.getPermissionToolInputForDisplay(...e)}function BV(...e){return ue.helpers.buildUserMessageContentBlocks(...e)}function WDH(...e){return ue.helpers.inspectJsonRpcEnvelope(...e)}function kDH(...e){return ue.helpers.hasDecoupledInteractionSettings(...e)}function bi(e){return ue.helpers.filterMessagesForUI(e)}function RDH(e){return ue.helpers.sumTokenUsage(e)}function In(e,i){return ue.helpers.areToolStreamingUpdatesEqual(e,i)}function vl(...e){return ue.helpers.getSubagentCallingMetadata(...e)}function No(...e){return ue.helpers.hasSubagentSessionTag(...e)}function NDH(e){return ue.helpers.summarizeSessionToolUsage(e)}function Gi(e){return ue.helpers.machineTypeToMachineConnectionType(e)}function UV(e){return ue.helpers.getToolResultBlocks(e)}function WV(...e){return ue.helpers.getToolResultToolUseId(...e)}function jeH(...e){return ue.helpers.isPendingToolResultMarker(...e)}function QeH(...e){return ue.helpers.isPersistedHookMessage(...e)}function RA(e){return ue.helpers.toError(e)}function xt(e,i){return BDH(e,i,(s,n)=>ue.logger.warn(s,n))}function Xe(e,i,s){ue.logger.error(e,i)}function BA(e,i,s,n){ue.logger.exception(e,i,s)}function te(e,i,s){ue.logger.info(e,i)}function oe(e,i,s){ue.logger.warn(e,i)}function Ye(){return{metrics:{record:(e)=>{let i={};for(let[s,n]of Object.entries(e.attributes??{}))i[s]=n??void 0;if(e.kind===\"histogram\")ue.metrics.recordHistogram(e.name,e.value,i);else ue.metrics.addToCounter(e.name,e.value,i)}},logger:{log:(e)=>{switch(e.level){case\"error\":ue.logger.error(e.message,e.attributes);break;case\"warn\":ue.logger.warn(e.message,e.attributes);break;case\"info\":case\"debug\":ue.logger.info(e.message,e.attributes);break;default:return e.level}}}}}class Wr{static trace(e,i,s){return ue.tracing.trace(e,i,s)}static getCurrentContext(){return ue.tracing.getCurrentContext()}static injectContext(e,i){return ue.tracing.injectContext(e,i)}static extractContext(e){return ue.tracing.extractContext(e)}static setActiveSpanAttributes(e){ue.tracing.setActiveSpanAttributes(e)}}function Li(e){return e instanceof qt||e instanceof Error&&e.name===\"AuthenticationError\"}import{randomUUID as Ra}from\"crypto\";var Pi={randomUUID:Ra};import{randomFillSync as va}from\"crypto\";var zt=new Uint8Array(256),Wt=zt.length;function Hi(){if(Wt>zt.length-16)va(zt),Wt=0;return zt.slice(Wt,Wt+=16)}var Oe=[];for(let e=0;e<256;++e)Oe.push((e+256).toString(16).slice(1));function cn(e,i=0){return(Oe[e[i+0]]+Oe[e[i+1]]+Oe[e[i+2]]+Oe[e[i+3]]+\"-\"+Oe[e[i+4]]+Oe[e[i+5]]+\"-\"+Oe[e[i+6]]+Oe[e[i+7]]+\"-\"+Oe[e[i+8]]+Oe[e[i+9]]+\"-\"+Oe[e[i+10]]+Oe[e[i+11]]+Oe[e[i+12]]+Oe[e[i+13]]+Oe[e[i+14]]+Oe[e[i+15]]).toLowerCase()}function Fa(e,i,s){if(Pi.randomUUID&&!i&&!e)return Pi.randomUUID();e=e||{};let n=e.random??e.rng?.()??Hi();if(n.length<16)throw Error(\"Random bytes length must be >= 16\");if(n[6]=n[6]&15|64,n[8]=n[8]&63|128,i){if(s=s||0,s<0||s+16>i.length)throw RangeError(",
   OperationCanceled = "OPERATION_CANCELED",
-  RelayConnection = ",\"RELAY_CONNECTION\");this.name=\"RelayConnectionError\",this.reason=A,this.cause=s,Object.setPrototypeOf(this,wA.prototype)}}class nr extends QA{operation;metadata;constructor(A,s){super(\"Operation canceled before completion\",\"OPERATION_CANCELED\");this.operation=A;this.name=\"OperationCanceledError\",this.metadata={operation:A,...s},Object.setPrototypeOf(this,nr.prototype)}}class qw extends QA{method;constructor(A,s){super(",
-  RequestTimeout = ",\"REQUEST_TIMEOUT\");this.method=A;this.requestId=s;this.timeoutMs=e;this.name=\"RequestTimeoutError\",Object.setPrototypeOf(this,Vr.prototype)}}class gs extends QA{constructor(){super(\"Client destroyed\",\"CLIENT_DESTROYED\");this.name=\"ClientDestroyedError\",Object.setPrototypeOf(this,gs.prototype)}}class _n extends QA{error;requestId;static RELAY_CAPABILITY_UNAVAILABLE_MESSAGE=\"Relay is not available on this daemon instance. Start the daemon with --remote-control to enable Remote Control.\";static LEGACY_RELAY_CAPABILITY_UNAVAILABLE_MESSAGE=\"Relay is not available on this daemon instance. Start the daemon with --remote-access to enable relay capability.\";static LEGACY_SESSION_NOT_FOUND_MESSAGE=\"Session not found\";static isRelayCapabilityUnavailable(A){return A.code===-32600&&(A.message===this.RELAY_CAPABILITY_UNAVAILABLE_MESSAGE||A.message===this.LEGACY_RELAY_CAPABILITY_UNAVAILABLE_MESSAGE)}constructor(A,s,e){super(_n.isRelayCapabilityUnavailable(s)?_n.RELAY_CAPABILITY_UNAVAILABLE_MESSAGE.replace(\"--remote-control\",\"--remote-control (or --remote-access on older Droid versions)\"):A,\"JSONRPC_ERROR\");this.error=s;this.requestId=e;this.name=\"JsonRpcRequestError\",Object.setPrototypeOf(this,_n.prototype)}get isRelayCapabilityUnavailable(){return _n.isRelayCapabilityUnavailable(this.error)}get isSessionNotFound(){let{code:A,message:s}=this.error;return A===-32004||A===-32603&&s===_n.LEGACY_SESSION_NOT_FOUND_MESSAGE}}class wA extends QA{reason;constructor(A,s){super(",
+  RelayConnection = ",\"RELAY_CONNECTION\");this.name=\"RelayConnectionError\",this.reason=e,this.cause=i,this.retryDelayMs=s?.retryDelayMs,this.attemptId=s?.attemptId,Object.setPrototypeOf(this,bs.prototype)}}class sn extends Te{operation;metadata;constructor(e,i){super(\"Operation canceled before completion\",\"OPERATION_CANCELED\");this.operation=e;this.name=\"OperationCanceledError\",this.metadata={operation:e,...i},Object.setPrototypeOf(this,sn.prototype)}}class d0 extends Te{method;constructor(e,i){super(",
+  RequestTimeout = ",\"REQUEST_TIMEOUT\");this.method=e;this.requestId=i;this.timeoutMs=s;this.name=\"RequestTimeoutError\",Object.setPrototypeOf(this,pi.prototype)}}class rA extends Te{constructor(){super(\"Client destroyed\",\"CLIENT_DESTROYED\");this.name=\"ClientDestroyedError\",Object.setPrototypeOf(this,rA.prototype)}}class $t extends Te{error;requestId;peerProtocolVersion;static RELAY_CAPABILITY_UNAVAILABLE_MESSAGE=\"Relay is not available on this daemon instance. Start the daemon with --remote-control to enable Remote Control.\";static LEGACY_RELAY_CAPABILITY_UNAVAILABLE_MESSAGE=\"Relay is not available on this daemon instance. Start the daemon with --remote-access to enable relay capability.\";static LEGACY_SESSION_NOT_FOUND_MESSAGE=\"Session not found\";static SESSION_NOT_RUNNING_MESSAGE=\"No active session found for ID\";static SHARED_SESSION_METHOD_REFUSAL_MESSAGE=\"This method is not available on a shared session connection\";static SHARED_SESSION_FIELDS_REFUSAL_MESSAGE=\"These settings are not available on a shared session connection\";static SHARED_SESSION_VIEWER_REFUSAL_MESSAGE=\"This method is not available to a viewer of a shared session\";static SHARED_SESSION_VIEWER_SESSION_NOT_RUNNING_MESSAGE=\"This session is not running, and a viewer of a shared session cannot start it\";static SHARED_SESSION_VIEWER_SESSION_FOLDER_IS_HOME_MESSAGE=\"This session runs in the home directory, and a viewer of a shared session cannot read its files\";static isRelayCapabilityUnavailable(e){return e.code===-32600&&(e.message===this.RELAY_CAPABILITY_UNAVAILABLE_MESSAGE||e.message===this.LEGACY_RELAY_CAPABILITY_UNAVAILABLE_MESSAGE)}constructor(e,i,s,n){super($t.isRelayCapabilityUnavailable(i)?$t.RELAY_CAPABILITY_UNAVAILABLE_MESSAGE.replace(\"--remote-control\",\"--remote-control (or --remote-access on older Droid versions)\"):e,\"JSONRPC_ERROR\");this.error=i;this.requestId=s;this.peerProtocolVersion=n;this.name=\"JsonRpcRequestError\",Object.setPrototypeOf(this,$t.prototype)}get isRelayCapabilityUnavailable(){return $t.isRelayCapabilityUnavailable(this.error)}get telemetryMessage(){return",
+  TransportNotConnected = "TRANSPORT_NOT_CONNECTED",
   WsConnectionError = "WS_CONNECTION_ERROR",
+}
+
+export enum Metric {
+  DAEMON_SECURE_CHANNEL_FAILURE_COUNT = "daemon_secure_channel_failure_count",
+  DAEMON_SECURE_CHANNEL_HANDSHAKE_DURATION_MS = "daemon_secure_channel_handshake_duration_ms",
+  DAEMON_SECURE_CHANNEL_HANDSHAKE_OUTCOME_COUNT = "daemon_secure_channel_handshake_outcome_count",
+  DAEMON_SECURE_CHANNEL_MESSAGE_SIZE_BYTES = "daemon_secure_channel_message_size_bytes",
+  DAEMON_SECURE_CHANNEL_RECORD_SIZE_BYTES = "daemon_secure_channel_record_size_bytes",
+  DAEMON_SECURE_CHANNEL_RETRY_OUTCOME_COUNT = "daemon_secure_channel_retry_outcome_count",
+  FACTORY_APP_COMPUTER_CONNECT_INTENT_COUNT = "factory_app_computer_connect_intent_count",
+  FACTORY_APP_COMPUTER_CONNECT_INTENT_DURATION_MS = "factory_app_computer_connect_intent_duration_ms",
+  FACTORY_APP_COMPUTER_CONNECT_SLI_ATTEMPT_COUNT = "factory_app_computer_connect_sli_attempt_count",
+  FACTORY_APP_COMPUTER_CONNECT_SLI_DURATION_MS = "factory_app_computer_connect_sli_duration_ms",
+  FACTORY_APP_COMPUTER_CONNECT_SLI_TIME_TO_READY_MS = "factory_app_computer_connect_sli_time_to_ready_ms",
+  FACTORY_APP_JSONRPC_AUTHENTICATION_SUCCESS_COUNT = "factory_app_jsonrpc_authentication_success_count",
+  FACTORY_APP_JSONRPC_AUTHENTICATION_TOTAL_COUNT = "factory_app_jsonrpc_authentication_total_count",
+  FACTORY_APP_JSONRPC_RESPONSE_VALIDATION_FAILURE_COUNT = "factory_app_jsonrpc_response_validation_failure_count",
+  RELAY_TRANSPORT_SELECTED = "relay_transport_selected",
+}
+
+export enum RequestFailureKind {
+  Cancelled = "cancelled",
+  Conflict = "conflict",
+  Failed = "failed",
+  Rejected = "rejected",
+  TimedOut = "timedOut",
+}
+
+export enum SpanAttribute {
+  ERROR_TYPE = "error.type",
+  FACTORY_CLIENT_SURFACE = "factory.client.surface",
+  FACTORY_COMPUTE_DEPLOYMENT_ID = "factory.compute.deployment_id",
+  FACTORY_COMPUTER_CONNECT_ATTEMPT_ID = "factory.computer.connect.attempt_id",
+  FACTORY_COMPUTER_CONNECT_ATTEMPT_TRIGGER = "factory.computer.connect.attempt_trigger",
+  FACTORY_COMPUTER_CONNECT_FAILURE_REASON = "factory.computer.connect.failure_reason",
+  FACTORY_COMPUTER_CONNECT_INTENT_ID = "factory.computer.connect.intent_id",
+  FACTORY_COMPUTER_CONNECT_OUTCOME = "factory.computer.connect.outcome",
+  FACTORY_COMPUTER_CONNECT_RETRY_COUNT = "factory.computer.connect.retry_count",
+  FACTORY_COMPUTER_CONNECT_START_TYPE = "factory.computer.connect.start_type",
+  FACTORY_COMPUTER_ID = "factory.computer.id",
+  FACTORY_COMPUTER_PROVIDER = "factory.computer.provider",
+  FACTORY_DAEMON_CONNECT_ATTEMPT_INDEX = "factory.daemon.connect_attempt_index",
+  FACTORY_DAEMON_CONNECT_ATTEMPTS = "factory.daemon.connect_attempts",
+  FACTORY_DAEMON_TRANSPORT = "factory.daemon.transport",
+  FACTORY_DAEMON_TRANSPORT_SECURE = "factory.daemon.transport_secure",
+  FACTORY_MACHINE_PROVIDER = "factory.machine.provider",
+  FACTORY_MACHINE_TYPE = "factory.machine.type",
+  FACTORY_RELAY_AUTH_AWAIT_COMPUTER_MS = "factory.relay.auth.await_computer_ms",
+  FACTORY_RPC_RESPONSE_BYTES = "factory.rpc.response_bytes",
+  FACTORY_RPC_TIMED_OUT = "factory.rpc.timed_out",
+  FACTORY_SECURE_CHANNEL_FAILURE = "factory.secure_channel.failure",
+  FACTORY_SECURE_CHANNEL_FAILURE_CODE = "factory.secure_channel.failure_code",
+  FACTORY_SECURE_CHANNEL_OUTCOME = "factory.secure_channel.outcome",
+  NOTIFICATION_TYPE = "notification.type",
+  RPC_METHOD = "rpc.method",
+  RPC_REQUEST_ID = "rpc.request_id",
+  RPC_RESPONSE_STATUS_CODE = "rpc.response.status_code",
+  SESSION_ID = "session.id",
+  WEBSOCKET_CLOSE_CODE = "websocket.close_code",
+  WEBSOCKET_CLOSE_REASON = "websocket.close_reason",
+  WEBSOCKET_CONNECTION_ID = "websocket.connection_id",
+  WEBSOCKET_URL = "websocket.url",
+}
+
+export enum SpanEvent {
+  CLOSED = "closed",
+  CONNECTED = "connected",
+  CONNECTING = "connecting",
+  ERROR = "error",
+  TIMEOUT = "timeout",
+}
+
+export enum SpanName {
+  COMPUTER_CONNECT = "computer.connect",
+  COMPUTER_ENSURE_RUNNING = "computer.ensure_running",
+  WEB_DAEMON_AUTHENTICATE = "web.daemon.authenticate",
+  WEB_DAEMON_CONNECT_ATTEMPT = "web.daemon.connect_attempt",
+  WEB_RECEIVE_ASK_USER_REQUEST = "web.receive_ask_user_request",
+  WEB_RECEIVE_NOTIFICATION = "web.receive_notification",
+  WEB_RECEIVE_PERMISSION_REQUEST = "web.receive_permission_request",
+  WEB_RECEIVE_PICK_OPTIONS_REQUEST = "web.receive_pick_options_request",
+  WEB_RELAY_AUTH = "web.relay_auth",
+  WEB_RELAY_AUTH_HANDSHAKE = "web.relay_auth.handshake",
+  WEB_RELAY_AUTH_TOKEN_FETCH = "web.relay_auth.token_fetch",
+  WEB_RPC_REQUEST = "web.rpc_request",
+  WEB_SECURE_CHANNEL_HANDSHAKE = "web.secure_channel.handshake",
+  WEBSOCKET_CONNECT = "websocket.connect",
 }

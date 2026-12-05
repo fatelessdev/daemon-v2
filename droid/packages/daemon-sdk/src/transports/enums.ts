@@ -7,6 +7,13 @@ export enum DaemonClientTransportKind {
   WebSocket = "websocket",
 }
 
+export enum RelayTransportSelection {
+  EncryptedV2 = "encrypted_v2",
+  FailedClosed = "failed_closed",
+  PlaintextFlagOff = "plaintext_flag_off",
+  PlaintextNoIdentity = "plaintext_no_identity",
+}
+
 export enum WebSocketTransportStateKind {
   Connecting = "connecting",
   Disconnected = "disconnected",

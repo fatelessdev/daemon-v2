@@ -8,6 +8,7 @@ export enum SessionSidebarBuiltInSection {
 export enum SessionSidebarHeaderItem {
   AllSessions = "all-sessions",
   AllWorkstreams = "all-workstreams",
+  CodeReview = "code-review",
   Home = "home",
   MissionControl = "mission-control",
 }

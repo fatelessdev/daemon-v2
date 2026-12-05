@@ -7,6 +7,48 @@ export enum MissionAgentMachinesKind {
   YoursOnly = "yoursOnly",
 }
 
+export enum MissionDefaultsMachineRole {
+  Additional = "additional",
+  Default = "default",
+}
+
+export enum MissionDefaultsRebaseConflict {
+  CompactionTokenLimit = "compaction_token_limit",
+  DefaultMachine = "default_machine",
+  Machines = "machines",
+  RemoteDelegation = "remote_delegation",
+  RepeatedMachine = "repeated_machine",
+}
+
+export enum MissionMachineEditFailureReason {
+  ComputerSizeConflict = "computer_size_conflict",
+  DescriptionTooLong = "description_too_long",
+  DuplicateComputerSize = "duplicate_computer_size",
+  DuplicateDescription = "duplicate_description",
+  MachineUnavailable = "machine_unavailable",
+  NotEnvironmentMachine = "not_environment_machine",
+  NotOrchestrator = "not_orchestrator",
+  OneMachine = "one_machine",
+  OrchestratorMachine = "orchestrator_machine",
+  OrchestratorRemoteAccessDisabled = "orchestrator_remote_access_disabled",
+  TooManyMachines = "too_many_machines",
+  UnknownMachineLabel = "unknown_machine_label",
+  UnreadableMachines = "unreadable_machines",
+}
+
+export enum MissionMachineRemovalStanding {
+  InForce = "inForce",
+  Relisted = "relisted",
+  Superseded = "superseded",
+  Unreadable = "unreadable",
+}
+
+export enum MissionMachineSizeConflictRole {
+  Additional = "additional",
+  AnotherAdditional = "another_additional",
+  Default = "default",
+}
+
 export enum MissionMachinesPhrase {
   FreshComputerFrom = "freshComputerFrom",
   FreshComputerOrYourMachines = "freshComputerOrYourMachines",
@@ -27,4 +69,5 @@ export enum MissionV2PullRequestGroupKind {
 function unrecovered(name: string): never {
   throw new Error(`${name} (packages/utils/src/mission/enums.ts) was not in the Droid release this tree was rebuilt from`);
 }
+export const MissionMachineDescriptionIssue: any = new Proxy(function () {}, { apply: () => unrecovered('MissionMachineDescriptionIssue'), construct: () => unrecovered('MissionMachineDescriptionIssue'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('MissionMachineDescriptionIssue') });
 export const MissionWorkerActivityPhase: any = new Proxy(function () {}, { apply: () => unrecovered('MissionWorkerActivityPhase'), construct: () => unrecovered('MissionWorkerActivityPhase'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('MissionWorkerActivityPhase') });

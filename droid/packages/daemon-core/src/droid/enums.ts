@@ -6,3 +6,8 @@ export enum ActiveListenerLifecycleEventType {
   Disconnected = "disconnected",
   SessionClosed = "session_closed",
 }
+
+export enum SessionStartKind {
+  Other = "other",
+  TaskSubagent = "task_subagent",
+}

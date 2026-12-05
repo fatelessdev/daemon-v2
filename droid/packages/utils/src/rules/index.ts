@@ -2,7 +2,7 @@
 
 export { CommandPolicyEngine, isCommandPolicySourceSkipped } from './CommandPolicyEngine';
 export { CommandPolicyMode } from './enums';
-export { getLegacyAllowedPatterns } from './legacyPolicy';
+export { LegacyAllowlist, getLegacyAllowedPatterns } from './legacyPolicy';
 export { HandWrittenLowering } from './lowering';
 
 export enum CommandPolicyScope {

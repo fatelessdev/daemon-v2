@@ -2,6 +2,3 @@
 
 export { appendContextSession, createContextDocument, createContextFile, createContextSpace, deleteContextDocument, deleteContextFile, getContextDocument, getContextDocumentByPath, getContextSession, getContextSpace, listContextDocuments, listContextSessions, listContextSpaces, readContextFilePart, readContextSessionRecords, registerContextSession, updateContextDocument, uploadContextFilePart } from './context-api';
 export { ContextApiError } from './errors';
-export { DroidClient } from './exec-core/client';
-export { DroidClientError } from './exec-core/errors';
-export { ProcessTransport } from './exec-core/process-transport';

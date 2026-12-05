@@ -7,7 +7,24 @@ export enum AgentCrashSignal {
   SIGTERM = "SIGTERM",
 }
 
+export enum AgentEnvironmentRejection {
+  EntrySize = "entry_size",
+  EnvironmentSize = "environment_size",
+  Nul = "nul",
+}
+
 export enum AgentProcessHostKind {
   InProcess = "in-process",
   OwnedProcess = "owned-process",
+}
+
+export enum DiskAdmissionFilesystem {
+  FactoryHome = "factory_home",
+  WorkingDirectory = "working_directory",
+}
+
+export enum FullDiskResource {
+  Bytes = "bytes",
+  BytesAndInodes = "bytes_and_inodes",
+  Inodes = "inodes",
 }

@@ -9,8 +9,25 @@ export enum AltModifier {
 
 export enum KeyEventKind {
   Character = "character",
+  Mouse = "mouse",
   Named = "named",
   Paste = "paste",
+}
+
+export enum MouseAction {
+  Drag = "drag",
+  Move = "move",
+  Press = "press",
+  Release = "release",
+  WheelDown = "wheel-down",
+  WheelUp = "wheel-up",
+}
+
+export enum MouseButton {
+  Left = "left",
+  Middle = "middle",
+  None = "none",
+  Right = "right",
 }
 
 export enum NamedKey {
@@ -32,7 +49,9 @@ export enum NamedKey {
 }
 
 export enum TerminalInputOutputKind {
+  BackgroundColor = "background-color",
   Clipboard = "clipboard",
+  ColorScheme = "color-scheme",
   Focus = "focus",
   Key = "key",
 }
@@ -47,6 +66,7 @@ export enum TextEditingIntent {
   MoveCharLeft = "move-char-left",
   MoveCharRight = "move-char-right",
   MoveInputEnd = "move-input-end",
+  MoveInputStart = "move-input-start",
   MoveLineEnd = "move-line-end",
   MoveLineStart = "move-line-start",
   MoveWordLeft = "move-word-left",

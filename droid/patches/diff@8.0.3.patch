@@ -1,0 +1,68 @@
+diff --git a/libesm/diff/base.js b/libesm/diff/base.js
+index db02845d4..27a5a735a 100644
+--- a/libesm/diff/base.js
++++ b/libesm/diff/base.js
+@@ -37,13 +37,17 @@ export default class Diff {
+         }
+         const maxExecutionTime = (_a = options.timeout) !== null && _a !== void 0 ? _a : Infinity;
+         const abortAfterTimestamp = Date.now() + maxExecutionTime;
+-        const bestPath = [{ oldPos: -1, lastComponent: undefined }];
++        const initialPath = { oldPos: -1, lastComponent: undefined };
+         // Seed editLength = 0, i.e. the content starts with the same values
+-        let newPos = this.extractCommon(bestPath[0], newTokens, oldTokens, 0, options);
+-        if (bestPath[0].oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
++        let newPos = this.extractCommon(initialPath, newTokens, oldTokens, 0, options);
++        if (initialPath.oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
+             // Identity per the equality and tokenizer
+-            return done(this.buildValues(bestPath[0].lastComponent, newTokens, oldTokens));
++            return done(this.buildValues(initialPath.lastComponent, newTokens, oldTokens));
+         }
++        // Diagonals go negative; an offset keeps bestPath indices in [0, oldLen + newLen + 2] (jsdiff #712).
++        const offset = newLen + 1;
++        const bestPath = new Array(oldLen + newLen + 3);
++        bestPath[offset] = initialPath;
+         // Once we hit the right edge of the edit graph on some diagonal k, we can
+         // definitely reach the end of the edit graph in no more than k edits, so
+         // there's no point in considering any moves to diagonal k+1 any more (from
+@@ -62,15 +66,21 @@ export default class Diff {
+         // original text of length n, the true Myers algorithm will take O(n+d^2)
+         // time while this optimization needs only O(n+d) time.
+         let minDiagonalToConsider = -Infinity, maxDiagonalToConsider = Infinity;
++        if (initialPath.oldPos + 1 >= oldLen) {
++            maxDiagonalToConsider = -1;
++        }
++        if (newPos + 1 >= newLen) {
++            minDiagonalToConsider = 1;
++        }
+         // Main worker method. checks all permutations of a given edit length for acceptance.
+         const execEditLength = () => {
+             for (let diagonalPath = Math.max(minDiagonalToConsider, -editLength); diagonalPath <= Math.min(maxDiagonalToConsider, editLength); diagonalPath += 2) {
+                 let basePath;
+-                const removePath = bestPath[diagonalPath - 1], addPath = bestPath[diagonalPath + 1];
++                const removePath = bestPath[offset + diagonalPath - 1], addPath = bestPath[offset + diagonalPath + 1];
+                 if (removePath) {
+                     // No one else is going to attempt to use this value, clear it
+                     // @ts-expect-error - perf optimisation. This type-violating value will never be read.
+-                    bestPath[diagonalPath - 1] = undefined;
++                    bestPath[offset + diagonalPath - 1] = undefined;
+                 }
+                 let canAdd = false;
+                 if (addPath) {
+@@ -82,7 +92,7 @@ export default class Diff {
+                 if (!canAdd && !canRemove) {
+                     // If this path is a terminal then prune
+                     // @ts-expect-error - perf optimisation. This type-violating value will never be read.
+-                    bestPath[diagonalPath] = undefined;
++                    bestPath[offset + diagonalPath] = undefined;
+                     continue;
+                 }
+                 // Select the diagonal that we want to branch from. We select the prior
+@@ -100,7 +110,7 @@ export default class Diff {
+                     return done(this.buildValues(basePath.lastComponent, newTokens, oldTokens)) || true;
+                 }
+                 else {
+-                    bestPath[diagonalPath] = basePath;
++                    bestPath[offset + diagonalPath] = basePath;
+                     if (basePath.oldPos + 1 >= oldLen) {
+                         maxDiagonalToConsider = Math.min(maxDiagonalToConsider, diagonalPath - 1);
+                     }

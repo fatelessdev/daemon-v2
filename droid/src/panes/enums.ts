@@ -26,7 +26,6 @@ export enum PaneKind {
   Diagnostics = "diagnostics",
   Droids = "droids",
   ExitConfirm = "exit-confirm",
-  Experiments = "experiments",
   FileRestore = "file-restore",
   FolderTrust = "folder-trust",
   Help = "help",
@@ -56,6 +55,7 @@ export enum PaneKind {
   TokenLimit = "token-limit",
   ToolApproval = "tool-approval",
   Tree = "tree",
+  TuiDisplay = "tui-display",
 }
 
 export enum PanePriority {

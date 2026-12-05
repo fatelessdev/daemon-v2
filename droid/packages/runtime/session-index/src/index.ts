@@ -4,4 +4,4 @@ export { closeSessionIndex, configureSessionIndexHost, flushSessionIndex, isSess
 export { BTW_SESSION_PROJECT_KEY } from './constants';
 export { searchSessionIndexForDaemon, searchSessionsFederated } from './daemon-search';
 export { loggableSessionId } from './driver';
-export { listMissionSessionsFromIndex, listSessionEntriesFromIndex, listSessionsFromIndex, readFavoriteSessionIds } from './listing';
+export { byRecency, listMissionSessionsFromIndex, listSessionEntriesFromIndex, listSessionsFromIndex, readFavoriteSessionIds, toListedSession } from './listing';

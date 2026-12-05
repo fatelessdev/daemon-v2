@@ -1,75 +1,52 @@
 {
-  "operationCancelled": "操作がキャンセルされました",
   "sessionInitForSelectedOrganizationFailed": "選択した組織でセッションを開始できませんでした。アクセス権を確認して、もう一度お試しください。",
   "sessionInitAfterLoginFailed": "ログイン後にセッションを初期化できませんでした",
   "authenticationCredentialsUnreadable": "認証は完了しましたが、認証情報を読み取れませんでした",
-  "ls": {
-    "notFound": "ディレクトリにアクセスできません - パスを確認してください",
-    "permissionDenied": "アクセスが制限されています - 権限を確認してください",
-    "notADirectory": "パスはディレクトリではありません - 対象を確認してください",
-    "invalid": "無効なパス形式です - 絶対パスを使用してください",
-    "noSuchFile": "ディレクトリが見つかりません - パスを確認してください"
-  },
-  "create": {
-    "alreadyExists": "ファイルは既に存在します - Editツールで変更してください",
-    "permissionDenied": "ファイルを作成できません - ディレクトリの権限を確認してください",
-    "noSuchFileOrDirectory": "無効なパスです - 親ディレクトリの存在を確認してください",
-    "isADirectory": "対象はディレクトリです - ファイルパスを指定してください",
-    "readOnly": "ファイルシステムは読み取り専用です - 権限を確認してください"
-  },
-  "edit": {
-    "textNotFound": "テキストパターンが見つかりません - 完全一致を確認してください",
-    "notFound": "ファイルが見つかりません - パスを確認するか作成してください",
-    "noMatchFound": "テキストパターンが見つかりません - 完全一致を確認してください",
-    "multipleMatches": "複数の一致が見つかりました - パターンをより具体的にしてください",
-    "permissionDenied": "ファイルを変更できません - 権限を確認してください",
-    "isADirectory": "対象はディレクトリです - ファイルのみ編集できます"
-  },
-  "applyPatch": {
-    "invalidPatch": "無効なパッチ形式です - 構文を確認してください",
-    "fileNotFound": "対象ファイルが見つかりません - パスを確認してください",
-    "patchFailed": "パッチが一致しません - ファイルが変更された可能性があります",
-    "hunkFailed": "パッチが部分的に失敗しました - 内容が変更されています",
-    "permissionDenied": "ファイルを変更できません - 権限を確認してください"
-  },
   "execute": {
     "missingRiskParams": "リスク分類がありません"
   },
   "stageSettingsChanges": {
     "unavailableForTurn": "設定の変更はこのターンでは利用できません。",
-    "operationUnavailable": "この操作は現在のユーザーには利用できません。",
-    "invalidArguments": "設定の引数が無効です。"
+    "operationUnavailable": "この操作は利用できません。利用可能な操作はListSettingsを呼び出して確認してください。",
+    "invalidArguments": "設定の引数が無効です。",
+    "allRejected": "設定の変更をステージできませんでした。"
+  },
+  "listSettings": {
+    "unavailable": "設定はFactoryのデスクトップアプリまたはWebアプリでのみ利用できます。"
   },
   "generic": {
-    "permissionDenied": "アクセスが制限されています - 権限を確認して再試行してください",
-    "notFound": "対象が見つかりません - パスを確認して再試行してください",
-    "alreadyExists": "対象は既に存在します - 別の名前を選択してください",
-    "invalid": "操作に失敗しました - パラメータを確認して再試行してください",
     "unsuccessful": "操作が完了しませんでした - アプローチを調整しています"
   },
   "rewindFailed": "エラー: リワインドセッションの準備に失敗しました。",
   "skillSessionFailed": "エラー: スキルセッションの作成に失敗しました",
-  "requestAborted": "エラー: リクエストが中止されました。",
   "noSessionsFound": "エラー: 現在のディレクトリにセッションが見つかりません。特定のセッションを再開するには --resume <sessionId> を使用してください。",
   "agent": {
     "errorPrefix": "エラー: {{message}}",
     "initFailed": "エラー: LLMクライアントの初期化に失敗しました",
     "userMessageTooLarge": "エラー：メッセージは約{{tokens}}トークンですが、{{model}}が保持できる会話は最大{{limit}}トークンです。メッセージは送信されませんでした。内容をファイルに保存してパスで参照するか、メッセージを短くしてください。",
+    "queuedMessageAttachmentsFailed": "エラー：添付ファイルを準備できなかったため、キュー内のメッセージは送信されませんでした：{{message}}。もう一度送信するか、添付ファイルなしで送信してください。",
     "requestTooLarge": "エラー：リクエストが大きすぎるため、モデルサービスに受け付けられませんでした。多くの場合、画像やPDFなどの大きな添付ファイル、または非常に大きなツール出力が原因です。これらを削除または縮小するか、新しいセッションを開始してから、もう一度お試しください。",
+    "submittedMessageNotSaved": "メッセージを保存できなかったため、送信されませんでした。セッションを保存しているストレージを確認してから、メッセージをもう一度送信してください。",
+    "submittedMessageNotSavedOtherOrganization": "このセッションは、現在ログインしているものとは別の組織またはアカウントに属しているため、メッセージは送信されませんでした。このセッションを続けるには、その組織またはアカウントに切り替えてください。",
     "overloaded": "AIモデルプロバイダーが現在過負荷状態です。しばらくしてからリトライするか、モデルを切り替えてください。",
     "contentModeration": "プロバイダーの安全性チェックによりリクエストがブロックされました。リクエストを修正し、高リスクなサイバー活動の指示を避けてください。",
     "proxyGateForbidden": "このリクエストはFactoryの利用ポリシーチェックによりブロックされました。このチェックは会話全体が対象のため、このセッションで再試行しても失敗し続けます。新しいセッションを開始するか、原因となった可能性のある内容を削除または言い換えてください。新しいセッションでも同じ問題が発生する場合は、Factoryサポートにお問い合わせください。",
+    "modelNotAvailable": "{{model}}はご利用いただけません。別のモデルを選択してください。",
     "networkError": "エラー: {{message}}\n\nネットワークの問題の可能性があります。以下を確認してください:\n1. インターネット接続\n2. ファイアウォールやプロキシの設定",
     "networkInfrastructureError": "{{host}} に接続できません。ネットワーク接続を確認してから再試行してください。",
     "networkConnectionError": "{{host}} に接続できません。インターネット接続がオフラインまたは中断されている可能性があります。ネットワーク接続を確認してから再試行してください。",
     "networkFirewallError": "{{host}} に接続できません。ネットワークが接続をブロックしているようです。企業ネットワークを使用している場合は、IT チームに確認してください。",
     "networkTlsCertificateError": "{{host}} への安全な接続を確立できません。SSL インスペクションまたは証明書設定の問題が原因の可能性があります。",
     "networkEndpointFallback": "AI モデルのエンドポイント",
+    "networkServerFallback": "サーバー",
     "byokError400": "BYOKエラー: {{message}}{{detailSuffix}}\n\nカスタムモデルのトラブルシューティング:\n1. BYOKコンフィグの\"provider\"タイプがエンドポイントと一致していることを確認してください（GPT-4o/GPT-5+/oシリーズ/Codexには\"openai\"、Claudeには\"anthropic\"、その他のOpenAI互換APIには\"generic-chat-completion-api\"を使用）\n2. baseUrlが到達可能で、APIキーが有効であることを確認してください\n3. モデル名がエンドポイントの期待値と一致していることを確認してください",
     "byokErrorImagesUnsupported": "BYOKエラー：{{message}}{{detailSuffix}}\n\nこのエンドポイントは画像入力に対応していません。画像に対応したエンドポイントを選ぶか、BYOK設定でこのカスタムモデルに\"noImageSupport\": trueを設定してください。",
     "byokErrorMcpToolSchema": "BYOKエラー: {{message}}{{detailSuffix}}\n\nモデルプロバイダーが MCP ツールの JSON Schema を拒否しました。接続中の MCP サーバー: {{serverNames}}。\n\n互換性のないサーバーは `/mcp` で無効にするか、`/model` で互換性のあるモデルに切り替えてください。",
     "byokError402": "BYOKエラー: {{errorMessage}}{{detailSuffix}}\n\n BYOKモデルプロバイダーの課金状況を確認してください。",
     "byokErrorGeneric": "BYOKエラー: {{message}}{{detailSuffix}}\n\n問題が続く場合は、設定でカスタムモデルの構成を確認してください。",
+    "byokErrorAzurePermission": "BYOKエラー: {{message}}{{detailSuffix}}\n\nAzureがこのデプロイへのアクセスを拒否しました。Microsoft Entra IDを使う場合、サインインしているIDにAzure AI FoundryリソースのCognitive Services Userロールが必要です（ロールの変更が反映されるまで最大5分かかります）。",
+    "byokErrorAzureNotFound": "BYOKエラー: {{message}}{{detailSuffix}}\n\nAzureでこのデプロイが見つかりませんでした。\"model\"にはFoundryポータルに表示されるデプロイ名（モデルIDと異なる場合があります）を設定し、リソース名またはエンドポイントを確認してください。",
+    "byokErrorAzureResponsesUnsupported": "BYOKエラー: {{message}}{{detailSuffix}}\n\nこのAzureデプロイはOpenAI Responses APIに対応していません。Chat Completionsを使うには\"provider\"を\"generic-chat-completion-api\"に設定してください。",
     "byokErrorProviderMismatch": "BYOKエラー: {{message}}{{detailSuffix}}\n\n{{guidance}}",
     "byokErrorUpstreamAuthUnavailable": "BYOKエラー: {{message}}{{detailSuffix}}\n\nモデルエンドポイントに使用可能な認証情報がありません（プロバイダー: {{providers}}）。再認証するか、`/model` で別のモデルを選択してください。",
     "byokErrorQuotaExhausted": "BYOKエラー: {{message}}{{detailSuffix}}\n\nモデルプロバイダーの利用枠を使い切りました。リセットを待つか、プロバイダー側で上限を引き上げるか、`/model` で別のモデルに切り替えてください。",
@@ -83,9 +60,12 @@
     "apiValidationErrorSpecific": "APIバリデーションエラー: {{detail}}\n\nこれは通常、会話履歴の構造に問題があることを意味します。ツール結果が対応するツール呼び出しと一致しない場合に発生することがあります。/bug でこのエラーを報告してください。",
     "apiValidationErrorGeneric": "APIバリデーションエラー: {{message}}\n\nリクエスト形式に問題がありました。/bug でこのエラーを報告してください。",
     "tokenLimitReachedDetail": "{{detail}}\nこの制限はメッセージごとに再確認されるため、制限が引き上げられたかリセットされた場合は、もう一度メッセージを送信して続行してください。`/limits` を実行して使用状況を確認してください。",
+    "noActiveSubscriptionDetail": "{{detail}}\n続行するには：\n  • 独自のAPIキーを使用：`/model` → カスタムモデルを管理\n  • またはサブスクライブ：`/billing`",
     "toolExecutionError": "エラー: {{message}}",
     "compactFailed": "エラー: セッションの圧縮と新規セッションの開始に失敗しました。\n\n{{detail}}",
     "sessionNotFound": "エラー: セッションが見つかりません: {{sessionId}}",
+    "sessionOnAnotherMachine": "セッション{{sessionId}}は別のマシンで実行されており、履歴はそのマシンにあります。そのマシンでdroid execを実行するか、droid --resume {{sessionId}}でセッションを開いてください。",
+    "sessionOnUnreachableMachine": "エラー：セッション{{sessionId}}は別のマシンで実行されており、このマシンからは接続できません。そのマシンで再開してください。",
     "warningSessionDir": "警告: セッションディレクトリに変更できませんでした: {{dir}}",
     "warningPromptIgnored": "警告: セッション再開時に初期プロンプトは無視されました。",
     "authError": "エラー: {{message}}",
@@ -94,16 +74,23 @@
     "modelsNone": "なし",
     "byokOpenAIMismatch": "カスタムモデル「{{model}}」はOpenAIモデルのようですが、プロバイダー「{{provider}}」で設定されています。GPT-5+、GPT-4o、oシリーズ、Codexモデルの場合は、\"provider\": \"openai\"（Responses API）を使用してください。詳細は https://docs.factory.ai/cli/byok/overview をご覧ください。",
     "byokAnthropicMismatch": "カスタムモデル「{{model}}」はClaude/Anthropicモデルのようですが、プロバイダー「{{provider}}」で設定されています。Claudeモデル（Haiku、Sonnet、Opus）の場合は、\"provider\": \"anthropic\"を使用してください。詳細は https://docs.factory.ai/cli/byok/overview をご覧ください。",
+    "byokUnmappedModel": "カスタムモデル「{{model}}」は組み込みモデルに対応付けられていないため、モデル固有のプロンプト、ツール、推論設定、Scriptモードの対象可否を引き継ぎません。\"baseModelId\"（モデルエディターの「動作の基準モデル」）に、同じ動作をさせたい組み込みモデルを設定してください。",
     "refusalRetrySession": "{{refusedModel}} の安全性チェックによりこのリクエストがブロックされました。このセッションを続行するため {{retryModel}} に切り替えました。元に戻すには `/model` コマンドを実行してください。",
     "refusalRetryLocal": "{{refusedModel}} の安全性チェックによりこのリクエストがブロックされました。このサブエージェントは残りの実行を {{retryModel}} に切り替えました。メインセッションのモデルは変更されていません。",
     "refusalPinReleased": "{{refusedModel}}の安全性チェックでブロックされた会話が圧縮で要約されたため、{{refusedModel}}の使用を再開しました。",
     "refusalContinued": "モデルプロバイダーがこのリクエストを再び拒否しました。エージェントにそのことを伝え、セッションを続行しています。",
     "delegatedCommandLabel": "コマンド「{{command}}」",
     "delegatedToolDenied": "委任セッションでツールがブロックされました: {{label}} は確認が必要ですが、このセッションには承認できるユーザーがいません。同じツール呼び出しを再試行しないでください。承認を必要としない操作を試すか、この手順をスキップしてください。",
+    "sideChatToolDenied": "サイドチャットでツールがブロックされました：サイドチャットは読み取り専用で承認を求めることができないため、{{label}}は許可されていません。同じツール呼び出しを再試行しないでください。読み取り専用のツールで回答するか、この手順をメインセッションで実行するようユーザーに伝えてください。",
     "incompleteResponseNoOutput": "モデルの直近の数回の応答が、表示可能な出力を生成する前に終了しました。通常は思考中に出力トークン上限に達したことが原因のため、エージェントが停止しました。モデルの出力トークン上限（カスタムモデルの場合はmaxOutputTokens）を引き上げるか、推論の強度を下げてから、新しいメッセージを送信してください。",
     "incompleteResponseNoOutputGeneric": "モデルの直近の数回の応答が、表示可能な出力を生成する前に終了したため、エージェントが停止しました。会話が長い場合は/compactを実行してから、新しいメッセージを送信してください。",
+    "reasoningEffortLowered": "モデルが出力予算をすべて推論に使い切ったため、推論の強度を{{from}}から{{to}}に下げました。選択済みの強度（{{selected}}）は次のメッセージを送信すると元に戻ります。",
     "droidCoreSwitched": "Standardの使用量の上限に達したため、超過時の設定に従ってこのセッションを{{model}}（Droid Core）に切り替えました。Standardの使用量がリセットされると元に戻ります。設定を変更するには、`/limits`スラッシュコマンドを実行してください。",
     "droidCoreStandardRestored": "Standardの使用量がリセットされたため、このセッションを{{model}}に戻しました。",
-    "droidCoreStandardRestoredMission": "Standardの使用量がリセットされたため、ミッションのワーカーとバリデーターをStandardモデルに戻しました。"
+    "droidCoreStandardRestoredMission": "Standardの使用量がリセットされたため、ミッションのワーカーとバリデーターをStandardモデルに戻しました。",
+    "droidCoreStandardRestoredAgents": "Standardの使用量がリセットされたため、ワークストリームのエージェントをStandardモデルに戻しました。"
+  },
+  "workstreams": {
+    "unreachableInAirgap": "このワークストリームは共有フォルダーをサーバーに保存しているか、複数のコンピューターにまたがっているため、エアギャップモードでは利用できません。ここで新しいワークストリームを開始してください。"
   }
 }

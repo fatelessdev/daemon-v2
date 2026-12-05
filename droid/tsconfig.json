@@ -120,6 +120,12 @@
       "@factory/runtime/environment": [
         "./packages/runtime/environment/src"
       ],
+      "@factory/runtime/file-lock": [
+        "./packages/runtime/file-lock/src"
+      ],
+      "@factory/runtime/file-lock/*": [
+        "./packages/runtime/file-lock/src/*"
+      ],
       "@factory/runtime/feature-flags": [
         "./packages/runtime/feature-flags/src"
       ],

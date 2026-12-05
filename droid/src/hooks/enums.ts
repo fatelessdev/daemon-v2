@@ -25,6 +25,12 @@ export enum BackgroundTaskStatus {
   Stopped = "stopped",
 }
 
+export enum ChatDisplayState {
+  Fullscreen = "fullscreen",
+  FullscreenExit = "fullscreenExit",
+  Scrollback = "scrollback",
+}
+
 export enum DroidsFlow {
   Create = "create",
   Delete = "delete",
@@ -72,12 +78,18 @@ export enum MessageType {
   ApprovalComment = "approval_comment",
   HookExecution = "hook_execution",
   Markdown = "markdown",
+  SessionRename = "session_rename",
   SystemNotification = "system_notification",
   TerminalSetupNudge = "terminal_setup_nudge",
   Text = "text",
   Thinking = "thinking",
   ToolCall = "tool_call",
   ToolResult = "tool_result",
+}
+
+export enum MissionControlSurface {
+  MissionControl = "missionControl",
+  WorkstreamControl = "workstreamControl",
 }
 
 export enum OutputStyleSourceKind {
@@ -90,14 +102,6 @@ export enum OutputStyleSourceKind {
   Remote = "remote",
   Runtime = "runtime",
   User = "user",
-}
-
-export enum PermissionMode {
-  AutoHigh = "auto-high",
-  AutoLow = "auto-low",
-  AutoMedium = "auto-medium",
-  Off = "off",
-  Spec = "spec",
 }
 
 export enum PluginFlow {

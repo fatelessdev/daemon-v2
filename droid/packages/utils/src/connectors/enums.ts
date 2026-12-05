@@ -8,3 +8,10 @@ export enum ConnectAppOutcome {
   ListedApps = "ListedApps",
   Unavailable = "Unavailable",
 }
+
+export enum ConnectorRateLimitScope {
+  Organization = "organization",
+  Unknown = "unknown",
+  Upstream = "upstream",
+  User = "user",
+}

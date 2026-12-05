@@ -9,6 +9,9 @@
     "computer": "COMPUTER",
     "provider": "FORNITORE",
     "id": "ID",
+    "environment": "AMBIENTE",
+    "scope": "AMBITO",
+    "launchable": "AVVIABILE",
     "plugin": "PLUGIN",
     "version": "VERSIONE",
     "marketplace": "MARKETPLACE",
@@ -23,8 +26,8 @@
   "worktreeDirDeprecated": "--worktree-dir è deprecato. I worktree vengono creati in un'unica radice gestita; imposti worktreeDirectory in ~/.factory/settings.json oppure usi l'app desktop Factory in Settings > Worktrees > Worktree Settings > Worktree Directory.",
   "worktreeIsolationGuidance": "Per creare invece un branch isolato, utilizzi --worktree senza argomento.",
   "descriptions": {
-    "droidMain": "Droid: l'agente di codifica AI di Factory nel tuo terminale",
     "account": "Apri l'account Factory nel tuo browser",
+    "answer": "Risponda alle domande in sospeso",
     "archive": "Archivia la sessione corrente (riprenderla o ripristinarla dall'archivio in /sessions la renderà di nuovo attiva)",
     "automations": "Gestisci le automazioni pianificate locali",
     "billing": "Apri la fatturazione di fabbrica nel tuo browser",
@@ -32,7 +35,8 @@
     "bug": "Crea una segnalazione di bug caricando i dati della sessione e i registri in Factory",
     "clear": "Cancella il contesto della conversazione, mantieni modello e autonomia correnti",
     "commandsManager": "Gestisci i comandi barra personalizzati",
-    "compact": "Comprima la sessione corrente senza crearne una nuova. Aggiunga istruzioni per personalizzare il riepilogo (alias: compact)",
+    "compact": "Compatti la sessione corrente senza crearne una nuova. Aggiunga istruzioni per personalizzare il riepilogo (alias: compress)",
+    "compress": "Alias di /compact",
     "context": "Mostra la suddivisione approssimativa dell'utilizzo della finestra di contesto",
     "copy": "Aprire un selettore per copiare prompt, risposte, intervalli di svolta o ID sessione",
     "cost": "Mostra le statistiche sull'utilizzo del credito per la sessione corrente",
@@ -78,8 +82,9 @@
     "terminalSetup": "Configura le combinazioni di tasti per l'input multilinea (tmux, VS Code, Cursore, Windsurf, Terminale Windows)",
     "tree": "Naviga l'albero dei fork della sessione",
     "update": "Verifica e installa gli aggiornamenti della CLI di Droid",
+    "tui": "Passi dalla visualizzazione scrollback a quella a schermo intero e viceversa",
     "vim": "Attiva/disattiva le combinazioni di tasti Vim per l'input della chat",
-    "workstreams": "Apri, gestisci e riprendi i workstream (alias: missions)",
+    "workstreams": "Apri, gestisci e riprendi i workstream (beta; alias: missions)",
     "customerAccount": "Mostra informazioni sull’account"
   },
   "help": {
@@ -101,12 +106,16 @@
   "update": {
     "description": "Controlla e installa gli aggiornamenti di Droid",
     "autoUpdateNotAvailable": "L'aggiornamento automatico è disabilitato dalla configurazione dell'ambiente o della build.",
+    "administratorDistributed": "L'aggiornamento automatico è disattivato per questa distribuzione. Gli aggiornamenti di Droid vengono distribuiti dal Suo amministratore.",
+    "noApprovedRelease": "La Sua distribuzione non ha ancora pubblicato una release approvata di Droid.",
     "runNpmUpdate": "Per le installazioni npm, esegui: npm update -g @factory/cli",
     "cannotDetermineVersion": "Impossibile determinare la versione corrente. L'aggiornamento non è disponibile in modalità di sviluppo.",
     "title": "Aggiornamento droide",
     "currentVersion": "Versione corrente: {{version}}",
     "manualUpdateHint": "È possibile aggiornare manualmente eseguendo:",
+    "customerPremUpdateHint": "Contatti l'amministratore Factory per aggiornare Droid alla release approvata per la Sua distribuzione.",
     "downloading": "[1/3] Download della versione {{version}}...",
+    "downloadingFallback": "[1/3] Impossibile installare il download più piccolo; download della versione completa {{version}}...",
     "downloadProgress": "{{downloadedMB, number}} / {{totalMB, number}} MB ({{percentage, number}}%)",
     "downloadProgressUnknownTotal": "{{downloadedMB, number}} MB",
     "verifying": "[2/3] Verifica del checksum...",
@@ -122,9 +131,8 @@
     "updatingToVersion": "Aggiornamento alla versione {{version}}...",
     "updatingFromTo": "Aggiornamento: {{from}} → {{to}}",
     "successfullyUpdated": "✓ Aggiornato con successo alla versione {{version}}!",
-    "updateStaged": "✓ Aggiornamento a {{version}} eseguito con successo!",
-    "appliedOnNextLaunch": "L'aggiornamento verrà applicato al prossimo lancio.",
     "updateSkipped": "L'aggiornamento a {{version}} è stato saltato.",
+    "updateInProgress": "Un altro aggiornamento è già in corso. Riprovi quando sarà terminato.",
     "updateFailed": "Aggiornamento non riuscito. Vedi l'errore sopra.",
     "updateFailedWithMessage": "Aggiornamento non riuscito: {{message}}"
   },
@@ -134,6 +142,19 @@
       "provisioning": "in preparazione",
       "error": "errore",
       "unknown": "sconosciuto"
+    },
+    "environmentStatus": {
+      "building": "in costruzione",
+      "ready": "pronto",
+      "failed": "non riuscito"
+    },
+    "environmentScope": {
+      "user": "utente",
+      "organization": "organizzazione"
+    },
+    "launchable": {
+      "yes": "sì",
+      "no": "no"
     },
     "description": "Gestire le registrazioni di Remote Control",
     "registerDescription": "Registrare questo computer per Remote Control",
@@ -149,8 +170,12 @@
     "failedToRegister": "Impossibile registrarsi: {{message}}",
     "registerVerifyFailed": "Impossibile verificare la registrazione del computer esistente {{id}}. Riprova.",
     "noComputers": "Nessun computer registrato.\nEsegui 'droid computer register' per registrare questa macchina.",
+    "noServiceAccountComputers": "Nessun computer registrato per l'account di servizio \"{{name}}\".",
     "thisMachine": "(questa macchina)",
-    "failedToList": "Impossibile elencare: {{message}}",
+    "environmentsHeading": "Factory Environments:",
+    "environmentsHeadingServiceAccount": "Factory Environments che l'account di servizio \"{{name}}\" può avviare:",
+    "environmentsUnavailable": "Impossibile elencare i Factory Environments ({{error}}).",
+    "environmentsUnavailableWithStatus": "Impossibile elencare i Factory Environments (HTTP {{status}}: {{error}}).",
     "noComputerRegistered": "Nessun computer registrato su questa macchina.",
     "removed": "Computer rimosso definitivamente ({{id}})",
     "removedNamed": "Computer rimosso definitivamente \"{{name}}\" ({{id}})",
@@ -181,13 +206,15 @@
     "fetchingComputerInfo": "Recupero informazioni sul computer...",
     "computerNotFound": "Computer \"{{name}}\" non trovato.",
     "computerNotReady": "Il computer \"{{name}}\" non è pronto. Attendi il completamento del provisioning.",
-    "connectingTo": "Connessione a {{name}}...",
-    "connected": "Connesso",
+    "wakingComputer": "Riattivazione di {{name}}...",
+    "connectingToDaemon": "Connessione al demone su {{name}}...",
+    "installingSshKey": "Installazione della chiave SSH...",
+    "openingTunnel": "Apertura del tunnel relè...",
+    "waitingForSshHandshake": "Relè connesso; in attesa dell'handshake SSH...",
     "connectionFailed": "Connessione SSH non riuscita: {{message}}",
     "webSocketError": "Errore WebSocket: {{message}}"
   },
   "portForward": {
-    "description": "Inoltra le porte locali a un computer relay",
     "forwarding": "Inoltro da {{address}}:{{local}} -> {{remote}}",
     "invalidMapping": "Mappatura di porta non valida \"{{mapping}}\". Usa LOCAL:REMOTE, REMOTE o :REMOTE.",
     "shuttingDown": "Arresto dell'inoltro delle porte",
@@ -206,6 +233,8 @@
     "relay": "Relè: {{url}} (ID computer: {{id}})",
     "relayNamed": "Relè: {{url}} (Computer: {{name}}, ID: {{id}})",
     "remoteAccessRelayUrlRequired": "È stato richiesto Remote Control, ma non è stato possibile risolvere l’URL di inoltro per questo computer.",
+    "remoteAccessWaitingForCredential": "Nessuna credenziale Factory disponibile. Esegua droid e usi /login per accedere, oppure imposti FACTORY_API_KEY su una chiave API valida. Attesa di {{seconds}} secondi prima di uscire, così un gestore di servizi non riavvia Remote Control a ciclo continuo.",
+    "remoteAccessWaitingForAcceptedCredential": "Factory ha rifiutato questa credenziale e un nuovo tentativo non cambierà l'esito. Esegua droid e usi /login per accedere di nuovo, oppure sostituisca la chiave API usata da questo host con una valida. Attesa di {{seconds}} secondi prima di uscire, così un gestore di servizi non riavvia Remote Control a ciclo continuo.",
     "remoteAccessRegistrationRequired": "Remote Control richiede un computer registrato. Eseguire prima `droid computer register`.",
     "relayAuthCredentialRequired": "Impossibile ottenere le credenziali per l'autenticazione di inoltro",
     "relayConfigResolutionFailed": "Impossibile risolvere la configurazione del relè per Remote Control",
@@ -222,13 +251,18 @@
   "loop": {
     "usage": "Utilizzo: /loop <interval> <prompt>, /loop stop o /loop status",
     "disabled": "/loop è temporaneamente non disponibile.",
-    "remoteUnavailable": "/loop non è disponibile sulle macchine remote perché le esecuzioni pianificate non partono in modo affidabile.",
+    "workspaceSandboxUnavailable": "/loop non è disponibile nelle sandbox del workspace perché non possono essere riattivate per le esecuzioni pianificate.",
     "noActiveSession": "Nessuna sessione attiva.",
     "stopped": "Ciclo interrotto.",
+    "notFound": "Nessun ciclo è stato interrotto. Questa sessione non ha cicli corrispondenti.",
+    "ambiguousStop": "Nessun ciclo è stato interrotto. Questa sessione ha più di un ciclo. Usi /loop stop <id> oppure /loop stop all; /loop list mostra gli ID.",
+    "goal": "{{id}} · obiettivo · {{continuations}} di {{maxContinuations}} continuazioni usate · {{prompt}}",
     "scheduled": {
-      "base": "Ciclo pianificato {{cadence}}. Viene eseguito solo mentre questa sessione è aperta.",
-      "withNextRun": "Ciclo pianificato {{cadence}}. Prossima esecuzione alle {{nextRun}}. Viene eseguito solo mentre questa sessione è aperta.",
-      "withCountdown": "Ciclo pianificato {{cadence}}. Prossima esecuzione alle {{nextRun}} ({{countdown}}). Viene eseguito solo mentre questa sessione è aperta."
+      "base": "Ciclo pianificato {{cadence}}. {{lifetime}}",
+      "withNextRun": "Ciclo pianificato {{cadence}}. Prossima esecuzione alle {{nextRun}}. {{lifetime}}",
+      "withCountdown": "Ciclo pianificato {{cadence}}. Prossima esecuzione alle {{nextRun}} ({{countdown}}). {{lifetime}}",
+      "whileOpen": "Viene eseguito solo mentre questa sessione è aperta.",
+      "untilExpired": "Continua a essere eseguito sul computer di questa sessione per un massimo di {{days}} giorni, a meno che non lo interrompa prima con /loop stop, e riattiva il computer a ogni esecuzione."
     },
     "leaveWarning": {
       "single": "Un ciclo è limitato a questa sessione. Continua a essere eseguito finché la sessione resta aperta in background; lo metta in pausa o lo interrompa se non desidera che continui. {{repeatInstruction}}",
@@ -318,6 +352,8 @@
       "helpBrowse": "↑/↓ seleziona · Invio apri · Esc chiudi",
       "helpPaused": "↑/↓ seleziona · Invio dettagli · Esc indietro",
       "helpDetail": "↑/↓ esecuzione · Invio apri sessione · p pausa/riprendi · Esc indietro",
+      "helpTimer": "p pausa/riprendi · d interrompi · Esc indietro",
+      "timerUnavailable": "Questo ciclo non è più disponibile.",
       "helpSchedule": "←/→ scorri · ↑/↓ sposta · Invio avanti · Esc indietro",
       "helpCreate": "↑/↓ sposta · Invio avanti/crea · Esc indietro",
       "helpGuidance": "↑/↓ sposta · Invio avanti · ⇧Invio nuova riga · Esc indietro",
@@ -366,6 +402,11 @@
     "errorDuringExecution": "Errore durante l'esecuzione del droide: {{message}}",
     "mcpStartFailed": "[exec] Avvio MCP non riuscito; continuando senza strumenti MCP: {{message}}"
   },
+  "tui": {
+    "requiresTerminal": "droid richiede un terminale per la modalità interattiva, ma stdin non è un terminale.\n  • Tramite SSH, aggiunga -t per allocarne uno: ssh -t <host> droid\n  • Per eseguire un prompt senza terminale, utilizzi droid exec: droid exec \"<prompt>\"",
+    "mintty": "  • In Git Bash, mintty passa a droid delle pipe invece di un terminale, a meno che il supporto per la pseudo console non sia attivo. Esegua droid in Windows Terminal.",
+    "notACommand": "  • \"{{word}}\" non è un comando di droid, quindi droid lo ha letto come prompt. Esegua droid --help per vedere i comandi."
+  },
   "mcp": {
     "description": "Gestisci i server MCP",
     "addDescription": "Aggiungi un nuovo server MCP",
@@ -400,6 +441,7 @@
       "authHint": "Alcuni server richiedono l'autenticazione. Esegua droid mcp auth oppure avvii droid ed esegua /mcp.",
       "disabled": "disabilitato",
       "blockedByPolicy": "bloccato dai criteri",
+      "vaultReconnect": "Riconnetta questo server sul web oppure acceda qui con /mcp.",
       "sources": {
         "org": "organizzazione",
         "runtime": "runtime",
@@ -417,6 +459,7 @@
       "envOnlyStdio": "L'opzione --env è valida solo per i server stdio.",
       "headerOnlyHttp": "L'opzione --header è valida solo per i server HTTP/SSE remoti.",
       "serverAlreadyExists": "Il server \"{{name}}\" esiste già con la configurazione:\n{{configDetails}}\n\nPer sovrascrivere questa configurazione, rimuovere prima il server esistente con: /mcp remove {{name}}",
+      "nameUsedByOrg": "Un server MCP dell'organizzazione usa già il nome \"{{name}}\".",
       "configTypeHttp": "Tipo: http\n URL: {{url}}\n Intestazioni: {{headers}}\n Disabilitato: {{disabled}}",
       "configTypeSse": "Tipo: sse\n URL: {{url}}\n Intestazioni: {{headers}}\n Disabilitato: {{disabled}}",
       "configTypeStdio": "Tipo: stdio\n Comando: {{command}}\n Argomenti: {{args}}\n Variabili di ambiente: {{env}}\n Disabilitato: {{disabled}}",
@@ -436,6 +479,7 @@
       "cannotRemoveOrg": "Impossibile rimuovere il server mcp dell'organizzazione \"{{name}}\".",
       "cannotRemoveManaged": "Impossibile rimuovere il server mcp gestito \"{{name}}\".",
       "removed": "Server MCP rimosso {{name}}",
+      "removedHiddenByOrg": "La voce del Suo server MCP {{name}} è stata rimossa. Il server MCP dell'organizzazione {{orgName}} mantiene questo nome.",
       "removeError": "Errore durante la rimozione del server MCP: {{message}}",
       "noRemovableServers": "Nessun server MCP personale rimovibile configurato.",
       "selectHeading": "Seleziona un server MCP da rimuovere:",
@@ -473,15 +517,6 @@
       "cleared": "Autenticazione cancellata per {{name}}.",
       "clearError": "Errore durante la cancellazione dell'autenticazione: {{message}}"
     },
-    "toggle": {
-      "orgReadOnly_one": "Il server {{servers}} è gestito dalla tua organizzazione e non può essere modificato.",
-      "orgReadOnly_other": "I server {{servers}} sono gestiti dalla tua organizzazione e non possono essere modificati.",
-      "notFound_one": "Server {{servers}} non trovato nella configurazione.",
-      "notFound_other": "Server {{servers}} non trovati nella configurazione.",
-      "unableToToggle": "Impossibile accedere ai server {{action}}. Non trovato: {{notFound}}. Gestito dall'organizzazione: {{orgManaged}}.",
-      "enableError": "Errore durante l'abilitazione del/i server MCP: {{message}}",
-      "disableError": "Errore durante la disabilitazione dei server MCP: {{message}}"
-    },
     "views": {
       "typeHttp": "HTTP",
       "typeSse": "SSE",
@@ -494,7 +529,6 @@
     }
   },
   "wikiUpload": {
-    "description": "Carica la documentazione wiki in Factory",
     "errorPrefix": "Errore: {{message}}",
     "dirNotExist": "La directory Wiki non esiste: {{path}}",
     "notADirectory": "Il percorso non è una directory: {{path}}",
@@ -528,11 +562,9 @@
     "videoReuseFailed": "Riutilizzo del video dalla precedente esecuzione fallito: {{status}} {{body}}",
     "videoReuseCreated": "Esecuzione wiki creata con video riutilizzato: {{runId}}",
     "videoReuseVerified": "URL di riproduzione del video riutilizzato verificato.",
-    "videoReuseVerifyFailed": "Verifica del riutilizzo del video fallita: {{reason}}",
-    "videoHelpAfter": "Asset auto-rilevati:\n  <wikiDir>/video/overview.mp4 — panoramica video opzionale, video/mp4, max 100 MB. Caricato tramite URL S3 pre-firmato quando presente."
+    "videoReuseVerifyFailed": "Verifica del riutilizzo del video fallita: {{reason}}"
   },
   "wikiRead": {
-    "description": "Leggi la documentazione wiki da Factory",
     "errorPrefix": "Errore: {{message}}",
     "missingIdentifier": "È necessario fornire --repo-url o --wiki-run-id.",
     "authFailed": "Autenticazione o autorizzazione non riuscita. Effettua l'accesso e riprova.",
@@ -546,7 +578,6 @@
     "treeHeader": "Wiki {{wikiRunId}} ({{pageCount}} pagine)"
   },
   "wikiSearch": {
-    "description": "Cerca la documentazione wiki da Factory",
     "errorPrefix": "Errore: {{message}}",
     "missingIdentifier": "È necessario fornire --repo-url o --wiki-run-id.",
     "invalidLimit": "Valore limite non valido. Deve essere un numero intero positivo.",
@@ -579,6 +610,8 @@
     "worktreeWithCwd": "Flag non validi: --worktree e --cwd non possono essere utilizzati insieme.",
     "forkUnsupportedProtocolMode": "Flag non validi: --fork non è supportato con --input-format stream-jsonrpc, --output-format acp o --output-format acp-daemon.",
     "oneShotStreamJsonRpcUnsupportedFlag": "Flag non validi: {{flag}} non è supportato con --output-format stream-jsonrpc in modalità one-shot. Usa --output-format stream-json oppure pilota la sessione con --input-format stream-jsonrpc.",
+    "workstreamUnsupportedFlag": "Flag non validi: --workstream non può essere utilizzato con {{flag}}.",
+    "workstreamRequiresHighAutonomy": "Flag non validi: --workstream richiede --auto high o --skip-permissions-unsafe. Nessuno può rispondere alle richieste di autorizzazione dei suoi agenti.",
     "toolSelectionConflict": "Selezione strumenti non valida: non è possibile utilizzare contemporaneamente un set di strumenti fisso e strumenti rimossi.",
     "invalidAutoValue": "Valore --auto non valido. Valori consentiti: low, medium, high.",
     "unsupportedReasoningEffort": "Sforzo di ragionamento fornito non supportato",
@@ -672,12 +705,17 @@
     "gitNotFound": "❌ Impossibile eseguire git. Verifichi che git sia installato e presente nel PATH, quindi riavvii Droid.",
     "gitTimedOut": "❌ git non ha risposto in tempo durante la lettura del remote del repository. Riprovi.",
     "startingEvaluation": "📊 Valutazione disponibilità agente iniziale per: {{url}}",
-    "uploadNoticeAsk": "Prima che il report venga caricato su Factory, Le verrà chiesta una conferma. Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app. I report caricati sono visibili alla Sua organizzazione su {{url}}.",
-    "uploadNoticeAlways": "Al termine della valutazione, il report (punteggi per criterio, motivazioni che possono citare percorsi di file o dettagli del codice e descrizioni delle app) verrà caricato su Factory e sarà visibile alla Sua organizzazione su {{url}}.",
+    "uploadNoticeAsk": "Prima che il report venga caricato su Factory, Le verrà chiesta una conferma. Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app. I report sono privati per impostazione predefinita e sono visibili al proprietario, a chi ha creato la sessione e ai membri dell'organizzazione con accesso al repository tramite un account SCM collegato. Condivida un report con la Sua organizzazione per consentire a tutti i membri di accedervi. Può visualizzare i report su {{url}}.",
+    "uploadNoticeAlways": "Al termine della valutazione, il report (punteggi per criterio, motivazioni che possono citare percorsi di file o dettagli del codice e descrizioni delle app) verrà caricato su Factory. I report sono privati per impostazione predefinita e sono visibili al proprietario, a chi ha creato la sessione e ai membri dell'organizzazione con accesso al repository tramite un account SCM collegato. Condivida un report con la Sua organizzazione per consentire a tutti i membri di accedervi. Può visualizzare i report su {{url}}.",
     "uploadNoticeNever": "Questo report non verrà caricato su Factory perché l'impostazione readinessReportUpload è \"never\".",
+    "uploadNoticeConsentUnavailable": "Questa sessione non può chiederLe di confermare il caricamento, quindi questo report resta su questo computer e non viene caricato su Factory. Per caricare i report da sessioni come questa, imposti readinessReportUpload su \"always\".",
     "uploadNoticeAirgap": "La modalità Airgap è attiva, quindi questo report resta su questo computer e non viene caricato su Factory.",
     "uploadQuestionTopic": "Caricamento",
-    "uploadQuestion": "Caricare il report di Agent Readiness per {{repoUrl}} su Factory? Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app. I report caricati sono visibili alla Sua organizzazione su {{url}}.",
+    "uploadQuestion": "Caricare il report di Agent Readiness per {{repoUrl}} su Factory? Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app. I report sono privati per impostazione predefinita e sono visibili al proprietario, a chi ha creato la sessione e ai membri dell'organizzazione con accesso al repository tramite un account SCM collegato. Condivida un report con la Sua organizzazione per consentire a tutti i membri di accedervi. Può visualizzare i report su {{url}}.",
+    "uploadNoticeAskPrem": "Prima di caricare il report nella distribuzione Prem selezionata, Le verrà chiesta una conferma. Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app.",
+    "uploadNoticeAlwaysPrem": "Al termine della valutazione, il report (punteggi per criterio, motivazioni che possono citare percorsi di file o dettagli del codice e descrizioni delle app) verrà caricato nella distribuzione Prem selezionata. Non è configurato alcun collegamento alla dashboard.",
+    "uploadQuestionPrem": "Caricare il report di Agent Readiness per {{repoUrl}} nella distribuzione Prem selezionata? Il report contiene i punteggi per criterio, le motivazioni (che possono citare percorsi di file o dettagli del codice) e le descrizioni delle app.",
+    "uploadOptionUploadPrem": "Caricare nella distribuzione Prem selezionata",
     "uploadOptionUpload": "Caricare su Factory",
     "uploadOptionDecline": "Non caricare",
     "noReportFound": "❌ Nessun rapporto di disponibilità precedente trovato per questo repository. Per favore esegui prima /readiness-report.",
@@ -687,7 +725,6 @@
     "unavailableForDeployment": "Questo comando o questa azione non è disponibile in questa distribuzione.",
     "errorOpeningDroidsMenu": "Errore durante l'apertura del menu dei droidi",
     "droidsNotAvailable": "Menu Droidi non disponibile in questo contesto. Funzionalità droidi personalizzate in arrivo!",
-    "noSessionsFound": "Nessuna sessione trovata. Avvia una conversazione per creare una sessione.",
     "sessionSelectorNotAvailable": "Selettore sessione non disponibile in questo contesto.",
     "errorLoadingSessions": "Errore durante il caricamento delle sessioni",
     "errorLoadingSessionsDiskFull": "Il disco è pieno, quindi alcune sessioni potrebbero mancare. Liberi spazio e riprovi.",
@@ -709,7 +746,7 @@
       "warning": {
         "new": "La conversazione corrente termina e inizia una nuova sessione (modello e autonomia reimpostati sui valori predefiniti).",
         "clear": "Il contesto della conversazione corrente viene cancellato.",
-        "compress": "La conversazione viene compressa in un riepilogo nella stessa sessione.",
+        "compact": "La conversazione viene compattata in un riepilogo nella stessa sessione.",
         "rewindConversation": "La conversazione torna a un punto precedente che sceglierai subito dopo.",
         "cwd": "La directory di lavoro della sessione cambia e il processo figlio del daemon viene riavviato.",
         "logout": "Verrai disconnesso da Factory e la sessione corrente termina."
@@ -739,12 +776,10 @@
     "errorLinkingWork": "Errore durante il collegamento dell'elemento di lavoro: {{message}}",
     "alreadyInMission": "Già in modalità Missione.",
     "enteredMission": "Entrata in modalità Missione.",
-    "missionNotActive": "La modalità missione non è attiva.",
     "exitedMission": "Modalità missione uscita.",
     "errorExitingMission": "Errore durante l'uscita dalla modalità missione",
     "forkNotAvailable": "Fork non disponibile in questo contesto.",
     "sessionForked": "Questa sessione è stata biforcata in {{sessionId}}.\nSei ancora nella sessione originale. Riprendi la biforcazione con:\ndroid --resume {{sessionId}}",
-    "remoteSessionForked": "Questa sessione è stata biforcata in {{sessionId}} su {{machine}}.\nSei ancora nella sessione originale. Apra la biforcazione dalla vista Droids.",
     "errorForking": "Errore durante la biforcazione della sessione.",
     "btwNotAvailable": "/btw non è disponibile in questo contesto.",
     "btwError": "Errore durante l'invio della domanda /btw.",
@@ -753,13 +788,12 @@
     "errorOpeningReview": "Errore durante l'apertura del flusso di revisione",
     "errorSharingSession": "Errore sessione di condivisione: {{message}}",
     "errorUpdatingFavorite": "Errore durante l'aggiornamento dello stato dei preferiti della sessione",
-    "missionNotAvailable": "Il comando /mission non è disponibile.",
-    "notLoggedIn": "Attualmente non sei loggato.",
     "loggedOut": "✓ Disconnessione dalla fabbrica riuscita",
+    "loggedOutStillSignedInViaKey": "L'autenticazione tramite FACTORY_API_KEY resta attiva. /logout rimuove solo un login salvato.",
+    "loggedOutStillSignedInAirgap": "La modalità Airgap è attiva, quindi l'accesso resta valido. /logout rimuove solo un login salvato.",
     "errorLoadingSettings": "Errore durante il caricamento delle impostazioni",
     "fetchingReadinessReport": "🔍 Recupero dell'ultimo rapporto di preparazione...",
     "readinessReportFetched": "✅ Report recuperato con successo",
-    "errorOpeningMcpManager": "Errore durante l'apertura del gestore MCP",
     "authenticatingWith": "Autenticazione con {{name}}...",
     "addedMcpServer": "Aggiunto server MCP {{name}}",
     "removedMcpServer": "Server MCP rimosso {{name}}",
@@ -767,24 +801,20 @@
     "customCommandRunning": "/{{name}} è in esecuzione",
     "running": "In esecuzione: {{command}}",
     "errorExecutingCommand": "Errore durante l'esecuzione del comando: {{error}}",
-    "errorLoadingSession": "Errore durante il caricamento della sessione",
     "errorArchivingSession": "Errore durante l'archiviazione della sessione",
     "errorRestoringSession": "Errore durante il ripristino della sessione",
+    "missionComputerDeleted": "Il computer di questa missione è stato eliminato, quindi la missione non può essere ripristinata qui. La sua cronologia è in sola lettura nell'app: {{url}}",
     "sessionArchived": "✓ Sessione archiviata. Resta utilizzabile — l'invio di un nuovo messaggio la ripristina dall'archivio.",
     "archiveNothingToArchive": "Non c'è ancora nulla da archiviare. È necessario avviare prima una conversazione.",
     "archiveAlreadyArchived": "Questa sessione è già archiviata. È possibile ripristinarla dall'archivio inviando un messaggio oppure usando la scheda Archiviate in /sessions.",
     "archiveNotAvailable": "L'archiviazione non è disponibile qui.",
     "errorLoadingMission": "Errore durante il caricamento della missione",
-    "hookAborted": "Hook interrotto: {{reason}}",
-    "stopHook": "Ferma gancio: {{reason}}",
-    "agentAborted": "AGENTE ANNULLATO: {{message}}",
     "account": {
       "title": "ACCOUNT",
       "deployment": "Distribuzione: {{value}}",
       "status": "Stato: {{value}}",
       "airgap": "Airgap",
       "userId": "ID utente: {{value}}",
-      "email": "Email: {{value}}",
       "organization": "Organizzazione: {{value}}",
       "organizationNotSelected": "Non selezionata",
       "signInHint": "Esegua /login per accedere.",
@@ -849,12 +879,10 @@
       "emptyAssistant": "(nessuna risposta)"
     },
     "compact": {
-      "notAvailable": "Al momento il comando di compressione è disponibile solo nell'interfaccia utente interattiva."
+      "commandUnavailable": "Questo comando non può essere eseguito durante la compattazione. La bozza è stata conservata; la invii di nuovo al termine della compattazione.",
+      "notAvailable": "Al momento il comando di compattazione è disponibile solo nell'interfaccia utente interattiva."
     },
     "diagnostics": {
-      "noFailures": "Nessun problema diagnostico trovato.",
-      "issuesDetected_one": "{{count}} problema di configurazione rilevato. Esegui /diagnostics in modalità interattiva per i dettagli.",
-      "issuesDetected_other": "{{count}} problemi di configurazione rilevati. Esegui /diagnostics in modalità interattiva per i dettagli.",
       "failed": "Impossibile eseguire la diagnostica. Controlla i log per i dettagli."
     },
     "limits": {
@@ -863,20 +891,26 @@
     "login": {
       "notAvailable": "Selettore di accesso non disponibile in questo contesto."
     },
-    "installGithubApp": {
-      "notAvailable": "Il flusso di installazione dell'app GitHub non è disponibile in questo contesto. Funzionalità in arrivo!",
-      "error": "Errore durante l'apertura del flusso di installazione dell'app GitHub"
-    },
-    "installQa": {
-      "starting": "Impostazione del QA automatizzato per questo progetto. Scansione della base di codice in corso...",
-      "disabled": "Il comando /install-qa non è ancora disponibile. Attualmente è dietro un flag di funzionalità."
-    },
     "rewind": {
       "notAvailable": "Menu Riavvolgi non disponibile in questo contesto."
     },
     "tree": {
       "notAvailable": "Albero delle sessioni non disponibile in questo contesto.",
       "empty": "Nessun albero delle sessioni da mostrare."
+    },
+    "tui": {
+      "fullscreen": "Visualizzazione a schermo intero attiva. Trascini per copiare, clicchi su una chiamata di strumento per aprirla. /tui scrollback torna indietro.",
+      "scrollback": "Visualizzazione scrollback attiva. /tui fullscreen torna indietro.",
+      "alreadyFullscreen": "La visualizzazione a schermo intero è già attiva.",
+      "alreadyScrollback": "La visualizzazione scrollback è già attiva.",
+      "usage": "Utilizzo: /tui fullscreen o /tui scrollback",
+      "scrollbackDescription": "Stampa la chat nella cronologia del terminale, che gestisce scorrimento e copia.",
+      "fullscreenDescription": "Tiene la casella di input sullo schermo. Scorra, clicchi e copi con il mouse.",
+      "unavailable": "La visualizzazione a schermo intero non è ancora disponibile: questa sessione usa lo scrollback.",
+      "mouseDisabled": "La visualizzazione a schermo intero richiede il mouse, disattivato da FACTORY_DISABLE_MOUSE, quindi droid resta in scrollback.",
+      "noMouse": "La visualizzazione a schermo intero richiede il mouse, che questo terminale non può segnalare, quindi droid resta in scrollback.",
+      "mouseDisabledAtLaunch": "La visualizzazione a schermo intero richiede il mouse, disattivato da FACTORY_DISABLE_MOUSE: questa sessione usa lo scrollback.",
+      "noMouseAtLaunch": "La visualizzazione a schermo intero richiede il mouse, che questo terminale non può segnalare: questa sessione usa lo scrollback."
     },
     "vim": {
       "enabled": "Combinazioni di tasti Vim abilitate. Prema Esc per passare alla modalità NORMAL e il tasto i per passare alla modalità INSERT.",
@@ -928,15 +962,9 @@
     "skills": {
       "activated": "Abilità \"{{name}}\" attivata"
     },
-    "squad": {
-      "disabled": "La modalità squadra non è abilitata per la tua organizzazione.",
-      "notAvailable": "La modalità squadra non è disponibile in questo contesto."
-    },
     "hooksNotAvailable": "Gestore hook non disponibile in questo contesto.",
     "noActiveSession": "Nessuna sessione attiva trovata. Si prega di avviare prima una sessione.",
-    "cannotExitMission": "Impossibile uscire dalla modalità Missione: è già stata proposta una missione per questa sessione. La modalità missione è bloccata per la durata di questa missione.",
     "noActiveSessionToRename": "Nessuna sessione attiva da rinominare. Inizia prima una conversazione.",
-    "missionsNotAvailable": "Il comando /missions non è disponibile.",
     "missionsPickerNotAvailable": "Selettore di workstream e missioni non disponibile in questo contesto.",
     "modelNotAvailable": "Selettore modello non disponibile in questo contesto.",
     "noActiveSessionToFavorite": "Nessuna sessione attiva da aggiungere ai preferiti. Inizia prima una conversazione.",
@@ -946,12 +974,12 @@
     "shareRequiresCloudSync": "La condivisione della sessione richiede l'abilitazione della sincronizzazione cloud. Abilitalo in /settings.",
     "shareRemoteNotSynced": "La sessione di questo Droid su {{machine}} non è sincronizzata con il cloud, quindi non può essere condivisa. Attivi la sincronizzazione dei contenuti della sessione su {{machine}}.",
     "remoteDroidCwdUnknown": "La cartella di questo Droid su {{machine}} non è ancora nota. Riprovi quando sarà caricato.",
+    "sessionCwdUnknown": "La cartella di questa sessione non è ancora nota. Riprovi quando sarà caricata.",
     "urlCopied": "URL copiato negli appunti",
     "sessionShared": "Sessione condivisa con la tua organizzazione\n{{url}}{{clipboardStatus}}",
-    "missionRequiresOrchestrator": "Mission Control è disponibile solo nelle sessioni dell'orchestratore. Esegui /missions e seleziona prima + Nuova missione.",
-    "missionControlNotAvailable": "Mission Control non è disponibile in questo contesto.",
     "logoutError": "Si è verificato un errore durante la disconnessione. Per favore riprova.",
-    "settingsNotAvailable": "Selettore impostazioni non disponibile in questo contesto."
+    "settingsNotAvailable": "Selettore impostazioni non disponibile in questo contesto.",
+    "answerNonePending": "Nessuna domanda in sospeso."
   },
   "stats": {
     "periodHelp": {

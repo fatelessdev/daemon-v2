@@ -2,7 +2,10 @@
 
 
 export enum ConfigurationDiagnosticId {
+  HookInvalid = "configuration.hook-invalid",
   McpParse = "configuration.mcp",
+  McpServerCaseCollision = "configuration.mcp-server-case-collision",
+  McpServerScriptPathCollision = "configuration.mcp-server-script-path-collision",
   OrgOverride = "configuration.managed-settings",
   OutputStyleInvalid = "configuration.output-style-invalid",
   RuntimeSettings = "configuration.runtime-settings",

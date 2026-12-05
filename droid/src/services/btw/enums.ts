@@ -5,5 +5,12 @@ export enum BtwEntryStatus {
   Complete = "complete",
   Error = "error",
   Pending = "pending",
+  Stopped = "stopped",
   Streaming = "streaming",
+}
+
+export enum BtwSideChatTag {
+  Answering = "answering",
+  DraftSaved = "draft-saved",
+  NewReply = "new-reply",
 }

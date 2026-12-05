@@ -1,0 +1,38 @@
+diff --git a/build/styledChars.js b/build/styledChars.js
+index 13016ee6b..6c3874d46 100644
+--- a/build/styledChars.js
++++ b/build/styledChars.js
+@@ -17,6 +17,24 @@ export function styledCharsFromTokens(tokens) {
+     }
+     return ret;
+ }
++// Factory patch: diffAnsiCodes returns no codes for two lists that hold the
++// same codes and end codes in the same order, and builds three Sets and
++// several arrays to find that out. Ink serializes every cell of every frame,
++// and nearly every cell has the styles of the cell before it.
++function sameStyles(a, b) {
++    if (a === b) {
++        return true;
++    }
++    if (a.length !== b.length) {
++        return false;
++    }
++    for (let i = 0; i < a.length; i++) {
++        if (a[i].code !== b[i].code || a[i].endCode !== b[i].endCode) {
++            return false;
++        }
++    }
++    return true;
++}
+ export function styledCharsToString(chars) {
+     let ret = "";
+     for (let i = 0; i < chars.length; i++) {
+@@ -24,7 +42,7 @@ export function styledCharsToString(chars) {
+         if (i === 0) {
+             ret += ansiCodesToString(char.styles);
+         }
+-        else {
++        else if (!sameStyles(chars[i - 1].styles, char.styles)) {
+             ret += ansiCodesToString(diffAnsiCodes(chars[i - 1].styles, char.styles));
+         }
+         ret += char.value;

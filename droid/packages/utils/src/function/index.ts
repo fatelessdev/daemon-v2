@@ -3,6 +3,6 @@
 export { nextRetryDelay } from '../../../daemon-sdk/src/retry';
 export { raceWithAbort } from '../../../daemon-sdk/src/utils';
 export { isAbortError } from './isAbortError';
-export { isTransientFetchError } from './isTransientFetchError';
+export { getRefusedRedirectReason, isTransientFetchError } from './isTransientFetchError';
 export { retry } from './retry';
-export { isAbortTimeoutError, isTimeoutError, withTimeout } from './timeout';
+export { isAbortTimeoutError, isTimeoutError, joinInFlight, timeoutError, withTimeout } from './timeout';

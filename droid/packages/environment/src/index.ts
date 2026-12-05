@@ -9,4 +9,4 @@ export { createEnvironment, getFactoryEnv, isProductionTier, parseDeploymentEnv,
 export { createEnvLoader } from './loader';
 export { parsePositiveIntEnv } from './parsePositiveIntEnv';
 export { resolveHomeDir, resolveShell, resolveTrustedRuntimeSettingsSource } from './resolve';
-export { captureAndStripSystemdEnv, getSystemdEnv, isTestEnvironment, resolveEnv, resolveEnvAsPositiveInt } from './resolve-universal';
+export { captureAndStripSystemdEnv, daemonTerminalMarker, getSystemdEnv, isTestEnvironment, resolveEnv, resolveEnvAsPositiveInt } from './resolve-universal';

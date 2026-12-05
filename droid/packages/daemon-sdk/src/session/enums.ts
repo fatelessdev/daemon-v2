@@ -23,17 +23,21 @@ export enum ConnectionFailureReason {
   DaemonUnreachable = "daemon_unreachable",
   DaemonUpdating = "daemon_updating",
   GraceBufferOverflow = "grace_buffer_overflow",
+  HeartbeatTimeout = "heartbeat_timeout",
   IdentityMismatch = "identity_mismatch",
   NoToken = "no_token",
   ProtocolMismatch = "protocol_mismatch",
   RelayAuthRejected = "relay_auth_rejected",
+  RelayCredentialUnavailable = "relay_credential_unavailable",
   RelayGatewayError = "relay_gateway_error",
   RelayRateLimited = "relay_rate_limited",
   RelayTimeout = "relay_timeout",
   RelayUnauthorized = "relay_unauthorized",
   RelayUnreachable = "relay_unreachable",
   RelayWrongRegion = "relay_wrong_region",
+  SecureHandshakeFailed = "secure_handshake_failed",
   SecureIdentityRejected = "secure_identity_rejected",
+  SecureLocalFailure = "secure_local_failure",
   SecureProtocolViolation = "secure_protocol_violation",
   SharedSessionAccessDenied = "shared_session_access_denied",
   SharedSessionUnavailable = "shared_session_unavailable",
@@ -73,9 +77,11 @@ export enum DroidEvent {
   SessionLoaded = "sessionLoaded",
   SessionNotFound = "sessionNotFound",
   SessionNotification = "sessionNotification",
+  SessionPresence = "sessionPresence",
   SessionSettingsUpdated = "sessionSettingsUpdated",
   SessionTitleUpdated = "sessionTitleUpdated",
   SessionTokenUsageChanged = "sessionTokenUsageChanged",
+  SessionTransferProgress = "sessionTransferProgress",
   SessionUnsubscribed = "sessionUnsubscribed",
   SpecHandoffSessionFailed = "specHandoffSessionFailed",
   SpecHandoffSessionStarted = "specHandoffSessionStarted",
@@ -84,6 +90,11 @@ export enum DroidEvent {
   ToolResult = "toolResult",
   WorktreeBranchChanged = "worktreeBranchChanged",
   WorktreeRemoved = "worktreeRemoved",
+}
+
+export enum SessionDisplayUpdateMode {
+  Store = "store",
+  StoreStreaming = "store-streaming",
 }
 
 export enum TransportState {

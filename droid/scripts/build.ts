@@ -7,7 +7,7 @@
  * sourcemaps): one `bun build --compile` of src/index.ts, minified, with
  * code splitting and the build-time defines src/environmentResolution.ts and
  * the feature-flag service read. FACTORY_RELEASE_DEFINES holds the values
- * Droid 1.0.0 shipped with, read from its bundle; HARNESS_DEFINES is where
+ * Droid 1.27.0 shipped with, read from its bundle; HARNESS_DEFINES is where
  * this build departs from them.
  */
 import { readFileSync } from 'node:fs';
@@ -21,7 +21,8 @@ import { nativesStaged } from './natives';
 const droidRoot = join(import.meta.dir, '..');
 const manifest = JSON.parse(readFileSync(join(droidRoot, 'package.json'), 'utf8'));
 
-/** The values compiled into Factory's Droid 1.0.0 release. */
+/** The values compiled into Factory's Droid 1.27.0 release (its environment
+ * resolution chunk; the overrides flag Inferred, its gate folded away). */
 const FACTORY_RELEASE_DEFINES = {
   __FACTORY_ENV__: 'production',
   __FACTORY_DEPLOYMENT_ENV__: 'production',
@@ -51,6 +52,10 @@ const EXTERNAL = [
   'undici', // Bun's built-in implementation
   'keytar', // loaded from the embedded .node file (src/utils/keytarEmbedded.ts)
   '@ff-labs/fff-node', // Node fallback of @ff-labs/fff-bun, never used under Bun
+  // Lazy imports of @factory/utils' DOCX and spreadsheet text extraction; the
+  // 1.27.0 release carries no copy of either package nor any of their code.
+  'mammoth',
+  'xlsx',
 ];
 
 function defines(): Record<string, string> {
@@ -76,7 +81,7 @@ async function main() {
     process.exit(1);
   }
   if (!nativesStaged()) {
-    console.error('Native binaries are missing. Run: bun scripts/natives.ts <droid-re/extracted/<version>>');
+    console.error('Native binaries are missing. Run: bun scripts/natives.ts <droid binary | droid-re/extracted/<version>>');
     process.exit(1);
   }
 

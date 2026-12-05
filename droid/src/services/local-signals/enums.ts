@@ -6,7 +6,8 @@ export enum ClassifierSkipReason {
   NO_CLASSIFIER = "no_classifier",
 }
 
-export enum LocalSignalsTriggerWindow {
-  SNAPSHOT = "snapshot",
-  TAIL = "tail",
+export enum WindowMode {
+  Tail = "tail",
+  Unwatermarked = "unwatermarked",
+  WholeWindow = "whole_window",
 }

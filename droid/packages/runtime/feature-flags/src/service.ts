@@ -77,16 +77,13 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
  * Flags this build turns on in Airgap Mode whatever the account answered:
  * features that run on this machine alone. Missions 2.0, lead and agents on
  * this machine, with its shared folders served by `droid daemon` itself
- * (`packages/daemon-core/src/context-store`); Ledger with it.
+ * (`packages/daemon-core/src/context-store`). Shared-session automation
+ * delivery and Ledger are always on in Droid 1.27.0 (both moved to
+ * DEPRECATED_FEATURE_FLAGS), so they need no pin.
  */
 const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   [FactoryFeatureFlags.MissionsV2.statsigName]: true,
   [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
-  // On in Factory's production flags. A workstream lead's automation delivers
-  // into its session, which is what puts it in the workstream's Automations
-  // tab (`iiu`).
-  [FactoryFeatureFlags.AutomationSharedSessionDelivery.statsigName]: true,
-  [FactoryFeatureFlags.MissionLedger.statsigName]: true,
 };
 
 function withAirgapPins(

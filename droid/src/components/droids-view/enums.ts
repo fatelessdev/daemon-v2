@@ -103,7 +103,13 @@ export enum MachineHeadingAction {
   Wake = "wake",
 }
 
+export enum MachinePickerCreateKind {
+  Computer = "computer",
+  Environment = "environment",
+}
+
 export enum MachinePickerRowKind {
+  Create = "create",
   Heading = "heading",
   Target = "target",
 }

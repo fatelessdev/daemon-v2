@@ -2,10 +2,16 @@
 
 export { KATEX_SAFETY_OPTIONS } from './constants';
 export { getDiff, mergeText } from './diff';
-export { computeWordDiffs, countUnifiedDiffLines, fileLines, formatDiffStats, generateUnifiedDiff, getDiffSummary, smartTruncateDiff } from './diff-lines';
+export { computeWordDiffs, countUnifiedDiffLines, fileLines, formatDiffStats, formatTruncatedItemsMarker, generateUnifiedDiff, getDiffSummary, getTruncatedItemsCount, smartTruncateDiff } from './diff-lines';
+export { placeThreads } from './doc-anchor';
+export { docCommentAuthorLabel, docCommentReplyLine, formatDocCommentThread, threadQuote, threadStatus } from './doc-comment-block';
+export { docCommentReplyEvent, isHiddenThread, localDocCommentDocumentId, localDocCommentEventFile, newDocCommentEventFile, reduceDocThreads, sameWriter } from './doc-comment-events';
+export { parseDocumentUri } from './document-uri';
 export { getDiffLineStats } from './getDiffLineStats';
-export { matchesGlobPattern, matchesWildcard } from './glob';
-export { getMarkdownPlainText, isMarkdownContent, parseMarkdown } from './markdown';
-export { isLatexFenceLanguage, prepareMathMarkdown, unwrapMathDelimiters } from './mathMarkdown';
-export { sanitizeTerminalText } from './terminal';
+export { isOneEditApart, matchesGlobPattern } from './glob';
+export { decodeHtmlEntities, getMarkdownBlockCuts, getMarkdownMediaFilePath, getMarkdownMediaSources, getMarkdownPlainText, isMarkdownContent, parseMarkdown, replaceMarkdownVideoTags } from './markdown';
+export { listHeadings } from './markdown-headings';
+export { commitAgentMentions, getReplyPlainText, mentionsToText, readMentionLinkMembers } from './markdownMentions';
+export { isLatexFenceLanguage, isUnclosedFence, prepareMathMarkdown, unwrapMathDelimiters } from './mathMarkdown';
+export { sanitizeTerminalText, stripEscapeSequences } from './terminal';
 export { sanitizeDeepToWellFormed, truncateString } from './unicode';

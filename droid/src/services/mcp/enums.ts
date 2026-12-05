@@ -12,6 +12,7 @@ export enum McpServiceEventType {
   AUTH_REQUIRED = "auth_required",
   ERROR = "error",
   OAUTH_SUPPORT_UPDATED = "oauth_support_updated",
+  SERVER_ROWS_MAY_HAVE_CHANGED = "server_rows_may_have_changed",
   SERVER_STARTED = "server_started",
   SERVER_STOPPED = "server_stopped",
   SERVER_TOOLS_UNAVAILABLE = "server_tools_unavailable",

@@ -4,4 +4,4 @@ export { asPositiveIntegerOrNull, coerceAdditionalArtifacts } from './artifacts'
 export { clampClassifierTranscript } from './clampClassifierTranscript';
 export { getRubricMultipleArtifactsDefault, getRubricTranscriptPolicy, resolveRubricMultipleArtifacts, resolveRubricToolPayloads, serializeClassifierWindow, withIssueTrackerContext } from './classifierTranscript';
 export { LOCAL_SIGNALS_DEGRADED_OUTCOME } from './constants';
-export { buildExpertiseRubricPrompt, buildFrictionRubricPrompt, buildIntentCompletenessRubricPrompt, hasRubricResultShape } from './rubrics';
+export { filterSignalsRubricsForSession, getSignalsRubrics, hasRubricResultShape } from './rubrics';

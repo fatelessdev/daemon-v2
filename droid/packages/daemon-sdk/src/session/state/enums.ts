@@ -22,8 +22,12 @@ export enum QueuedUserMessageKind {
 }
 
 export enum SessionStateEvent {
+  AttentionRequestsUpdated = "attention_requests_updated",
   LoadStateChanged = "load_state_changed",
+  MessageReactionsUpdated = "message_reactions_updated",
   MessageThreadUpdated = "message_thread_updated",
+  OptimisticMessageWithdrawn = "optimistic_message_withdrawn",
+  PromptAnswered = "prompt_answered",
   QueuedMessagesUpdated = "queued_messages_updated",
   SessionMetadataUpdated = "metadata_updated",
   SessionRegistered = "registered",

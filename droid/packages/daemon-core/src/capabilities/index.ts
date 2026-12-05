@@ -5,5 +5,4 @@ export { createDroidCapability } from './droid/capability';
 export { createManagementCapability } from './management/capability';
 export { createRelayCapability } from './relay/capability';
 export { createSettingsCapability } from './settings/capability';
-export { createSoftwareFactoryCapability } from './software-factory/capability';
 export { createTerminalCapability } from './terminal/capability';

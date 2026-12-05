@@ -4,6 +4,7 @@
 export enum AutoDeleteExemption {
   OtherOrganizationSession = "other_organization_session",
   PinnedSession = "pinned_session",
+  SessionRecordUnreadable = "session_record_unreadable",
 }
 
 export enum EphemeralProvenanceGap {

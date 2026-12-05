@@ -3,7 +3,7 @@
 export { createDroidCapability } from './capabilities/droid/capability';
 export { createManagementCapability } from './capabilities/management/capability';
 export { createSettingsCapability } from './capabilities/settings/capability';
-export { createSoftwareFactoryCapability } from './capabilities/software-factory/capability';
+export { getSessionHostLockDir } from './droid/SessionHostLock';
 export { createDaemonRequestCore } from './server/core/createDaemonRequestCore';
 export { DaemonIpcConnectionServer } from './server/ipc/ipc-connection-server';
 export { SameProcessTransport } from './server/same-process/SameProcessTransport';

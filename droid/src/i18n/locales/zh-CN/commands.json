@@ -9,6 +9,9 @@
     "computer": "计算机",
     "provider": "提供商",
     "id": "ID",
+    "environment": "环境",
+    "scope": "范围",
+    "launchable": "可启动",
     "plugin": "插件",
     "version": "版本",
     "marketplace": "市场",
@@ -23,8 +26,8 @@
   "worktreeDirDeprecated": "--worktree-dir 已弃用。工作树会创建在单一的托管根目录下；请在 ~/.factory/settings.json 中设置 worktreeDirectory，或使用 Factory 桌面应用中的 Settings > Worktrees > Worktree Settings > Worktree Directory。",
   "worktreeIsolationGuidance": "如需改为创建隔离分支，请使用不带参数的 --worktree。",
   "descriptions": {
-    "droidMain": "Droid - Factory 的 AI 编程助手",
     "account": "在浏览器中打开 Factory 账户",
+    "answer": "回答待答复的问题",
     "archive": "归档当前会话（继续对话或在 /sessions 中取消归档即可找回）",
     "automations": "管理本地定时自动化",
     "billing": "在浏览器中打开 Factory 账单页面",
@@ -33,7 +36,8 @@
     "bug": "上传会话数据和日志到 Factory 以创建错误报告",
     "clear": "清除对话上下文，保留当前模型和自主级别",
     "commandsManager": "管理自定义斜杠命令",
-    "compact": "在当前会话中压缩。可添加指令自定义摘要（别名：compact）",
+    "compact": "在当前会话中压缩。可添加指令自定义摘要（别名：compress）",
+    "compress": "/compact 的别名",
     "context": "显示上下文窗口使用情况估算",
     "copy": "打开选择器以复制提示、回复、对话范围或会话 ID",
     "cost": "显示当前会话的额度使用统计",
@@ -78,8 +82,9 @@
     "terminalSetup": "配置多行输入键绑定（tmux、VS Code、Cursor、Windsurf、Windows Terminal）",
     "tree": "浏览会话分叉树",
     "update": "检查并安装 Droid CLI 更新",
+    "tui": "在滚动回看显示和全屏显示之间切换",
     "vim": "切换聊天输入的 Vim 键绑定",
-    "workstreams": "进入、管理和恢复 Workstream（别名：missions）",
+    "workstreams": "进入、管理和恢复 Workstream（测试版；别名：missions）",
     "customerAccount": "显示账户信息"
   },
   "help": {
@@ -101,12 +106,16 @@
   "update": {
     "description": "检查并安装Droid更新",
     "autoUpdateNotAvailable": "环境或构建配置已禁用自动更新。",
+    "administratorDistributed": "此部署环境已关闭自动更新。Droid 更新由您的管理员分发。",
+    "noApprovedRelease": "您所在的部署环境尚未发布获准的 Droid 版本。",
     "runNpmUpdate": "如果通过 npm 安装，请运行：npm update -g @factory/cli",
     "cannotDetermineVersion": "无法确定当前版本。开发模式下不支持更新。",
     "title": "Droid 更新",
     "currentVersion": "当前版本: {{version}}",
     "manualUpdateHint": "您可以通过运行以下命令手动更新:",
+    "customerPremUpdateHint": "请联系您的 Factory 管理员，由其将 Droid 更新至获准用于您所在部署环境的版本。",
     "downloading": "  [1/3] 正在下载版本 {{version}}...",
+    "downloadingFallback": "  [1/3] 较小的更新包无法安装，正在下载版本 {{version}} 的完整安装包...",
     "downloadProgress": "{{downloadedMB, number}} / {{totalMB, number}} MB（{{percentage, number}}%）",
     "downloadProgressUnknownTotal": "{{downloadedMB, number}} MB",
     "verifying": "  [2/3] 正在验证校验和...",
@@ -122,9 +131,8 @@
     "updatingToVersion": "正在更新到版本 {{version}}...",
     "updatingFromTo": "更新: {{from}} → {{to}}",
     "successfullyUpdated": "✓ 成功更新到版本 {{version}}！",
-    "updateStaged": "✓ {{version}} 的更新已准备就绪！",
-    "appliedOnNextLaunch": "更新将在下次启动时应用。",
     "updateSkipped": "{{version}} 的更新已跳过。",
+    "updateInProgress": "另一个更新正在进行中，请在其完成后重试。",
     "updateFailed": "更新失败。请查看上方的错误信息。",
     "updateFailedWithMessage": "更新失败: {{message}}"
   },
@@ -134,6 +142,19 @@
       "provisioning": "配置中",
       "error": "错误",
       "unknown": "未知"
+    },
+    "environmentStatus": {
+      "building": "构建中",
+      "ready": "就绪",
+      "failed": "失败"
+    },
+    "environmentScope": {
+      "user": "用户",
+      "organization": "组织"
+    },
+    "launchable": {
+      "yes": "是",
+      "no": "否"
     },
     "description": "管理 Remote Control 注册",
     "registerDescription": "注册此机器以使用 Remote Control",
@@ -149,8 +170,12 @@
     "failedToRegister": "注册失败: {{message}}",
     "registerVerifyFailed": "无法验证现有计算机注册 {{id}}。请重试。",
     "noComputers": "没有已注册的计算机。\n运行 'droid computer register' 来注册此机器。",
+    "noServiceAccountComputers": "服务账号“{{name}}”没有已注册的计算机。",
     "thisMachine": "（本机）",
-    "failedToList": "列出失败: {{message}}",
+    "environmentsHeading": "Factory Environments：",
+    "environmentsHeadingServiceAccount": "服务账号“{{name}}”可启动的 Factory Environments：",
+    "environmentsUnavailable": "无法列出 Factory Environments（{{error}}）。",
+    "environmentsUnavailableWithStatus": "无法列出 Factory Environments（HTTP {{status}}：{{error}}）。",
     "noComputerRegistered": "此机器上没有已注册的计算机。",
     "removed": "已永久删除计算机 ({{id}})",
     "removedNamed": "已永久删除计算机 \"{{name}}\" ({{id}})",
@@ -181,13 +206,15 @@
     "fetchingComputerInfo": "正在获取计算机信息...",
     "computerNotFound": "未找到计算机 \"{{name}}\"。",
     "computerNotReady": "计算机 \"{{name}}\" 尚未就绪。请等待配置完成。",
-    "connectingTo": "正在连接到 {{name}}...",
-    "connected": "已连接",
+    "wakingComputer": "正在唤醒 {{name}}...",
+    "connectingToDaemon": "正在连接到 {{name}} 上的守护进程...",
+    "installingSshKey": "正在安装 SSH 密钥...",
+    "openingTunnel": "正在打开中继隧道...",
+    "waitingForSshHandshake": "中继已连接；正在等待 SSH 握手...",
     "connectionFailed": "SSH连接失败: {{message}}",
     "webSocketError": "WebSocket 错误: {{message}}"
   },
   "portForward": {
-    "description": "将本地端口转发到中继计算机",
     "forwarding": "正在从 {{address}}:{{local}} 转发到 {{remote}}",
     "invalidMapping": "无效的端口映射 \"{{mapping}}\"。请使用 LOCAL:REMOTE、REMOTE 或 :REMOTE。",
     "shuttingDown": "正在停止端口转发",
@@ -206,6 +233,8 @@
     "relay": "  中继: {{url}} (计算机ID: {{id}})",
     "relayNamed": "  中继: {{url}} (计算机: {{name}}, ID: {{id}})",
     "remoteAccessRelayUrlRequired": "已请求 Remote Control，但无法解析此计算机的中继 URL。",
+    "remoteAccessWaitingForCredential": "没有可用的 Factory 凭据。请运行 droid 并使用 /login 登录，或将 FACTORY_API_KEY 设置为有效的 API 密钥。退出前等待 {{seconds}} 秒，以免服务管理器在短时间内反复重启 Remote Control。",
+    "remoteAccessWaitingForAcceptedCredential": "Factory 拒绝了此凭据，重试也不会改变结果。请运行 droid 并使用 /login 重新登录，或将此主机使用的 API 密钥替换为有效密钥。退出前等待 {{seconds}} 秒，以免服务管理器在短时间内反复重启 Remote Control。",
     "remoteAccessRegistrationRequired": "Remote Control 需要一台已注册的计算机。请先运行 `droid computer register`。",
     "relayAuthCredentialRequired": "无法获取用于中继认证的凭证",
     "relayConfigResolutionFailed": "无法解析用于 Remote Control 的中继配置",
@@ -222,13 +251,18 @@
   "loop": {
     "usage": "用法: /loop <interval> <prompt>, /loop stop, 或 /loop status",
     "disabled": "/loop 暂时不可用。",
-    "remoteUnavailable": "/loop 在远程机器上不可用，因为计划运行无法可靠触发。",
+    "workspaceSandboxUnavailable": "/loop 在工作区沙盒中不可用，因为无法为计划运行唤醒沙盒。",
     "noActiveSession": "没有活动会话。",
     "stopped": "循环已停止。",
+    "notFound": "未停止任何循环。此会话中没有匹配的循环。",
+    "ambiguousStop": "未停止任何循环。此会话中有多个循环。请使用 /loop stop <id> 或 /loop stop all；可用 /loop list 查看 ID。",
+    "goal": "{{id}} · 目标 · 已使用 {{continuations}} 次继续执行机会（上限 {{maxContinuations}} 次） · {{prompt}}",
     "scheduled": {
-      "base": "已按 {{cadence}} 安排循环。仅在此会话打开期间运行。",
-      "withNextRun": "已按 {{cadence}} 安排循环。下次运行时间：{{nextRun}}。仅在此会话打开期间运行。",
-      "withCountdown": "已按 {{cadence}} 安排循环。下次运行时间：{{nextRun}}（{{countdown}}）。仅在此会话打开期间运行。"
+      "base": "已按 {{cadence}} 安排循环。{{lifetime}}",
+      "withNextRun": "已按 {{cadence}} 安排循环。下次运行时间：{{nextRun}}。{{lifetime}}",
+      "withCountdown": "已按 {{cadence}} 安排循环。下次运行时间：{{nextRun}}（{{countdown}}）。{{lifetime}}",
+      "whileOpen": "仅在此会话打开期间运行。",
+      "untilExpired": "它会在此会话的计算机上持续运行最多 {{days}} 天，除非您提前用 /loop stop 停止它，并会在每次运行时唤醒该计算机。"
     },
     "leaveWarning": {
       "single": "循环仅限于此会话。只要会话在后台保持打开，循环就会继续运行；如不需要，请暂停或停止它。{{repeatInstruction}}",
@@ -318,6 +352,8 @@
       "helpBrowse": "↑/↓ 选择 · Enter 打开 · Esc 关闭",
       "helpPaused": "↑/↓ 选择 · Enter 详情 · Esc 返回",
       "helpDetail": "↑/↓ 选择运行 · Enter 打开会话 · p 暂停/恢复 · Esc 返回",
+      "helpTimer": "p 暂停/恢复 · d 停止 · Esc 返回",
+      "timerUnavailable": "此循环已不可用。",
       "helpSchedule": "←/→ 切换 · ↑/↓ 移动 · Enter 下一项 · Esc 返回",
       "helpCreate": "↑/↓ 移动 · Enter 下一项/创建 · Esc 返回",
       "helpGuidance": "↑/↓ 移动 · Enter 下一项 · ⇧Enter 换行 · Esc 返回",
@@ -366,6 +402,11 @@
     "errorDuringExecution": "Droid 执行期间出错: {{message}}",
     "mcpStartFailed": "[exec] MCP 启动失败；继续执行（无MCP工具）: {{message}}"
   },
+  "tui": {
+    "requiresTerminal": "droid 交互模式需要终端，但 stdin 不是终端。\n  • 通过 SSH 使用时，请添加 -t 以分配终端：ssh -t <host> droid\n  • 如需在没有终端的情况下运行提示词，请使用 droid exec：droid exec \"<prompt>\"",
+    "mintty": "  • 在 Git Bash 中，除非启用了伪控制台支持，否则 mintty 传给 droid 的是管道而不是终端。请改在 Windows Terminal 中运行 droid。",
+    "notACommand": "  • \"{{word}}\" 不是 droid 命令，因此被当作提示词读取。运行 droid --help 查看命令列表。"
+  },
   "mcp": {
     "description": "管理MCP服务器",
     "addDescription": "添加新的MCP服务器",
@@ -400,6 +441,7 @@
       "authHint": "部分服务器需要认证。请运行 droid mcp auth，或启动 droid 后运行 /mcp。",
       "disabled": "已禁用",
       "blockedByPolicy": "已被策略阻止",
+      "vaultReconnect": "请在网页上重新连接此服务器，或在此处使用 /mcp 登录。",
       "sources": {
         "org": "组织",
         "runtime": "运行时",
@@ -417,6 +459,7 @@
       "envOnlyStdio": "--env 选项仅适用于 stdio 服务器。",
       "headerOnlyHttp": "--header 选项仅适用于远程 HTTP/SSE 服务器。",
       "serverAlreadyExists": "服务器「{{name}}」已存在，配置如下:\n{{configDetails}}\n\n要覆盖此配置，请先删除现有服务器: /mcp remove {{name}}",
+      "nameUsedByOrg": "组织 MCP 服务器已使用名称「{{name}}」。",
       "configTypeHttp": "  类型: http\n  URL: {{url}}\n  请求头: {{headers}}\n  已禁用: {{disabled}}",
       "configTypeSse": "  类型: sse\n  URL: {{url}}\n  请求头: {{headers}}\n  已禁用: {{disabled}}",
       "configTypeStdio": "  类型: stdio\n  命令: {{command}}\n  参数: {{args}}\n  环境变量: {{env}}\n  已禁用: {{disabled}}",
@@ -436,6 +479,7 @@
       "cannotRemoveOrg": "无法删除组织 MCP 服务器「{{name}}」。",
       "cannotRemoveManaged": "无法删除托管 MCP 服务器「{{name}}」。",
       "removed": "已删除 MCP 服务器 {{name}}",
+      "removedHiddenByOrg": "已删除您的 MCP 服务器条目 {{name}}。组织 MCP 服务器 {{orgName}} 仍使用此名称。",
       "removeError": "删除 MCP 服务器出错: {{message}}",
       "noRemovableServers": "未配置可移除的个人 MCP 服务器。",
       "selectHeading": "请选择要移除的 MCP 服务器:",
@@ -473,15 +517,6 @@
       "cleared": "已清除 {{name}} 的认证。",
       "clearError": "清除认证出错: {{message}}"
     },
-    "toggle": {
-      "orgReadOnly_one": "服务器 {{servers}} 由组织管理，无法修改。",
-      "orgReadOnly_other": "服务器 {{servers}} 由组织管理，无法修改。",
-      "notFound_one": "在配置中未找到服务器 {{servers}}。",
-      "notFound_other": "在配置中未找到服务器 {{servers}}。",
-      "unableToToggle": "无法{{action}}服务器。未找到: {{notFound}}。组织管理: {{orgManaged}}。",
-      "enableError": "启用 MCP 服务器出错: {{message}}",
-      "disableError": "禁用 MCP 服务器出错: {{message}}"
-    },
     "views": {
       "typeHttp": "HTTP",
       "typeSse": "SSE",
@@ -494,7 +529,6 @@
     }
   },
   "wikiUpload": {
-    "description": "将Wiki文档上传到Factory",
     "errorPrefix": "错误: {{message}}",
     "dirNotExist": "Wiki目录不存在: {{path}}",
     "notADirectory": "路径不是目录: {{path}}",
@@ -528,11 +562,9 @@
     "videoReuseFailed": "复用之前运行的视频失败：{{status}} {{body}}",
     "videoReuseCreated": "已使用复用的视频创建 wiki 运行：{{runId}}",
     "videoReuseVerified": "已验证复用视频的播放 URL。",
-    "videoReuseVerifyFailed": "视频复用验证失败：{{reason}}",
-    "videoHelpAfter": "自动发现的资源：\n  <wikiDir>/video/overview.mp4 — 可选的视频概览，video/mp4，最大 100 MB。存在时通过预签名 S3 URL 上传。"
+    "videoReuseVerifyFailed": "视频复用验证失败：{{reason}}"
   },
   "wikiRead": {
-    "description": "从 Factory 读取 Wiki 文档",
     "errorPrefix": "错误: {{message}}",
     "missingIdentifier": "必须提供 --repo-url 或 --wiki-run-id。",
     "authFailed": "认证或授权失败。请登录后重试。",
@@ -546,7 +578,6 @@
     "treeHeader": "Wiki {{wikiRunId}}（{{pageCount}} 个页面）"
   },
   "wikiSearch": {
-    "description": "从 Factory 搜索 Wiki 文档",
     "errorPrefix": "错误: {{message}}",
     "missingIdentifier": "必须提供 --repo-url 或 --wiki-run-id。",
     "invalidLimit": "无效的 limit 值。必须为正整数。",
@@ -579,6 +610,8 @@
     "worktreeWithCwd": "无效标志：--worktree 和 --cwd 不能一起使用。",
     "forkUnsupportedProtocolMode": "无效标志：--fork 不支持与 --input-format stream-jsonrpc、--output-format acp 或 --output-format acp-daemon 一起使用。",
     "oneShotStreamJsonRpcUnsupportedFlag": "无效标志：{{flag}} 不支持与一次性的 --output-format stream-jsonrpc 一起使用。请改用 --output-format stream-json，或使用 --input-format stream-jsonrpc 驱动会话。",
+    "workstreamUnsupportedFlag": "无效标志：--workstream 不能与 {{flag}} 一起使用。",
+    "workstreamRequiresHighAutonomy": "无效标志：--workstream 需要 --auto high 或 --skip-permissions-unsafe。没有人能回应其智能体的权限请求。",
     "toolSelectionConflict": "工具选择无效：固定工具集和要移除的工具不能同时使用。",
     "invalidAutoValue": "无效的 --auto 值。允许的值: low, medium, high。",
     "unsupportedReasoningEffort": "提供了不支持的推理强度",
@@ -672,12 +705,17 @@
     "gitNotFound": "❌ 无法运行 git。请确认已安装 git 且其位于 PATH 中，然后重启 Droid。",
     "gitTimedOut": "❌ 读取仓库远程地址时 git 未及时响应。请重试。",
     "startingEvaluation": "📊 正在开始智能体就绪评估: {{url}}",
-    "uploadNoticeAsk": "在将报告上传到 Factory 之前，系统会请您确认。报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。已上传的报告对您的组织可见：{{url}}。",
-    "uploadNoticeAlways": "评估完成后，报告（各项标准的评分、可能提及文件路径或代码细节的理由以及应用描述）将上传到 Factory，并对您的组织可见：{{url}}。",
+    "uploadNoticeAsk": "在将报告上传到 Factory 之前，系统会请您确认。报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。报告默认设为私密，报告所有者、会话创建者以及通过已关联的 SCM 账户拥有仓库访问权限的组织成员可以查看。将报告共享给您的组织后，所有成员均可查看。请在此处查看报告：{{url}}。",
+    "uploadNoticeAlways": "评估完成后，报告（各项标准的评分、可能提及文件路径或代码细节的理由以及应用描述）将上传到 Factory。报告默认设为私密，报告所有者、会话创建者以及通过已关联的 SCM 账户拥有仓库访问权限的组织成员可以查看。将报告共享给您的组织后，所有成员均可查看。请在此处查看报告：{{url}}。",
     "uploadNoticeNever": "由于 readinessReportUpload 设置为 \"never\"，此报告不会上传到 Factory。",
+    "uploadNoticeConsentUnavailable": "此会话无法请您确认上传，因此此报告仅保留在本机，不会上传到 Factory。如需从此类会话上传报告，请将 readinessReportUpload 设置为 \"always\"。",
     "uploadNoticeAirgap": "已启用气隙模式，因此此报告仅保留在本机，不会上传到 Factory。",
     "uploadQuestionTopic": "上传",
-    "uploadQuestion": "是否将 {{repoUrl}} 的 Agent Readiness 报告上传到 Factory？报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。已上传的报告对您的组织可见：{{url}}。",
+    "uploadQuestion": "是否将 {{repoUrl}} 的 Agent Readiness 报告上传到 Factory？报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。报告默认设为私密，报告所有者、会话创建者以及通过已关联的 SCM 账户拥有仓库访问权限的组织成员可以查看。将报告共享给您的组织后，所有成员均可查看。请在此处查看报告：{{url}}。",
+    "uploadNoticeAskPrem": "在将报告上传到所选 Prem 部署之前，系统会请您确认。报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。",
+    "uploadNoticeAlwaysPrem": "评估完成后，报告（各项标准的评分、可能提及文件路径或代码细节的理由以及应用描述）将上传到所选 Prem 部署。未配置仪表板链接。",
+    "uploadQuestionPrem": "是否将 {{repoUrl}} 的 Agent Readiness 报告上传到所选 Prem 部署？报告包含各项标准的评分、理由（可能提及文件路径或代码细节）以及应用描述。",
+    "uploadOptionUploadPrem": "上传到所选 Prem 部署",
     "uploadOptionUpload": "上传到 Factory",
     "uploadOptionDecline": "不上传",
     "noReportFound": "❌ 未找到此仓库的先前就绪报告。请先运行 /readiness-report。",
@@ -687,7 +725,6 @@
     "unavailableForDeployment": "此部署不支持此命令或操作。",
     "errorOpeningDroidsMenu": "打开Droid菜单时出错",
     "droidsNotAvailable": "此上下文中Droid菜单不可用。自定义Droid功能即将推出！",
-    "noSessionsFound": "未找到会话。开始对话以创建会话。",
     "sessionSelectorNotAvailable": "此上下文中会话选择器不可用。",
     "errorLoadingSessions": "加载会话时出错",
     "errorLoadingSessionsDiskFull": "磁盘已满，部分会话可能缺失。请释放空间后重试。",
@@ -709,7 +746,7 @@
       "warning": {
         "new": "当前对话结束并开始新会话（模型和自主级别重置为默认值）。",
         "clear": "当前对话上下文将被清除。",
-        "compress": "对话将在当前会话中压缩为摘要。",
+        "compact": "对话将在当前会话中压缩为摘要。",
         "rewindConversation": "对话将回退到您接下来选择的较早节点。",
         "cwd": "会话工作目录将更改，守护进程子进程将重启。",
         "logout": "您将从 Factory 注销，当前会话将结束。"
@@ -739,12 +776,10 @@
     "errorLinkingWork": "关联工作项时出错: {{message}}",
     "alreadyInMission": "已在Mission模式中。",
     "enteredMission": "已进入Mission模式。",
-    "missionNotActive": "Mission模式未激活。",
     "exitedMission": "已退出Mission模式。",
     "errorExitingMission": "退出任务模式时出错",
     "forkNotAvailable": "此上下文中无法复刻。",
     "sessionForked": "本会话已在 {{sessionId}} 处复刻。\n您仍在原会话中。使用以下命令恢复复刻的会话：\ndroid --resume {{sessionId}}",
-    "remoteSessionForked": "本会话已在 {{machine}} 上的 {{sessionId}} 处复刻。\n您仍在原会话中。可从 Droids 视图打开复刻的会话。",
     "errorForking": "复刻会话时出错。",
     "btwNotAvailable": "此上下文中无法使用 /btw。",
     "btwError": "提交 /btw 问题时出错。",
@@ -753,13 +788,12 @@
     "errorOpeningReview": "打开审查流程时出错",
     "errorSharingSession": "共享会话时出错: {{message}}",
     "errorUpdatingFavorite": "更新收藏状态时出错",
-    "missionNotAvailable": "/mission 命令不可用。",
-    "notLoggedIn": "当前未登录。",
     "loggedOut": "✓ 已成功从Factory登出",
+    "loggedOutStillSignedInViaKey": "您仍通过 FACTORY_API_KEY 保持认证。/logout 仅移除已保存的登录信息。",
+    "loggedOutStillSignedInAirgap": "已启用气隙模式，因此您仍处于登录状态。/logout 仅移除已保存的登录信息。",
     "errorLoadingSettings": "加载设置时出错",
     "fetchingReadinessReport": "🔍 正在获取最新就绪报告...",
     "readinessReportFetched": "✅ 报告获取成功",
-    "errorOpeningMcpManager": "打开MCP管理器时出错",
     "authenticatingWith": "正在与 {{name}} 认证...",
     "addedMcpServer": "已添加MCP服务器 {{name}}",
     "removedMcpServer": "已移除MCP服务器 {{name}}",
@@ -767,24 +801,20 @@
     "customCommandRunning": "/{{name}} 正在运行",
     "running": "正在运行: {{command}}",
     "errorExecutingCommand": "执行命令时出错: {{error}}",
-    "errorLoadingSession": "加载会话时出错",
     "errorArchivingSession": "归档会话时出错",
     "errorRestoringSession": "恢复会话时出错",
+    "missionComputerDeleted": "此任务的计算机已被删除，因此无法在此处恢复此任务。其历史记录可在应用中只读查看：{{url}}",
     "sessionArchived": "✓ 会话已归档。仍可继续使用——发送新消息即可取消归档。",
     "archiveNothingToArchive": "还没有可归档的内容。请先开始对话。",
     "archiveAlreadyArchived": "此会话已归档。发送消息即可取消归档，或使用 /sessions 的“已归档”标签页。",
     "archiveNotAvailable": "此处无法归档。",
     "errorLoadingMission": "加载任务时出错",
-    "hookAborted": "钩子已中止: {{reason}}",
-    "stopHook": "停止钩子: {{reason}}",
-    "agentAborted": "智能体已中止: {{message}}",
     "account": {
       "title": "账户",
       "deployment": "部署环境：{{value}}",
       "status": "状态：{{value}}",
       "airgap": "气隙模式",
       "userId": "用户 ID：{{value}}",
-      "email": "邮箱：{{value}}",
       "organization": "组织：{{value}}",
       "organizationNotSelected": "未选择",
       "signInHint": "运行 /login 以登录。",
@@ -849,12 +879,10 @@
       "emptyAssistant": "（无回复）"
     },
     "compact": {
+      "commandUnavailable": "压缩期间无法运行此命令。草稿已保留，请在压缩完成后重新提交。",
       "notAvailable": "压缩命令目前仅在交互式TUI中可用。"
     },
     "diagnostics": {
-      "noFailures": "未发现诊断问题。",
-      "issuesDetected_one": "检测到 {{count}} 个配置问题。在交互模式下运行 /diagnostics 查看详情。",
-      "issuesDetected_other": "检测到 {{count}} 个配置问题。在交互模式下运行 /diagnostics 查看详情。",
       "failed": "运行诊断失败。请查看日志了解详情。"
     },
     "limits": {
@@ -863,20 +891,26 @@
     "login": {
       "notAvailable": "此上下文中登录选择器不可用。"
     },
-    "installGithubApp": {
-      "notAvailable": "此上下文中安装GitHub App流程不可用。功能即将推出！",
-      "error": "打开安装GitHub App流程时出错"
-    },
-    "installQa": {
-      "starting": "正在为此项目设置自动QA。正在扫描代码库...",
-      "disabled": "/install-qa 命令尚不可用。它目前处于功能标志控制下。"
-    },
     "rewind": {
       "notAvailable": "此上下文中回退菜单不可用。"
     },
     "tree": {
       "notAvailable": "当前上下文中无法使用会话树。",
       "empty": "暂无可显示的会话树。"
+    },
+    "tui": {
+      "fullscreen": "已开启全屏显示。拖动即可复制，点击工具调用即可展开。/tui scrollback 可切换回去。",
+      "scrollback": "已开启滚动回看显示。/tui fullscreen 可切换回去。",
+      "alreadyFullscreen": "当前已是全屏显示。",
+      "alreadyScrollback": "当前已是滚动回看显示。",
+      "usage": "用法：/tui fullscreen 或 /tui scrollback",
+      "scrollbackDescription": "将聊天输出到终端历史记录中，由终端负责滚动和复制。",
+      "fullscreenDescription": "输入框固定在屏幕上，可用鼠标滚动、点击和复制。",
+      "unavailable": "全屏显示暂不可用，本会话使用滚动回看显示。",
+      "mouseDisabled": "全屏显示需要鼠标，而 FACTORY_DISABLE_MOUSE 已将其关闭，因此 droid 保持滚动回看显示。",
+      "noMouse": "全屏显示需要鼠标，而此终端无法报告鼠标操作，因此 droid 保持滚动回看显示。",
+      "mouseDisabledAtLaunch": "全屏显示需要鼠标，而 FACTORY_DISABLE_MOUSE 已将其关闭，因此本会话使用滚动回看显示。",
+      "noMouseAtLaunch": "全屏显示需要鼠标，而此终端无法报告鼠标操作，因此本会话使用滚动回看显示。"
     },
     "vim": {
       "enabled": "已启用 Vim 键绑定。按 Esc 进入 NORMAL 模式，按 i 进入 INSERT 模式。",
@@ -928,15 +962,9 @@
     "skills": {
       "activated": "技能 \"{{name}}\" 已激活"
     },
-    "squad": {
-      "disabled": "您的组织尚未启用 Squad Mode。",
-      "notAvailable": "此上下文中无法使用 Squad Mode。"
-    },
     "hooksNotAvailable": "此上下文中钩子管理器不可用。",
     "noActiveSession": "未找到活跃的会话。请先开始一个会话。",
-    "cannotExitMission": "无法退出Mission模式: 此会话已提交了任务提案。任务期间Mission模式已锁定。",
     "noActiveSessionToRename": "没有可重命名的活跃会话。请先开始对话。",
-    "missionsNotAvailable": "/missions 命令不可用。",
     "missionsPickerNotAvailable": "此上下文中 Workstream 与任务选择器不可用。",
     "modelNotAvailable": "此上下文中模型选择器不可用。",
     "noActiveSessionToFavorite": "没有可收藏的活跃会话。请先开始对话。",
@@ -946,12 +974,12 @@
     "shareRequiresCloudSync": "会话共享需要启用云同步。请在 /settings 中启用。",
     "shareRemoteNotSynced": "此 Droid 在 {{machine}} 上的会话未同步到云端，因此无法共享。请在 {{machine}} 上启用会话内容同步。",
     "remoteDroidCwdUnknown": "此 Droid 在 {{machine}} 上的文件夹尚未确定。请在其加载完成后重试。",
+    "sessionCwdUnknown": "此会话的文件夹尚未确定。请在其加载完成后重试。",
     "urlCopied": "URL 已复制到剪贴板",
     "sessionShared": "会话已与您的组织共享\n{{url}}{{clipboardStatus}}",
-    "missionRequiresOrchestrator": "Mission Control 仅在编排器会话中可用。请运行 /missions 并选择 + 新任务。",
-    "missionControlNotAvailable": "此上下文中 Mission Control 不可用。",
     "logoutError": "登出时发生错误。请重试。",
-    "settingsNotAvailable": "此上下文中设置选择器不可用。"
+    "settingsNotAvailable": "此上下文中设置选择器不可用。",
+    "answerNonePending": "没有待回答的问题。"
   },
   "stats": {
     "periodHelp": {

@@ -2,5 +2,8 @@
 
 export { getSandboxEnvironmentLaunchSource, isSandboxEnvironmentLaunchable } from '../../../droid-sdk-core/src/environments/utils';
 export { buildComputerByHostId, getComputerConnectionInfo, getComputerStartFolder, getComputerTemplateId, getDefaultComputerWorkingDirectory, isByomProvider } from './connection';
+export { decodeEnvironmentSetupTag } from './environments';
 export { buildEnvFileContent } from './provisioning';
+export { assertCustomerRelayUrl } from './relay-config';
+export { getRepositoryIdentity } from './repos';
 export { buildTemplateComputerName, isValidLocalhostPort, normalizeComputerName, pickAvailableComputerName, tryNormalizeComputerName, validateComputerName } from './validation';

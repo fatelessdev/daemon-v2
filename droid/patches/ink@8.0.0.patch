@@ -1,5 +1,5 @@
 diff --git a/build/colorize.js b/build/colorize.js
-index 21951f05..e7a1ff64 100644
+index 21951f052..e7a1ff642 100644
 --- a/build/colorize.js
 +++ b/build/colorize.js
 @@ -1,4 +1,7 @@
@@ -11,7 +11,7 @@ index 21951f05..e7a1ff64 100644
  const ansiRegex = /^ansi256\(\s?(?<value>\d+)\s?\)$/;
  const isNamedColor = (color) => foregroundColorNames.includes(color);
 diff --git a/build/components/App.js b/build/components/App.js
-index fbb25985..a3eb2b74 100644
+index fbb259854..a3eb2b743 100644
 --- a/build/components/App.js
 +++ b/build/components/App.js
 @@ -27,7 +27,7 @@ const uniqueFocusables = (focusables) => {
@@ -34,7 +34,7 @@ index fbb25985..a3eb2b74 100644
          stderr,
          write: writeToStderr,
 diff --git a/build/components/StdoutContext.js b/build/components/StdoutContext.js
-index daf29bdd..555e96bc 100644
+index daf29bdd5..555e96bc9 100644
 --- a/build/components/StdoutContext.js
 +++ b/build/components/StdoutContext.js
 @@ -7,6 +7,7 @@ import { createContext } from 'react';
@@ -46,7 +46,7 @@ index daf29bdd..555e96bc 100644
  StdoutContext.displayName = 'InternalStdoutContext';
  export default StdoutContext;
 diff --git a/build/index.js b/build/index.js
-index cc849f0d..49c0ff86 100644
+index cc849f0d5..a18d34488 100644
 --- a/build/index.js
 +++ b/build/index.js
 @@ -1,3 +1,15 @@
@@ -65,11 +65,12 @@ index cc849f0d..49c0ff86 100644
  export { default as render } from './render.js';
  export { default as renderToString } from './render-to-string.js';
  export { default as Box } from './components/Box.js';
-@@ -20,5 +32,16 @@ export { default as useAnimation } from './hooks/use-animation.js';
+@@ -20,5 +32,17 @@ export { default as useAnimation } from './hooks/use-animation.js';
  export { default as useWindowSize } from './hooks/use-window-size.js';
  export { default as useBoxMetrics } from './hooks/use-box-metrics.js';
  export { default as measureElement } from './measure-element.js';
-+export { setColorLevel } from './colorize.js';
++export { default as wrapText } from './wrap-text.js';
++export { setColorLevel, default as colorize } from './colorize.js';
  export { kittyFlags, kittyModifiers } from './kitty-keyboard.js';
 +export const getFactoryInkCacheStats = () => ({
 +    measureText: getMeasureTextCacheStats(),
@@ -84,7 +85,7 @@ index cc849f0d..49c0ff86 100644
  //# sourceMappingURL=index.js.map
 \ No newline at end of file
 diff --git a/build/ink.js b/build/ink.js
-index 550cdf00..bd90ee99 100644
+index 550cdf00d..01dac7871 100644
 --- a/build/ink.js
 +++ b/build/ink.js
 @@ -9,7 +9,7 @@ import patchConsole from 'patch-console';
@@ -225,22 +226,26 @@ index 550cdf00..bd90ee99 100644
      fullStaticOutput;
      // Whether any <Static> output has been written. The final unmount render is skipped once it has, since rendering again would duplicate <Static> children on exit (#397).
      hasRenderedStaticOutput;
-@@ -118,6 +149,14 @@ export default class Ink {
+@@ -118,6 +149,18 @@ export default class Ink {
      unsubscribeResize;
      throttledOnRender;
      hasPendingThrottledRender = false;
 +    // Armed by resized(); the next onRender consumes it with a deterministic
 +    // viewport repaint instead of a cursor-relative diff.
 +    viewportRepaintPending = false;
-+    // Armed by a Static reset; the next frame, which replays Static, disarms it.
-+    // Until then out-of-band writes leave their synchronized block open, so
-+    // the replacement's clear and its replay present as one update instead of
-+    // an empty screen for the frames between them.
-+    staticReplayPending = false;
++    // The size resized() read in the current batch of resize events, cleared
++    // once the batch has been dispatched.
++    resizeBatchSize;
++    // Out-of-band writes held since a Static reset; undefined when no reset
++    // awaits its frame. The frame that replays Static is one commit over the
++    // whole transcript, so a clear written ahead of it leaves the terminal
++    // empty for as long as the replay takes. The next frame writes these at
++    // the head of its synchronized block instead.
++    heldWrites;
      kittyProtocolEnabled = false;
      kittyFlags;
      finishKittyDetection;
-@@ -133,21 +172,15 @@ export default class Ink {
+@@ -133,21 +176,30 @@ export default class Ink {
      */
      isConcurrent;
      resized = () => {
@@ -253,7 +258,21 @@ index 550cdf00..bd90ee99 100644
 -            this.lastOutput = '';
 -            this.lastOutputToRender = '';
 -            this.lastOutputHeight = 0;
--        }
++        // Signals delivered together all read the size the last of them set,
++        // so they report one resize. A repeat would find that size committed
++        // and take it for an unseen width round trip: a vertical drag would
++        // repaint the whole viewport over the rows above a short frame.
++        const { columns, rows } = this.options.stdout;
++        const size = `${columns}x${rows}`;
++        if (size === this.resizeBatchSize) {
++            return;
++        }
++        if (this.resizeBatchSize === undefined) {
++            setImmediate(() => {
++                this.resizeBatchSize = undefined;
++            });
+         }
++        this.resizeBatchSize = size;
 +        // By the time this event arrives the emulator has already reflowed
 +        // the grid, so any cursor-relative cleanup computed from pre-resize
 +        // metrics is a guess about reflow semantics that differ across
@@ -268,7 +287,7 @@ index 550cdf00..bd90ee99 100644
      };
      resolveExitPromise = () => { };
      rejectExitPromise = () => { };
-@@ -192,6 +225,17 @@ export default class Ink {
+@@ -192,6 +244,17 @@ export default class Ink {
              ? this.lastOutput + '\n'
              : this.lastOutputToRender);
      };
@@ -280,13 +299,25 @@ index 550cdf00..bd90ee99 100644
 +        if (resetStaticOutput) {
 +            this.fullStaticOutput = '';
 +            this.hasRenderedStaticOutput = false;
-+            this.staticReplayPending = true;
++            this.heldWrites ??= '';
 +        }
 +    };
      calculateLayout = () => {
          const { yogaNode } = this.rootNode;
          // Calling exit() from an effect unmounts synchronously, so React's teardown commit can land after the root Yoga node is freed. There is nothing left to lay out.
-@@ -234,9 +278,17 @@ export default class Ink {
+@@ -222,6 +285,11 @@ export default class Ink {
+             }
+             return;
+         }
++        // A concurrent root renders in a scheduled task, so a resize repaint or a throttled render can run between a Static reset and the render that replays it. Written then, the held bytes would clear the screen ahead of the rows that replace them. The scheduled render draws its own frame from the cleared screen, so nothing is owed for this one.
++        if (this.heldWrites && !this.isUnmounting && this.hasPendingConcurrentWork()) {
++            this.viewportRepaintPending = false;
++            return;
++        }
+         if (this.nextRenderCommit) {
+             this.nextRenderCommit.resolve();
+             this.nextRenderCommit = undefined;
+@@ -234,9 +302,17 @@ export default class Ink {
          }
          const startTime = performance.now();
          const { output, outputHeight, staticOutput } = render(this.rootNode, this.isScreenReaderEnabled);
@@ -306,7 +337,7 @@ index 550cdf00..bd90ee99 100644
      };
      constructor(options) {
          autoBind(this);
-@@ -304,9 +356,6 @@ export default class Ink {
+@@ -304,9 +380,6 @@ export default class Ink {
          this.lastOutput = '';
          this.lastOutputToRender = '';
          this.lastOutputHeight = 0;
@@ -316,7 +347,7 @@ index 550cdf00..bd90ee99 100644
          this.fullStaticOutput = '';
          this.hasRenderedStaticOutput = false;
          // Use ConcurrentRoot for concurrent mode, LegacyRoot for legacy mode
-@@ -316,7 +365,7 @@ export default class Ink {
+@@ -316,16 +389,27 @@ export default class Ink {
          // Unmount when process exits
          this.unsubscribeExit = signalExit(this.unmount, { alwaysLast: false });
          this.setAlternateScreen(Boolean(options.alternateScreen));
@@ -325,18 +356,48 @@ index 550cdf00..bd90ee99 100644
              reconciler.injectIntoDevTools();
          }
          if (options.patchConsole) {
-@@ -338,6 +387,10 @@ export default class Ink {
+             this.patchConsole();
+         }
+         if (this.interactive) {
+-            options.stdout.on('resize', this.resized);
++            // A terminal reports every size change with SIGWINCH, but a TTY
++            // stream emits 'resize' only when the size it reads differs from
++            // the last one it read. Signals that land while the event loop is
++            // busy are read together, so a round trip (110x30 -> 111x29 ->
++            // 110x30) reads no change and emits nothing, though the emulator
++            // has reflowed the grid twice and moved the frame out from under
++            // the renderer's cursor-relative writes (CLI-4313). A terminal is
++            // repainted on the signal itself; other streams only have 'resize'.
++            const [resizeSource, resizeEvent] = options.stdout.isTTY
++                ? [process, 'SIGWINCH']
++                : [options.stdout, 'resize'];
++            resizeSource.on(resizeEvent, this.resized);
+             this.unsubscribeResize = () => {
+-                options.stdout.off('resize', this.resized);
++                resizeSource.off(resizeEvent, this.resized);
+             };
+         }
+         this.initKittyKeyboard();
+@@ -338,6 +422,8 @@ export default class Ink {
          void this.exitPromise.catch(noop);
      }
      renderFrame(output, outputHeight, staticOutput) {
-+        // Every frame path below ends the synchronized block a pending Static
-+        // replay left open.
-+        const closesStaticReplay = this.staticReplayPending;
-+        this.staticReplayPending = false;
++        const heldWrites = this.heldWrites;
++        this.heldWrites = undefined;
          // If <Static> output isn't empty, it means new children have been added to it
          const hasStaticOutput = staticOutput !== '';
          if (this.options.debug) {
-@@ -402,11 +455,9 @@ export default class Ink {
+@@ -365,6 +451,9 @@ export default class Ink {
+             if (shouldSync) {
+                 this.options.stdout.write(bsu);
+             }
++            if (heldWrites) {
++                this.options.stdout.write(heldWrites);
++            }
+             const terminalWidth = getWindowSize(this.options.stdout).columns;
+             const wrappedOutput = wrapAnsi(output, terminalWidth, {
+                 trim: false,
+@@ -402,11 +491,9 @@ export default class Ink {
          }
          if (hasStaticOutput) {
              this.hasRenderedStaticOutput = true;
@@ -346,16 +407,16 @@ index 550cdf00..bd90ee99 100644
 +            this.fullStaticOutput += staticOutput;
          }
 -        this.renderInteractiveFrame(output, outputHeight, hasStaticOutput ? staticOutput : '');
-+        this.renderInteractiveFrame(output, outputHeight, staticOutput, closesStaticReplay);
++        this.renderInteractiveFrame(output, outputHeight, staticOutput, heldWrites);
      }
      setAlternateScreen(isEnabled) {
          this.alternateScreen = this.resolveAlternateScreenOption(isEnabled, this.interactive);
-@@ -452,96 +503,145 @@ export default class Ink {
+@@ -452,96 +539,151 @@ export default class Ink {
          this.nextRenderCommit ??= Promise.withResolvers();
          return this.nextRenderCommit.promise;
      }
 -    renderInteractiveFrame(output, outputHeight, staticOutput) {
-+    renderInteractiveFrame(output, outputHeight, staticOutput, closesStaticReplay) {
++    renderInteractiveFrame(output, outputHeight, staticOutput, heldWrites) {
          const hasStaticOutput = staticOutput !== '';
 -        const isStdoutTty = Boolean(this.options.stdout.isTTY);
 -        // Detect fullscreen: output fills or exceeds terminal height.
@@ -376,14 +437,6 @@ index 550cdf00..bd90ee99 100644
 -        });
 -        this.lastTerminalHeight = viewportRows;
 -        if (!shouldClearTerminal &&
--            !hasStaticOutput &&
--            outputToRender === this.lastOutputToRender &&
--            !this.log.isCursorDirty()) {
--            return;
--        }
--        // Keep the committed cursor position when its component skips rendering.
--        this.log.setCursorPosition(this.cursorPosition);
--        if (shouldClearTerminal) {
 +        const { stdout } = this.options;
 +        const viewportRepaintPending = this.viewportRepaintPending;
 +        this.viewportRepaintPending = false;
@@ -402,55 +455,30 @@ index 550cdf00..bd90ee99 100644
 +                ? liveTailLines.join('\n')
 +                : undefined;
 +            const outputToRender = clippedOutput ?? output + '\n';
-             const shouldSync = this.shouldSync();
-             if (shouldSync) {
--                this.options.stdout.write(bsu);
--            }
--            // On the primary screen, erase only the previous frame. Everything above it, whether <Static> output, console writes or the shell's own history, is left where the terminal put it, so nothing needs to be replayed there. Replaying `fullStaticOutput` used to restore what `clearTerminal` wiped; with scrollback preserved it only stamps another copy of every <Static> line into history on each full clear. New <Static> output from this frame is still written once, ahead of the frame.
--            if (this.alternateScreen) {
--                // The alternate screen has no scrollback, so whatever the full clear erases or an overflowing frame pushed off the top is gone for good. Replay the accumulated static output, which already includes this frame's new items, ahead of the frame.
--                this.options.stdout.write(homeAndEraseDown + this.fullStaticOutput + outputToRender);
++            const shouldSync = this.shouldSync();
++            if (shouldSync) {
 +                stdout.write(bsu);
-             }
--            else if (this.lastOutputHeight >= viewportRows) {
--                // The previous frame filled the viewport, so erasing the viewport erases exactly that frame. The absolute sequence also sidesteps the cursor-relative erase that Windows consoles desynchronize (#969).
--                //
--                // When the terminal just lost rows while a useCursor() position was active, the real cursor sat above the bottom of the output, so the terminal dropped the rows below it instead of scrolling and the absolute origin can land on rows above the frame that Ink does not own. Walk up from the committed cursor position to the frame's top row instead.
--                let erasePrefix = homeAndEraseDown;
--                const previousCursor = this.log.getCursorPosition();
--                if (!isWindowsConsole &&
--                    previousCursor &&
--                    viewportRows < previousViewportRows) {
--                    erasePrefix =
--                        (previousCursor.y > 0
--                            ? ansiEscapes.cursorUp(previousCursor.y)
--                            : '') +
--                            ansiEscapes.cursorTo(0) +
--                            ansiEscapes.eraseDown;
++            }
++            if (heldWrites) {
++                stdout.write(heldWrites);
++            }
 +            if (this.log.resizeClear()) {
 +                // Height-only resize: rows moved without reflow, so the
-+                // committed frame was erased in place; this is the ordinary
-+                // Static-commit sequence (clear, Static rows, then the frame)
-+                // with the resize-aware erase ahead of it. Rows the emulator
-+                // moved into or out of the viewport are left where the
-+                // emulator put them.
++                // committed frame was erased in place and nothing is
++                // committed; new Static rows and the frame are written where
++                // it stood. Rows the emulator moved into or out of the
++                // viewport are left where the emulator put them.
++                this.log.setCursorPosition(this.cursorPosition);
 +                if (hasStaticOutput) {
-+                    // Nothing is committed after the resize erase, so this
-+                    // writes nothing; it records that Static rows now stand
++                    // The commit also records that Static rows now stand
 +                    // between the frame and the frame rows earlier shrinks
 +                    // pushed above the viewport, which a later grow must
 +                    // then leave alone.
-+                    this.log.clear();
-+                    stdout.write(staticOutput);
-                 }
--                this.options.stdout.write(erasePrefix + staticOutput + outputToRender);
--            }
--            else {
--                // The previous frame only covers the bottom of the viewport. Erase those rows relative to the cursor and let the new frame scroll whatever sits above them into scrollback naturally.
--                this.log.clear();
--                this.options.stdout.write(staticOutput + outputToRender);
-+                this.log.setCursorPosition(this.cursorPosition);
-+                this.log(outputToRender);
++                    this.log.commit(staticOutput, outputToRender);
++                }
++                else {
++                    this.log(outputToRender);
++                }
 +                if (shouldSync) {
 +                    stdout.write(esu);
 +                }
@@ -458,10 +486,7 @@ index 550cdf00..bd90ee99 100644
 +                this.lastOutputToRender = outputToRender;
 +                this.lastOutputHeight = clippedOutput === undefined ? outputHeight : rows;
 +                return;
-             }
--            this.lastOutput = output;
--            this.lastOutputToRender = outputToRender;
--            this.lastOutputHeight = outputHeight;
++            }
 +            const repaint = buildViewportRepaint(this.fullStaticOutput, outputToRender, terminalWidth, rows, clippedOutput === undefined ? undefined : liveTailLines);
 +            // Autowrap is disabled for the repaint for the same reason the
 +            // incremental diff disables it: repaint rows are pre-wrapped to
@@ -481,11 +506,10 @@ index 550cdf00..bd90ee99 100644
 +            // frame and replay the latest caret intent, mirroring
 +            // restoreLastOutput after out-of-band writes.
 +            this.log.setCursorPosition(this.cursorPosition);
-             this.log.sync(outputToRender);
-             if (shouldSync) {
--                this.options.stdout.write(esu);
++            this.log.sync(outputToRender);
++            if (shouldSync) {
 +                stdout.write(esu);
-             }
++            }
 +            this.lastOutput = output;
 +            this.lastOutputToRender = outputToRender;
 +            this.lastOutputHeight = clippedOutput === undefined ? outputHeight : rows;
@@ -497,8 +521,10 @@ index 550cdf00..bd90ee99 100644
 +        const isFrameOnScreen = (this.lastOutputHeight === 0 && this.isUnmounting) ||
 +            (this.lastOutputToRender !== '' &&
 +                !this.log.willRender(this.lastOutputToRender));
-+        if (!closesStaticReplay &&
-+            !hasStaticOutput &&
++        if (!heldWrites &&
+             !hasStaticOutput &&
+-            outputToRender === this.lastOutputToRender &&
+-            !this.log.isCursorDirty()) {
 +            output === this.lastOutput &&
 +            isFrameOnScreen) {
              return;
@@ -511,29 +537,79 @@ index 550cdf00..bd90ee99 100644
 +        // no passive render may do that. The renderer's own erase-and-rewrite
 +        // already pushes the rows that were visible into scrollback when the
 +        // first tall frame writes past the bottom, and a Static commit below
-+        // appends by clearing the frame, writing the new Static rows, and
-+        // re-rendering the frame beneath them, so the history above is never
-+        // touched. A stream reporting zero rows has no viewport to clip to;
-+        // clipping would reduce every frame to an empty string and suppress
-+        // painting.
++        // appends the new Static rows where the frame began and leaves the
++        // frame beneath them, so the history above is never touched. A stream
++        // reporting zero rows has no viewport to clip to; clipping would
++        // reduce every frame to an empty string and suppress painting.
 +        const terminalWidth = getWindowSize(stdout).columns;
 +        const clippedOutput = stdout.isTTY && stdout.rows > 0
 +            ? clipOutputToViewport(output, terminalWidth, stdout.rows)
 +            : undefined;
 +        const isFullscreen = clippedOutput !== undefined;
 +        const outputToRender = clippedOutput ?? output + '\n';
-+        // Keep the committed cursor position when its component skips rendering.
-+        this.log.setCursorPosition(this.cursorPosition);
-         // To ensure static output is cleanly rendered before main output, clear main output first
-         if (hasStaticOutput) {
+         // Keep the committed cursor position when its component skips rendering.
+         this.log.setCursorPosition(this.cursorPosition);
+-        if (shouldClearTerminal) {
++        if (hasStaticOutput) {
+             const shouldSync = this.shouldSync();
+             if (shouldSync) {
+-                this.options.stdout.write(bsu);
+-            }
+-            // On the primary screen, erase only the previous frame. Everything above it, whether <Static> output, console writes or the shell's own history, is left where the terminal put it, so nothing needs to be replayed there. Replaying `fullStaticOutput` used to restore what `clearTerminal` wiped; with scrollback preserved it only stamps another copy of every <Static> line into history on each full clear. New <Static> output from this frame is still written once, ahead of the frame.
+-            if (this.alternateScreen) {
+-                // The alternate screen has no scrollback, so whatever the full clear erases or an overflowing frame pushed off the top is gone for good. Replay the accumulated static output, which already includes this frame's new items, ahead of the frame.
+-                this.options.stdout.write(homeAndEraseDown + this.fullStaticOutput + outputToRender);
+-            }
+-            else if (this.lastOutputHeight >= viewportRows) {
+-                // The previous frame filled the viewport, so erasing the viewport erases exactly that frame. The absolute sequence also sidesteps the cursor-relative erase that Windows consoles desynchronize (#969).
+-                //
+-                // When the terminal just lost rows while a useCursor() position was active, the real cursor sat above the bottom of the output, so the terminal dropped the rows below it instead of scrolling and the absolute origin can land on rows above the frame that Ink does not own. Walk up from the committed cursor position to the frame's top row instead.
+-                let erasePrefix = homeAndEraseDown;
+-                const previousCursor = this.log.getCursorPosition();
+-                if (!isWindowsConsole &&
+-                    previousCursor &&
+-                    viewportRows < previousViewportRows) {
+-                    erasePrefix =
+-                        (previousCursor.y > 0
+-                            ? ansiEscapes.cursorUp(previousCursor.y)
+-                            : '') +
+-                            ansiEscapes.cursorTo(0) +
+-                            ansiEscapes.eraseDown;
+-                }
+-                this.options.stdout.write(erasePrefix + staticOutput + outputToRender);
++                stdout.write(bsu);
+             }
+-            else {
+-                // The previous frame only covers the bottom of the viewport. Erase those rows relative to the cursor and let the new frame scroll whatever sits above them into scrollback naturally.
+-                this.log.clear();
+-                this.options.stdout.write(staticOutput + outputToRender);
++            if (heldWrites) {
++                stdout.write(heldWrites);
+             }
+-            this.lastOutput = output;
+-            this.lastOutputToRender = outputToRender;
+-            this.lastOutputHeight = outputHeight;
+-            this.log.sync(outputToRender);
++            this.log.commit(staticOutput, outputToRender);
+             if (shouldSync) {
+-                this.options.stdout.write(esu);
++                stdout.write(esu);
+             }
+-            return;
+         }
+-        // To ensure static output is cleanly rendered before main output, clear main output first
+-        if (hasStaticOutput) {
++        else if (heldWrites) {
++            // The held writes and the frame share one synchronized block,
++            // which the throttled write would open only for a changed frame.
              const shouldSync = this.shouldSync();
              if (shouldSync) {
 -                this.options.stdout.write(bsu);
 +                stdout.write(bsu);
              }
-             this.log.clear();
+-            this.log.clear();
 -            this.options.stdout.write(staticOutput);
-+            stdout.write(staticOutput);
++            stdout.write(heldWrites);
              this.log(outputToRender);
              if (shouldSync) {
 -                this.options.stdout.write(esu);
@@ -541,14 +617,6 @@ index 550cdf00..bd90ee99 100644
              }
          }
 -        else {
-+        else if (closesStaticReplay) {
-+            // Write now rather than on the throttle's schedule, and close the
-+            // block even when the frame is unchanged and writes nothing.
-+            this.log(outputToRender);
-+            if (this.shouldSync()) {
-+                stdout.write(esu);
-+            }
-+        }
 +        else if (this.log.willRender(outputToRender)) {
              // ThrottledLog manages its own bsu/esu at actual write time
              this.throttledLog(outputToRender);
@@ -560,7 +628,7 @@ index 550cdf00..bd90ee99 100644
      }
      initKittyKeyboard() {
          // Protocol is opt-in: if kittyKeyboard is not specified, do nothing
-@@ -683,7 +783,7 @@ export default class Ink {
+@@ -683,7 +825,7 @@ export default class Ink {
      }
      render(node) {
          const tree = (React.createElement(AccessibilityContext, { value: { isScreenReaderEnabled: this.isScreenReaderEnabled } },
@@ -569,20 +637,28 @@ index 550cdf00..bd90ee99 100644
                  React.createElement(RootNodeContext, { value: this.rootNode }, node))));
          if (this.options.concurrent) {
              // Concurrent mode: use updateContainer (async scheduling)
-@@ -717,8 +817,10 @@ export default class Ink {
+@@ -711,13 +853,19 @@ export default class Ink {
+             this.options.stdout.write(data);
+             return;
+         }
++        if (this.heldWrites !== undefined) {
++            this.heldWrites += data;
++            return;
++        }
+         const shouldSync = this.shouldSync();
+         if (shouldSync) {
+             this.options.stdout.write(bsu);
          }
          this.log.clear();
          this.options.stdout.write(data);
 -        this.restoreLastOutput();
--        if (shouldSync) {
 +        if (this.lastOutput || this.lastOutputToRender) {
 +            this.restoreLastOutput();
 +        }
-+        if (shouldSync && !this.staticReplayPending) {
+         if (shouldSync) {
              this.options.stdout.write(esu);
          }
-     }
-@@ -743,7 +845,9 @@ export default class Ink {
+@@ -743,7 +891,9 @@ export default class Ink {
          }
          this.log.clear();
          this.options.stderr.write(data);
@@ -594,10 +670,10 @@ index 550cdf00..bd90ee99 100644
              this.options.stdout.write(esu);
          }
 diff --git a/build/log-update.js b/build/log-update.js
-index 981b8370..efbc376b 100644
+index 981b83705..04d998102 100644
 --- a/build/log-update.js
 +++ b/build/log-update.js
-@@ -1,10 +1,178 @@
+@@ -1,24 +1,306 @@
  import ansiEscapes from 'ansi-escapes';
  import cliCursor from 'cli-cursor';
 -import lineUpdate from './line-update.js';
@@ -706,9 +782,53 @@ index 981b8370..efbc376b 100644
 +        lineWidths,
 +    };
 +};
-+const moveByPhysicalRows = (rowCount) => rowCount === 1
-+    ? ansiEscapes.cursorNextLine
-+    : ansiEscapes.cursorDown(rowCount) + ansiEscapes.cursorTo(0);
++// Never CNL (`CSI E`): Mosh ignores it, which leaves the cursor a row high
++// and lands every later relative move one row off.
++const moveByPhysicalRows = (rowCount) => ansiEscapes.cursorDown(rowCount) + ansiEscapes.cursorTo(0);
++// DECSC and DECRC, the VT100 pair. ansi-escapes sends `CSI s` and `CSI u`
++// to everything but Terminal.app, and those are not as widely implemented.
++const saveCursor = '\u001B7';
++const restoreCursor = '\u001B8';
++// Blank the cursor's row and the `count - 1` rows beneath it, leaving the
++// cursor on column 1 of its row. Cursor-down stops at the terminal's last
++// row, where a matching cursor-up would overshoot, so the way back from the
++// rows beneath is the saved position.
++const blankRows = (count) => {
++    const beneath = (ansiEscapes.cursorDown() + ansiEscapes.eraseEndLine).repeat(count - 1);
++    return (ansiEscapes.cursorLeft +
++        ansiEscapes.eraseEndLine +
++        (beneath && saveCursor + beneath + restoreCursor));
++};
++// The most physical rows any terminal gives a line it wraps itself.
++// Printable ASCII is one cell everywhere, so a line of nothing else takes the
++// rows string-width measures. Past ASCII, emulators disagree with
++// string-width and with each other, but none gives a code point more than
++// two cells, and none leaves more than one cell unused at the end of a row
++// that a two-cell glyph did not fit on. A tab advances at most eight cells.
++const nonAscii = /[^\u0000-\u007F]/gu;
++const maxPhysicalRows = (line, columns) => {
++    const codePoints = line.match(nonAscii)?.length ?? 0;
++    const ascii = codePoints > 0 ? line.replace(nonAscii, '') : line;
++    const cells = stringWidth(ascii) +
++        2 * codePoints +
++        8 * (ascii.split('\t').length - 1);
++    const rowCells = codePoints > 0 ? columns - 1 : columns;
++    return Math.max(1, Math.ceil(cells / Math.max(1, rowCells)));
++};
++// Static rows written raw from the frame's first row, each line onto the
++// rows it can take blanked just ahead of it, as far down as the frame's
++// `frameRows` reach; lines past those land on the blank rows beneath it.
++// `lines` counts the lines written over frame rows.
++const writeStaticOverFrame = (staticOutput, frameRows, columns) => {
++    let write = '';
++    let rest = 0;
++    let lines = 0;
++    for (let end; lines < frameRows && (end = staticOutput.indexOf('\n', rest)) !== -1; rest = end + 1, lines++) {
++        const line = staticOutput.slice(rest, end);
++        write += blankRows(Math.min(frameRows - lines, maxPhysicalRows(line, columns))) + line + '\n';
++    }
++    return { write: write + staticOutput.slice(rest), lines };
++};
 +// Geometry the committed frame was written into, to tell a height-only
 +// resize (rows moved without reflow) from a width change, and the frame
 +// rows those resizes have moved out of the renderer's reach.
@@ -775,10 +895,74 @@ index 981b8370..efbc376b 100644
 +        ? hideCursorEscape + ansiEscapes.eraseDown + ansiEscapes.eraseLines(erasedRows)
 +        : ansiEscapes.eraseLines(erasedRows);
 +};
++// Write a frame over the committed one from its first row instead of erasing
++// the committed frame first: each row is erased to its end only after its
++// text, and the rows the new frame leaves over are erased last. Erasing first
++// blanks the frame until the rewrite lands, and a terminal that presents part
++// of the write shows the blank: tmux drops synchronized-output markers, and
++// the pty splits large writes. When committing, `staticOutput` goes down from
++// the frame's first row ahead of the frame, each line onto rows blanked just
++// ahead of it. `previousFrame` holds the committed frame's lines and their
++// row counts.
++const buildStandardFrame = (lines, text, metrics, columns, previousRows, previousFrame, staticOutput) => {
++    if (previousRows === 0) {
++        return staticOutput + text;
++    }
++    const committing = staticOutput !== '';
++    const staticOverFrame = writeStaticOverFrame(staticOutput, previousRows, columns);
++    let write = (previousRows > 1 ? ansiEscapes.cursorUp(previousRows - 1) : '') +
++        ansiEscapes.cursorLeft +
++        staticOverFrame.write;
++    const { lineWidths, rowCounts } = metrics;
++    const trailingNewline = text.endsWith('\n');
++    // Whether the lines so far start on the rows the committed frame's lines
++    // started on. A commit moves every line down.
++    let rowsAligned = !committing;
++    for (let index = 0; index < lineWidths.length; index++) {
++        const line = lines[index];
++        // A row exactly `columns` wide leaves the cursor pending wrap, where
++        // erase-to-end would clear its last cell, so it gets no erase after
++        // its text.
++        const fillsRow = lineWidths[index] > 0 && lineWidths[index] % columns === 0;
++        rowsAligned &&= rowCounts[index] === previousFrame.rowCounts[index];
++        // A tab moves over cells without writing them, and the emulator may
++        // draw a full row narrower than string-width measures it, so either
++        // can leave old cells showing and is blanked ahead of its text. A
++        // full row that already stands on these rows is not: writing it
++        // again changes no cell, and blanking it first would show it blank
++        // mid-write on every frame.
++        if (line.includes('\t') ||
++            (fillsRow && !(rowsAligned && line === previousFrame.lines[index]))) {
++            write += sgrReset + blankRows(rowCounts[index]);
++        }
++        write += line;
++        if (!fillsRow) {
++            write += sgrReset + ansiEscapes.eraseEndLine;
++        }
++        if (trailingNewline || index < lineWidths.length - 1) {
++            write += '\n';
++        }
++    }
++    // Only a clipped frame lacks a trailing newline, and it fills the
++    // viewport: nothing lies beneath it, and an erase on a full last row,
++    // pending wrap, would clear its last cell. Otherwise every line written
++    // moved the cursor down at least a row, so no more of the committed
++    // frame's rows than the rest lie at and beneath it. They are blanked by
++    // count: an erase-down is an erase-display, which no frame write carries
++    // (tmux takes one from the home cell for a clear).
++    const leftoverRows = previousRows - staticOverFrame.lines - lineWidths.length;
++    if (trailingNewline && leftoverRows > 0) {
++        write += sgrReset + blankRows(leftoverRows);
++    }
++    return write;
++};
  const createStandard = (stream, { showCursor = false } = {}) => {
      let previousLineCount = 0;
      let previousOutput = '';
-@@ -12,7 +180,11 @@ const createStandard = (stream, { showCursor = false } = {}) => {
++    // The committed frame's lines and their row counts, read only while
++    // `previousLineCount` says a frame is committed.
++    let previousFrame = { lines: [], rowCounts: [] };
+     let hasHiddenCursor = false;
      let cursorPosition;
      let isCursorDirty = false;
      let previousCursorPosition;
@@ -790,17 +974,32 @@ index 981b8370..efbc376b 100644
      const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
      const hasChanges = (text, activeCursor) => {
          const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
-@@ -31,44 +203,72 @@ const createStandard = (stream, { showCursor = false } = {}) => {
-         if (!hasChanges(text, activeCursor)) {
+         return text !== previousOutput || hasCursorChanged;
+     };
+-    const render = (text) => {
++    // `staticOutput` holds Static rows to append above the frame in the same
++    // write (see `render.commit`); such a write is never skipped.
++    const render = (text, staticOutput = '') => {
+         if (!showCursor && !hasHiddenCursor) {
+             cliCursor.hide(stream);
+             hasHiddenCursor = true;
+@@ -28,47 +310,84 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+         const activeCursor = getActiveCursor();
+         isCursorDirty = false;
+         const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
+-        if (!hasChanges(text, activeCursor)) {
++        const committing = staticOutput !== '';
++        if (!committing && !hasChanges(text, activeCursor)) {
              return false;
          }
 +        const columns = getTerminalColumns(stream);
          const lines = text.split('\n');
 -        const cursorSuffix = buildCursorSuffix(lines.length - 1, activeCursor);
+-        if (text === previousOutput && hasCursorChanged) {
 +        const metrics = getOutputMetrics(lines, text, columns);
 +        const physicalCursor = toPhysicalCursor(activeCursor, metrics);
 +        const cursorSuffix = buildCursorSuffix(metrics.cursorLine, physicalCursor);
-         if (text === previousOutput && hasCursorChanged) {
++        if (!committing && text === previousOutput && hasCursorChanged) {
              stream.write(buildCursorOnlySequence({
                  cursorWasShown: wasCursorShown,
                  previousLineCount,
@@ -815,11 +1014,13 @@ index 981b8370..efbc376b 100644
 -            const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLineCount, previousCursorPosition);
 +            const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLineCount, previousPhysicalCursor);
              stream.write(returnPrefix +
-                 ansiEscapes.eraseLines(previousLineCount) +
-                 text +
+-                ansiEscapes.eraseLines(previousLineCount) +
+-                text +
++                buildStandardFrame(lines, text, metrics, columns, previousLineCount, previousFrame, staticOutput) +
                  cursorSuffix);
 -            previousLineCount = lines.length;
 +            previousLineCount = metrics.cursorLineCount;
++            previousFrame = { lines, rowCounts: metrics.rowCounts };
 +            geometry.commit();
          }
          previousCursorPosition = activeCursor ? { ...activeCursor } : undefined;
@@ -835,11 +1036,19 @@ index 981b8370..efbc376b 100644
 +        stream.write(prefix + ansiEscapes.eraseLines(previousLineCount));
 +        geometry.commit();
 +        geometry.release();
-+        previousOutput = '';
-+        previousLineCount = 0;
-+        previousCursorPosition = undefined;
+         previousOutput = '';
+         previousLineCount = 0;
+         previousCursorPosition = undefined;
 +        previousPhysicalCursor = undefined;
-+        wasCursorShown = false;
+         wasCursorShown = false;
+     };
++    // Append Static rows above the frame without erasing it: the rows go
++    // down from the frame's first row and the frame is written again beneath
++    // them. `staticOutput` is what <Static> renders, nonempty and ending in a
++    // newline.
++    render.commit = (staticOutput, text) => {
++        render(text, staticOutput);
++        geometry.release();
 +    };
 +    // Erase the committed frame in place after a height-only resize; false
 +    // when the resize is not height-only and the caller must repaint absolutely.
@@ -849,13 +1058,13 @@ index 981b8370..efbc376b 100644
 +        }
 +        stream.write(buildHeightResizeErase(previousLineCount, wasCursorShown ? previousPhysicalCursor : undefined, geometry));
 +        geometry.commit();
-         previousOutput = '';
-         previousLineCount = 0;
-         previousCursorPosition = undefined;
++        previousOutput = '';
++        previousLineCount = 0;
++        previousCursorPosition = undefined;
 +        previousPhysicalCursor = undefined;
-         wasCursorShown = false;
++        wasCursorShown = false;
 +        return true;
-     };
++    };
      render.done = () => {
 -        if (previousCursorPosition) {
 +        if (previousPhysicalCursor) {
@@ -871,7 +1080,7 @@ index 981b8370..efbc376b 100644
          wasCursorShown = false;
          if (showCursor) {
              return;
-@@ -77,24 +277,39 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+@@ -77,24 +396,40 @@ const createStandard = (stream, { showCursor = false } = {}) => {
          hasHiddenCursor = false;
      };
      render.reset = () => {
@@ -893,6 +1102,7 @@ index 981b8370..efbc376b 100644
          previousOutput = text;
 -        previousLineCount = lines.length;
 +        previousLineCount = metrics.cursorLineCount;
++        previousFrame = { lines, rowCounts: metrics.rowCounts };
 +        geometry.commit();
 +        geometry.release();
 +        let cursorSequence = '';
@@ -914,7 +1124,7 @@ index 981b8370..efbc376b 100644
          wasCursorShown = activeCursor !== undefined;
      };
      render.setCursorPosition = (position) => {
-@@ -109,12 +324,19 @@ const createStandard = (stream, { showCursor = false } = {}) => {
+@@ -109,18 +444,28 @@ const createStandard = (stream, { showCursor = false } = {}) => {
  const createIncremental = (stream, { showCursor = false } = {}) => {
      let previousLines = [];
      let previousOutput = '';
@@ -935,8 +1145,23 @@ index 981b8370..efbc376b 100644
      const getActiveCursor = () => (isCursorDirty ? cursorPosition : undefined);
      const hasChanges = (text, activeCursor) => {
          const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
-@@ -133,94 +355,196 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
-         if (!hasChanges(text, activeCursor)) {
+         return text !== previousOutput || hasCursorChanged;
+     };
+-    const render = (text) => {
++    // `staticOutput` holds Static rows to append above the frame in the same
++    // write (see `render.commit`); such a write is never skipped and always
++    // takes the row-by-row path below.
++    const render = (text, staticOutput = '') => {
+         if (!showCursor && !hasHiddenCursor) {
+             cliCursor.hide(stream);
+             hasHiddenCursor = true;
+@@ -130,97 +475,238 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+         const activeCursor = getActiveCursor();
+         isCursorDirty = false;
+         const hasCursorChanged = cursorPositionChanged(activeCursor, previousCursorPosition);
+-        if (!hasChanges(text, activeCursor)) {
++        const committing = staticOutput !== '';
++        if (!committing && !hasChanges(text, activeCursor)) {
              return false;
          }
 -        const areColumnsUnchanged = previousColumns === stream.columns;
@@ -951,8 +1176,9 @@ index 981b8370..efbc376b 100644
 +            getOutputMetrics(previousLines, previousOutput, columns, undefined, false);
          const visibleCount = visibleLineCount(nextLines, text);
 -        const previousVisible = visibleLineCount(previousLines, previousOutput);
+-        if (text === previousOutput && hasCursorChanged) {
 +        const physicalCursor = toPhysicalCursor(activeCursor, nextMetrics);
-         if (text === previousOutput && hasCursorChanged) {
++        if (!committing && text === previousOutput && hasCursorChanged) {
              stream.write(buildCursorOnlySequence({
                  cursorWasShown: wasCursorShown,
 -                previousLineCount: previousLines.length,
@@ -972,9 +1198,10 @@ index 981b8370..efbc376b 100644
              return true;
          }
 -        const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousLines.length, previousCursorPosition);
-+        const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousMetrics.cursorLineCount, previousPhysicalCursor);
-         if (text === '\n' || previousOutput.length === 0) {
+-        if (text === '\n' || previousOutput.length === 0) {
 -            const cursorSuffix = buildCursorSuffix(nextLines.length - 1, activeCursor);
++        const returnPrefix = buildReturnToBottomPrefix(wasCursorShown, previousMetrics.cursorLineCount, previousPhysicalCursor);
++        if (!committing && (text === '\n' || previousOutput.length === 0)) {
 +            const cursorSuffix = buildCursorSuffix(nextMetrics.cursorLine, physicalCursor);
 +            const rowsToErase = previousOutput.length === 0 ? 0 : previousMetrics.cursorLineCount;
 +            // Pre-split rows meant to span multiple physical rows: wrap is
@@ -1006,6 +1233,13 @@ index 981b8370..efbc376b 100644
              return true;
          }
          const hasTrailingNewline = text.endsWith('\n');
++        // Each Static line takes a row or more, so no more of them than the
++        // frame has rows can land on a row the committed frame holds.
++        const staticWrite = committing
++            ? writeStaticOverFrame(staticOutput, previousMetrics.visibleRows, columns)
++            : { write: '', lines: 0 };
++        // Rows the write is certain to cover, counted from the frame's first.
++        const nextRows = staticWrite.lines + nextMetrics.visibleRows;
          // We aggregate all chunks for incremental rendering into a buffer, and then write them to stdout at the end.
          const buffer = [];
          buffer.push(returnPrefix);
@@ -1015,9 +1249,9 @@ index 981b8370..efbc376b 100644
 -            const didPreviousHaveTrailingNewline = previousOutput.endsWith('\n');
 -            const extraSlot = didPreviousHaveTrailingNewline ? 1 : 0;
 -            buffer.push(ansiEscapes.eraseLines(previousVisible - visibleCount + extraSlot), ansiEscapes.cursorUp(visibleCount));
-+        if (nextMetrics.visibleRows < previousMetrics.visibleRows) {
++        if (nextRows < previousMetrics.visibleRows) {
 +            const extraSlot = previousMetrics.endsOnNextLine ? 1 : 0;
-+            buffer.push(ansiEscapes.eraseLines(previousMetrics.visibleRows - nextMetrics.visibleRows + extraSlot), ansiEscapes.cursorUp(nextMetrics.visibleRows));
++            buffer.push(ansiEscapes.eraseLines(previousMetrics.visibleRows - nextRows + extraSlot), ansiEscapes.cursorUp(nextRows));
          }
 -        else if (previousLines.length > 1) {
 -            buffer.push(ansiEscapes.cursorUp(previousLines.length - 1));
@@ -1026,13 +1260,25 @@ index 981b8370..efbc376b 100644
 +            if (upCount > 0) {
 +                buffer.push(ansiEscapes.cursorUp(upCount));
 +            }
++        }
++        if (committing) {
++            // Static rows are written raw with autowrap on, the way the
++            // standard renderer writes them, so the emulator wraps a row it
++            // measures wider than string-width does instead of cutting it at
++            // the margin. Raw text needs blank rows to land on, and how many
++            // rows the emulator gives a line is its own call: each line gets
++            // the most it can take, as far down as the frame's rows reach.
++            buffer.push(enableAutowrap, staticWrite.write, disableAutowrap);
          }
 +        let rowsAligned = true;
 +        let pendingRows = 0;
          for (let i = 0; i < visibleCount; i++) {
              const isLastLine = i === visibleCount - 1;
++            // Where a commit's Static rows ended is the emulator's call
++            // too, so no frame row beneath them is known to be in place.
 +            if (rowsAligned &&
-+                nextMetrics.rowCounts[i] !== previousMetrics.rowCounts[i]) {
++                (committing ||
++                    nextMetrics.rowCounts[i] !== previousMetrics.rowCounts[i])) {
 +                rowsAligned = false;
 +            }
              // We do not write lines if the contents are the same. This prevents flickering during renders.
@@ -1073,12 +1319,21 @@ index 981b8370..efbc376b 100644
 +                const segmentWidth = segments.length === 1
 +                    ? (nextMetrics.lineWidths[i] ?? stringWidth(segmentLine))
 +                    : stringWidth(segmentLine);
-+                const eraseBeforeWrite = segmentLine.includes('\t')
-+                    ? sgrReset + ansiEscapes.eraseEndLine
-+                    : '';
-+                const eraseAfterWrite = segmentWidth > 0 && segmentWidth % columns === 0
-+                    ? ''
-+                    : ansiEscapes.eraseEndLine;
++                const fillsRow = segmentWidth > 0 && segmentWidth % columns === 0;
++                // A commit blanks each frame row ahead of its text, as it
++                // does each Static row: any of the committed frame's text
++                // may stand on the row, and blanked first it reads the same
++                // whatever width the emulator gives the text. Any other
++                // frame blanks ahead the rows that can leave old cells
++                // showing: a tab moves over cells without writing them, and
++                // a full row gets no erase after its text, where the
++                // emulator may draw it narrower than string-width measures.
++                const eraseBeforeWrite = committing
++                    ? ansiEscapes.eraseEndLine
++                    : segmentLine.includes('\t') || fillsRow
++                        ? sgrReset + ansiEscapes.eraseEndLine
++                        : '';
++                const eraseAfterWrite = committing || fillsRow ? '' : ansiEscapes.eraseEndLine;
 +                const isLastSegment = isLastLine && segmentIndex === segments.length - 1;
 +                buffer.push(ansiEscapes.cursorTo(0) +
 +                    eraseBeforeWrite +
@@ -1139,6 +1394,16 @@ index 981b8370..efbc376b 100644
 +        geometry.release();
 +        resetCommitted();
 +    };
++    // Append Static rows above the frame without erasing it. The rows go
++    // down from the frame's first row and the frame is written again beneath
++    // them, each row onto a row blanked just ahead of it: a terminal that
++    // presents part of the write shows the rest of the old frame, never a
++    // blank one. `staticOutput` is what <Static> renders, nonempty and
++    // ending in a newline.
++    render.commit = (staticOutput, text) => {
++        render(text, staticOutput);
++        geometry.release();
++    };
 +    // Erase the committed frame in place after a height-only resize; false
 +    // when the resize is not height-only and the caller must repaint absolutely.
 +    render.resizeClear = () => {
@@ -1169,7 +1434,7 @@ index 981b8370..efbc376b 100644
          if (showCursor) {
              return;
          }
-@@ -228,25 +552,37 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
+@@ -228,25 +714,37 @@ const createIncremental = (stream, { showCursor = false } = {}) => {
          hasHiddenCursor = false;
      };
      render.reset = () => {
@@ -1215,7 +1480,7 @@ index 981b8370..efbc376b 100644
      };
      render.setCursorPosition = (position) => {
 diff --git a/build/measure-text.js b/build/measure-text.js
-index e1fbdf72..403134ad 100644
+index e1fbdf72d..403134add 100644
 --- a/build/measure-text.js
 +++ b/build/measure-text.js
 @@ -1,6 +1,33 @@
@@ -1274,7 +1539,7 @@ index e1fbdf72..403134ad 100644
  };
  export default measureText;
 diff --git a/build/output.js b/build/output.js
-index 10a94568..681a224e 100644
+index 10a94568e..7d07c2ab4 100644
 --- a/build/output.js
 +++ b/build/output.js
 @@ -27,6 +27,13 @@ const intersectClips = (outer, inner) => {
@@ -1291,7 +1556,16 @@ index 10a94568..681a224e 100644
  class OutputCaches {
      widths = new Map();
      blockWidths = new Map();
-@@ -74,17 +81,9 @@ export default class Output {
+@@ -63,6 +70,8 @@ class OutputCaches {
+ }
+ export default class Output {
+     operations = [];
++    // Factory patch: painters run on the finished cells, a box's after those of the boxes inside it.
++    painters = [];
+     caches = new OutputCaches();
+     width;
+     height;
+@@ -74,17 +83,9 @@ export default class Output {
      applyWriteOperation(output, operation, clip) {
          const { text, transformers } = operation;
          let { x, y } = operation;
@@ -1312,7 +1586,7 @@ index 10a94568..681a224e 100644
          if (clip) {
              // Two nested clips can intersect to nothing. Nothing is visible, so bail out before slicing.
              if (isClipEmpty(clip)) {
-@@ -176,6 +175,19 @@ export default class Output {
+@@ -176,6 +177,19 @@ export default class Output {
              }
          }
      }
@@ -1332,12 +1606,33 @@ index 10a94568..681a224e 100644
      write(x, y, text, options) {
          const { transformers } = options;
          if (text === '') {
+@@ -200,6 +214,9 @@ export default class Output {
+             type: 'unclip',
+         });
+     }
++    paint(painter, box) {
++        this.painters.push({ painter, box });
++    }
+     // Clipping works in terminal columns. A wide character (e.g. CJK) occupies two cells, so when a clip edge falls between its halves, the character must be replaced by a space that keeps its styles, otherwise its background disappears and the rest of the line shifts by a column.
+     sliceLineToColumns(line, from, to) {
+         if (from >= to) {
+@@ -255,6 +272,9 @@ export default class Output {
+                 this.applyWriteOperation(output, operation, clips.at(-1));
+             }
+         }
++        for (const { painter, box } of this.painters) {
++            painter(output, box);
++        }
+         const generatedOutput = output
+             .map(line => {
+             // See https://github.com/vadimdemedes/ink/pull/564#issuecomment-1637022742
 diff --git a/build/reconciler.js b/build/reconciler.js
-index af478731..78f00e51 100644
+index af478731d..dab2b1df6 100644
 --- a/build/reconciler.js
 +++ b/build/reconciler.js
-@@ -1,14 +1,14 @@
+@@ -1,14 +1,15 @@
 -import process from 'node:process';
++import { AsyncResource } from 'node:async_hooks';
  import createReconciler from 'react-reconciler';
  import { DefaultEventPriority, NoEventPriority, } from 'react-reconciler/constants.js';
  import { createContext, version as reactVersion } from 'react';
@@ -1353,7 +1648,7 @@ index af478731..78f00e51 100644
      // Intentionally no warning when the package is missing.
      // DEV may be set for other reasons; devtools is opt-in via installing the package.
      let isDevtoolsInstalled = false;
-@@ -112,7 +112,7 @@ let packageInfo = {
+@@ -112,7 +113,7 @@ let packageInfo = {
      name: 'ink',
      version: reactVersion,
  };
@@ -1362,8 +1657,31 @@ index af478731..78f00e51 100644
      try {
          const loaded = await loadPackageJson();
          packageInfo = {
+@@ -239,7 +240,10 @@ const hostConfig = {
+     supportsHydration: false,
+     // Scheduler integration for concurrent mode
+     supportsMicrotasks: true,
+-    scheduleMicrotask: queueMicrotask,
++    // React queues one microtask shared by every root with pending work, so
++    // the first caller's async context would own all of it. Bound, it always
++    // runs in the context this module loaded in.
++    scheduleMicrotask: AsyncResource.bind((callback) => queueMicrotask(callback)),
+     scheduleTimeout: setTimeout,
+     cancelTimeout: clearTimeout,
+     noTimeout: -1,
+@@ -359,5 +363,8 @@ const hostConfig = {
+     rendererPackageName: packageInfo.name,
+     rendererVersion: packageInfo.version,
+ };
+-export default createReconciler(hostConfig);
++const reconciler = createReconciler(hostConfig);
++// The synchronous entry flushes pending sync work across roots on its caller's stack.
++reconciler.flushSyncWork = AsyncResource.bind(reconciler.flushSyncWork);
++export default reconciler;
+ //# sourceMappingURL=reconciler.js.map
+\ No newline at end of file
 diff --git a/build/render-node-to-output.js b/build/render-node-to-output.js
-index 6f48cd03..fb1b2eba 100644
+index 6f48cd03d..d7e7dfbb2 100644
 --- a/build/render-node-to-output.js
 +++ b/build/render-node-to-output.js
 @@ -1,6 +1,6 @@
@@ -1383,8 +1701,25 @@ index 6f48cd03..fb1b2eba 100644
              const maxWidth = getMaxWidth(yogaNode);
              if (currentWidth > maxWidth) {
                  const textWrap = node.style.textWrap ?? 'wrap';
+@@ -140,6 +140,15 @@ const renderNodeToOutput = (node, output, options) => {
+     if (isClipped) {
+         output.unclip();
+     }
++    // Factory patch: a box's painter restyles the finished frame, after the painters of the boxes inside it.
++    if (typeof node.style.paintCells === 'function') {
++        output.paint(node.style.paintCells, {
++            x,
++            y,
++            width: yogaNode.getComputedWidth(),
++            height: yogaNode.getComputedHeight(),
++        });
++    }
+ };
+ export default renderNodeToOutput;
+ //# sourceMappingURL=render-node-to-output.js.map
+\ No newline at end of file
 diff --git a/build/utils.js b/build/utils.js
-index d27e9212..3678cdb3 100644
+index d27e92129..3678cdb38 100644
 --- a/build/utils.js
 +++ b/build/utils.js
 @@ -1,4 +1,6 @@
@@ -1395,7 +1730,7 @@ index d27e9212..3678cdb3 100644
      if (value !== undefined && value > 0) {
          return value;
 diff --git a/build/wrap-text.js b/build/wrap-text.js
-index fa892d75..c375f7dc 100644
+index fa892d754..c375f7dc9 100644
 --- a/build/wrap-text.js
 +++ b/build/wrap-text.js
 @@ -1,8 +1,37 @@

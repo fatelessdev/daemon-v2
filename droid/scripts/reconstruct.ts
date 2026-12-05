@@ -466,12 +466,25 @@ function topLevelBindings(chunk: Chunk): Map<string, any> {
   return bindings;
 }
 
-/** The JSON value bound to a top-level identifier, following references to other bindings. */
+/** Every chunk of the bundle being read (set by main), for bindings imported across chunks. */
+let bundleChunks: Chunk[] = [];
+
+/**
+ * The JSON value bound to a top-level identifier, following references to
+ * other bindings, in this chunk or (Droid 1.27.0 shares a locale between
+ * chunks) the chunk it is imported from.
+ */
 function boundValue(chunk: Chunk, identifier: string, seen = new Set<string>()): unknown {
-  if (seen.has(identifier)) throw new Error(`cyclic binding ${identifier}`);
+  const key = `${chunk.name}:${identifier}`;
+  if (seen.has(key)) throw new Error(`cyclic binding ${identifier}`);
   const init = topLevelBindings(chunk).get(identifier);
-  if (!init) throw new Error(`no top-level binding ${identifier} in ${chunk.name}`);
-  return literalValue(init, (name) => boundValue(chunk, name, new Set([...seen, identifier])));
+  if (!init) {
+    const imported = chunkScope(chunk).imports.get(identifier);
+    const other = imported && bundleChunks.find((c) => c.name === imported[0]);
+    if (!other) throw new Error(`no top-level binding ${identifier} in ${chunk.name}`);
+    return boundValue(other, chunkScope(other).exports.get(imported[1]) ?? imported[1], new Set([...seen, key]));
+  }
+  return literalValue(init, (name) => boundValue(chunk, name, new Set([...seen, key])));
 }
 
 /** A JSON module Bun emitted as a chunk: per-key bindings plus `export{o as key,...}`. */
@@ -518,8 +531,14 @@ function main() {
     process.exit(2);
   }
 
+  // A listed module a newer release ships as real source (no header any more)
+  // is kept: it now resolves, so it drops out of the targets and the manifest.
   if (existsSync(MANIFEST)) {
-    for (const file of JSON.parse(readFileSync(MANIFEST, 'utf8')) as string[]) rmSync(join(droidRoot, file), { force: true });
+    for (const file of JSON.parse(readFileSync(MANIFEST, 'utf8')) as string[]) {
+      const path = join(droidRoot, file);
+      if (SOURCE.test(path) && existsSync(path) && !readFileSync(path, 'utf8').startsWith(HEADER)) continue;
+      rmSync(path, { force: true });
+    }
   }
 
   const roots = [join(droidRoot, 'src'), join(droidRoot, 'packages')];
@@ -527,6 +546,7 @@ function main() {
   const targets = collectTargets(files);
   indexImports(files);
   const chunks = loadBundle(join(extracted, 'bun'));
+  bundleChunks = chunks;
   const generated: Generated = new Map();
   const report: string[] = [];
 

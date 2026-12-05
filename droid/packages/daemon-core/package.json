@@ -18,7 +18,7 @@
     "@opentelemetry/api": "1.9.1",
     "@xterm/addon-serialize": "0.13.0",
     "@xterm/headless": "5.5.0",
-    "bun-pty": "0.4.8",
+    "bun-pty": "0.4.11",
     "jose": "5.9.6",
     "js-yaml": "4.3.2",
     "sshpk": "1.18.0",

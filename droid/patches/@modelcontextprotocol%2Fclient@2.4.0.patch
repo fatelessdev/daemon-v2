@@ -1,0 +1,570 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 31254a55d..bbb07b986 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1343,6 +1343,22 @@ var StreamableHTTPClientTransport = class {
+ 	_serverRetryMs;
+ 	_reconnectionScheduler;
+ 	_cancelReconnection;
++	_sessionRenewal;
++	_renewalHandshake;
++	_inFlightRequests = /* @__PURE__ */ new Map();
++	/**
++	* Called when the server answers 404 to a request that carried this
++	* transport's session ID: the server no longer knows the session (a
++	* restart, an idle expiry). Set it to open a new session, typically
++	* `() => client.renewSession()`. Concurrent requests on the dead session
++	* share one call, and once it resolves each is re-sent once on the new
++	* session, unless its caller cancelled it meanwhile. The transport adopts
++	* the session from the handshake attempt that succeeded, and only when the
++	* call resolves. A 404
++	* from a redirect target, or to a request without a session ID, never
++	* calls it.
++	*/
++	onsessionexpired;
+ 	onclose;
+ 	onerror;
+ 	onmessage;
+@@ -1537,7 +1553,10 @@ var StreamableHTTPClientTransport = class {
+ 					statusText: response.statusText
+ 				});
+ 			}
+-			this._handleSseStream(response.body, options, true);
++			this._handleSseStream(response.body, {
++				...options,
++				streamSessionId: headers.get("mcp-session-id") ?? void 0
++			}, true);
+ 		} catch (error) {
+ 			if (!isIntentionalAbort()) this.onerror?.(error);
+ 			throw error;
+@@ -1573,6 +1592,12 @@ var StreamableHTTPClientTransport = class {
+ 		const reconnect = () => {
+ 			this._cancelReconnection = void 0;
+ 			if (this._abortController?.signal.aborted || options.requestSignal?.aborted) return;
++			// A renewal already opened the new session's stream; reopening the
++			// dead session's stream there would hold a second one.
++			if (options.streamSessionId !== void 0 && options.streamSessionId !== this._sessionId) {
++				options.onRequestStreamEnd?.();
++				return;
++			}
+ 			this._startOrAuthSse(options).catch((error) => {
+ 				if (this._abortController?.signal.aborted || options.requestSignal?.aborted) return;
+ 				this.onerror?.(/* @__PURE__ */ new Error(`Failed to reconnect SSE stream: ${error instanceof Error ? error.message : String(error)}`));
+@@ -1596,7 +1621,7 @@ var StreamableHTTPClientTransport = class {
+ 			options.onRequestStreamEnd?.();
+ 			return;
+ 		}
+-		const { onresumptiontoken, replayMessageId, requestSignal, onRequestStreamEnd } = options;
++		const { onresumptiontoken, replayMessageId, requestSignal, onRequestStreamEnd, streamSessionId } = options;
+ 		const isIntentionalAbort = () => this._abortController?.signal.aborted === true || requestSignal?.aborted === true;
+ 		let lastEventId;
+ 		let hasPrimingEvent = false;
+@@ -1631,7 +1656,8 @@ var StreamableHTTPClientTransport = class {
+ 					onresumptiontoken,
+ 					replayMessageId,
+ 					requestSignal,
+-					onRequestStreamEnd
++					onRequestStreamEnd,
++					streamSessionId
+ 				}, 0);
+ 				else if (!isIntentionalAbort()) onRequestStreamEnd?.();
+ 			} catch (error) {
+@@ -1643,7 +1669,8 @@ var StreamableHTTPClientTransport = class {
+ 						onresumptiontoken,
+ 						replayMessageId,
+ 						requestSignal,
+-						onRequestStreamEnd
++						onRequestStreamEnd,
++						streamSessionId
+ 					}, 0);
+ 				} catch (error$1) {
+ 					this.onerror?.(/* @__PURE__ */ new Error(`Failed to reconnect: ${error$1 instanceof Error ? error$1.message : String(error$1)}`));
+@@ -1684,9 +1711,92 @@ var StreamableHTTPClientTransport = class {
+ 		}
+ 	}
+ 	async send(message, options) {
+-		return this._send(message, options, false);
++		const messages = Array.isArray(message) ? message : [message];
++		for (const m of messages) {
++			if (!isJSONRPCNotification(m) || m.method !== "notifications/cancelled") continue;
++			const waiting = this._inFlightRequests.get(m.params?.requestId);
++			if (waiting === void 0) continue;
++			waiting.cancel.abort();
++			if (waiting.awaitingRenewal && messages.length === 1) return;
++		}
++		const pending = messages.filter((m) => isJSONRPCRequest(m)).map((m) => [m.id, {
++			cancel: new AbortController(),
++			awaitingRenewal: false
++		}]);
++		for (const [id, entry] of pending) this._inFlightRequests.set(id, entry);
++		try {
++			return await this._send(message, options, false);
++		} finally {
++			for (const [id, entry] of pending) if (this._inFlightRequests.get(id) === entry) this._inFlightRequests.delete(id);
++		}
++	}
++	/** Whether `response` came straight from this transport's endpoint rather than a redirect target. */
++	_isEndpointResponse(response) {
++		if (response.redirected) return false;
++		if (!response.url) return true;
++		const url = new URL(response.url);
++		return url.origin === this._url.origin && url.pathname === this._url.pathname;
++	}
++	/**
++	* Waits for the session that replaces `expiredSessionId`, starting its
++	* renewal unless one is in flight or already done. Resolves `"renewed"`
++	* when `requests` can be re-sent, `"cancelled"` when every caller gave up
++	* meanwhile, and `"failed"` otherwise.
++	*/
++	async _renewExpiredSession(expiredSessionId, requests, signal) {
++		const entries = requests.map((r) => this._inFlightRequests.get(r.id)).filter((entry) => entry !== void 0);
++		const cancelled = () => entries.length > 0 && entries.every((entry) => entry.cancel.signal.aborted);
++		if (cancelled()) return "cancelled";
++		if (this._sessionRenewal === void 0 && this._sessionId === expiredSessionId) {
++			const renewal = Promise.resolve().then(() => this.onsessionexpired()).then(() => {
++				const handshake = this._renewalHandshake;
++				if (handshake?.renewal !== renewal) return;
++				this._renewalHandshake = void 0;
++				this._sessionId = handshake.sessionId;
++				if (handshake.initialized && this._abortController?.signal.aborted !== true) this._startOrAuthSse({ resumptionToken: void 0 }).catch((error) => this.onerror?.(error));
++			});
++			this._sessionRenewal = renewal;
++			renewal.then(() => {
++				if (this._sessionRenewal === renewal) this._sessionRenewal = void 0;
++			}, (error) => {
++				if (this._sessionRenewal === renewal) this._sessionRenewal = void 0;
++				if (this._renewalHandshake?.renewal === renewal) this._renewalHandshake = void 0;
++				if (this._abortController?.signal.aborted !== true) this.onerror?.(new Error(`Failed to renew the expired session: ${error instanceof Error ? error.message : String(error)}`));
++			});
++		}
++		const renewal = this._sessionRenewal;
++		if (renewal !== void 0) {
++			const stop = new AbortController();
++			const onCancel = () => {
++				if (cancelled()) stop.abort();
++			};
++			const onAbort = () => stop.abort();
++			for (const entry of entries) {
++				entry.awaitingRenewal = true;
++				entry.cancel.signal.addEventListener("abort", onCancel);
++			}
++			signal?.addEventListener("abort", onAbort);
++			let renewed;
++			try {
++				renewed = await new Promise((resolve) => {
++					stop.signal.addEventListener("abort", () => resolve(false), { once: true });
++					if (signal?.aborted) stop.abort();
++					renewal.then(() => resolve(true), () => resolve(false));
++				});
++			} finally {
++				for (const entry of entries) {
++					entry.awaitingRenewal = false;
++					entry.cancel.signal.removeEventListener("abort", onCancel);
++				}
++				signal?.removeEventListener("abort", onAbort);
++			}
++			signal?.throwIfAborted();
++			if (cancelled()) return "cancelled";
++			if (!renewed) return "failed";
++		}
++		return this._sessionId === expiredSessionId ? "failed" : "renewed";
+ 	}
+-	async _send(message, options, isAuthRetry, stepUpRetries = 0) {
++	async _send(message, options, isAuthRetry, stepUpRetries = 0, isSessionRetry = false) {
+ 		try {
+ 			const { resumptionToken, onresumptiontoken } = options || {};
+ 			if (resumptionToken) {
+@@ -1701,6 +1811,10 @@ var StreamableHTTPClientTransport = class {
+ 			this._applyBodyDerivedHeaders(headers, message);
+ 			const isHandshake = Array.isArray(message) ? message.some((m) => isInitializeRequest(m)) : isInitializeRequest(message);
+ 			if (isHandshake) headers.delete("mcp-session-id");
++			const handshakeRenewal = isHandshake ? this._sessionRenewal : void 0;
++			const renewalHandshake = isInitializedNotification(message) && this._sessionRenewal !== void 0 && this._renewalHandshake?.renewal === this._sessionRenewal ? this._renewalHandshake : void 0;
++			if (renewalHandshake !== void 0) if (renewalHandshake.sessionId === void 0) headers.delete("mcp-session-id");
++			else headers.set("mcp-session-id", renewalHandshake.sessionId);
+ 			if (options?.headers !== void 0) for (const [name, value] of Object.entries(options.headers)) {
+ 				if (RESERVED_REQUEST_HEADER_NAMES.has(name.toLowerCase())) continue;
+ 				headers.set(name, value);
+@@ -1722,7 +1836,30 @@ var StreamableHTTPClientTransport = class {
+ 				signal
+ 			};
+ 			const response = await this._redirects(this._fetch ?? fetch)(this._url, init);
+-			if (isHandshake && response.ok) this._sessionId = response.headers.get("mcp-session-id") || void 0;
++			const sentSessionId = headers.get("mcp-session-id");
++			if (response.status === 404 && sentSessionId !== null && !isSessionRetry && this.onsessionexpired !== void 0 && this._isEndpointResponse(response)) {
++				const requests = (Array.isArray(message) ? message : [message]).filter((m) => isJSONRPCRequest(m));
++				if (requests.length > 0) {
++					const text = await response.text?.().catch(() => null);
++					const outcome = await this._renewExpiredSession(sentSessionId, requests, signal);
++					if (outcome === "renewed") return this._send(message, options, isAuthRetry, stepUpRetries, true);
++					if (outcome === "cancelled") return;
++					throw new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, `Error POSTing to endpoint: ${text}`, {
++						status: response.status,
++						statusText: response.statusText,
++						text
++					});
++				}
++			}
++			if (isHandshake && response.ok && this._sessionRenewal === handshakeRenewal) {
++				const sessionId = response.headers.get("mcp-session-id") || void 0;
++				if (handshakeRenewal === void 0) this._sessionId = sessionId;
++				else this._renewalHandshake = {
++					renewal: handshakeRenewal,
++					sessionId,
++					initialized: false
++				};
++			}
+ 			if (!response.ok) {
+ 				if (response.status === 401 && this._authProvider) {
+ 					if (response.headers.has("www-authenticate")) {
+@@ -1741,7 +1878,7 @@ var StreamableHTTPClientTransport = class {
+ 							throw markAuthSeamEscape(error);
+ 						}
+ 						await response.text?.().catch(() => {});
+-						return this._send(message, options, true, stepUpRetries);
++						return this._send(message, options, true, stepUpRetries, isSessionRetry);
+ 					}
+ 					await response.text?.().catch(() => {});
+ 					if (isAuthRetry) throw markAuthSeamEscape(new SdkHttpError(SdkErrorCode.ClientHttpAuthentication, "Server returned 401 after re-authentication", {
+@@ -1761,7 +1898,7 @@ var StreamableHTTPClientTransport = class {
+ 							statusText: response.statusText,
+ 							text
+ 						}, stepUpRetries) !== "AUTHORIZED") throw markAuthSeamEscape(new UnauthorizedError());
+-						return this._send(message, options, isAuthRetry, stepUpRetries + 1);
++						return this._send(message, options, isAuthRetry, stepUpRetries + 1, isSessionRetry);
+ 					}
+ 				}
+ 				if (response.status === 400 && typeof text === "string" && this._isModernEnvelopedRequest(message)) try {
+@@ -1776,12 +1913,14 @@ var StreamableHTTPClientTransport = class {
+ 				throw new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, `Error POSTing to endpoint: ${reason}`, {
+ 					status: response.status,
+ 					statusText: response.statusText,
+-					text
++					text,
++					...sentSessionId !== null && { sessionId: sentSessionId }
+ 				});
+ 			}
+ 			if (response.status === 202) {
+ 				await response.text?.().catch(() => {});
+-				if (isInitializedNotification(message)) this._startOrAuthSse({ resumptionToken: void 0 }).catch((error) => this.onerror?.(error));
++				if (renewalHandshake !== void 0) renewalHandshake.initialized = true;
++				else if (isInitializedNotification(message)) this._startOrAuthSse({ resumptionToken: void 0 }).catch((error) => this.onerror?.(error));
+ 				return;
+ 			}
+ 			const hasRequests = (Array.isArray(message) ? message : [message]).some((msg) => "method" in msg && "id" in msg && msg.id !== void 0);
+diff --git a/dist/public-CvV4ZHkX.mjs b/dist/public-CvV4ZHkX.mjs
+index fdb69ef9e..f2622043f 100644
+--- a/dist/public-CvV4ZHkX.mjs
++++ b/dist/public-CvV4ZHkX.mjs
+@@ -2645,6 +2645,8 @@ const LIST_CHANGED_EVICTIONS = {
+ 	"notifications/resources/list_changed": ["resources/list", "resources/templates/list"]
+ };
+ const DEFAULT_LIST_MAX_PAGES = 64;
++/** How many sessions a handshake opens, by default, before giving up on a server that keeps losing them. */
++const SESSION_OPEN_ATTEMPTS = 3;
+ const clientInternals = {};
+ /**
+ * An MCP client on top of a pluggable transport.
+@@ -2711,6 +2713,8 @@ var Client = class extends Protocol {
+ 	_versionNegotiation;
+ 	_supportedProtocolVersionsOption;
+ 	_inputRequiredDriverConfig;
++	_continuationResults = new WeakSet();
++	_connectSessionAttempts;
+ 	/**
+ 	* Active subscriptions/listen state, keyed by subscription id (= the
+ 	* listen request's JSON-RPC id verbatim). The id is a STRING from a
+@@ -2771,6 +2775,7 @@ var Client = class extends Protocol {
+ 		this._jsonSchemaValidator = options?.jsonSchemaValidator ?? new DefaultJsonSchemaValidator();
+ 		this._enforceStrictCapabilities = options?.enforceStrictCapabilities ?? false;
+ 		this._versionNegotiation = options?.versionNegotiation;
++		this._connectSessionAttempts = options?.connectSessionAttempts ?? SESSION_OPEN_ATTEMPTS;
+ 		this._supportedProtocolVersionsOption = options?.supportedProtocolVersions;
+ 		this._inputRequiredDriverConfig = resolveInputRequiredDriverConfig(options?.inputRequired);
+ 		this._cache = new ClientResponseCache(options?.responseCacheStore ?? new InMemoryResponseCacheStore(), options?.responseCacheStore !== void 0, (error) => this._reportStoreError(error), options?.cachePartition ?? "");
+@@ -2824,6 +2829,7 @@ var Client = class extends Protocol {
+ 	* response surfaces as a typed error steering to manual mode.
+ 	*/
+ 	_resolveNonCompleteResult(decoded, flow) {
++		if (decoded.kind !== "input_required") return super._resolveNonCompleteResult(decoded, flow);
+ 		if (!this._inputRequiredDriverConfig.autoFulfill) return Promise.reject(new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type 'input_required' for ${flow.request.method}: multi-round-trip auto-fulfilment is not enabled on this instance — pass allowInputRequired: true to handle it manually, or enable inputRequired.autoFulfill`, {
+ 			resultType: "input_required",
+ 			method: flow.request.method
+@@ -2832,7 +2838,10 @@ var Client = class extends Protocol {
+ 			getRequestHandler: (method) => this._getRequestHandler(method),
+ 			buildContext: (baseCtx) => this.buildContext(baseCtx, void 0),
+ 			sessionId: this.transport?.sessionId
+-		}, this._inputRequiredDriverConfig, decoded, flow);
++		}, this._inputRequiredDriverConfig, decoded, flow).then((result) => {
++			if (result && typeof result === "object") this._continuationResults.add(result);
++			return result;
++		});
+ 	}
+ 	/**
+ 	* Set up handlers for list changed notifications based on config and server capabilities.
+@@ -2977,22 +2986,19 @@ var Client = class extends Protocol {
+ 		try {
+ 			const offeredVersion = legacyVersions[0];
+ 			if (offeredVersion === void 0) throw new SdkError(SdkErrorCode.EraNegotiationFailed, "Cannot run the initialize handshake: supportedProtocolVersions contains no pre-2026-07-28 protocol version");
+-			const result = await this.request({
+-				method: "initialize",
+-				params: {
+-					protocolVersion: offeredVersion,
+-					capabilities: this._capabilities,
+-					clientInfo: this._clientInfo
+-				}
+-			}, options);
+-			if (result === void 0) throw new Error(`Server sent invalid initialize result: ${result}`);
+-			if (!legacyVersions.includes(result.protocolVersion)) throw new Error(`Server's protocol version is not supported: ${result.protocolVersion}`);
++			const result = await this._openSession({
++				protocolVersion: offeredVersion,
++				capabilities: this._capabilities,
++				clientInfo: this._clientInfo
++			}, options, void 0, this._connectSessionAttempts, (result) => {
++				if (result === void 0) throw new Error(`Server sent invalid initialize result: ${result}`);
++				if (!legacyVersions.includes(result.protocolVersion)) throw new Error(`Server's protocol version is not supported: ${result.protocolVersion}`);
++				if (transport.setProtocolVersion) transport.setProtocolVersion(result.protocolVersion);
++			});
+ 			this._serverCapabilities = result.capabilities;
+ 			this._serverVersion = result.serverInfo;
+ 			this._cache.setServerIdentity(this._deriveServerIdentity(transport));
+-			if (transport.setProtocolVersion) transport.setProtocolVersion(result.protocolVersion);
+ 			this._instructions = result.instructions;
+-			await this.notification({ method: "notifications/initialized" });
+ 			this._negotiatedProtocolVersion = result.protocolVersion;
+ 			if (this._listChangedConfig) this._setupListChangedHandlers(this._listChangedConfig);
+ 		} catch (error) {
+@@ -3001,6 +3007,35 @@ var Client = class extends Protocol {
+ 		}
+ 	}
+ 	/**
++	* Sends `initialize`, checks its result with `accept` (which throws to
++	* reject it and commits nothing but the transport's protocol version), then
++	* sends `notifications/initialized`. A 404 to that notification when it
++	* carried a session ID means the server lost the session `initialize` just
++	* opened (a gateway replica that has not learned it yet), and the client
++	* must open a new one, so the pair runs again, up to `attempts` sessions in
++	* all. When a later pair fails too, the caller sees that first
++	* 404, as it would have without the retry, unless it aborted meanwhile.
++	*/
++	async _openSession(params, requestOptions, notificationOptions, attempts, accept) {
++		let loss;
++		for (let attempt = 1;; attempt++) try {
++			const result = await this.request({
++				method: "initialize",
++				params
++			}, requestOptions);
++			accept(result);
++			await this.notification({ method: "notifications/initialized" }, notificationOptions);
++			return result;
++		} catch (error) {
++			const lost = error instanceof SdkHttpError && error.status === 404 && error.data.sessionId !== void 0;
++			if (lost && attempt < attempts) {
++				loss ??= error;
++				continue;
++			}
++			throw loss === void 0 || requestOptions?.signal?.aborted ? error : loss;
++		}
++	}
++	/**
+ 	* Negotiated connect (mode `'auto'` or `{ pin }`): probe with `server/discover`
+ 	* before the Protocol machinery attaches — on a disposable sibling process for
+ 	* the SDK's stdio transport, in place otherwise — then either establish the
+@@ -3150,6 +3185,45 @@ var Client = class extends Protocol {
+ 		return transport.sessionId ?? `anonymous:${Date.now()}-${Math.random().toString(36).slice(2)}`;
+ 	}
+ 	/**
++	* Opens a new session after the server forgot this connection's session
++	* (a restart, an idle expiry): re-runs the `initialize` handshake pinned to
++	* the protocol version the connection negotiated, then sends
++	* `notifications/initialized`, up to three times when the server loses the
++	* new session. `options.timeout` is one deadline for every attempt. A
++	* Streamable HTTP transport adopts the new session ID and reopens its
++	* notification stream once both succeed. Only for a connection that
++	* negotiated a 2025-era protocol version, the era that has sessions.
++	*/
++	async renewSession(options) {
++		const version = this._negotiatedProtocolVersion;
++		if (version === void 0 || isModernProtocolVersion(version)) throw new SdkError(SdkErrorCode.MethodNotSupportedByProtocolVersion, `renewSession requires a 2025-era connection (negotiated: ${version ?? "none"})`);
++		const timeout = options?.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
++		const deadline = new AbortController();
++		const timer = setTimeout(() => deadline.abort(new SdkError(SdkErrorCode.RequestTimeout, "Session renewal timed out", { timeout })), timeout);
++		const signal = options?.signal === void 0 ? deadline.signal : AbortSignal.any([options.signal, deadline.signal]);
++		try {
++			const result = await this._openSession({
++				protocolVersion: version,
++				capabilities: this._capabilities,
++				clientInfo: this._clientInfo
++			}, {
++				...options,
++				signal
++			}, { requestSignal: signal }, SESSION_OPEN_ATTEMPTS, (result) => {
++				if (result.protocolVersion !== version) throw new Error(`Server negotiated protocol version ${result.protocolVersion} for the new session, not the connection's ${version}`);
++			});
++			signal.throwIfAborted();
++			this._serverCapabilities = result.capabilities;
++			this._serverVersion = result.serverInfo;
++			this._instructions = result.instructions;
++		} catch (error) {
++			if (deadline.signal.aborted) throw deadline.signal.reason;
++			throw error;
++		} finally {
++			clearTimeout(timer);
++		}
++	}
++	/**
+ 	* After initialization has completed, this will be populated with the protocol version negotiated
+ 	* during the initialize handshake. When manually reconstructing a transport for reconnection, pass this
+ 	* value to the new transport so it continues sending the required `mcp-protocol-version` header.
+@@ -3405,19 +3479,28 @@ var Client = class extends Protocol {
+ 	async _listAllPages(method, baseParams, options, items, finalize) {
+ 		const bypass = options?.cacheMode === "bypass";
+ 		const generation = this._cache.captureGeneration(method);
+-		const fetchPage = (cursor) => {
++		let expiresAtMonotonicMs = Infinity;
++		let cacheScope = "public";
++		let cacheable = baseParams?.requestState === void 0 && baseParams?.inputResponses === void 0;
++		const fetchPage = async (cursor) => {
+ 			const params = cursor === void 0 ? baseParams && { ...baseParams } : {
+ 				...baseParams,
+ 				cursor
+ 			};
+-			return this.request({
++			const page = await this.request({
+ 				method,
+ 				...params && { params }
+ 			}, options);
++			const ttl = Number.isSafeInteger(page.ttlMs) && page.ttlMs >= 0 ? Math.min(page.ttlMs, MAX_CACHE_TTL_MS) : 0;
++			expiresAtMonotonicMs = Math.min(expiresAtMonotonicMs, performance.now() + ttl);
++			if (page.cacheScope !== "public") cacheScope = "private";
++			if (this._continuationResults.has(page)) cacheable = false;
++			return page;
+ 		};
+ 		const acc = await this._walkPages(method, fetchPage, items);
+ 		delete acc.nextCursor;
+ 		finalize?.(acc);
++		options?.onCacheMetadata?.({ cacheable, cacheScope, expiresAtMonotonicMs });
+ 		if (bypass) return acc;
+ 		await this._cache.write(method, acc, generation, this._freshness(acc));
+ 		return acc;
+diff --git a/dist/src-CeKsbNLO.mjs b/dist/src-CeKsbNLO.mjs
+index 4d390185a..058ab06f1 100644
+--- a/dist/src-CeKsbNLO.mjs
++++ b/dist/src-CeKsbNLO.mjs
+@@ -2303,7 +2303,11 @@ const rev2025Codec = {
+ 			structuredContent: { result: sc }
+ 		};
+ 	},
+-	decodeResult(_method, raw) {
++	decodeResult(method, raw, params) {
++		if (method === "tools/call" && params?.task !== void 0 && isPlainObject$5(raw) && isPlainObject$5(raw["task"]) && !("content" in raw)) return {
++			kind: "task",
++			task: raw["task"]
++		};
+ 		if (isPlainObject$5(raw) && "resultType" in raw) {
+ 			const stripped = { ...raw };
+ 			delete stripped["resultType"];
+@@ -3948,7 +3952,7 @@ const rev2026Codec = {
+ 	},
+ 	projectCallToolResult: (result) => appendTextFallbackForNonObject(result),
+ 	inputRequestSchema: getInputRequestSchema2026,
+-	decodeResult(method, raw) {
++	decodeResult(method, raw, params) {
+ 		if (!isPlainObject$3(raw)) return {
+ 			kind: "invalid",
+ 			error: new SdkError(SdkErrorCode.InvalidResult, `Invalid result for ${method}: not an object`, { method })
+@@ -3988,6 +3992,14 @@ const rev2026Codec = {
+ 				...meta !== void 0 && { _meta: meta }
+ 			};
+ 		}
++		if (rawResultType === "task" && method === "tools/call" && isPlainObject$3(params?._meta?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.["io.modelcontextprotocol/tasks"])) {
++			const task = { ...raw };
++			delete task["resultType"];
++			return {
++				kind: "task",
++				task
++			};
++		}
+ 		if (rawResultType !== "complete") return {
+ 			kind: "invalid",
+ 			error: new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type '${rawResultType}' for ${method}`, {
+@@ -6177,6 +6189,7 @@ var Protocol = class {
+ 				const reason = options.signal.reason;
+ 				throw reason instanceof SdkError ? reason : new SdkError(SdkErrorCode.RequestTimeout, String(reason));
+ 			}
++			options?.beforeSend?.();
+ 			const requestAbort = codec.era === MODERN_WIRE_REVISION && this._transport.hasPerRequestStream === true ? new AbortController() : void 0;
+ 			const messageId = this._requestMessageId++;
+ 			cleanupMessageId = messageId;
+@@ -6196,6 +6209,25 @@ var Protocol = class {
+ 				};
+ 			}
+ 			const outbound = this._envelopeOutbound(jsonrpcRequest);
++			const decodeResponse = (raw) => codec.decodeResult(request.method, raw, outbound.params);
++			const completeDecoded = (decoded) => {
++				if (decoded.kind === "invalid") return Promise.reject(decoded.error);
++				if (decoded.kind !== "complete") return Promise.reject(new SdkError(SdkErrorCode.InvalidResult, `Invalid result for ${request.method}: unexpected '${decoded.kind}' result`, {
++					method: request.method,
++					resultType: decoded.kind
++				}));
++				return validateStandardSchema(resultSchema, decoded.result).then((parseResult) => {
++					if (parseResult.success) return parseResult.data;
++					throw new SdkError(SdkErrorCode.InvalidResult, `Invalid result for ${request.method}: ${parseResult.error}`);
++				});
++			};
++			const complete = (raw) => {
++				try {
++					return completeDecoded(decodeResponse(raw));
++				} catch (error) {
++					return Promise.reject(error instanceof Error ? error : new Error(String(error)));
++				}
++			};
+ 			let responseReceived = false;
+ 			const cancel = (reason) => {
+ 				if (responseReceived) return;
+@@ -6222,19 +6254,20 @@ var Protocol = class {
+ 				if (response instanceof Error) return reject(response);
+ 				let decoded;
+ 				try {
+-					decoded = codec.decodeResult(request.method, response.result);
++					decoded = decodeResponse(response.result);
+ 				} catch (error) {
+ 					return reject(error instanceof Error ? error : new Error(String(error)));
+ 				}
+ 				if (decoded.kind === "invalid") return reject(decoded.error);
+-				if (decoded.kind === "input_required") {
+-					if (options?.allowInputRequired === true) return resolve(manualInputRequiredValue(decoded));
++				if (decoded.kind !== "complete") {
++					if (decoded.kind === "input_required" && options?.allowInputRequired === true) return resolve(manualInputRequiredValue(decoded));
+ 					const flow = {
+ 						codec,
+ 						request,
+ 						resultSchema,
+ 						options,
+ 						flowStartedAt,
++						complete,
+ 						retry: (params, legOptions) => this._requestWithSchemaViaCodec(codec, params === void 0 ? { method: request.method } : {
+ 							method: request.method,
+ 							params
+@@ -6242,11 +6275,7 @@ var Protocol = class {
+ 					};
+ 					return resolve(this._resolveNonCompleteResult(decoded, flow));
+ 				}
+-				const result = decoded.result;
+-				validateStandardSchema(resultSchema, result).then((parseResult) => {
+-					if (parseResult.success) resolve(parseResult.data);
+-					else reject(new SdkError(SdkErrorCode.InvalidResult, `Invalid result for ${request.method}: ${parseResult.error}`));
+-				}, reject);
++				completeDecoded(decoded).then(resolve, reject);
+ 			});
+ 			onAbort = () => cancel(options?.signal?.reason);
+ 			options?.signal?.addEventListener("abort", onAbort, { once: true });
+@@ -6525,6 +6554,8 @@ async function dispatchInputRequest(host, codec, key, entry, signal) {
+ */
+ function buildRetryLegRequestOptions(options, legOptions) {
+ 	return {
++		...options?.beforeSend !== void 0 && { beforeSend: options.beforeSend },
++		...options?.onStatus !== void 0 && { onStatus: options.onStatus },
+ 		...options?.signal !== void 0 && { signal: options.signal },
+ 		...options?.onprogress !== void 0 && { onprogress: options.onprogress },
+ 		...options?.resetTimeoutOnProgress !== void 0 && { resetTimeoutOnProgress: options.resetTimeoutOnProgress },

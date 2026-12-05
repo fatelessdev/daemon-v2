@@ -13,6 +13,12 @@ export enum AgentTurnRunFailureReason {
   VercelRateLimited = "vercel_rate_limited",
 }
 
+export enum AutomationRunRecordErrorCode {
+  InProgress = "in_progress",
+  NotFound = "not_found",
+  Unreadable = "unreadable",
+}
+
 export enum RunFailureReportMode {
   Live = "live",
   Recovered = "recovered",

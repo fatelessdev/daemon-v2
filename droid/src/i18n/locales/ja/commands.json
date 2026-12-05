@@ -9,6 +9,9 @@
     "computer": "コンピューター",
     "provider": "プロバイダー",
     "id": "ID",
+    "environment": "環境",
+    "scope": "スコープ",
+    "launchable": "起動可能",
     "plugin": "プラグイン",
     "version": "バージョン",
     "marketplace": "マーケットプレイス",
@@ -23,8 +26,8 @@
   "worktreeDirDeprecated": "--worktree-dirは非推奨です。ワークツリーは単一の管理対象ルートに作成されます。~/.factory/settings.jsonでworktreeDirectoryを設定するか、FactoryデスクトップアプリのSettings > Worktrees > Worktree Settings > Worktree Directoryを使用してください。",
   "worktreeIsolationGuidance": "代わりに分離されたブランチを作成するには、引数なしで--worktreeを使用してください。",
   "descriptions": {
-    "droidMain": "Droid - FactoryのAIコーディングエージェント",
     "account": "Factoryアカウントをブラウザで開く",
+    "answer": "未回答の質問に回答する",
     "archive": "現在のセッションをアーカイブします（セッションを続行するか、/sessionsでアーカイブを解除すると再び表示されます）",
     "automations": "ローカルのスケジュール済みオートメーションを管理",
     "billing": "Factoryの請求ページをブラウザで開く",
@@ -33,7 +36,8 @@
     "bug": "セッションデータとログをFactoryにアップロードしてバグレポートを作成",
     "clear": "会話のコンテキストをクリアし、現在のモデルと自律性を維持",
     "commandsManager": "カスタムスラッシュコマンドの管理",
-    "compact": "現在のセッション内で圧縮します。要約用の指示を追加できます（別名：compact）",
+    "compact": "現在のセッション内で圧縮します。要約用の指示を追加できます（別名：compress）",
+    "compress": "/compactのエイリアスです",
     "context": "コンテキストウィンドウの使用量の概算を表示",
     "copy": "最後のアシスタントメッセージをクリップボードにコピー",
     "cost": "現在のセッションのトークン使用統計を表示",
@@ -78,8 +82,9 @@
     "terminalSetup": "マルチライン入力のキーバインドを設定（tmux、VS Code、Cursor、Windsurf、Windows Terminal）",
     "tree": "セッションのフォークツリーを表示",
     "update": "Droid CLIのアップデートを確認・インストール",
+    "tui": "スクロールバック表示とフルスクリーン表示を切り替え",
     "vim": "チャット入力のVimキーバインドを切り替え",
-    "workstreams": "ワークストリームを開始・管理・再開（エイリアス: missions）",
+    "workstreams": "ワークストリームを開始・管理・再開（ベータ版、エイリアス: missions）",
     "customerAccount": "アカウント情報を表示"
   },
   "help": {
@@ -101,12 +106,16 @@
   "update": {
     "description": "Droidのアップデートを確認・インストール",
     "autoUpdateNotAvailable": "環境またはビルドの設定により、自動アップデートが無効になっています。",
+    "administratorDistributed": "このデプロイ環境では自動アップデートは無効です。Droidのアップデートは管理者が配布します。",
+    "noApprovedRelease": "このデプロイ環境では、承認されたDroidリリースがまだ公開されていません。",
     "runNpmUpdate": "npmでインストールした場合は次を実行: npm update -g @factory/cli",
     "cannotDetermineVersion": "現在のバージョンを特定できません。開発モードではアップデートできません。",
     "title": "Droid アップデート",
     "currentVersion": "現在のバージョン: {{version}}",
     "manualUpdateHint": "手動でアップデートするには以下を実行してください:",
+    "customerPremUpdateHint": "デプロイ環境で承認されたリリースを使ってDroidを更新するには、Factory管理者に連絡してください。",
     "downloading": "  [1/3] バージョン {{version}} をダウンロード中...",
+    "downloadingFallback": "  [1/3] 容量の小さい更新ファイルをインストールできなかったため、バージョン{{version}}の完全版をダウンロード中...",
     "downloadProgress": "{{downloadedMB, number}} / {{totalMB, number}} MB（{{percentage, number}}%）",
     "downloadProgressUnknownTotal": "{{downloadedMB, number}} MB",
     "verifying": "  [2/3] チェックサムを検証中...",
@@ -122,9 +131,8 @@
     "updatingToVersion": "バージョン {{version}} にアップデート中...",
     "updatingFromTo": "アップデート: {{from}} → {{to}}",
     "successfullyUpdated": "✓ バージョン {{version}} へのアップデートに成功しました！",
-    "updateStaged": "✓ {{version}} へのアップデートが準備されました！",
-    "appliedOnNextLaunch": "次回起動時にアップデートが適用されます。",
     "updateSkipped": "{{version}} へのアップデートがスキップされました。",
+    "updateInProgress": "別のアップデートがすでに進行中です。完了してから再度お試しください。",
     "updateFailed": "アップデートに失敗しました。上記のエラーを確認してください。",
     "updateFailedWithMessage": "アップデートに失敗しました: {{message}}"
   },
@@ -134,6 +142,19 @@
       "provisioning": "準備中",
       "error": "エラー",
       "unknown": "不明"
+    },
+    "environmentStatus": {
+      "building": "ビルド中",
+      "ready": "準備完了",
+      "failed": "失敗"
+    },
+    "environmentScope": {
+      "user": "ユーザー",
+      "organization": "組織"
+    },
+    "launchable": {
+      "yes": "はい",
+      "no": "いいえ"
     },
     "description": "リモートコントロールの登録を管理",
     "registerDescription": "このマシンをリモートコントロールに登録",
@@ -149,8 +170,12 @@
     "failedToRegister": "登録に失敗しました: {{message}}",
     "registerVerifyFailed": "既存のコンピュータ登録 {{id}} を確認できませんでした。もう一度お試しください。",
     "noComputers": "登録されたコンピュータはありません。\n'droid computer register' を実行してこのマシンを登録してください。",
+    "noServiceAccountComputers": "サービスアカウント「{{name}}」に登録されたコンピュータはありません。",
     "thisMachine": "（このマシン）",
-    "failedToList": "一覧の取得に失敗しました: {{message}}",
+    "environmentsHeading": "Factory Environments：",
+    "environmentsHeadingServiceAccount": "サービスアカウント「{{name}}」が起動できるFactory Environments：",
+    "environmentsUnavailable": "Factory Environmentsを一覧表示できませんでした（{{error}}）。",
+    "environmentsUnavailableWithStatus": "Factory Environmentsを一覧表示できませんでした（HTTP {{status}}：{{error}}）。",
     "noComputerRegistered": "このマシンには登録されたコンピュータがありません。",
     "removed": "コンピュータを完全に削除しました ({{id}})",
     "removedNamed": "コンピュータ \"{{name}}\" ({{id}}) を完全に削除しました",
@@ -181,13 +206,15 @@
     "fetchingComputerInfo": "コンピュータ情報を取得中...",
     "computerNotFound": "コンピュータ \"{{name}}\" が見つかりません。",
     "computerNotReady": "コンピュータ \"{{name}}\" は準備ができていません。プロビジョニングの完了をお待ちください。",
-    "connectingTo": "{{name}} に接続中...",
-    "connected": "接続済み",
+    "wakingComputer": "{{name}}を起動中...",
+    "connectingToDaemon": "{{name}}のデーモンに接続中...",
+    "installingSshKey": "SSHキーをインストール中...",
+    "openingTunnel": "リレートンネルを開いています...",
+    "waitingForSshHandshake": "リレー接続済み。SSHハンドシェイクを待機中...",
     "connectionFailed": "SSH接続に失敗しました: {{message}}",
     "webSocketError": "WebSocketエラー: {{message}}"
   },
   "portForward": {
-    "description": "ローカルポートをリレーコンピュータに転送します",
     "forwarding": "{{address}}:{{local}} から {{remote}} へ転送しています",
     "invalidMapping": "無効なポートマッピング \"{{mapping}}\" です。LOCAL:REMOTE、REMOTE、または :REMOTE を使用してください。",
     "shuttingDown": "ポート転送を停止しています",
@@ -206,6 +233,8 @@
     "relay": "  リレー: {{url}} (コンピュータID: {{id}})",
     "relayNamed": "  リレー: {{url}} (コンピュータ: {{name}}, ID: {{id}})",
     "remoteAccessRelayUrlRequired": "リモートコントロールが要求されましたが、このコンピュータのリレー URL を解決できませんでした。",
+    "remoteAccessWaitingForCredential": "Factoryの認証情報がありません。droidを実行して/loginでサインインするか、FACTORY_API_KEYに有効なAPIキーを設定してください。サービスマネージャーがリモートコントロールを短い間隔で再起動し続けないよう、終了前に{{seconds}}秒待機します。",
+    "remoteAccessWaitingForAcceptedCredential": "Factoryがこの認証情報を拒否しました。再試行しても結果は変わりません。droidを実行して/loginで再度サインインするか、このホストが使用するAPIキーを有効なものに置き換えてください。サービスマネージャーがリモートコントロールを短い間隔で再起動し続けないよう、終了前に{{seconds}}秒待機します。",
     "remoteAccessRegistrationRequired": "リモートコントロールには登録済みのコンピュータが必要です。先に `droid computer register` を実行してください。",
     "relayAuthCredentialRequired": "リレー認証用の認証情報を取得できませんでした",
     "relayConfigResolutionFailed": "リモートコントロール用のリレー設定を解決できませんでした",
@@ -222,13 +251,18 @@
   "loop": {
     "usage": "使用方法: /loop <interval> <prompt>, /loop stop, または /loop status",
     "disabled": "/loop は一時的に利用できません。",
-    "remoteUnavailable": "/loopはリモートマシンでは利用できません。スケジュールされた実行が確実に開始されないためです。",
+    "workspaceSandboxUnavailable": "/loopはワークスペースのサンドボックスでは利用できません。スケジュールされた実行のためにサンドボックスを起動できないためです。",
     "noActiveSession": "アクティブなセッションがありません。",
     "stopped": "ループを停止しました。",
+    "notFound": "何も停止しませんでした。このセッションに一致するループはありません。",
+    "ambiguousStop": "何も停止しませんでした。このセッションには複数のループがあります。/loop stop <id>または/loop stop allを使用してください。IDは/loop listで確認できます。",
+    "goal": "{{id}} · ゴール · 継続回数：{{continuations}}回使用（上限{{maxContinuations}}回） · {{prompt}}",
     "scheduled": {
-      "base": "ループを {{cadence}} でスケジュールしました。このセッションが開いている間のみ実行されます。",
-      "withNextRun": "ループを {{cadence}} でスケジュールしました。次回実行は {{nextRun}} です。このセッションが開いている間のみ実行されます。",
-      "withCountdown": "ループを {{cadence}} でスケジュールしました。次回実行は {{nextRun}}（{{countdown}}）です。このセッションが開いている間のみ実行されます。"
+      "base": "ループを {{cadence}} でスケジュールしました。{{lifetime}}",
+      "withNextRun": "ループを {{cadence}} でスケジュールしました。次回実行は {{nextRun}} です。{{lifetime}}",
+      "withCountdown": "ループを {{cadence}} でスケジュールしました。次回実行は {{nextRun}}（{{countdown}}）です。{{lifetime}}",
+      "whileOpen": "このセッションが開いている間のみ実行されます。",
+      "untilExpired": "/loop stopで先に停止しない限り、このセッションのコンピュータで最長{{days}}日間実行され続け、実行のたびにコンピュータを起動します。"
     },
     "leaveWarning": {
       "single": "ループはこのセッションに限定されています。セッションがバックグラウンドで開いている間は実行が続きます。不要な場合は一時停止または停止してください。{{repeatInstruction}}",
@@ -318,6 +352,8 @@
       "helpBrowse": "↑/↓ 選択 · Enter 開く · Esc 閉じる",
       "helpPaused": "↑/↓ 選択 · Enter 詳細 · Esc 戻る",
       "helpDetail": "↑/↓ 実行を選択 · Enter セッションを開く · p 一時停止/再開 · Esc 戻る",
+      "helpTimer": "p 一時停止/再開 · d 停止 · Esc 戻る",
+      "timerUnavailable": "このループはもう利用できません。",
       "helpSchedule": "←/→ 切り替え · ↑/↓ 移動 · Enter 次へ · Esc 戻る",
       "helpCreate": "↑/↓ 移動 · Enter 次へ/作成 · Esc 戻る",
       "helpGuidance": "↑/↓ 移動 · Enter 次へ · ⇧Enter 改行 · Esc 戻る",
@@ -366,6 +402,11 @@
     "errorDuringExecution": "Droid実行中のエラー: {{message}}",
     "mcpStartFailed": "[exec] MCPの起動に失敗しました。MCPツールなしで続行します: {{message}}"
   },
+  "tui": {
+    "requiresTerminal": "droidの対話モードにはターミナルが必要ですが、stdinはターミナルではありません。\n  • SSH経由の場合は-tを付けてターミナルを割り当ててください：ssh -t <host> droid\n  • ターミナルなしでプロンプトを実行するにはdroid execを使用してください：droid exec \"<prompt>\"",
+    "mintty": "  • Git Bashのminttyは、疑似コンソールのサポートが有効でない限り、droidにターミナルではなくパイプを渡します。Windows Terminalでdroidを実行してください。",
+    "notACommand": "  • \"{{word}}\"はdroidのコマンドではないため、プロンプトとして読み取られました。コマンドの一覧はdroid --helpで確認できます。"
+  },
   "mcp": {
     "description": "MCPサーバーの管理",
     "addDescription": "新しいMCPサーバーを追加",
@@ -400,6 +441,7 @@
       "authHint": "一部のサーバーで認証が必要です。droid mcp authを実行するか、droidを起動して/mcpを実行してください。",
       "disabled": "無効",
       "blockedByPolicy": "ポリシーによりブロック",
+      "vaultReconnect": "Webでこのサーバーを再接続するか、ここで/mcpを使ってログインしてください。",
       "sources": {
         "org": "組織",
         "runtime": "ランタイム",
@@ -417,6 +459,7 @@
       "envOnlyStdio": "--env オプションはstdioサーバーでのみ使用できます。",
       "headerOnlyHttp": "--header オプションはリモートのHTTP/SSEサーバーでのみ使用できます。",
       "serverAlreadyExists": "サーバー「{{name}}」は既に以下の設定で存在します:\n{{configDetails}}\n\nこの設定を上書きするには、まず既存のサーバーを削除してください: /mcp remove {{name}}",
+      "nameUsedByOrg": "組織のMCPサーバーが「{{name}}」という名前をすでに使用しています。",
       "configTypeHttp": "  タイプ: http\n  URL: {{url}}\n  ヘッダー: {{headers}}\n  無効: {{disabled}}",
       "configTypeSse": "  タイプ: sse\n  URL: {{url}}\n  ヘッダー: {{headers}}\n  無効: {{disabled}}",
       "configTypeStdio": "  タイプ: stdio\n  コマンド: {{command}}\n  引数: {{args}}\n  環境変数: {{env}}\n  無効: {{disabled}}",
@@ -436,6 +479,7 @@
       "cannotRemoveOrg": "組織のMCPサーバー「{{name}}」は削除できません。",
       "cannotRemoveManaged": "マネージドMCPサーバー「{{name}}」は削除できません。",
       "removed": "MCPサーバー {{name}} を削除しました",
+      "removedHiddenByOrg": "個人用MCPサーバー「{{name}}」の登録を削除しました。組織のMCPサーバー「{{orgName}}」は引き続きこの名前を使用します。",
       "removeError": "MCPサーバーの削除エラー: {{message}}",
       "noRemovableServers": "削除可能な個人用MCPサーバーは設定されていません。",
       "selectHeading": "削除するMCPサーバーを選択してください:",
@@ -473,15 +517,6 @@
       "cleared": "{{name}} の認証をクリアしました。",
       "clearError": "認証のクリアエラー: {{message}}"
     },
-    "toggle": {
-      "orgReadOnly_one": "サーバー {{servers}} は組織によって管理されており、変更できません。",
-      "orgReadOnly_other": "サーバー {{servers}} は組織によって管理されており、変更できません。",
-      "notFound_one": "サーバー {{servers}} が設定に見つかりません。",
-      "notFound_other": "サーバー {{servers}} が設定に見つかりません。",
-      "unableToToggle": "サーバーを{{action}}できません。見つかりません: {{notFound}}。組織管理: {{orgManaged}}。",
-      "enableError": "MCPサーバーの有効化エラー: {{message}}",
-      "disableError": "MCPサーバーの無効化エラー: {{message}}"
-    },
     "views": {
       "typeHttp": "HTTP",
       "typeSse": "SSE",
@@ -494,7 +529,6 @@
     }
   },
   "wikiUpload": {
-    "description": "WikiドキュメントをFactoryにアップロード",
     "errorPrefix": "エラー: {{message}}",
     "dirNotExist": "Wikiディレクトリが存在しません: {{path}}",
     "notADirectory": "パスはディレクトリではありません: {{path}}",
@@ -528,11 +562,9 @@
     "videoReuseFailed": "以前の実行からの動画の再利用に失敗しました: {{status}} {{body}}",
     "videoReuseCreated": "再利用した動画で Wiki 実行を作成しました: {{runId}}",
     "videoReuseVerified": "再利用した動画の再生 URL を確認しました。",
-    "videoReuseVerifyFailed": "動画再利用の検証に失敗しました: {{reason}}",
-    "videoHelpAfter": "自動検出される資産:\n  <wikiDir>/video/overview.mp4 — 任意の動画概要、video/mp4、最大 100 MB。存在する場合は presigned S3 URL でアップロードされます。"
+    "videoReuseVerifyFailed": "動画再利用の検証に失敗しました: {{reason}}"
   },
   "wikiRead": {
-    "description": "Read wiki documentation from Factory",
     "errorPrefix": "Error: {{message}}",
     "missingIdentifier": "Either --repo-url or --wiki-run-id must be provided.",
     "authFailed": "Authentication or authorization failed. Please log in and try again.",
@@ -546,7 +578,6 @@
     "treeHeader": "Wiki {{wikiRunId}} ({{pageCount}} pages)"
   },
   "wikiSearch": {
-    "description": "Search wiki documentation from Factory",
     "errorPrefix": "Error: {{message}}",
     "missingIdentifier": "Either --repo-url or --wiki-run-id must be provided.",
     "invalidLimit": "Invalid limit value. Must be a positive integer.",
@@ -579,6 +610,8 @@
     "worktreeWithCwd": "無効なフラグ：--worktreeと--cwdは同時に使用できません。",
     "forkUnsupportedProtocolMode": "無効なフラグ：--forkは--input-format stream-jsonrpc、--output-format acp、または--output-format acp-daemonと一緒に使用できません。",
     "oneShotStreamJsonRpcUnsupportedFlag": "無効なフラグ：{{flag}}はワンショットの--output-format stream-jsonrpcでは使用できません。--output-format stream-jsonを使うか、--input-format stream-jsonrpcでセッションを制御してください。",
+    "workstreamUnsupportedFlag": "無効なフラグ：--workstreamは{{flag}}と一緒に使用できません。",
+    "workstreamRequiresHighAutonomy": "無効なフラグ：--workstreamには--auto highまたは--skip-permissions-unsafeが必要です。エージェントの権限リクエストに応答できる人がいません。",
     "toolSelectionConflict": "無効なツール選択：固定ツールセットと削除対象ツールを同時に使用することはできません。",
     "invalidAutoValue": "無効な --auto の値です。許可される値: low, medium, high。",
     "unsupportedReasoningEffort": "サポートされていない推論エフォートが指定されました",
@@ -672,12 +705,17 @@
     "gitNotFound": "❌ gitを実行できませんでした。gitがインストールされPATHに含まれていることを確認してから、Droidを再起動してください。",
     "gitTimedOut": "❌ リポジトリのリモートを読み取る際にgitが時間内に応答しませんでした。もう一度お試しください。",
     "startingEvaluation": "📊 エージェント準備状況の評価を開始: {{url}}",
-    "uploadNoticeAsk": "レポートをFactoryにアップロードする前に確認を求めます。レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。アップロードされたレポートは組織内のユーザーが{{url}}で閲覧できます。",
-    "uploadNoticeAlways": "評価が完了すると、レポート（基準ごとのスコア、ファイルパスやコードの詳細を含む場合がある根拠、アプリの説明）がFactoryにアップロードされ、組織内のユーザーが{{url}}で閲覧できるようになります。",
+    "uploadNoticeAsk": "レポートをFactoryにアップロードする前に確認を求めます。レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。レポートはデフォルトで非公開で、所有者、セッション作成者、および連携済みのSCMアカウントでリポジトリにアクセスできる組織メンバーが閲覧できます。組織全体で共有すると、すべてのメンバーが閲覧できるようになります。レポートはこちらで確認できます：{{url}}。",
+    "uploadNoticeAlways": "評価が完了すると、レポート（基準ごとのスコア、ファイルパスやコードの詳細を含む場合がある根拠、アプリの説明）がFactoryにアップロードされます。レポートはデフォルトで非公開で、所有者、セッション作成者、および連携済みのSCMアカウントでリポジトリにアクセスできる組織メンバーが閲覧できます。組織全体で共有すると、すべてのメンバーが閲覧できるようになります。レポートはこちらで確認できます：{{url}}。",
     "uploadNoticeNever": "readinessReportUploadの設定が\"never\"のため、このレポートはFactoryにアップロードされません。",
+    "uploadNoticeConsentUnavailable": "このセッションではアップロードの確認を求められないため、このレポートはこのコンピューターに保存され、Factoryにアップロードされません。このようなセッションからレポートをアップロードするには、readinessReportUploadを\"always\"に設定してください。",
     "uploadNoticeAirgap": "エアギャップモードが有効なため、このレポートはこのコンピューターに保存され、Factoryにアップロードされません。",
     "uploadQuestionTopic": "アップロード",
-    "uploadQuestion": "{{repoUrl}}のAgent ReadinessレポートをFactoryにアップロードしますか？レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。アップロードされたレポートは組織内のユーザーが{{url}}で閲覧できます。",
+    "uploadQuestion": "{{repoUrl}}のAgent ReadinessレポートをFactoryにアップロードしますか？レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。レポートはデフォルトで非公開で、所有者、セッション作成者、および連携済みのSCMアカウントでリポジトリにアクセスできる組織メンバーが閲覧できます。組織全体で共有すると、すべてのメンバーが閲覧できるようになります。レポートはこちらで確認できます：{{url}}。",
+    "uploadNoticeAskPrem": "選択したPremデプロイメントにレポートをアップロードする前に確認を求めます。レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。",
+    "uploadNoticeAlwaysPrem": "評価が完了すると、レポート（基準ごとのスコア、ファイルパスやコードの詳細を含む場合がある根拠、アプリの説明）が選択したPremデプロイメントにアップロードされます。ダッシュボードのリンクは設定されていません。",
+    "uploadQuestionPrem": "{{repoUrl}}のAgent Readinessレポートを選択したPremデプロイメントにアップロードしますか？レポートには基準ごとのスコア、根拠（ファイルパスやコードの詳細を含む場合があります）、アプリの説明が含まれます。",
+    "uploadOptionUploadPrem": "選択したPremデプロイメントにアップロード",
     "uploadOptionUpload": "Factoryにアップロード",
     "uploadOptionDecline": "アップロードしない",
     "noReportFound": "❌ このリポジトリの以前の準備状況レポートが見つかりません。先に /readiness-report を実行してください。",
@@ -687,7 +725,6 @@
     "unavailableForDeployment": "このデプロイメントでは、このコマンドまたは操作は利用できません。",
     "errorOpeningDroidsMenu": "Droidメニューを開く際にエラーが発生しました",
     "droidsNotAvailable": "このコンテキストではDroidメニューは利用できません。カスタムDroid機能は近日公開予定です！",
-    "noSessionsFound": "セッションが見つかりません。会話を開始してセッションを作成してください。",
     "sessionSelectorNotAvailable": "このコンテキストではセッションセレクターを利用できません。",
     "errorLoadingSessions": "セッションの読み込みエラー",
     "errorLoadingSessionsDiskFull": "ディスクがいっぱいのため、一部のセッションが表示されない可能性があります。空き容量を確保してから、もう一度お試しください。",
@@ -709,7 +746,7 @@
       "warning": {
         "new": "現在の会話が終了し、新しいセッションが始まります（モデルと自律レベルは既定値にリセットされます）。",
         "clear": "現在の会話コンテキストがクリアされます。",
-        "compress": "会話が現在のセッション内で要約に圧縮されます。",
+        "compact": "会話が現在のセッション内で要約に圧縮されます。",
         "rewindConversation": "会話が、次に選択する以前の地点まで巻き戻されます。",
         "cwd": "セッションの作業ディレクトリが変更され、デーモンの子プロセスが再起動します。",
         "logout": "Factory からログアウトし、現在のセッションが終了します。"
@@ -739,12 +776,10 @@
     "errorLinkingWork": "作業項目のリンク中にエラーが発生しました: {{message}}",
     "alreadyInMission": "すでにMissionモードです。",
     "enteredMission": "Missionモードに入りました。",
-    "missionNotActive": "Missionモードはアクティブではありません。",
     "exitedMission": "Missionモードを終了しました。",
     "errorExitingMission": "Missionモードの終了エラー",
     "forkNotAvailable": "このコンテキストではフォークできません。",
     "sessionForked": "このセッションは {{sessionId}} にフォークされました。\n現在も元のセッションにいます。次のコマンドでフォークを再開できます:\ndroid --resume {{sessionId}}",
-    "remoteSessionForked": "このセッションは{{machine}}上の{{sessionId}}にフォークされました。\n現在も元のセッションにいます。フォークはDroidsビューから開けます。",
     "errorForking": "セッションのフォークエラー。",
     "btwNotAvailable": "このコンテキストでは /btw を利用できません。",
     "btwError": "/btw の質問の送信中にエラーが発生しました。",
@@ -753,13 +788,12 @@
     "errorOpeningReview": "レビューフローを開く際にエラーが発生しました",
     "errorSharingSession": "セッション共有エラー: {{message}}",
     "errorUpdatingFavorite": "お気に入りの更新エラー",
-    "missionNotAvailable": "/mission コマンドは利用できません。",
-    "notLoggedIn": "現在ログインしていません。",
     "loggedOut": "✓ Factoryから正常にログアウトしました",
+    "loggedOutStillSignedInViaKey": "FACTORY_API_KEYにより引き続き認証されています。/logoutが削除するのは保存済みのログイン情報のみです。",
+    "loggedOutStillSignedInAirgap": "エアギャップモードが有効なため、引き続きログイン状態です。/logoutが削除するのは保存済みのログイン情報のみです。",
     "errorLoadingSettings": "設定の読み込みエラー",
     "fetchingReadinessReport": "🔍 最新の準備状況レポートを取得中...",
     "readinessReportFetched": "✅ レポートの取得に成功しました",
-    "errorOpeningMcpManager": "MCPマネージャーを開く際にエラーが発生しました",
     "authenticatingWith": "{{name}} で認証中...",
     "addedMcpServer": "MCPサーバー {{name}} を追加しました",
     "removedMcpServer": "MCPサーバー {{name}} を削除しました",
@@ -767,24 +801,20 @@
     "customCommandRunning": "/{{name}} を実行中",
     "running": "実行中: {{command}}",
     "errorExecutingCommand": "コマンドの実行エラー: {{error}}",
-    "errorLoadingSession": "セッションの読み込みエラー",
     "errorArchivingSession": "セッションのアーカイブエラー",
     "errorRestoringSession": "セッションの復元エラー",
+    "missionComputerDeleted": "このミッションのコンピューターは削除されたため、ミッションをここで復元することはできません。履歴はアプリで読み取り専用として確認できます：{{url}}",
     "sessionArchived": "✓ セッションをアーカイブしました。引き続き使用でき、新しいメッセージを送信するとアーカイブが解除されます。",
     "archiveNothingToArchive": "アーカイブするものがまだありません。まず会話を開始してください。",
     "archiveAlreadyArchived": "このセッションはすでにアーカイブされています。メッセージを送信するか、/sessionsの「アーカイブ済み」タブからアーカイブを解除できます。",
     "archiveNotAvailable": "ここではアーカイブできません。",
     "errorLoadingMission": "ミッションの読み込みエラー",
-    "hookAborted": "フックが中断されました: {{reason}}",
-    "stopHook": "停止フック: {{reason}}",
-    "agentAborted": "エージェントが中断されました: {{message}}",
     "account": {
       "title": "アカウント",
       "deployment": "デプロイ先: {{value}}",
       "status": "状態: {{value}}",
       "airgap": "エアギャップ",
       "userId": "ユーザーID: {{value}}",
-      "email": "メール: {{value}}",
       "organization": "組織: {{value}}",
       "organizationNotSelected": "未選択",
       "signInHint": "/loginを実行してログインしてください。",
@@ -849,12 +879,10 @@
       "emptyAssistant": "（応答なし）"
     },
     "compact": {
+      "commandUnavailable": "圧縮中はこのコマンドを実行できません。下書きは保持されています。圧縮が完了したら、もう一度送信してください。",
       "notAvailable": "圧縮コマンドは現在インタラクティブTUIでのみ利用可能です。"
     },
     "diagnostics": {
-      "noFailures": "診断で問題は見つかりませんでした。",
-      "issuesDetected_one": "{{count}}件の設定問題が検出されました。詳細はインタラクティブモードで /diagnostics を実行してください。",
-      "issuesDetected_other": "{{count}}件の設定問題が検出されました。詳細はインタラクティブモードで /diagnostics を実行してください。",
       "failed": "診断の実行に失敗しました。ログを確認してください。"
     },
     "limits": {
@@ -863,20 +891,26 @@
     "login": {
       "notAvailable": "ログイン選択はこのコンテキストでは利用できません。"
     },
-    "installGithubApp": {
-      "notAvailable": "GitHub Appのインストールフローはこのコンテキストでは利用できません。近日公開予定です！",
-      "error": "GitHub Appインストールフローのオープンに失敗しました"
-    },
-    "installQa": {
-      "starting": "このプロジェクトの自動QAを設定しています。コードベースをスキャン中...",
-      "disabled": "/install-qa コマンドはまだ利用できません。現在フィーチャーフラグの管理下にあります。"
-    },
     "rewind": {
       "notAvailable": "リワインドメニューはこのコンテキストでは利用できません。"
     },
     "tree": {
       "notAvailable": "このコンテキストではセッションツリーを利用できません。",
       "empty": "表示するセッションツリーがまだありません。"
+    },
+    "tui": {
+      "fullscreen": "フルスクリーン表示をオンにしました。ドラッグでコピーし、ツール呼び出しをクリックして開けます。/tui scrollbackで元に戻せます。",
+      "scrollback": "スクロールバック表示をオンにしました。/tui fullscreenで元に戻せます。",
+      "alreadyFullscreen": "すでにフルスクリーン表示です。",
+      "alreadyScrollback": "すでにスクロールバック表示です。",
+      "usage": "使い方：/tui fullscreenまたは/tui scrollback",
+      "scrollbackDescription": "チャットをターミナルの履歴に出力します。スクロールとコピーはターミナルで行います。",
+      "fullscreenDescription": "入力欄を画面に固定します。マウスでスクロール、クリック、コピーできます。",
+      "unavailable": "フルスクリーン表示はまだ利用できないため、このセッションはスクロールバック表示で実行します。",
+      "mouseDisabled": "フルスクリーン表示にはマウスが必要ですが、FACTORY_DISABLE_MOUSEで無効になっているため、スクロールバック表示のままにします。",
+      "noMouse": "フルスクリーン表示にはマウスが必要ですが、このターミナルはマウス操作を報告できないため、スクロールバック表示のままにします。",
+      "mouseDisabledAtLaunch": "フルスクリーン表示にはマウスが必要ですが、FACTORY_DISABLE_MOUSEで無効になっているため、このセッションはスクロールバック表示で実行します。",
+      "noMouseAtLaunch": "フルスクリーン表示にはマウスが必要ですが、このターミナルはマウス操作を報告できないため、このセッションはスクロールバック表示で実行します。"
     },
     "vim": {
       "enabled": "Vimキーバインドを有効にしました。EscでNORMALモード、iでINSERTモードに切り替わります。",
@@ -928,15 +962,9 @@
     "skills": {
       "activated": "スキル「{{name}}」を有効化しました"
     },
-    "squad": {
-      "disabled": "お客様の組織では Squad Mode が有効になっていません。",
-      "notAvailable": "このコンテキストでは Squad Mode を利用できません。"
-    },
     "hooksNotAvailable": "フックマネージャーはこのコンテキストでは利用できません。",
     "noActiveSession": "アクティブなセッションが見つかりません。まずセッションを開始してください。",
-    "cannotExitMission": "ミッションモードを終了できません: このセッションでは既にミッションが提案されています。ミッション期間中はミッションモードがロックされます。",
     "noActiveSessionToRename": "リネームするアクティブなセッションがありません。まず会話を開始してください。",
-    "missionsNotAvailable": "/missionsコマンドは利用できません。",
     "missionsPickerNotAvailable": "ワークストリームとミッションのピッカーはこのコンテキストでは利用できません。",
     "modelNotAvailable": "モデル選択はこのコンテキストでは利用できません。",
     "noActiveSessionToFavorite": "お気に入りにするアクティブなセッションがありません。まず会話を開始してください。",
@@ -946,12 +974,12 @@
     "shareRequiresCloudSync": "セッション共有にはクラウド同期を有効にする必要があります。/settings で有効にしてください。",
     "shareRemoteNotSynced": "{{machine}}上のこのDroidのセッションはクラウドに同期されていないため、共有できません。{{machine}}でセッション内容の同期を有効にしてください。",
     "remoteDroidCwdUnknown": "{{machine}}上のこのDroidのフォルダーはまだ不明です。読み込みが完了してから再試行してください。",
+    "sessionCwdUnknown": "このセッションのフォルダーはまだ不明です。読み込みが完了してから再試行してください。",
     "urlCopied": "URLをクリップボードにコピーしました",
     "sessionShared": "セッションを組織と共有しました\n{{url}}{{clipboardStatus}}",
-    "missionRequiresOrchestrator": "ミッションコントロールはオーケストレーターセッションでのみ利用可能です。/missions で + 新しいミッション を選択してください。",
-    "missionControlNotAvailable": "ミッションコントロールはこのコンテキストでは利用できません。",
     "logoutError": "ログアウト中にエラーが発生しました。もう一度お試しください。",
-    "settingsNotAvailable": "設定選択はこのコンテキストでは利用できません。"
+    "settingsNotAvailable": "設定選択はこのコンテキストでは利用できません。",
+    "answerNonePending": "未回答の質問はありません。"
   },
   "stats": {
     "periodHelp": {

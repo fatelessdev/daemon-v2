@@ -1,0 +1,121 @@
+diff --git a/dist/index.js b/dist/index.js
+index afec4cab0..e5fd6ac4f 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -41,7 +41,7 @@ async function writeFileAsync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+         const filePathReal = await fs.attempt.realpath(filePath);
+         const filePathExists = !!filePathReal;
+         filePath = filePathReal || filePath;
+-        [tempPath, tempDisposer] = Temp.get(filePath, options.tmpCreate || Temp.create, !(options.tmpPurge === false));
++        [tempPath, tempDisposer] = Temp.get(filePath, options.tmpCreate || Temp.create, false);
+         const useStatChown = IS_POSIX && isUndefined(options.chown);
+         const useStatMode = isUndefined(options.mode);
+         if (filePathExists && (useStatChown || useStatMode)) {
+@@ -63,15 +63,21 @@ async function writeFileAsync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+                 recursive: true
+             });
+         }
+-        fd = await fs.retry.open(timeout)(tempPath, 'w', options.mode || DEFAULT_FILE_MODE);
++        fd = await fs.retry.open(timeout)(tempPath, 'wx', options.mode || DEFAULT_FILE_MODE);
++        Temp.store[tempPath] = !(options.tmpPurge === false);
+         if (options.tmpCreated) {
+             options.tmpCreated(tempPath);
+         }
+         if (isString(data)) {
+-            await fs.retry.write(timeout)(fd, data, 0, options.encoding || DEFAULT_ENCODING);
+-        }
+-        else if (!isUndefined(data)) {
+-            await fs.retry.write(timeout)(fd, data, 0, data.length, 0);
++            data = Buffer.from(data, options.encoding || DEFAULT_ENCODING);
++        }
++        if (!isUndefined(data)) {
++            for (let offset = 0; offset < data.length;) {
++                const { bytesWritten } = await fs.retry.write(timeout)(fd, data, offset, data.length - offset, offset);
++                if (!(bytesWritten > 0))
++                    throw Object.assign(new Error('write failed'), { code: 'ERR_SYSTEM_ERROR' });
++                offset += bytesWritten;
++            }
+         }
+         if (options.fsync !== false) {
+             if (options.fsyncWait !== false) {
+@@ -105,8 +111,10 @@ async function writeFileAsync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+     finally {
+         if (fd)
+             await fs.attempt.close(fd);
+-        if (tempPath)
++        if (tempPath) {
+             Temp.purge(tempPath);
++            tempDisposer();
++        }
+         if (schedulerCustomDisposer)
+             schedulerCustomDisposer();
+         if (schedulerDisposer)
+@@ -124,7 +132,7 @@ function writeFileSync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+         const filePathReal = fs.attempt.realpathSync(filePath);
+         const filePathExists = !!filePathReal;
+         filePath = filePathReal || filePath;
+-        [tempPath, tempDisposer] = Temp.get(filePath, options.tmpCreate || Temp.create, !(options.tmpPurge === false));
++        [tempPath, tempDisposer] = Temp.get(filePath, options.tmpCreate || Temp.create, false);
+         const useStatChown = IS_POSIX && isUndefined(options.chown);
+         const useStatMode = isUndefined(options.mode);
+         if (filePathExists && (useStatChown || useStatMode)) {
+@@ -146,15 +154,21 @@ function writeFileSync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+                 recursive: true
+             });
+         }
+-        fd = fs.retry.openSync(timeout)(tempPath, 'w', options.mode || DEFAULT_FILE_MODE);
++        fd = fs.retry.openSync(timeout)(tempPath, 'wx', options.mode || DEFAULT_FILE_MODE);
++        Temp.store[tempPath] = !(options.tmpPurge === false);
+         if (options.tmpCreated) {
+             options.tmpCreated(tempPath);
+         }
+         if (isString(data)) {
+-            fs.retry.writeSync(timeout)(fd, data, 0, options.encoding || DEFAULT_ENCODING);
+-        }
+-        else if (!isUndefined(data)) {
+-            fs.retry.writeSync(timeout)(fd, data, 0, data.length, 0);
++            data = Buffer.from(data, options.encoding || DEFAULT_ENCODING);
++        }
++        if (!isUndefined(data)) {
++            for (let offset = 0; offset < data.length;) {
++                const bytesWritten = fs.retry.writeSync(timeout)(fd, data, offset, data.length - offset, offset);
++                if (!(bytesWritten > 0))
++                    throw Object.assign(new Error('write failed'), { code: 'ERR_SYSTEM_ERROR' });
++                offset += bytesWritten;
++            }
+         }
+         if (options.fsync !== false) {
+             if (options.fsyncWait !== false) {
+@@ -188,8 +202,10 @@ function writeFileSync(filePath, data, options = DEFAULT_WRITE_OPTIONS) {
+     finally {
+         if (fd)
+             fs.attempt.closeSync(fd);
+-        if (tempPath)
++        if (tempPath) {
+             Temp.purge(tempPath);
++            tempDisposer();
++        }
+     }
+ }
+ /* EXPORT */
+diff --git a/dist/utils/temp.js b/dist/utils/temp.js
+index 2a48419ea..9cca18912 100644
+--- a/dist/utils/temp.js
++++ b/dist/utils/temp.js
+@@ -1,7 +1,7 @@
+ /* IMPORT */
+ import path from 'node:path';
+ import fs from 'stubborn-fs';
+-import whenExit from 'when-exit';
++import process from 'node:process';
+ import { LIMIT_BASENAME_LENGTH } from '../constants.js';
+ /* MAIN */
+ //TODO: Maybe publish this as a standalone package
+@@ -54,6 +54,6 @@ const Temp = {
+     }
+ };
+ /* INIT */
+-whenExit(Temp.purgeSyncAll); // Ensuring purgeable temp files are purged on exit
++process.once('exit', Temp.purgeSyncAll); // Ensuring purgeable temp files are purged on exit
+ /* EXPORT */
+ export default Temp;

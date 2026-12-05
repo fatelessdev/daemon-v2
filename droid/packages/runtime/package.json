@@ -10,12 +10,14 @@
     "@factory/environment": "workspace:*",
     "@factory/logging": "workspace:*",
     "@factory/utils": "workspace:*",
+    "@simple-git/argv-parser": "2.0.1",
     "atomically": "2.0.3",
     "chokidar": "4.0.3",
+    "fflate": "0.8.3",
     "jose": "5.9.6",
     "js-yaml": "4.3.2",
     "jsonc-parser": "3.3.1",
-    "simple-git": "3.30.0",
+    "simple-git": "4.0.2",
     "zod": "3.25.76"
   }
 }

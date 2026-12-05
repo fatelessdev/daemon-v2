@@ -20,10 +20,7 @@ export enum MissionErrorType {
 export enum MissionV2EntryAvailability {
   Allowed = "allowed",
   Disabled = "disabled",
+  Restricted = "restricted",
   Unavailable = "unavailable",
-}
-
-export enum MissionVersion {
-  V1 = "v1",
-  V2 = "v2",
+  Unverified = "unverified",
 }

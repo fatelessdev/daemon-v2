@@ -1,0 +1,30 @@
+diff --git a/dist/retryify.js b/dist/retryify.js
+index 574e30f6d..00a339b63 100644
+--- a/dist/retryify.js
++++ b/dist/retryify.js
+@@ -29,15 +29,16 @@ const retryifyAsync = (fn, isRetriableError) => {
+ const retryifySync = (fn, isRetriableError) => {
+     return function retrified(timestamp) {
+         return function attempt(...args) {
+-            try {
+-                return fn.apply(undefined, args);
+-            }
+-            catch (error) {
+-                if (Date.now() > timestamp)
+-                    throw error;
+-                if (isRetriableError(error))
+-                    return attempt.apply(undefined, args);
+-                throw error;
++            while (true) {
++                try {
++                    return fn.apply(undefined, args);
++                }
++                catch (error) {
++                    if (Date.now() > timestamp)
++                        throw error;
++                    if (!isRetriableError(error))
++                        throw error;
++                }
+             }
+         };
+     };

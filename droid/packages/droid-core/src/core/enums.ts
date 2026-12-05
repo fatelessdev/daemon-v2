@@ -11,6 +11,7 @@ export enum ChatFailureReason {
   InvalidResponseData = "invalidResponseData",
   LLMContextExceeded = "llmContextExceeded",
   LLMInternalError = "llmInternalError",
+  MissingCredentials = "missingCredentials",
   NetworkError = "networkError",
   OutputDegeneration = "outputDegeneration",
   Overloaded = "overloaded",
@@ -25,6 +26,34 @@ export enum ChatFailureReason {
 
 export enum DroidRuntime {
   Local = "Local",
+}
+
+export enum LlmFailureDetail {
+  ApiKeyHelperTimeout = "apiKeyHelperTimeout",
+  AwsCredentialChain = "awsCredentialChain",
+  FactoryAllowance = "factoryAllowance",
+  FactoryContentGate = "factoryContentGate",
+  FactoryNoSubscription = "factoryNoSubscription",
+  LeasedCredential = "leasedCredential",
+  ProviderBilling = "providerBilling",
+  ProviderCapacity = "providerCapacity",
+  ProviderCreditsExhausted = "providerCreditsExhausted",
+  Unknown = "unknown",
+  UpstreamCredentialFailure = "upstreamCredentialFailure",
+  UpstreamCredentialsCoolingDown = "upstreamCredentialsCoolingDown",
+}
+
+export enum LlmFailureOrigin {
+  Factory = "factory",
+  LocalTransport = "localTransport",
+  NetworkIntermediary = "networkIntermediary",
+  Provider = "provider",
+  Unknown = "unknown",
+}
+
+export enum LlmFailureRoute {
+  Byok = "byok",
+  Managed = "managed",
 }
 
 export enum NetworkFailureCause {

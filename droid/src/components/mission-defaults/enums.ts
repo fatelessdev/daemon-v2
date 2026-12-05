@@ -3,7 +3,7 @@
 
 export enum MissionDefaultsRow {
   Compaction = "compaction",
-  DefaultEnvironment = "default-environment",
+  DefaultMachine = "default-machine",
   Machines = "machines",
   RemoteDelegation = "remote-delegation",
 }
@@ -12,7 +12,7 @@ export enum MissionDefaultsView {
   AddMachine = "add-machine",
   Compaction = "compaction",
   DefaultDescription = "default-description",
-  DefaultEnvironment = "default-environment",
+  DefaultMachine = "default-machine",
   Description = "description",
   Machines = "machines",
   Main = "main",

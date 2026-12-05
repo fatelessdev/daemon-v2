@@ -6,5 +6,4 @@
 function unrecovered(name: string): never {
   throw new Error(`${name} (packages/droid-sdk-ext/src/handlers.ts) was not in the Droid release this tree was rebuilt from`);
 }
-export const resolveAskUserHandler: any = new Proxy(function () {}, { apply: () => unrecovered('resolveAskUserHandler'), construct: () => unrecovered('resolveAskUserHandler'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('resolveAskUserHandler') });
-export const resolvePermissionHandler: any = new Proxy(function () {}, { apply: () => unrecovered('resolvePermissionHandler'), construct: () => unrecovered('resolvePermissionHandler'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('resolvePermissionHandler') });
+export const requireNonBlockingAskUserSupport: any = new Proxy(function () {}, { apply: () => unrecovered('requireNonBlockingAskUserSupport'), construct: () => unrecovered('requireNonBlockingAskUserSupport'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('requireNonBlockingAskUserSupport') });

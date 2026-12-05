@@ -4,3 +4,8 @@
 export enum ApiRequestErrorType {
   Precondition = "request_precondition",
 }
+
+export enum FactorydStartOutcome {
+  Relaunch = "relaunch",
+  Serve = "serve",
+}

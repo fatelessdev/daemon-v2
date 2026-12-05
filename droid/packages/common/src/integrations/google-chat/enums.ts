@@ -2,6 +2,7 @@
 
 
 export enum GoogleChatAppCommand {
+  Bug = "bug",
   Connect = "connect",
   Help = "help",
   Stop = "stop",

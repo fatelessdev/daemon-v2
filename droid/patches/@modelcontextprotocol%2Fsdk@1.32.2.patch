@@ -1,0 +1,22 @@
+diff --git a/dist/esm/client/auth.js b/dist/esm/client/auth.js
+index 9b184c011..6af6c0dc1 100644
+--- a/dist/esm/client/auth.js
++++ b/dist/esm/client/auth.js
+@@ -778,7 +778,7 @@ function resourceIndicatorToString(resource) {
+ /**
+  * Begins the authorization flow with the given server, by generating a PKCE challenge and constructing the authorization URL.
+  */
+-export async function startAuthorization(authorizationServerUrl, { metadata, clientInformation, redirectUrl, scope, state, resource }) {
++export async function startAuthorization(authorizationServerUrl, { metadata, clientInformation, redirectUrl, scope, state, resource, skipOfflineAccessConsentPrompt }) {
+     let authorizationUrl;
+     if (metadata) {
+         authorizationUrl = new URL(metadata.authorization_endpoint);
+@@ -808,7 +808,7 @@ export async function startAuthorization(authorizationServerUrl, { metadata, cli
+     if (scope) {
+         authorizationUrl.searchParams.set('scope', scope);
+     }
+-    if (scope?.includes('offline_access')) {
++    if (!skipOfflineAccessConsentPrompt && scope?.includes('offline_access')) {
+         // if the request includes the OIDC-only "offline_access" scope,
+         // we need to set the prompt to "consent" to ensure the user is prompted to grant offline access
+         // https://openid.net/specs/openid-connect-core-1_0.html#OfflineAccess

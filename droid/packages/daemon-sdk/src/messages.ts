@@ -4,4 +4,6 @@ export { useSessionDisplayMessages } from './session/messages/useSessionDisplayM
 export { formatLlmRetryBanner } from './session/messages/useSessionLlmRetryStatus';
 export { useSessionLoadState } from './session/messages/useSessionLoadState';
 export { useSessionMigrationActive } from './session/messages/useSessionMigrationActive';
+export { useSessionSharedFolderPath } from './session/messages/useSessionSharedFolderPath';
+export { useSessionDisplayState, useSessionIsIdle } from './session/messages/useSessionWorkingState';
 export { useSubagentInvocationSummary, useSubagentSessionId } from './session/messages/useSubagentSessionId';

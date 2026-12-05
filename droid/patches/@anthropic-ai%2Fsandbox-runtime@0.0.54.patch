@@ -1,5 +1,5 @@
 diff --git a/dist/sandbox/linux-sandbox-utils.js b/dist/sandbox/linux-sandbox-utils.js
-index 500d0c03..1b6c399c 100644
+index 500d0c03c..1b6c399c4 100644
 --- a/dist/sandbox/linux-sandbox-utils.js
 +++ b/dist/sandbox/linux-sandbox-utils.js
 @@ -369,7 +369,7 @@ export async function initializeLinuxNetworkBridge(httpProxyPort, socksProxyPort
@@ -20,8 +20,50 @@ index 500d0c03..1b6c399c 100644
      ];
      logForDebugging(`Starting SOCKS bridge: ${socat} ${socksSocatArgs.join(' ')}`);
      const socksBridgeProcess = spawn(socat, socksSocatArgs, {
+diff --git a/dist/sandbox/sandbox-config.js b/dist/sandbox/sandbox-config.js
+index 1a8c938aa..9a408069b 100644
+--- a/dist/sandbox/sandbox-config.js
++++ b/dist/sandbox/sandbox-config.js
+@@ -250,6 +250,9 @@ export const WindowsConfigSchema = z.object({
+         'inside. MUST match the range passed to `srt-win wfp install ' +
+         '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
+         'permit only covers ports in that range.'),
++    // Factory patch: 'mxc' skips the srt-win dependency check; the host
++    // launches commands in MXC containers and SRT only runs the proxies.
++    backend: z.enum(['srt-win', 'mxc']).optional(),
+ });
+ /**
+  * Seccomp configuration schema (Linux only)
+diff --git a/dist/sandbox/sandbox-manager.js b/dist/sandbox/sandbox-manager.js
+index 5bdcf4278..f7e8d7251 100644
+--- a/dist/sandbox/sandbox-manager.js
++++ b/dist/sandbox/sandbox-manager.js
+@@ -276,7 +276,10 @@ async function initialize(runtimeConfig, sandboxAskCallback, enableLogMonitor =
+             // range, so the proxies must bind inside it. Other platforms
+             // bake the actual ephemeral port into the sandbox profile, so
+             // they keep using port 0.
+-            const portRange = getPlatform() === 'windows'
++            // Factory patch: MXC containers reach the proxies through the
++            // host's own mux on an ephemeral port, so the WFP range does not
++            // apply; binding inside it would cap concurrent Droid processes.
++            const portRange = getPlatform() === 'windows' && config.windows?.backend !== 'mxc'
+                 ? (config.windows?.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE)
+                 : undefined;
+             // Conditionally start proxy servers based on config
+@@ -379,7 +382,10 @@ function checkDependencies(ripgrepConfig) {
+         errors.push(...linuxDeps.errors);
+         warnings.push(...linuxDeps.warnings);
+     }
+-    else if (platform === 'windows') {
++    // Factory patch: with the MXC backend the host launches each command in an
++    // MXC container itself; SRT only runs the network proxies, so srt-win's
++    // group/WFP install is not a dependency.
++    else if (platform === 'windows' && config?.windows?.backend !== 'mxc') {
+         const winDeps = checkWindowsDependencies(getWindowsGroupRef(), config?.windows?.wfpSublayerGuid);
+         errors.push(...winDeps.errors);
+         warnings.push(...winDeps.warnings);
 diff --git a/dist/sandbox/sandbox-utils.js b/dist/sandbox/sandbox-utils.js
-index 364f51c1..da1f8637 100644
+index 364f51c1c..da1f8637c 100644
 --- a/dist/sandbox/sandbox-utils.js
 +++ b/dist/sandbox/sandbox-utils.js
 @@ -301,17 +301,21 @@ export function generateProxyEnvVars(httpProxyPort, socksProxyPort, caCertPath)
