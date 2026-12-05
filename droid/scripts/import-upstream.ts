@@ -1,7 +1,7 @@
 /**
  * Replaces droid/'s Factory files with those of one Droid release.
  *
- *   bun scripts/import-upstream.ts <droid-re/extracted/<version>> <release droid.exe> <upstream checkout>/droid
+ *   bun scripts/import-upstream.ts <droid-re/extracted/<version>> <release droid or droid.exe> <upstream checkout>/droid
  *
  * The destination must be a checkout of the droid/upstream branch: this
  * deletes its packages/, src/ and builtin-skills/ and writes the release's
@@ -10,7 +10,11 @@
  *
  * 1. The TypeScript recovered from the binary's sourcemaps (the extracted
  *    release's src/), without the bundled node_modules: bun installs those
- *    from package.json.
+ *    from package.json. The release binary's own sourcemaps then overlay it:
+ *    a Linux build carries Linux-only files (packages/runtime/shell/src/
+ *    processGroups.ts) and its own agent-browser hash, which a tree
+ *    extracted from the Windows build lacks. Overlaid files take the line
+ *    endings of the tree they join, so only real changes reach the merge.
  * 2. Every text or file asset a module embeds (`import x from './a.md' with
  *    { type: 'text' }`), read from the release binary's module graph and put
  *    back at the path its import names. Bun stores text assets as Latin-1 or
@@ -25,17 +29,17 @@
  * than source; scripts/natives.ts stages them at build time.
  */
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, normalize, relative, sep } from 'node:path';
+import { basename, dirname, extname, join, normalize, relative, sep } from 'node:path';
 
-import { Encoding, type GraphModule, moduleText, readModuleGraph } from './lib/bun-module-graph';
+import { Encoding, type GraphModule, graphRoot, moduleText, readModuleGraph, sourcemapSources } from './lib/bun-module-graph';
 
 const SOURCE_DIRS = ['packages', 'src', 'builtin-skills'];
 const UPSTREAM_BRANCH = 'droid/upstream';
-const ROOT = 'B:/~BUN/root/';
+/** The release's module root (`graphRoot`), set once the graph is read. */
+let ROOT = '';
 
 const EMBED_IMPORT = /import\s+\w+\s+from\s+['"]([^'"]+)['"]\s+with\s*\{\s*type:\s*['"](?:text|file)['"]/g;
-const BUNDLED_NAME = /B:\/~BUN\/root\/([^"'`]+)/g;
-const NATIVE = /(^|\/)(rg|keytar|script-runtime|apply-seccomp|agent-browser|libsqlite3\.\w+)$|\.(dll|so|dylib)$/;
+const NATIVE = /(^|\/)(rg|keytar|script-runtime|apply-seccomp|agent-browser|wxc-exec|libsqlite3\.\w+)$|\.(dll|so|dylib)$/;
 
 /**
  * Bun names embedded files `<stem>-<8 char hash><ext>`: SKILL-09h1a4ja.md is
@@ -72,13 +76,41 @@ function copySources(srcRoot: string, dest: string) {
   }
 }
 
+/** Writes the release's own sources where they differ from the extracted tree's; returns their paths. */
+function overlayReleaseSources(dest: string, graph: GraphModule[]): string[] {
+  const overlaid: string[] = [];
+  for (const module of graph) {
+    for (const { path, text } of sourcemapSources(module.sourcemap)) {
+      const rel = path.replace(/^(\.\.\/)+/, '').replace(/^\/+/, '');
+      const [top] = rel.split('/');
+      if (!SOURCE_DIRS.includes(top) || rel.split('/').includes('node_modules')) continue;
+      const target = join(dest, rel);
+      const existing = existsSync(target) ? readFileSync(target, 'utf8') : undefined;
+      if (existing?.replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n')) continue;
+      const crlf = existing === undefined ? sourcesUseCrlf(dest) : existing.includes('\r\n');
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, crlf ? text.replace(/\r?\n/g, '\r\n') : text);
+      overlaid.push(rel);
+    }
+  }
+  return overlaid;
+}
+
+let crlfTree: boolean | undefined;
+/** Whether the extracted tree's sources end lines with CRLF (a Windows extract does). */
+function sourcesUseCrlf(dest: string): boolean {
+  crlfTree ??= readFileSync(join(dest, 'src', 'cli.ts'), 'utf8').includes('\r\n');
+  return crlfTree;
+}
+
 /** Hashed asset names each chunk references, in order of first use. */
 function assetsByChunk(graph: GraphModule[]): string[][] {
   return graph
     .filter((module) => module.name.endsWith('.js') || module.name === `${ROOT}droid`)
     .map((module) => {
       const refs: string[] = [];
-      for (const match of moduleText(module).matchAll(BUNDLED_NAME)) {
+      const reference = new RegExp(ROOT.replace(/[$]/g, '\\$&') + '([^"\'`]+)', 'g');
+      for (const match of moduleText(module).matchAll(reference)) {
         const ref = match[1].replace(/\.+$/, '');
         if (!ref.startsWith('chunk-') && ref !== 'droid' && !refs.includes(ref)) refs.push(ref);
       }
@@ -119,16 +151,19 @@ function findRun(chunks: string[][], wanted: string[]): string[] | undefined {
  * A skill's `<name>/SKILL.md` is the embedded SKILL.md whose front matter
  * names that folder. Matching by run alone is ambiguous for a module that
  * embeds one SKILL.md: every chunk carrying any skill has a run of one, and
- * the first won (agent-browser came out as browse-wiki's text).
+ * the first won (agent-browser came out as browse-wiki's text). The same
+ * holds for agent-browser's `skill-data/<name>/SKILL.md.asset`, which the
+ * Linux build's chunk lists out of import order.
  */
 function skillFor(
   path: string,
   candidates: Map<string, Set<string>>,
   modules: Map<string, GraphModule>,
 ): string | undefined {
-  if (basename(path) !== 'SKILL.md') return undefined;
+  const file = basename(path);
+  if (file !== 'SKILL.md' && file !== 'SKILL.md.asset') return undefined;
   const folder = basename(dirname(path));
-  return [...(candidates.get('SKILL.md') ?? [])].find((ref) => {
+  return [...(candidates.get(file) ?? [])].find((ref) => {
     const module = modules.get(ref);
     return module && /^name:\s*['"]?([^'"\r\n]+)/m.exec(moduleText(module))?.[1].trim() === folder;
   });
@@ -163,12 +198,23 @@ function restoreAssets(dest: string, graph: GraphModule[]): { written: number; u
       chunks,
       targets.map((t) => basename(t.path)),
     );
-    targets.forEach(({ spec, path }, i) => {
+    targets.forEach(({ spec, path: imported }, i) => {
+      let path = imported;
       if (NATIVE.test(path.split(sep).join('/'))) return;
       let bundled = skillFor(path, candidates, modules) ?? run?.[i];
       if (!bundled) {
         const options = candidates.get(basename(path));
         bundled = options?.size === 1 ? [...options][0] : undefined;
+      }
+      // An extensionless `?raw` import ('@/repl/worker/dryRunPrelude?raw')
+      // names a file Factory's build generated: the graph holds it with its
+      // extension (dryRunPrelude-hhka9v7k.js), and the source tree has none.
+      if (!bundled && extname(path) === '') {
+        const named = [...candidates].filter(([name]) => name.startsWith(`${basename(path)}.`));
+        if (named.length === 1 && named[0][1].size === 1) {
+          bundled = [...named[0][1]][0];
+          path += extname(originalName(bundled));
+        }
       }
       const asset = bundled && modules.get(bundled);
       if (!asset) {
@@ -192,7 +238,7 @@ function main() {
   const [extracted, release, dest] = process.argv.slice(2);
   if (!extracted || !release || !dest) {
     console.error(
-      'usage: bun scripts/import-upstream.ts <droid-re/extracted/<version>> <release droid.exe> <upstream checkout>/droid',
+      'usage: bun scripts/import-upstream.ts <droid-re/extracted/<version>> <release droid or droid.exe> <upstream checkout>/droid',
     );
     process.exit(2);
   }
@@ -203,8 +249,10 @@ function main() {
   }
 
   const graph = readModuleGraph(readFileSync(release));
+  ROOT = graphRoot(graph);
   for (const top of SOURCE_DIRS) rmSync(join(dest, top), { recursive: true, force: true });
   copySources(join(extracted, 'src'), dest);
+  for (const path of overlayReleaseSources(dest, graph)) console.log(`release source: ${path}`);
   const { written, unresolved } = restoreAssets(dest, graph);
   console.log(`assets restored: ${written}`);
   for (const entry of unresolved) console.error(`unresolved: ${entry}`);
