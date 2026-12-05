@@ -69,6 +69,56 @@ pub struct DroidSessionState {
     /// then each `attention_requests_changed`, which sends the whole list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attention_requests: Vec<AttentionRequest>,
+    /// What the session acted on through its integrations (pull requests,
+    /// issues, pages, links): the whole list from the load's settings, then
+    /// from each `settings_updated` that carries it (the desktop app's
+    /// `a.artifacts !== void 0 && setArtifacts`, R:100239).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionArtifact>,
+}
+
+/// An artifact the session acted on (`SessionArtifactSchema`,
+/// `protocol/session/artifacts/schema.ts:28`). Provider, kind, action and
+/// source stay strings: a newer Droid's values pass through, and the pane
+/// draws only the ones it knows (apps/zgx/src/plugins/droid/artifacts.rs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArtifact {
+    /// Droid's identity key (provider plus external id, else the canonical URL).
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `owner/repo#123`, `FAC-123`, a Notion page id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    pub provider: String,
+    pub kind: String,
+    /// Records written before it existed are creations (`.default(Create)`).
+    #[serde(default = "SessionArtifact::created")]
+    pub action: String,
+    /// `tool`, or `user_message` when the person linked it.
+    pub source: String,
+    /// ISO 8601, when `action` happened.
+    pub created_at: String,
+}
+
+impl SessionArtifact {
+    fn created() -> String {
+        "create".into()
+    }
+
+    /// The list as Droid sends it, keeping every entry this reader can read
+    /// and dropping the rest (`SessionArtifactsSchema`'s filter).
+    pub fn list(value: &Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| serde_json::from_value::<Self>(item.clone()).ok())
+            .filter(|a| !a.id.is_empty() && !a.url.is_empty())
+            .collect()
+    }
 }
 
 /// A doc in the workstream's shared folder the agent asked the person to

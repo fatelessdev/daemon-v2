@@ -267,6 +267,9 @@ impl Store {
             .chain(result["queuedMessages"].as_array().into_iter().flatten().filter_map(queued))
             .collect();
         state.settings = settings(&result["settings"], &DroidSessionSettings::default());
+        if result["settings"]["artifacts"].is_array() {
+            state.artifacts = zeron_proto::droid_session::SessionArtifact::list(&result["settings"]["artifacts"]);
+        }
         // The subagents it started, as the app hydrates their summaries
         // (`hydrateSubagentInvocationSummaries`); what this store learned of
         // one live (its call, its state) stays.
@@ -424,6 +427,10 @@ impl Store {
             }
             "settings_updated" => {
                 state.settings = settings(&n["settings"], &state.settings);
+                // The whole list, whenever it grows (`cli.ts:243`).
+                if n["settings"]["artifacts"].is_array() {
+                    state.artifacts = zeron_proto::droid_session::SessionArtifact::list(&n["settings"]["artifacts"]);
+                }
                 if n["settings"]["tags"].is_array() {
                     self.tags = n["settings"]["tags"].clone();
                 }
@@ -1735,6 +1742,17 @@ mod tests {
         assert_eq!(settings.spec_mode_model_id.as_deref(), Some("spec-m"));
         store.notification(&json!({"type": "settings_updated", "settings": {"specModeModelId": null}}));
         assert_eq!(store.state().settings.spec_mode_model_id, None);
+        // The artifacts too: the load's list (an unreadable entry dropped, a
+        // missing action a creation, `SessionArtifactsSchema`), kept by an
+        // update without one, replaced whole by one that has it (`cli.ts:243`).
+        let pr = json!({"id": "gh:o/r#1", "url": "https://github.com/o/r/pull/1", "provider": "github", "kind": "pull_request", "source": "tool", "createdAt": "2026-12-05T10:00:00Z"});
+        store.loaded(&json!({"settings": {"artifacts": [pr, {"id": "no-url"}]}}));
+        let artifacts = |store: &Store| store.state().artifacts.iter().map(|a| (a.id.clone(), a.action.clone())).collect::<Vec<_>>();
+        assert_eq!(artifacts(&store), [("gh:o/r#1".to_owned(), "create".to_owned())]);
+        store.notification(&json!({"type": "settings_updated", "settings": {"specModeModelId": "spec-m"}}));
+        assert_eq!(artifacts(&store).len(), 1, "an update without the list keeps it");
+        store.notification(&json!({"type": "settings_updated", "settings": {"artifacts": []}}));
+        assert!(artifacts(&store).is_empty(), "the whole list, replaced");
     }
 
     #[test]

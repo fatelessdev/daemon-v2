@@ -183,6 +183,12 @@ local Sessions = require("./mission_sessions")(zeron, droid, Mission)
 zeron.tab(Sessions.KIND, function(tab: any): Node
 	return Sessions.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
+-- What a Droid chat's session touched (pull requests, issues, pages, links),
+-- Factory's Artifacts tool, in its panel (artifacts_tab.luau).
+local Artifacts = require("./artifacts_tab")(zeron, droid)
+zeron.tab(Artifacts.KIND, function(tab: any): Node
+	return Artifacts.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
+end)
 -- The mission's header over its chats, and its flag in the sidebar (B24f;
 -- before the handoff card, which follows it at the transcript's head).
 require("./mission_header")(zeron, droid)
@@ -205,6 +211,7 @@ zeron.place {
 		end
 		local teams = droid.workstreams()
 		local mission_of = droid.mission_of(session.id)
+		local touched = Artifacts.offered(session.id)
 		local function lead(): boolean
 			return automations.sessions_of(teams(), session.id) ~= nil
 		end
@@ -257,6 +264,10 @@ zeron.place {
 				ui.after(0, function()
 					Agents.tab(panel)
 				end)
+			elseif letter == "L" and touched() then
+				ui.after(0, function()
+					Artifacts.tab(panel, session.id)
+				end)
 			end
 		end)
 		return ui.column {
@@ -288,6 +299,15 @@ zeron.place {
 					if orchestrator then
 						Sessions.tab(panel, orchestrator)
 					end
+				end,
+			}),
+			ui.show(touched, PanelHome.Choice {
+				id = "droid-open-artifacts",
+				icon = "paperclip",
+				label = zeron.t("artifacts.tab") :: any,
+				key = "L",
+				on_click = function()
+					Artifacts.tab(panel, session.id)
 				end,
 			}),
 			ui.show(lead, ui.column {

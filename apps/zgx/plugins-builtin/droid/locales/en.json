@@ -539,6 +539,28 @@
     "view_agents": "View agents",
     "as_of_last_check": "As of the last check of the agent list."
   },
+  "artifacts": {
+    "tab": "Artifacts",
+    "empty": "No pull requests, issues, pages, or links yet",
+    "activity": "{action} {time}",
+    "action": {
+      "closed": "Closed",
+      "created": "Created",
+      "deleted": "Deleted",
+      "linked": "Linked",
+      "merged": "Merged",
+      "updated": "Updated",
+      "viewed": "Viewed"
+    },
+    "group": {
+      "github": "GitHub",
+      "gitlab": "GitLab",
+      "jira": "Jira",
+      "linear": "Linear",
+      "notion": "Notion",
+      "web": "Web"
+    }
+  },
   "attention": {
     "title": "Droid asked you to look at {target}",
     "open": "Open"

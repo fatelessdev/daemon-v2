@@ -64,6 +64,9 @@ struct Setup {
     _dir: tempfile::TempDir,
     home: PathBuf,
     work: PathBuf,
+    /// First on the live daemon's PATH: a command a scenario puts here is the
+    /// one Droid's tools run (a `gh` that answers without GitHub).
+    tools: PathBuf,
     harness: DroidHarness,
     /// Variables every Droid this scenario launches gets.
     env: Vec<(String, String)>,
@@ -78,7 +81,7 @@ struct Setup {
 /// `record`: the daemon starts every session through record.py (the
 /// `harness-record-launcher` fixture, as `--droid-path`), so a recording sees
 /// the traffic each one sends; `env` carries record.py's variables.
-fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: bool) -> std::process::Child {
+fn start_daemon(home: &Path, tools: &Path, env: &mut Vec<(String, String)>, record: bool) -> std::process::Child {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -99,6 +102,11 @@ fn start_daemon(home: &Path, env: &mut Vec<(String, String)>, record: bool) -> s
         .args(&args)
         .env("FACTORY_HOME_OVERRIDE", home)
         .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
+        .env(
+            "PATH",
+            std::env::join_paths(std::iter::once(tools.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())))
+                .unwrap(),
+        )
         .current_dir(home)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -143,7 +151,8 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
     let home = dir.path().join("home");
     let work = dir.path().join("work");
     let bin = dir.path().join("bin");
-    for d in [home.join(".factory"), work.join("src"), bin.clone()] {
+    let tools = dir.path().join("tools");
+    for d in [home.join(".factory"), work.join("src"), bin.clone(), tools.clone()] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(work.join("README.md"), "# live\nA tiny project.\n").unwrap();
@@ -197,13 +206,14 @@ fn setup(backend: Backend, scenario: &str) -> Setup {
         }
     };
     // A real Droid runs as Daemon runs it: on a daemon of its own.
-    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &mut env, record.is_some()));
+    let daemon = (backend == Backend::Live).then(|| start_daemon(&home, &tools, &mut env, record.is_some()));
     Setup {
         daemon,
         backend,
         _dir: dir,
         home,
         work,
+        tools,
         harness: harness.with_interrupt_grace(Duration::from_secs(5)),
         env,
         record,
@@ -1857,6 +1867,66 @@ async fn a_lead_asks_the_person_to_look_at_a_doc(backend: Backend) {
     }
 }
 
+/// A pull request the session opened is one of its artifacts: Droid's
+/// Execute detector reads `gh pr create`'s printed URL (`detectCliCreations`,
+/// session-artifacts/detectors.ts:1034), and the list reaches the session's
+/// state both ways Droid sends it: a `settings_updated` to a window already
+/// watching, and the `settings.artifacts` of a fresh load (the Artifacts
+/// tab's data, apps/zgx/src/plugins/droid/artifacts.rs). The `gh` is the
+/// scenario's own, answering as GitHub's CLI does without reaching it.
+async fn a_pull_request_the_session_opened_is_its_artifact(backend: Backend) {
+    let s = setup(backend, "artifacts");
+    let port = daemon_port(&s);
+    let gh = s.tools.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\nif [ \"$1 $2\" = \"pr create\" ]; then echo https://github.com/octo/demo/pull/12; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (run, controls) = answering(PROCEED);
+    let mut stream = s.harness.run(s.request("Reply with exactly: READY. Use no tools.", AccessMode::FullAccess), run).await.unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, session) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    let session = session.expect("the turn names its session");
+    ends(stream, controls).await;
+    let opened = |state: &zeron_proto::droid_session::DroidSessionState| {
+        state.artifacts.iter().find(|a| a.kind == "pull_request" && a.url.ends_with("/octo/demo/pull/12")).cloned()
+    };
+    let mut watching = zeron_harness::droid::store::watch(port, &session).await.unwrap();
+    assert!(watching.borrow().artifacts.is_empty(), "nothing yet: {:?}", watching.borrow().artifacts);
+    say(
+        &s,
+        Some(&session),
+        "Run exactly this command with the Execute tool: gh pr create --title Demo --body Demo \
+         Then reply with exactly: DONE. Use no other tools.",
+        false,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let pr = loop {
+        if let Some(pr) = opened(&watching.borrow()) {
+            break pr;
+        }
+        tokio::time::timeout_at(deadline, watching.changed()).await.expect("no artifact reached the watching window").unwrap();
+    };
+    assert_eq!((pr.provider.as_str(), pr.action.as_str(), pr.source.as_str()), ("github", "create", "tool"), "{pr:?}");
+    // A window opening the session now loads it: Droid's answer carries the
+    // list in its settings, which the store takes (store.rs's
+    // `a_compaction_sets_the_cutoff_and_settings_keep_what_is_left_out`).
+    // (Asked directly: this process's store already holds the session.)
+    let loaded = zeron_harness::droid::store::call(port, "daemon.load_session", serde_json::json!({ "sessionId": session, "token": "airgapped-token" }))
+        .await
+        .unwrap();
+    let listed = zeron_proto::droid_session::SessionArtifact::list(&loaded["settings"]["artifacts"]);
+    assert!(listed.contains(&pr), "the load's settings carry it: {:?}", loaded["settings"]["artifacts"]);
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -1900,6 +1970,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_a_lead_asks_the_person_to_look_at_a_doc() {
         super::a_lead_asks_the_person_to_look_at_a_doc(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_a_pull_request_the_session_opened_is_its_artifact() {
+        super::a_pull_request_the_session_opened_is_its_artifact(super::Backend::Live).await;
     }
 
     #[tokio::test]

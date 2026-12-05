@@ -409,6 +409,11 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     if !state.attention_requests.is_empty() {
         e.insert("attention".into(), json!(state.attention_requests));
     }
+    // Daemon: what the session touched, grouped as Factory's artifacts panel
+    // (artifacts.rs; artifacts_tab.luau draws it).
+    if let Some(groups) = super::artifacts::published(&state.artifacts) {
+        e.insert("artifacts".into(), groups);
+    }
     if !w.events.is_empty() {
         e.insert("events".into(), json!(w.events));
     }
