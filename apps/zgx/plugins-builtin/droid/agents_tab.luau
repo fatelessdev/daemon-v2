@@ -2,32 +2,31 @@
 -- A workstream's Agents tab (Factory's roster panel `zru` R:896781, its
 -- rows `$ru` R:896554, the list `Tcu` R:902168), a plugin tab in the lead's
 -- chat panel (`zeron.tab`, "panel.tabs"), opened from the panel's empty page
--- (letter G), from the Automations tab's flow (its Agents stage, with the
--- listener's filter on: `Occ`'s `onSelectAgents`, R:883707) and from the
--- waiting badge's tab chip.
+-- (letter G) and from the waiting badge's tab chip.
 --
 -- The proxy (droid.luau `roster`, apps/zgx/src/plugins/droid/roster.rs)
 -- gives the rows grouped and sorted as Factory's `yYd` (Waiting on you,
 -- Working, Idle, Archived), each with its worded line; the tab applies
--- what is the person's (Factory's `zru`): the listener filter, the search
--- (name or session id, trimmed, case-blind, R:896833), the Idle group's
--- "Last activity" window (`fCe` R:507290) and the folds (Archived folded
--- until opened, `Hru` R:896780).
+-- what is the person's (Factory's `zru`): the search (name or session id,
+-- trimmed, case-blind, R:896833), the Idle group's "Last activity" window
+-- (`fCe` R:507290) and the folds (Archived folded until opened, `Hru`
+-- R:896780). Droid 1.27.0 has no listeners (its prompts.ts:785-806), so
+-- Factory's listener filter and automation marks have nothing to show: a
+-- listener agent is an ordinary agent here, its automation in the
+-- Automations pane (the user's D11).
 --
 -- Kept (5.22 Q5): the folds and the Idle window per lead in `zeron.store`,
 -- the last 50 leads (Factory's `mission-right-panes-v1`, R:719400-719490).
--- For the tab's life: the search; the listener filter for the lead's
--- chat's (Factory's `El` R:904292, reset when the page's session changes).
+-- For the tab's life: the search.
 --
 -- The look (decisions.md, session 27; 5.22 Q10): Zeron's sidebar pieces,
 -- `ds/session_row` Header, Fold and Frame, each row one line: the name,
--- the agent's activity after it, its pull request, its automation's mark,
--- and Zeron's corner (its state's glyph, else the time since it changed).
+-- the agent's activity after it, its pull request, and Zeron's corner (its
+-- state's glyph, else the time since it changed).
 --
---   local Agents = require("./agents_tab")(zeron, droid, nav)
---   Agents.KIND, Agents.tab(panel, filter?)    the tab opened (or brought
---                                              forward), `filter` a listener
---                                              session to show only its agents
+--   local Agents = require("./agents_tab")(zeron, droid)
+--   Agents.KIND, Agents.tab(panel)             the tab opened (or brought
+--                                              forward)
 --   Agents.View { chat, panel }                the tab's body
 --   Agents.Badge()                             the waiting count on its chip
 
@@ -38,8 +37,6 @@ local SearchField = require("@ds/search_field")
 local ContextMenu = require("@ds/context_menu")
 local EmptyState = require("@ds/empty_state")
 local SessionRow = require("@ds/session_row")
-local HoverCard = require("@ds/hover_card")
-local Menu = require("@ds/menu")
 local status = require("@ds/status")
 
 -- The groups in Factory's order (`Gxd` R:738278), as the proxy keys them.
@@ -59,25 +56,13 @@ local KEEP = 50
 -- The store's key.
 local KEPT = "agents_panes"
 
-return function(zeron: any, droid: any, nav: any?)
+return function(zeron: any, droid: any)
 	local M = {}
 	M.KIND = "droid-agents"
 
-	-- The listener filter, by the lead's chat (set by the flow's Agents and
-	-- a row's automation mark; cleared by the chip's ×).
-	local filters = ui.state("droid.agents.filter", {} :: { [string]: string })
-
-	local function set_filter(chat: string, listener: string?)
-		filters:set_key({ chat }, listener)
-	end
-
-	-- The tab opened in `panel` (a session's), or brought forward; with
-	-- `filter`, only that listener's agents shown.
-	function M.tab(panel: any, filter: string?)
+	-- The tab opened in `panel` (a session's), or brought forward.
+	function M.tab(panel: any)
 		local chat = panel.session
-		if filter ~= nil and chat ~= nil then
-			set_filter(chat, filter)
-		end
 		panel.open_tab {
 			kind = M.KIND,
 			title = zeron.s("agents.tab"),
@@ -183,16 +168,13 @@ return function(zeron: any, droid: any, nav: any?)
 		return nil
 	end
 
-	-- The rows the tab shows of `group`: the filter's and the search's
-	-- (before grouping, R:896833), then the Idle window (Idle alone).
-	local function shown(rows: { any }, group: string, query: string, listener: string?, hours: number?): { any }
+	-- The rows the tab shows of `group`: the search's (before grouping,
+	-- R:896833), then the Idle window (Idle alone).
+	local function shown(rows: { any }, group: string, query: string, hours: number?): { any }
 		local q = string.lower((string.gsub(query, "^%s*(.-)%s*$", "%1")))
 		local out: { any } = {}
 		for _, r in rows do
 			if r.status ~= group then
-				continue
-			end
-			if listener ~= nil and r.listener ~= listener then
 				continue
 			end
 			if q ~= "" and not (string.find(string.lower(said_name(r)), q, 1, true) or string.find(string.lower(r.session or ""), q, 1, true)) then
@@ -206,137 +188,8 @@ return function(zeron: any, droid: any, nav: any?)
 		return out
 	end
 
-	-- An automation opened on the Automations page (`onOpenAutomation`,
-	-- `Fru`'s `onOpen`): its detail screen, the page shown.
-	local function open_automation(id: string)
-		if nav then
-			nav.detail(id)
-		end
-		zeron.open({ plugin = "droid", page = "automations" })
-	end
-	M.open_automation = open_automation
-
-	-- The automation's card (`o1o` R:507821) as the mark's hover card: its
-	-- name and Active or Paused (`Ld`, Connected or Neutral: Active with no
-	-- automation behind it); its description, at most three lines; for the
-	-- listener itself its schedule and next run (`pFl`), else the item it
-	-- was started for (`gFl`: the source's label and the item's title, a web
-	-- link opening it); then, under a rule, "Open automation" (when one is
-	-- aimed at the listener) and the filter.
-	local function Card(m: any, on_filter: () -> ()): Node
-		local automation = m.automation
-		local paused = type(automation) == "table" and automation.paused == true
-		local parts: { any } = {
-			ui.row {
-				w_full = true,
-				gap = "$space.2",
-				items = "center",
-				ui.text { m.name or "", literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary" },
-				Badge.Badge { zeron.s(if paused then "agents.card.paused" else "agents.card.active"), tone = if paused then "neutral" else "success", dot = true },
-			},
-		}
-		if type(m.description) == "string" and m.description ~= "" then
-			table.insert(parts, ui.text { m.description, literal = true, w_full = true, wrap = true, lines = 3, text_size = "$font.size.xs", color = "$text.secondary" })
-		end
-		if m.is_listener then
-			local line: string? = nil
-			if type(automation) == "table" then
-				local schedule, next_run = automation.schedule, automation.next_run
-				if type(schedule) == "string" and type(next_run) == "string" then
-					line = zeron.s("agents.card.schedule_with_next_run", { schedule = schedule, next = next_run })
-				elseif type(next_run) == "string" then
-					line = zeron.s("agents.card.next_run", { next = next_run })
-				elseif type(schedule) == "string" then
-					line = schedule
-				end
-			end
-			if line then
-				table.insert(parts, ui.row {
-					class = "droid-agent-automation-schedule",
-					w_full = true,
-					gap = "$space.1",
-					items = "center",
-					ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "clock-circle", size = 12 } },
-					ui.text { line, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" },
-				})
-			end
-		elseif type(m.signal) == "table" then
-			local signal = m.signal
-			local words = {
-				ui.div { shrink = 0, color = "$text.tertiary", Icon { name = signal.glyph or "bell", size = 12 } },
-				ui.text { signal.label or signal.source or "", literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" },
-				ui.text { signal.title or "", literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.primary" },
-			}
-			if type(signal.url) == "string" then
-				-- (A web link: the row opens it, `Lru`.)
-				table.insert(words, ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "arrow-up-right", size = 12 } })
-				table.insert(parts, ui.row {
-					class = "droid-agent-automation-signal",
-					role = "button",
-					label = zeron.s("agents.card.open_item_in", { item = signal.title or "", source = signal.source or "" }),
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					cursor = "pointer",
-					on_click = function()
-						zeron.open_url(signal.url)
-					end,
-					table.unpack(words),
-				})
-			else
-				table.insert(parts, ui.row {
-					class = "droid-agent-automation-signal",
-					w_full = true,
-					gap = "$space.2",
-					items = "center",
-					table.unpack(words),
-				})
-			end
-		end
-		local actions: { any } = {}
-		if type(automation) == "table" and type(automation.id) == "string" then
-			table.insert(actions, Menu.Row {
-				class = "droid-agent-automation-open",
-				icon = "refresh",
-				label = zeron.s("agents.card.open_automation"),
-				on_click = function()
-					open_automation(automation.id)
-				end,
-			})
-		end
-		table.insert(actions, Menu.Row {
-			class = "droid-agent-automation-filter",
-			icon = "tuning",
-			label = zeron.s("agents.filter_agents"),
-			on_click = on_filter,
-		})
-		return HoverCard.Card {
-			class = "droid-agent-automation-card",
-			w = 280,
-			p = 0,
-			gap = 0,
-			ui.column { w_full = true, px = "$space.3", py = "$space.2", gap = "$space.2", table.unpack(parts) },
-			Menu.Rule {},
-			Menu.Group { table.unpack(actions) },
-		}
-	end
-
-	-- What a mark's card shows, as one key: drawn again when it changes.
-	local function mark_key(listener: string, m: any): string
-		if type(m) ~= "table" then
-			return listener
-		end
-		local a = if type(m.automation) == "table" then m.automation else {}
-		local g = if type(m.signal) == "table" then m.signal else {}
-		return table.concat({
-			listener, m.name or "", m.description or "", tostring(m.is_listener),
-			a.id or "", tostring(a.paused), a.schedule or "", a.next_run or "",
-			g.label or "", g.title or "", g.url or "", g.glyph or "",
-		}, "\n")
-	end
-
 	-- A row (`$ru`): one line, Zeron's session row's pieces.
-	local function AgentRow(props: { row: () -> any, selected: () -> boolean, on_open: () -> (), on_filter: (string) -> (), listener_name: (string) -> string }): Node
+	local function AgentRow(props: { row: () -> any, selected: () -> boolean, on_open: () -> () }): Node
 		local row = props.row
 		local hovered = ui.use_state(false)
 		local function cur(): any
@@ -406,51 +259,6 @@ return function(zeron: any, droid: any, nav: any?)
 						SessionRow.pr_badge({ number = number }),
 					}
 				end, { shrink = 0 }),
-				ui.presence(function(): string
-					local r = row()
-					return if r.listener then mark_key(r.listener, r.mark) else ""
-				end, function(key: string): Node
-					local r = row()
-					local listener = r.listener
-					if key == "" or not listener then
-						return ui.div {}
-					end
-					-- The automation's mark (`s1o` R:507988): the listener's
-					-- own row the Repeat glyph, an agent it started its
-					-- source's (`Msn`); its card shows as the pointer rests
-					-- on it (`jH` R:453953: at once, the pointer free to move
-					-- in). A click opens the automation when one is aimed at
-					-- the listener, as Factory's; else (zgx's card can't be
-					-- pinned open) it sets the filter (row 170).
-					local m = if type(r.mark) == "table" then r.mark else { name = props.listener_name(listener) }
-					local automation = if type(m.automation) == "table" and type(m.automation.id) == "string" then m.automation else nil
-					local name = m.name or props.listener_name(listener)
-					local glyph = if m.is_listener then "refresh" elseif type(m.signal) == "table" then m.signal.glyph or "bell" else "bell"
-					local function filter()
-						props.on_filter(listener)
-					end
-					return ui.div {
-						class = "droid-agent-automation",
-						role = "button",
-						label = if automation
-							then zeron.s("agents.card.open_automation_named", { name = name })
-							else zeron.s("agents.automation_named", { name = name }),
-						tooltip = Card(m, filter),
-						tooltip_interactive = true,
-						tooltip_delay = 0,
-						tooltip_placement = { side = "bottom", align = "end", offset = 4 },
-						cursor = "pointer",
-						color = "$text.tertiary",
-						on_click = function()
-							if automation then
-								open_automation(automation.id)
-							else
-								filter()
-							end
-						end,
-						Icon { name = glyph, size = 12 },
-					}
-				end, { shrink = 0 }),
 				SessionRow.Corner { cur = cur, hovered = hovered }
 			),
 		}
@@ -464,25 +272,12 @@ return function(zeron: any, droid: any, nav: any?)
 		end
 		local workstream = workstream_of(teams, chat)
 		local roster = droid.roster(workstream)
-		local listeners = droid.listeners(workstream)
-		-- The automations read while the tab shows, for its marks' cards:
-		-- Factory's roster runs their query itself (`acu` R:901627), not
-		-- only once the Automations page has opened (R33).
-		droid.automations()
 		local query = ui.use_state("")
 		local selected = ui.use_state("")
 
 		local function rows(): { any }
 			local r = roster()
 			return if r and r.state == "ready" then r.rows or {} else {}
-		end
-		local function filter(): string?
-			local c = props.chat
-			return if c then filters:get()[c] else nil
-		end
-		local function listener_name(session: string): string
-			local l = listeners()[session]
-			return if l and l.name and l.name ~= "" then l.name else zeron.s("agents.untitled_automation")
 		end
 		local function hours(): number?
 			local ws = workstream()
@@ -508,7 +303,7 @@ return function(zeron: any, droid: any, nav: any?)
 			return group == "archived"
 		end
 		local function group_rows(group: string): { any }
-			return shown(rows(), group, query:get(), filter(), hours())
+			return shown(rows(), group, query:get(), hours())
 		end
 		-- The open groups' agents in order, "New agent" rows left out (`Vru`).
 		local function order(): { string }
@@ -707,12 +502,6 @@ return function(zeron: any, droid: any, nav: any?)
 									local held = (ui :: any).modifiers
 									open(session, held ~= nil and held.shift:peek() == true)
 								end,
-								on_filter = function(listener: string)
-									if props.chat then
-										set_filter(props.chat, listener)
-									end
-								end,
-								listener_name = listener_name,
 							})
 						end
 						return ui.column { w_full = true, table.unpack(list) }
@@ -734,7 +523,7 @@ return function(zeron: any, droid: any, nav: any?)
 					return "rows"
 				end
 			end
-			if query:get() ~= "" or filter() ~= nil then
+			if query:get() ~= "" then
 				return "no_match"
 			end
 			return "empty"
@@ -750,8 +539,7 @@ return function(zeron: any, droid: any, nav: any?)
 			w_full = true,
 			h_full = true,
 			gap = "$space.2",
-			-- The header: the search and, while a listener filter is on, its
-			-- chip (`d1o` R:509017).
+			-- The header: the search.
 			ui.column {
 				w_full = true,
 				px = "$space.3",
@@ -768,34 +556,6 @@ return function(zeron: any, droid: any, nav: any?)
 						w_full = true,
 					},
 				},
-				ui.presence(function(): string
-					return filter() or ""
-				end, function(listener: string): Node
-					if listener == "" then
-						return ui.div {}
-					end
-					local name = listener_name(listener)
-					return ui.row {
-						id = "droid-agents-filter-chip",
-						gap = "$space.1",
-						items = "center",
-						Badge.Badge { name, icon = "clock-circle", tone = "neutral", size = "sm" },
-						ui.div {
-							id = "droid-agents-filter-clear",
-							role = "button",
-							label = zeron.s("agents.clear_filter", { name = name }),
-							tooltip = zeron.s("agents.clear_filter", { name = name }),
-							cursor = "pointer",
-							color = "$text.tertiary",
-							on_click = function()
-								if props.chat then
-									set_filter(props.chat, nil)
-								end
-							end,
-							Icon { name = "close", size = 12 },
-						},
-					}
-				end, { w_full = true }),
 			},
 			ui.presence(state, function(s: string): Node
 				if s == "loading" then

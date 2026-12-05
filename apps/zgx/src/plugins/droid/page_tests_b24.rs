@@ -32,7 +32,7 @@ fn page_in(fixture: &str, told: Told, answer: Answer, agents: Answer) -> TestApp
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in [
-            "result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations", "droid_watch_listeners",
+            "result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations",
             "droid_watch_progress", "droid_watch_files", "droid_watch_missions", "droid_watch_mission", "droid_watch_roster", "open_tab", "close_tab", "store_set", "cost", "palette_source",
         ] {
             let (heard, key) = (told.clone(), name.to_string());

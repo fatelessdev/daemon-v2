@@ -39,7 +39,7 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_listeners", "droid_watch_session", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }
@@ -145,9 +145,7 @@ fn drawn(app: &mut TestApp, names: &[&str]) -> Vec<String> {
 /// The tab as a person meets it: its roster watched while drawn, loading,
 /// then the proxy's groups in Factory's order (Waiting on you, Working,
 /// Idle) with the worded lines; the waiting count on its own chip only; the
-/// search and its empty state; a fold kept for the lead; a row's automation
-/// mark filtering to its listener's agents, the chip clearing it; a click
-/// and Down opening agents under the lead (`roster_open`); a letter giving
+/// search and its empty state; a fold kept for the lead; a click and Down opening agents under the lead (`roster_open`); a letter giving
 /// the message box the keys; the watch let go with the tab.
 #[test]
 fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
@@ -163,7 +161,7 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert!(app.wait_until(|a| a.tree().contains("\"Loading agents…\"")), "{}", app.tree());
     ok(&app, &told, "loading");
 
-    // The listing answered: a waiting agent, two idle ones (one a listener's).
+    // The listing answered: a waiting agent, two idle ones.
     let now = chrono::Utc::now();
     let ago = |h: i64| (now - chrono::Duration::hours(h)).to_rfc3339();
     {
@@ -172,7 +170,7 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
         p.read_answered(
             ticket,
             Some(json!([{ "sessionId": "lead", "agents": [
-                { "sessionId": "a1", "status": "idle", "title": "Parser", "updatedAt": ago(1), "listenerId": "l1" },
+                { "sessionId": "a1", "status": "idle", "title": "Parser", "updatedAt": ago(1) },
                 { "sessionId": "a2", "status": "waiting_on_you", "title": "Tests", "pendingPermissions": 1 },
                 { "sessionId": "a3", "status": "idle", "title": "Docs", "updatedAt": ago(30) },
             ] }])),
@@ -233,15 +231,6 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     app.frames(20);
     ok(&app, &told, "window and fold");
 
-    // A row's automation mark: only that listener's agents, the chip clears it.
-    app.click(".droid-agent-automation");
-    app.frames(5);
-    assert_eq!(drawn(&mut app, &["Tests", "Parser"]), ["Parser"]);
-    assert!(app.find("droid-agents-filter-chip").is_some(), "{}", app.tree());
-    app.click("droid-agents-filter-clear");
-    app.frames(5);
-    assert_eq!(drawn(&mut app, &["Tests", "Parser"]), ["Tests", "Parser"]);
-
     // A click opens the agent's child chat under the lead; Down the next.
     app.click("role:button \"Tests\"");
     app.frames(5);
@@ -289,86 +278,6 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert_eq!(said(&told, "open_tab").len(), tabs + 1, "opened once: {:?}", told.borrow());
     assert_eq!(said(&told, "open_tab").last().unwrap()["kind"], "droid-agents");
     ok(&app, &told, "auto-open");
-}
-
-/// The automation mark's hover card (B17f; Factory's `s1o` R:507988 and
-/// `o1o` R:507821): resting on the listener's own mark shows its name,
-/// Active, its description, its schedule and next run, "Open automation"
-/// and the filter; on an agent it started, the item it was started for, a
-/// web link opening it. A click on a mark with an automation behind it
-/// opens that automation on the Automations page, as Factory's does. The
-/// tab reads the automations itself while it shows, as Factory's roster
-/// runs their query (`acu` R:901627), not only once the Automations page has
-/// been opened (R33).
-#[test]
-fn the_automation_mark_shows_factorys_card_and_opens_its_automation() {
-    let play = Rc::new(Play::default());
-    play.proxy.borrow_mut().chats_read(
-        Some("d"),
-        &json!([{ "id": "c-lead", "deviceId": "d", "title": null, "archived": false, "createdAt": "2026-11-01T00:00:00Z", "harnessSessionId": "lead", "parentChatId": null, "config": { "harness": "droid", "modelOptions": { "missionMode": "v2" } } }]),
-    );
-    let (mut app, told) = page(play.clone());
-    publish(&app, &play);
-    pump(&mut app, &play);
-    let now = chrono::Utc::now();
-    let ago = |h: i64| (now - chrono::Duration::hours(h)).to_rfc3339();
-    {
-        let mut p = play.proxy.borrow_mut();
-        let ticket = p.read_wanted().unwrap();
-        p.read_answered(
-            ticket,
-            Some(json!([{ "sessionId": "lead", "agents": [
-                { "sessionId": "l1", "status": "idle", "title": "Sentry watch", "updatedAt": ago(1), "listenerId": "l1" },
-                { "sessionId": "a1", "status": "idle", "title": "Fix checkout", "updatedAt": ago(2), "listenerId": "l1",
-                  "listenerItem": { "source": "sentry", "id": "ISSUE-7", "title": "Checkout is down", "url": "https://sentry.example/issues/7" } },
-                { "sessionId": "a2", "status": "idle", "title": "Docs", "updatedAt": ago(3) },
-            ] }])),
-        );
-        assert!(p.automations.watching.contains("droid"), "the tab reads the automations itself");
-        let ticket = p.automations.read_wanted().unwrap();
-        p.automations.read_answered(
-            ticket,
-            Ok(json!({ "automations": [
-                { "id": "auto-1", "name": "Sentry triage", "description": "Watches checkout errors", "path": "/a/s", "schedule": "0 9 * * *", "targetSessionId": "l1" },
-            ], "pendingSetups": [] })),
-        );
-    }
-    pump(&mut app, &play);
-    assert!(app.wait_until(|a| a.find("role:button \"Docs\"").is_some()), "{}", app.tree());
-    let rows = play.proxy.borrow().published()["roster"]["lead"]["rows"].clone();
-    let mark = |s: &str| rows.as_array().unwrap().iter().find(|r| r["session"] == s).unwrap()["mark"].clone();
-    assert_eq!((mark("l1")["is_listener"].clone(), mark("l1")["automation"]["id"].clone()), (json!(true), json!("auto-1")), "{rows}");
-    assert_eq!(mark("a1")["signal"]["title"], "Checkout is down", "{rows}");
-    assert!(mark("a2").is_null(), "no listener, no mark: {rows}");
-    const OWN: &str = "role:button \"Sentry watch\" >> role:button \"Open automation Sentry triage\"";
-    const STARTED: &str = "role:button \"Fix checkout\" >> role:button \"Open automation Sentry triage\"";
-
-    // An agent the listener started: the item it was started for, a web
-    // link. (The card's clicks are a popup window's, left to the in-app
-    // check: headless the card is drawn inside its row, clipped.)
-    let tree = app.tree();
-    assert!(!tree.contains("Checkout is down"), "no card before the pointer rests: {tree}");
-    app.hover(STARTED);
-    assert!(app.wait_until(|a| a.shown("\"Checkout is down\"")), "the item: {}", app.tree());
-    let tree = app.tree();
-    for text in ["Sentry triage", "Watches checkout errors", "Active", "Open automation", "Show only this automation's agents"] {
-        assert!(tree.contains(&format!("\"{text}\"")), "{text}: {tree}");
-    }
-    assert!(tree.contains("button \"Open Checkout is down in Sentry\""), "its link: {tree}");
-    assert!(!tree.contains("Next run"), "no schedule on a started agent's card: {tree}");
-    app.hover("droid-agents-search");
-    assert!(app.wait_until(|a| !a.shown("\"Checkout is down\"")), "the card goes with the pointer: {}", app.tree());
-
-    // The listener's own mark: its schedule and next run.
-    let own = OWN;
-    app.hover(own);
-    assert!(app.wait_until(|a| a.shown(".droid-agent-automation-schedule")), "the schedule: {}", app.tree());
-    assert!(app.tree().contains("Next run"), "{}", app.tree());
-
-    // A click on the mark itself: the automation, on the Automations page.
-    app.click(own);
-    assert!(app.wait_until(|_| said(&told, "open").last() == Some(&json!({ "plugin": "droid", "page": "automations" }))), "{:?}", told.borrow());
-    ok(&app, &told, "opened the automation");
 }
 
 /// A file link into the lead's shared folder (B16e): the chat hands it to

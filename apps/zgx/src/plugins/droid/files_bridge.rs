@@ -1,7 +1,7 @@
 //! The window's side of a workstream's Shared files tab (files.rs): a
 //! plugin drawing it or no longer (`droid_watch_files`), what it asks of it
 //! (`droid_call`'s `files_*`), its folder read through the shared-folder
-//! loop (listeners_bridge.rs `droid_folders_start`), the open file read on
+//! loop (shared_folder_bridge.rs `droid_folders_start`), the open file read on
 //! demand and, opened by path, looked for (`FindSharedFile`), each bounded
 //! at `READ_BOUND`. Only spawns and publishes, as progress_bridge.rs.
 //!

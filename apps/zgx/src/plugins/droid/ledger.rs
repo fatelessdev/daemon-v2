@@ -224,8 +224,7 @@ pub fn updated(updated_at: Option<&str>, now_ms: i64) -> Option<Updated> {
 
 /// `formatRelativeTime` (`Xoe`: `Intl.RelativeTimeFormat` in English, long,
 /// `numeric: "auto"`, its count cut toward zero), of a time `at_ms` before
-/// `now_ms`. The units are `YBi`'s, as listeners.rs `next_run_label` reads
-/// a time ahead.
+/// `now_ms`. The units are `YBi`'s.
 pub fn ago(at_ms: i64, now_ms: i64) -> String {
     const UNITS: [(&str, i64); 7] =
         [("year", 31_536_000), ("month", 2_592_000), ("week", 604_800), ("day", 86_400), ("hour", 3_600), ("minute", 60), ("second", 1)];

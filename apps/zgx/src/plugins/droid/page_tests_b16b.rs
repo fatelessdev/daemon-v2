@@ -51,7 +51,7 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
         expose_surface(&host);
         expose_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
-        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_progress", "droid_watch_listeners", "droid_watch_session", "open_tab", "close_tab", "cost", "palette_source"] {
+        for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_progress", "droid_watch_session", "open_tab", "close_tab", "cost", "palette_source"] {
             let (heard, key) = (heard.clone(), name.to_string());
             host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         }

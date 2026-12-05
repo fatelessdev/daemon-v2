@@ -795,7 +795,7 @@ Live suite model: `custom:opencode-go-deepseek-v4.1-flash` at low effort (the us
 
 **Install routine (Linux):** merge upstream; `LUAU_CXXFLAGS=-DNDEBUG cargo build --release --locked -p zeron`; `(cd apps/zgx && cargo build --release --locked --features daemon)`; `scripts/install-daemon-linux.sh` (installs into `~/.local/opt/daemon/<version>`, `current` link, `~/.local/bin/daemon` launcher, desktop entry).
 
-Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages_zeron_app_s_engine` (a macOS bundle path).
+Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages_zeron_app_s_engine` (a macOS bundle path). Also failing on `8d18ac7a6` (checked 2026-12-05 in a clean worktree, so not the 1.27.0 update's): `activity_cost_tests::a_reply_made_from_its_patches_is_the_reply_built_whole`, `transcript_scroll_tests::a_synced_chat_scrolled_up_from_its_end_passes_through_every_message`, `reload::a_reload_keeps_the_project_editor_open`. Run zgx tests with `--no-fail-fast`: the first failing binary otherwise hides the rest.
 
 **Why:** the user's builds and installs now happen here, and mbx changes where build output lives.
 **How to apply:** build through the shim; check `mbx doctor` if a build looks cold; follow the routine above for installs.

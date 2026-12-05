@@ -790,29 +790,6 @@ pub struct MissionV2Agent {
     /// Factory's `giu`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pull_requests: Vec<WorkstreamPullRequest>,
-    /// The listener that started it, by the listener agent's session; a
-    /// listener agent carries its own (`listenerId` on its tag).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listener_id: Option<String>,
-    /// The item a listener started it for (`listenerItem`, Factory's `tbr`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listener_item: Option<ListenerItem>,
-}
-
-/// What a listener picked up (`listenerItem`): an issue, an alert, a message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListenerItem {
-    /// Where it came from (`github`, `linear`, `sentry`, …).
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

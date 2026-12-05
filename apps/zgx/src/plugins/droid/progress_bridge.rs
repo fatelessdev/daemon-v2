@@ -1,10 +1,10 @@
 //! The window's side of a Ledger workstream's Migration tab (droid.rs
 //! `show_progress`, progress.rs): a plugin showing it or no longer
 //! (`droid_watch_progress`), its folder read through the shared-folder
-//! loop (listeners_bridge.rs `droid_folders_start`), and the panel's clock:
+//! loop (shared_folder_bridge.rs `droid_folders_start`), and the panel's clock:
 //! while any plugin shows a tab, what's published is published again every
 //! 30 s (`Joc`, R:558799), so "Updated …" moves on. Only spawns and
-//! publishes, as listeners_bridge.rs.
+//! publishes, as shared_folder_bridge.rs.
 //!
 //! What's published for each shown Ledger workstream, by its lead's session
 //! (`progress`):

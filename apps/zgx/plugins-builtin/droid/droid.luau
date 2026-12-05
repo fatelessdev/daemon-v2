@@ -87,26 +87,10 @@
 --                         pin moved there, the old chat archived; a promise
 --                         of `{ chat }`, the new chat (rewind.luau)
 --
---   droid.listeners(workstream)  in a build function: `workstream` a
---                         workstream row's `id` (its lead's session), or a
---                         function giving it (followed as it changes; nil:
---                         none). Keeps its listeners read while the node
---                         shows (their configs from its shared folder, every
---                         60 s while an agent names a listener, Factory's
---                         background pace) and returns a function reading
---                         them: `{ [listener session] = Listener }`, empty
---                         while it has none or isn't listed yet. A
---                         Listener: { name, description?, sources = { {
---                         key, label ("GitHub"), glyph ("github" | "bell"),
---                         detail? (the config's own label) } } (each source
---                         and label once), folder?, title? (the listener
---                         agent's own), flow } (`flow` the data-flow
---                         diagram laid out, auto_flow.luau draws it). An
---                         automation row aimed at one carries `listener`,
---                         its session.
---
---   droid.progress(workstream)  in a build function: `workstream` as for
---                         `listeners` (a Ledger workstream's row `id`). Keeps
+--   droid.progress(workstream)  in a build function: `workstream` a
+--                         Ledger workstream's row `id` (its lead's session),
+--                         or a function giving it (followed as it changes;
+--                         nil: none). Keeps
 --                         its progress report read while the node shows (the
 --                         Migration tab: every 15 s from its shared folder,
 --                         and published again every 30 s for the clock) and
@@ -120,7 +104,7 @@
 --                         says. Words: `locales/` (`progress.*`).
 --
 --   droid.files(workstream)  in a build function: `workstream` as for
---                         `listeners`. Keeps its Shared files tab drawn
+--                         `progress`. Keeps its Shared files tab drawn
 --                         (its shared folder listed every 15 s, none
 --                         otherwise) and returns a function reading it: nil
 --                         until published, else the tab as apps/zgx/src/
@@ -131,7 +115,7 @@
 --   droid.file_languages(extensions)  the highlighter's extensions, once
 --
 --   droid.roster(workstream)  in a build function: `workstream` as for
---                         `listeners`. Keeps its roster read while the node
+--                         `progress`. Keeps its roster read while the node
 --                         shows and returns a function reading it: nil until
 --                         published, else `{ state ("loading" | "failed" |
 --                         "ready"), chat (the lead's), rows, waiting, card,
@@ -418,7 +402,7 @@ return function(id: string): any
 		end
 	end
 
-	-- What a node shows of a workstream (its listeners, its Migration tab),
+	-- What a node shows of a workstream (its Migration tab, its files),
 	-- or of a mission (`field` "chat"):
 	-- how many nodes show each, the host told (`action`, `{ workstream, on
 	-- }`, or `{ [field], on }`) only as one goes from none to some and back,
@@ -486,14 +470,6 @@ return function(id: string): any
 			return function(): string?
 				return if type(workstream) == "function" then (workstream :: () -> string?)() else workstream :: string
 			end
-		end
-	end
-
-	local listening = per_team("droid_watch_listeners")
-	function M.listeners(workstream: string | () -> string?): () -> any
-		local team = listening(workstream)
-		return function(): any
-			return ((heard:get() or {}).listeners or {})[team() or ""] or {}
 		end
 	end
 

@@ -33,8 +33,7 @@ impl Bridge {
     /// (`droid_watch`, `droid_watch_automations`, true while its page shows),
     /// a chat's session watched (`droid_watch_session`, session_watch_bridge.rs),
     /// what it says in a chat's working word's place (`droid_turn_word`), a
-    /// workstream's listeners read (`droid_watch_listeners`,
-    /// listeners_bridge.rs), a Ledger workstream's progress report read
+    /// Ledger workstream's progress report read
     /// (`droid_watch_progress`, progress_bridge.rs), a workstream's Shared
     /// files tab drawn (`droid_watch_files`, files_bridge.rs) and a
     /// workstream's roster shown (`droid_watch_roster`, roster_bridge.rs).
@@ -74,14 +73,6 @@ impl Bridge {
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
                     b.droid_watch_session(&plugin, &asked);
-                }
-            }
-        });
-        host.action(format!("plugin.{id}.droid_watch_listeners"), {
-            let (me, plugin) = (me.clone(), plugin.clone());
-            move |asked: Value| {
-                if let Some(b) = me.upgrade() {
-                    b.droid_watch_listeners(&plugin, &asked);
                 }
             }
         });
@@ -350,9 +341,8 @@ impl Bridge {
         crate::sessions::with_chats(|here, chats| self.droid.borrow_mut().chats_read(here, chats));
         self.droid_roster_chats();
         self.droid_publish();
-        // (The listeners', the Ledger's and the Shared files tabs' folders,
-        // as the listing leaves them.)
-        self.droid_listeners_listed();
+        // (The Ledger's and the Shared files tabs' folders, as the listing
+        // leaves them.)
         self.droid_progress_listed();
         self.droid_files_listed();
         if again {

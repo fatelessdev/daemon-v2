@@ -231,7 +231,6 @@ return function(zeron: any, droid: any)
 					Settings.Group {
 						row("hackbot.profile.software_engineer", "hackbot.profile.stripped"),
 						row("hackbot.profile.shared_folder", "hackbot.profile.stripped"),
-						row("hackbot.profile.listener", "hackbot.profile.stripped"),
 						row("hackbot.profile.ledger", "hackbot.profile.stripped"),
 					},
 				},

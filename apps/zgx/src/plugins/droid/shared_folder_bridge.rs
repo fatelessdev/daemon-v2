@@ -1,55 +1,20 @@
-//! The window's side of a workstream's listeners (droid.rs `listen`,
-//! `listeners`) and of the shared folders they're read from
-//! (shared_folder.rs): a plugin showing a workstream's listeners or no
-//! longer (`droid_watch_listeners`), each folder's loop at its readers'
-//! pace, its listing and its documents' reads, each bounded at
-//! `READ_BOUND`. Only spawns and publishes, as automations_bridge.rs.
+//! The window's side of the shared folders (shared_folder.rs): each
+//! folder's loop at its readers' pace, its listing and its documents' reads,
+//! each bounded at `READ_BOUND`, for every reader (the Ledger's reports, the
+//! Shared files tabs). Only spawns and publishes, as automations_bridge.rs.
 
 use std::rc::Rc;
 
 use serde_json::{Value as Json, json};
-use zgx_script::Value;
 
-use super::super::{Bridge, call, value_json};
+use super::super::{Bridge, call};
 use super::automations::READ_BOUND;
 use super::shared_folder::{LIST, Listed, MISMATCH, READ, ReadTry, Start};
 
 impl Bridge {
-    /// Plugin `plugin` showing a workstream's listeners (`{ workstream, on
-    /// }`, the workstream's lead session, as droid.luau's `listeners(id)`
-    /// counts its nodes), or no longer.
-    pub(super) fn droid_watch_listeners(self: &Rc<Self>, plugin: &str, asked: &Value) {
-        let asked = value_json(asked);
-        let (Some(workstream), on) = (asked["workstream"].as_str().filter(|w| !w.is_empty()), asked["on"].as_bool() == Some(true)) else {
-            return;
-        };
-        // (Let go of whatever the plugin, as `droid_watch`.)
-        if on && !self.item(plugin).is_some_and(|i| i.may("droid")) {
-            return eprintln!("zeron-zgx: plugins: {plugin}: droid_watch_listeners without \"droid\"");
-        }
-        let starts = self.droid.borrow_mut().listen(plugin, workstream, on);
-        self.droid_folders_start(starts);
-        // (Told from the plugin's script: what the window holds, published
-        // after it.)
-        let me = Rc::downgrade(self);
-        self.tasks.spawn(async move {
-            if let Some(b) = me.upgrade() {
-                b.droid_publish();
-            }
-        });
-    }
-
-    /// The workstreams listed again: the folders the listeners are read
-    /// from, as the new listing leaves them (a workstream's folder made, an
-    /// agent naming a listener for the first time).
-    pub(super) fn droid_listeners_listed(self: &Rc<Self>) {
-        let starts = self.droid.borrow_mut().read_listeners();
-        self.droid_folders_start(starts);
-    }
-
     /// What a reader's `Folders::read_only` asked: each folder listed now
     /// and its loop started, as `Start` says (every reader of a shared
-    /// folder calls this, the Ledger's too).
+    /// folder calls this).
     pub(super) fn droid_folders_start(self: &Rc<Self>, starts: Vec<Start>) {
         for start in starts {
             if start.list_now {

@@ -77,7 +77,6 @@ mod tests {
             pending: None,
             pr: None,
             step: None,
-            listener: None,
         }
     }
 

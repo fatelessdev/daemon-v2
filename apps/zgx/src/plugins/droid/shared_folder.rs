@@ -1,6 +1,6 @@
 //! A workstream's shared folder, as the Droid proxy (droid.rs) reads it for
-//! every reader of it on zgx: the listeners' configs now (listeners.rs), the
-//! Ledger's report and documents next (B12). One reader of a folder, one
+//! every reader of it on zgx: the Ledger's report (progress.rs) and the
+//! Shared files tabs (files.rs). One reader of a folder, one
 //! listing a folder however many read it, as Factory's readers share one
 //! listing query (`bgn`, R:899153, its key `spaceDocuments(spaceId)`).
 //!
@@ -41,7 +41,7 @@
 //! it can't hold a later listing or read back, and its answer coming after
 //! all is dropped.
 //!
-//! Pure state and rules, unit-tested here; listeners_bridge.rs spawns the
+//! Pure state and rules, unit-tested here; shared_folder_bridge.rs spawns the
 //! calls and publishes.
 
 use std::collections::{HashMap, HashSet};
@@ -66,8 +66,9 @@ pub const MISMATCH: &str = "does not match its recorded size and hash";
 pub enum Pace {
     /// The folder itself on show (the Files tab; `fk.Active`): 15 s.
     Shown,
-    /// Read for something else on show (the listeners' badges, `pcu`'s
-    /// `fk.Background`, R:901985): 60 s.
+    /// Read for something else on show (`fk.Background`, R:901985): 60 s.
+    /// No zgx reader reads in the background since the listeners retired.
+    #[allow(dead_code)]
     Background,
 }
 
@@ -204,7 +205,7 @@ struct Folder {
     /// The reads on their way, by `(id, version)`: their tickets.
     on_way: HashMap<Key, u64>,
     tickets: u64,
-    /// Its loop runs (listeners_bridge.rs `droid_folder_loop`).
+    /// Its loop runs (shared_folder_bridge.rs `droid_folder_loop`).
     looping: bool,
     /// The documents each reader asks for on demand (`want`).
     demand: HashMap<&'static str, HashSet<Key>>,

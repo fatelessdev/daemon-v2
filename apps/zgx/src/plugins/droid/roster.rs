@@ -14,7 +14,7 @@
 //! roster of (`droid_watch_roster`): one `WatchMission` on each lead's chat
 //! (the lead's mission state and spawns, crates/engine/src/droid_roster.rs),
 //! tried again every `AGAIN`, the broadcast working states, the marks. The
-//! search, the listener filter and the Idle window are the plugin's (one
+//! search and the Idle window are the plugin's (one
 //! comparison each). Pure: roster_bridge.rs spawns and publishes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -116,8 +116,6 @@ pub struct Agent {
     pub pr: Option<(String, String)>,
     /// What it's doing now (`latestActivity`).
     pub step: Option<String>,
-    /// The listener that started it; a listener's is its own session.
-    pub listener: Option<String>,
 }
 
 /// What the roster reads.
@@ -191,7 +189,6 @@ pub fn agents(i: &Inputs) -> Vec<Agent> {
             pending: None,
             pr: pull_request_badge(&listed.pull_requests),
             step: snapshot.and_then(|s| s.worker_step.get(session).cloned()),
-            listener: listed.listener_id.clone(),
         });
     }
     let pending = pending_spawns(i, &agents);
@@ -292,7 +289,6 @@ fn pending_spawns(i: &Inputs, agents: &[Agent]) -> Vec<Agent> {
             pending: Some(in_flight),
             pr: None,
             step: None,
-            listener: None,
         });
     }
     rows
@@ -373,9 +369,6 @@ pub fn row(a: &Agent) -> Json {
     });
     if let Some((url, label)) = &a.pr {
         row["pr"] = json!({ "url": url, "label": label });
-    }
-    if let Some(listener) = &a.listener {
-        row["listener"] = json!(listener);
     }
     row
 }
@@ -671,8 +664,6 @@ mod tests {
             pending_questions: 0,
             pending_permissions: 0,
             pull_requests: Vec::new(),
-            listener_id: None,
-            listener_item: None,
         }
     }
 
@@ -774,7 +765,6 @@ mod tests {
             pending: None,
             pr: None,
             step: None,
-            listener: None,
         }
     }
 

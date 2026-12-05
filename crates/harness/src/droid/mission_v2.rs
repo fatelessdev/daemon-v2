@@ -14,7 +14,7 @@ pub(super) const TAG: &str = "mission-v2";
 /// The session's tags with it made the lead of its own Missions 2.0 mission
 /// (Droid's `getMissionLeadTags`); its agents run on `agents.model` and
 /// `agents.reasoning` when set (the desktop app's `W7r`). What the tag
-/// already holds stays (its symbol, shared folder, Ledger, listener), as
+/// already holds stays (its symbol, shared folder, Ledger), as
 /// `Vit` overlays the new values on it (R:200367); an agent pick that's
 /// unset now goes, as `G7r` removes a key.
 pub(super) fn lead_tags(tags: &Value, session: &str, agents: &AgentSettings) -> Value {
@@ -349,9 +349,6 @@ fn listings_from_daemon(sessions: &[Value]) -> Vec<MissionV2Listing> {
             pending_questions: questions,
             pending_permissions: permissions,
             pull_requests: pull_requests(std::iter::once(&session["artifacts"])),
-            listener_id: tag_text(session, "listenerId"),
-            // `abr`: the item travels as JSON in a string.
-            listener_item: tag_text(session, "listenerItem").and_then(|item| serde_json::from_str(&item).ok()),
         };
         let updated = session["updatedAt"].as_f64().unwrap_or_default();
         let created = session["createdAt"].as_f64().unwrap_or(updated);

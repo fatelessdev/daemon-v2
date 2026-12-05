@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Map, Value as Json, json};
 use zeron_proto::mission::MissionV2Agent;
 
-use super::{Chat, Proxy, REFRESH, lead_cards, listeners, roster};
+use super::{Chat, Proxy, REFRESH, lead_cards, roster};
 
 impl<S, W, E> Proxy<S, W, E> {
     /// Whether the broadcast watch, the chats and the listing's re-read are
@@ -139,7 +139,6 @@ impl<S, W, E> Proxy<S, W, E> {
         let mut out = Map::new();
         for w in self.roster.workstreams() {
             let team = self.team(w, now_ms);
-            let marks = self.marks(w, now_ms);
             let lead = self.lead_chat(w);
             let state = match (self.answered, &self.listing) {
                 (false, _) => "loading",
@@ -162,47 +161,11 @@ impl<S, W, E> Proxy<S, W, E> {
                     "waiting": team.iter().filter(|a| a.attention.is_some()).count(),
                     "card": lead_cards::card(&team),
                     "line": line,
-                    "rows": roster::sorted(team)
-                        .iter()
-                        .map(|a| {
-                            let mut row = roster::row(a);
-                            if let Some(mark) = marks.get(&a.session) {
-                                row["mark"] = mark.clone();
-                            }
-                            row
-                        })
-                        .collect::<Vec<_>>(),
+                    "rows": roster::sorted(team).iter().map(roster::row).collect::<Vec<_>>(),
                 }),
             );
         }
         Json::Object(out)
-    }
-
-    /// Each listed agent's automation mark (`Agn` R:896490), by session, as
-    /// the roster's hover card reads it (B17f; listeners.rs `mark_json`):
-    /// the badges (`Nru`) from the workstream's agents, its shared folder's
-    /// configs and the automations aimed at each session (`Fru`).
-    fn marks(&self, workstream: &str, now_ms: i64) -> HashMap<String, Json> {
-        let agents = self.listed_agents(workstream);
-        let space = self
-            .listing
-            .as_ref()
-            .and_then(Json::as_array)
-            .into_iter()
-            .flatten()
-            .find(|w| w["sessionId"].as_str() == Some(workstream))
-            .and_then(|w| w["spaceId"].as_str());
-        let configs = space.map(|s| self.configs(s)).unwrap_or_default();
-        let now = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(chrono::Utc::now);
-        let by_session = listeners::automations_by_session(&self.automations.rows(), now);
-        let badges = listeners::badges(&agents, &configs, &by_session);
-        agents
-            .iter()
-            .filter_map(|a| {
-                let mark = listeners::mark(&badges, &by_session, &a.session_id, a.listener_id.as_deref(), a.listener_item.as_ref())?;
-                Some((a.session_id.clone(), listeners::mark_json(&mark, now_ms)))
-            })
-            .collect()
     }
 
     /// Agent `session` of workstream `workstream` opened from its roster
