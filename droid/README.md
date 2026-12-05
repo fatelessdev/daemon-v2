@@ -1,8 +1,8 @@
 # droid
 
-Factory's Droid CLI 1.27.0, rebuilt from the source recovered from its release
+Factory's Droid CLI 1.28.0, rebuilt from the source recovered from its release
 binary, with daemon's changes on top. It builds a `droid` that sends the same
-model requests as Factory's own 1.27.0 release (see [Parity](#parity)).
+model requests as Factory's own 1.28.0 release (see [Parity](#parity)).
 
 The recovered source comes from `Documents/Reverse Engineer/droid-re`: the
 release binary in `runtime/bin/<version>/` and what droid-re extracted from it
@@ -202,11 +202,24 @@ generated last time and writes them fresh.
 ## Parity
 
 ```bash
-bun scripts/parity.ts --factory "<droid-re>/runtime/bin/1.0.0/droid.exe" --flags "<droid-re>/runtime/home-airgap/feature-flags-snapshot.json"
+bun scripts/parity.ts --factory <Factory's build> --flags <pins snapshot>
 ```
 
-The script runs `droid exec` in Airgap Mode with Factory's binary and with
-ours. Both use identical fresh home and work folders and point at a local
+The script runs `droid exec` in Airgap Mode with Factory's build and with
+ours. Through 1.27.0, Factory's build was its release binary. Since 1.28.0,
+Factory's public release refuses Airgap Mode: only Factory's licensed airgap
+distribution honours `FACTORY_AIRGAP_ENABLED` (`assertAirgapSupported`,
+`src/environmentResolution.ts`). So Factory's build is now `droid/upstream`'s
+release, built by these scripts with this build's defines: check it out, add
+this branch's `scripts/`, `package.json`, `tsconfig.json`, `bunfig.toml`,
+`bun.lock`, `patches/` and `reconstruct-overrides.json`, then run
+`reconstruct.ts`, `natives.ts` and `build.ts`. That still catches every
+change this branch makes to Factory's code, but no longer checks the
+reconstruction against Factory's own binary; the 1.27.0 gate last did.
+
+The pins snapshot is `{"flags": {...}}` holding exactly
+`AIRGAP_PINNED_FLAGS`, so both builds run with the same flags on; without
+it, every pinned feature shows up as a difference. Both use identical fresh home and work folders and point at a local
 endpoint that records each request and answers with an error. Each run sends
 its first request and stops, so no model tokens are spent. It checks four
 model rows: Anthropic Messages, OpenAI Responses, OpenAI Responses with

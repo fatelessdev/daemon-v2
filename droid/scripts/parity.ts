@@ -1,10 +1,13 @@
 /**
  * Compares the first model request of this build against Factory's release.
  *
- *   bun scripts/parity.ts --factory <droid-re/runtime/bin/<version>/droid.exe>
- *     [--ours dist/droid.exe] [--flags <feature-flags-snapshot.json>] [--dump <dir>] [--keep]
+ *   bun scripts/parity.ts --factory <Factory's build> [--ours dist/droid]
+ *     [--flags <feature-flags-snapshot.json>] [--dump <dir>] [--keep]
  *
- * The release path can also come from DROID_FACTORY_BIN. Both binaries run
+ * Factory's build can also come from DROID_FACTORY_BIN. Since Droid 1.28.0
+ * Factory's public release refuses Airgap Mode (`assertAirgapSupported`,
+ * src/environmentResolution.ts), so from 1.28.0 on it is `droid/upstream`'s
+ * release built with this build's defines (README, Parity). Both binaries run
  * `droid exec` in Airgap Mode once per model row below, against a local
  * endpoint that records each request and answers with a non-retryable 400,
  * so a run sends its first request and stops: no model tokens are spent.
@@ -144,6 +147,10 @@ const INTENDED_TEXT = [
   /\n(?:WebSearch|FetchUrl)(?=\n)/g,
   // Local automations stay under airgap, so their tools are listed too.
   /\n(?:ListAutomationTemplates|(?:Create|Read|Edit|Delete|Run)Automation|ListAutomations)(?=\n)/g,
+  // So are an automation's memory tools and skill, with their flags pinned
+  // (deviation 251): Factory vetoes them under airgap.
+  /\n(?:ReadAutomationFiles|EditAutomationFiles|SetAutomationRunOutcome)(?=\n)/g,
+  /\nautomation-memory: [^\n]*/g,
 ];
 const INTENDED_TOOLS = new Set([
   'WebSearch',
@@ -155,6 +162,9 @@ const INTENDED_TOOLS = new Set([
   'EditAutomation',
   'DeleteAutomation',
   'RunAutomation',
+  'ReadAutomationFiles',
+  'EditAutomationFiles',
+  'SetAutomationRunOutcome',
 ]);
 
 /**
