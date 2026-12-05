@@ -6,6 +6,7 @@ export enum ConnectAppOutcome {
   ConnectLinkReady = "ConnectLinkReady",
   Failed = "Failed",
   ListedApps = "ListedApps",
+  RateLimited = "RateLimited",
   Unavailable = "Unavailable",
 }
 

@@ -446,6 +446,7 @@
         "org": "org",
         "runtime": "runtime",
         "user": "user",
+        "user_cloud": "user (cloud)",
         "project": "project",
         "folder": "folder",
         "dynamic": "dynamic",
@@ -477,6 +478,7 @@
     "remove": {
       "serverNotFound": "Server \"{{name}}\" not found in configuration.",
       "cannotRemoveOrg": "Cannot remove org mcp server \"{{name}}\".",
+      "cannotRemoveUserCloud": "MCP server \"{{name}}\" is a user server (cloud). Remove it in your Factory account.",
       "cannotRemoveManaged": "Cannot remove managed mcp server \"{{name}}\".",
       "removed": "Removed MCP server {{name}}",
       "removedHiddenByOrg": "Removed your MCP server entry {{name}}. The organization MCP server {{orgName}} keeps this name.",

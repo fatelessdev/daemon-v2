@@ -2,5 +2,6 @@
 
 export { DiskMonitor, filesystemDevice, findMountPoint, getDiskTopConsumers, sampleDisk } from './DiskMonitor';
 export { diskBand, diskUsage, isPressureBand } from './disk';
+export { holdBeacon, isHostProcessAlive, isProcessAlive, isSameHostProcess, readHostProcess, sealHolderShellPrelude } from './hostProcess';
 export { getHostIdentityAuthContext, getHostIdentityService, initializeLocalHostIdentityForFactoryDir, resolveHostIdentityRegistrationForFactoryDir } from './lifecycle';
 export { darwinProcessQuery, formatStartToken, kinfoProcParentPid, kinfoProcStartToken, linuxProcessIdentity, loadBunFfi, loadWindowsProcessQuery, ownsTerminalForeground, parseProcStat, processHandleStartToken, readDarwinKinfoProc, readWindowsStartToken, windowsStartToken } from './processStartToken';

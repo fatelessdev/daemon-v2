@@ -7,4 +7,4 @@ export { isConnectorOrMcpToolName, parseMcpToolName } from './parseMcpToolName';
 export { reduceGroupedRenderItems } from './reduceGroupedRenderItems';
 export { isConnectableSignInWall, reduceToolCallSummaryGroups, scriptOriginOf, scriptStepOf } from './reduceToolCallSummaryGroups';
 export { isStreamingPossibleExecuteSearch } from './resolveToolExecutionState';
-export { getToolCallState, isCancelLikeToolResult, stripErrorEnvelope } from './toolCallState';
+export { getToolCallState, isCancelLikeToolResult, stripErrorEnvelope, stripErrorEnvelopes } from './toolCallState';

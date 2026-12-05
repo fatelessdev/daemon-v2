@@ -6,6 +6,12 @@ export enum BackgroundTasksFocusReturn {
   Up = "up",
 }
 
+export enum CallStopKind {
+  HookStop = "hook-stop",
+  Interrupted = "interrupted",
+  Rejected = "rejected",
+}
+
 export enum ComposerFocusTarget {
   BackgroundTasks = "background-tasks",
   Composer = "composer",
@@ -41,6 +47,12 @@ export enum FooterNoticeTone {
   Warning = "warning",
 }
 
+export enum HelpCtrlO {
+  ChatLevels = "chat-levels",
+  Detailed = "detailed",
+  Folds = "folds",
+}
+
 export enum LegacyModelWarningOption {
   KeepUsingLegacy = "keep-using-legacy",
   SwitchToLatest = "switch-to-latest",
@@ -70,6 +82,7 @@ export enum MissionsPaneView {
 }
 
 export enum NeverRunRowKind {
+  HookStop = "hook-stop",
   HostAnswer = "host-answer",
   Interrupted = "interrupted",
   OwnRow = "own-row",
@@ -130,6 +143,12 @@ export enum SettingsRowId {
   ToolResultDisplay = "tool-result-display-setting",
   TuiDisplay = "tui-display-setting",
   VimMode = "vim-mode-setting",
+}
+
+export enum SettingsScope {
+  All = "all",
+  DisplayRows = "display-rows",
+  MachineWide = "machine-wide",
 }
 
 export enum SettingsTab {

@@ -316,13 +316,21 @@
     "copyInput": "입력을 클립보드에 복사",
     "toggleAutoCompact": "자동 압축 전환",
     "transcriptHistoryPage": "트랜스크립트 이전/다음 페이지 불러오기",
+    "transcriptScrollLine": "트랜스크립트를 한 줄씩 스크롤",
+    "transcriptScrollPage": "트랜스크립트를 한 페이지씩 스크롤",
     "transcriptScrollUserTurn": "트랜스크립트를 사용자 턴 단위로 스크롤",
+    "transcriptJumpEnds": "가장 오래된/최신 메시지로 이동",
     "transcriptJumpOldestNewest": "가장 오래된/최신 메시지로 이동 (입력이 비어 있을 때)",
+    "transcriptJumpNewest": "최신 메시지로 이동 (입력이 비어 있을 때)",
     "jumpToLineStartEnd": "행 시작/끝으로 이동",
     "deleteWord": "단어 삭제",
     "deleteLine": "행 삭제",
     "expandedView": "펼친 보기 (Tab으로 상세 보기)",
-    "fullscreenToolOutput": "도구 출력을 더 펼치고, 마지막에 모두 접기"
+    "fullscreenToolOutput": "도구 출력을 더 펼치고, 마지막에 모두 접기",
+    "workstreamTabWalk": "다음 또는 이전 탭, 이어서 사이드바 탭",
+    "workstreamSidebar": "채팅과 사이드바 간 이동",
+    "workstreamCloseTab": "에이전트 탭 닫기 (작성 중인 내용 없음)",
+    "workstreamDroidsView": "Droid 목록 열기 (작성 중인 내용 없음)"
   },
   "helpSections": {
     "basics": "기본 조작",
@@ -330,7 +338,8 @@
     "navigation": "탐색",
     "modes": "모드",
     "autonomyLevels": "자율 수준",
-    "jisKeyboardNotes": "JIS 키보드 & IME 안내"
+    "jisKeyboardNotes": "JIS 키보드 & IME 안내",
+    "workstreamControl": "Workstream Control"
   },
   "jisNotes": {
     "ctrlShortcutsBypassIme": "Ctrl 단축키 (Ctrl+C/L/N/O 등)는 IME를 우회하여 직접 작동합니다",
@@ -416,6 +425,9 @@
     "step5Title": "5. 추론 수준 조정 (Tab)",
     "step5Line1": "높음 = 느리지만 더 똑똑",
     "step5Line2": "낮음 = 간단한 작업에 빠름",
+    "workstreamStep2Title": "2. 자율 수준 설정 (Ctrl+L)",
+    "workstreamStep3Title": "3. 모델 전환 (Ctrl+N)",
+    "workstreamStep4Title": "4. 추론 수준 조정",
     "workflowTitle": "추천 모델",
     "workflowComplexLabel": "복잡한 작업",
     "workflowComplexValue": "GPT-5.5 또는 Opus 4.8",
@@ -428,7 +440,7 @@
     "tip1": "@ 로 프롬프트에서 파일 참조",
     "tip2": "/ 로 명령 메뉴 열기",
     "tip3": "! 로 Bash 모드로 전환",
-    "tip4": "Ctrl+O 로 diff 펼치기/접기",
+    "tip4": "Ctrl+O 로 상세 보기 전환",
     "tip5": "/settings 로 환경 설정 커스터마이즈",
     "docsLink": "문서 보기 → https://docs.factory.ai",
     "tip4TwoLevel": "Ctrl+O로 최근 턴을 전체로 보고, Tab으로 상세 수준을 바꾸세요",
@@ -871,6 +883,7 @@
     "agentReasoningDescription": "모든 에이전트의 추론 수준입니다. 실행 중인 에이전트는 다음 턴부터 전환됩니다. 상속은 새 에이전트에만 적용됩니다.",
     "inheritOption": "상속 ({{name}})",
     "inheritOptionUnknown": "상속",
+    "inheritOptionOrchestratorMachineOnly": "상속 ({{name}}; 다른 머신에서는 기본 모델)",
     "needsOpenMission": "여기에서 모델을 변경하려면 워크스트림을 한 번 여세요.",
     "saveFailed": "모델을 변경하지 못했습니다. 다시 시도하세요.",
     "saving": "저장 중...",
@@ -1162,6 +1175,7 @@
     "workstreamsNoMatchSearch": "\"{{query}}\"와 일치하는 워크스트림이 없습니다",
     "workstreamsEmptyState": "워크스트림을 찾을 수 없습니다. 새 워크스트림을 선택하세요.",
     "workstreamsEmptyStateNoStart": "워크스트림을 찾을 수 없습니다.",
+    "workstreamsSearchingElsewhere": "다른 머신의 워크스트림을 찾는 중…",
     "workstreamRenameLabel": "워크스트림 이름 변경:"
   },
   "workstreamControl": {
@@ -1218,8 +1232,10 @@
     "transcript": "대화 기록",
     "newerLines_one": "↓ 더 최근 줄 {{count}}개 · {{key}}",
     "newerLines_other": "↓ 더 최근 줄 {{count}}개 · {{key}}",
+    "newerLinesClick": "클릭하여 이동",
     "toolRunning": "↳ 실행 중…",
     "toolAwaitingApproval": "↳ 승인 대기 중",
+    "toolQueued": "↳ 대기 중",
     "transcriptReturn": "Ctrl+O 또는 Esc를 눌러 실시간 채팅으로 돌아가세요",
     "hintSend": "보내기",
     "hintNextTab": "다음 탭",
@@ -2816,6 +2832,7 @@
     "selectAtLeast": "가져올 서브에이전트를 하나 이상 선택하세요"
   },
   "mcpViews": {
+    "cloudBadge": " [클라우드]",
     "addServer": {
       "title": "MCP 서버 추가",
       "serverName": "서버 이름: ",
@@ -2860,6 +2877,9 @@
       "hint": "↑/↓ 이동, Enter 선택, ESC 뒤로",
       "orgBadge": " [조직]",
       "projectBadge": " [프로젝트]",
+      "overridesUserCloudServer": "이 로컬 서버는 이 기기에서 같은 이름의 사용자 서버(클라우드)를 대체합니다.",
+      "userCloudManagedInAccount": "이 서버는 Factory 계정에 저장되어 있습니다. 다음 주소에서 편집하거나 삭제하세요: {{url}}",
+      "connectInAccount": "Factory 계정에서 이 서버를 연결하세요: {{url}}",
       "statusLabel": "상태: ",
       "disabled": "비활성화",
       "disabledByAdmin": "관리자에 의해 비활성화됨",
@@ -2914,6 +2934,7 @@
       "disconnectedStatus": " (연결 해제)",
       "orgBadge": " [조직]",
       "projectBadge": " [프로젝트]",
+      "overridesUserCloudBadge": " [클라우드 대체]",
       "manageAllTools": "모든 도구 관리",
       "addFromRegistry": "+ 레지스트리에서 MCP 서버 추가",
       "addManually": "+ MCP 서버 수동 추가",
@@ -2936,7 +2957,8 @@
       "selectAll": "전체 선택 (A키로 전환)",
       "enabledSuffix": "{{enabled}}/{{total}} 활성화)",
       "readOnlyBadge": " [읽기 전용]",
-      "hint": "↑↓ 이동 · Space 전환 · Enter 상세 · A 전체 전환 · S 서버 전환 · ESC 뒤로"
+      "hint": "↑↓ 이동 · Space 전환 · Enter 상세 · A 전체 전환 · S 선택한 서버의 모든 도구 활성화/비활성화 · ESC 뒤로",
+      "hintNoToggleAll": "↑↓ 이동 · Space 전환 · Enter 상세 · S 선택한 서버의 모든 도구 활성화/비활성화 · ESC 뒤로"
     },
     "serverActions": {
       "clearAuth": "인증 삭제",
@@ -2988,6 +3010,8 @@
     "countFailed": "{{count}} failed",
     "errorSuffix": "(error)",
     "interruptedSuffix": "(중단됨)",
+    "stoppedByHookNotice": "훅에 의해 중지됨: {{reason}}",
+    "stoppedByHookSuffix": "(훅에 의해 중지됨: {{reason}})",
     "failedSuffix": "failed",
     "showingFirst": "↳ 처음 {{shown}}/{{total}}줄 표시",
     "showingFirstBytes": "↳ 처음 {{shown}}/{{total}} 표시",
@@ -3018,6 +3042,7 @@
       "blocked": "차단됨",
       "allowlisted": "허용 목록",
       "andMoreLines": "... {{count}}줄 더",
+      "showAllLines": "전체 {{count}}줄 보기",
       "summarySuccess": "성공 ({{count}}줄 출력)",
       "summaryFailed": "명령 실패",
       "summaryFailedWithCode": "명령 실패 (종료 코드: {{code}})",
@@ -3053,6 +3078,7 @@
       "alreadyConnected": "{{connector}}은(는) 이미 연결되어 있습니다",
       "failedConnector": "{{connector}}을(를) 연결하지 못했습니다",
       "failedListing": "연결된 앱을 확인하지 못했습니다",
+      "rateLimited": "커넥터 요청 한도에 일시적으로 도달했습니다. 잠시 후 다시 시도하세요",
       "unavailable": "이 세션에서는 앱을 연결할 수 없습니다"
     },
     "connectorTool": {
@@ -3248,6 +3274,9 @@
     "interrupted_other": "{{count}}개 중단됨",
     "rejected_one": "{{count}}개 거부됨",
     "rejected_other": "{{count}}개 거부됨",
+    "stoppedByHook_one": "{{count}}개가 훅에 의해 중지됨",
+    "stoppedByHook_other": "{{count}}개가 훅에 의해 중지됨",
+    "stoppedByHookTail": "훅에 의해 중지됨: {{reason}}",
     "thinkingTag": "생각 중",
     "thoughtTag": "생각함",
     "thoughtFor": "{{duration}} 동안",
@@ -3294,6 +3323,8 @@
     "performingActionsIn_other": "작업 {{count}}개 수행 중:",
     "performedActionsIn_one": "작업 {{count}}개 수행함:",
     "performedActionsIn_other": "작업 {{count}}개 수행함:",
+    "actionsIn_one": "작업 {{count}}개:",
+    "actionsIn_other": "작업 {{count}}개:",
     "apps_one": "앱 {{count}}개",
     "apps_other": "앱 {{count}}개",
     "times_one": "{{count}}회",
@@ -3363,6 +3394,8 @@
   },
   "taskDelegation": {
     "sessionLimit": "데몬에 다른 작업을 실행할 여유가 없습니다. 작업이나 세션이 끝난 후 다시 시도하세요",
+    "orgPolicyUnconfirmed": "조직 설정을 확인할 수 없어 작업이 시작되지 않았습니다. 다시 시도하세요",
+    "credentialRejected": "자격 증명이 거부되어 작업이 시작되지 않았습니다. API 키로 인증하는 경우 키를 설정한 곳(예: SDK의 auth.apiKey 또는 FACTORY_API_KEY)에서 교체한 다음 세션을 다시 시작하세요. 로그인하는 경우 다시 로그인한 다음 다시 시도하세요",
     "unavailable": "작업 위임을 사용할 수 없습니다",
     "droidModelUnavailable": "Droid \"{{droid}}\"을(를) 실행할 수 없습니다: 모델 {{model}}을(를) 이 세션에서 사용할 수 없습니다. 세션 시작 후 사용할 수 있게 되었다면 새 세션을 시작하세요. 그렇지 않다면 /droids의 \"모델 편집\"에서 수정하세요. Droid 파일의 model 줄이 이 세션에서 실행할 수 있는 모델의 정확한 ID이거나, 해당 모델에 대체 모델이 설정되어 있어야 합니다.",
     "droidModelAndFallbackUnavailable": "Droid \"{{droid}}\"을(를) 실행할 수 없습니다: 모델 {{model}}과(와) 대체 모델 {{fallback}} 모두 이 세션에서 사용할 수 없습니다. 세션 시작 후 둘 중 하나를 사용할 수 있게 되었다면 새 세션을 시작하세요. 그렇지 않다면 /droids의 \"모델 편집\"에서 수정하세요. Droid 파일의 model 줄 또는 해당 모델에 설정된 대체 모델은 이 세션에서 실행할 수 있는 모델의 정확한 ID여야 합니다.",
@@ -3732,6 +3765,7 @@
     "factoryApiUnavailable": "Factory API에 액세스할 수 없어 FACTORY_API_KEY를 검증하지 못했습니다. 네트워크 또는 프록시 액세스를 확인한 후 다시 시도하세요.",
     "factoryApiValidationFailed": "FACTORY_API_KEY 검증에 실패했습니다. 다시 시도하거나 문제가 계속되면 지원팀에 문의하세요.",
     "authRejectedLogin": "인증에 실패했습니다. 로그인 세션이 만료되었을 수 있습니다. /login을 사용해 다시 로그인하세요.",
+    "authAccessDenied": "Factory가 이 자격 증명을 사용한 액세스를 거부했습니다. IP 허용 목록이나 사용자 역할 같은 조직 정책이 원인일 수 있습니다. 조직 관리자에게 문의하세요.",
     "loginSavedToDisk": "이 세션에서 macOS 키체인을 사용할 수 없어 로그인 정보가 디스크에 저장되었습니다. 로그인 정보를 키체인에 보관하려면 droid를 시작하기 전에 `security unlock-keychain`을 실행하세요.",
     "noToken": "인증되지 않았습니다. /login을 사용해 로그인하거나 유효한 FACTORY_API_KEY 환경 변수를 설정하세요.",
     "daemonUnavailable": "데몬에 연결할 수 없습니다. 아직 시작 중일 수 있으니 잠시 후 다시 시도하세요.",
@@ -3814,7 +3848,7 @@
       "readInFull": "Ctrl+O 전체 읽기",
       "optionKeys": "스페이스/{{numbers}}",
       "stop": "Esc Droid 중지",
-      "back": "Esc 뒤로",
+      "later": "Esc 나중에",
       "skip": "Ctrl+X 건너뛰기"
     }
   },

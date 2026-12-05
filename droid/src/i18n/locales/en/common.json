@@ -316,13 +316,21 @@
     "copyInput": "Copy input to clipboard",
     "toggleAutoCompact": "Toggle auto-compact",
     "transcriptHistoryPage": "Load older/newer transcript page",
+    "transcriptScrollLine": "Scroll transcript one line",
+    "transcriptScrollPage": "Scroll transcript one page",
     "transcriptScrollUserTurn": "Scroll transcript one user turn",
+    "transcriptJumpEnds": "Jump to oldest/newest",
     "transcriptJumpOldestNewest": "Jump to oldest/newest (no input)",
+    "transcriptJumpNewest": "Jump to newest (no input)",
     "jumpToLineStartEnd": "Jump to line start/end",
     "deleteWord": "Delete word",
     "deleteLine": "Delete line",
     "expandedView": "Expanded view (Tab for detailed)",
-    "fullscreenToolOutput": "Open more tool output, then fold all"
+    "fullscreenToolOutput": "Open more tool output, then fold all",
+    "workstreamTabWalk": "Walk tabs, then sidebar tabs",
+    "workstreamSidebar": "Move between chat and sidebar",
+    "workstreamCloseTab": "Close an agent's tab (nothing drafted)",
+    "workstreamDroidsView": "Open the Droids view (nothing drafted)"
   },
   "helpSections": {
     "basics": "Basics",
@@ -330,7 +338,8 @@
     "navigation": "Navigation",
     "modes": "Modes",
     "autonomyLevels": "Autonomy Levels",
-    "jisKeyboardNotes": "JIS Keyboard & IME Notes"
+    "jisKeyboardNotes": "JIS Keyboard & IME Notes",
+    "workstreamControl": "Workstream Control"
   },
   "jisNotes": {
     "ctrlShortcutsBypassIme": "Ctrl shortcuts (Ctrl+C/L/N/O etc.) bypass IME",
@@ -416,6 +425,9 @@
     "step5Title": "5. Adjust reasoning (Tab)",
     "step5Line1": "Higher = slower but smarter",
     "step5Line2": "Lower  = faster for simple tasks",
+    "workstreamStep2Title": "2. Set autonomy (Ctrl+L)",
+    "workstreamStep3Title": "3. Cycle models (Ctrl+N)",
+    "workstreamStep4Title": "4. Adjust reasoning",
     "workflowTitle": "Recommended Models",
     "workflowComplexLabel": "Complex tasks",
     "workflowComplexValue": "GPT-5.5 or Opus 4.8",
@@ -428,7 +440,7 @@
     "tip1": "Use @ to reference files in prompts",
     "tip2": "Use / to open the commands menu",
     "tip3": "Use ! to drop into Bash mode",
-    "tip4": "Use Ctrl+O to expand/collapse diffs",
+    "tip4": "Use Ctrl+O to toggle the detailed view",
     "tip5": "Use /settings to customize your experience",
     "docsLink": "See docs → https://docs.factory.ai",
     "tip4TwoLevel": "Use Ctrl+O to see recent turns in full; Tab changes the detail",
@@ -871,6 +883,7 @@
     "agentReasoningDescription": "Reasoning effort for all agents. Running agents switch at their next turn; Inherit applies only to new agents.",
     "inheritOption": "Inherit ({{name}})",
     "inheritOptionUnknown": "Inherit",
+    "inheritOptionOrchestratorMachineOnly": "Inherit ({{name}}; default model on other machines)",
     "needsOpenMission": "Open the workstream once to change its models from here.",
     "saveFailed": "Couldn't change the model. Try again.",
     "saving": "Saving...",
@@ -1162,6 +1175,7 @@
     "workstreamsNoMatchSearch": "No workstreams match \"{{query}}\"",
     "workstreamsEmptyState": "No workstreams found. Select New Workstream to start one.",
     "workstreamsEmptyStateNoStart": "No workstreams found.",
+    "workstreamsSearchingElsewhere": "Looking for workstreams on other machines…",
     "workstreamRenameLabel": "Rename workstream:"
   },
   "workstreamControl": {
@@ -1218,8 +1232,10 @@
     "transcript": "Transcript",
     "newerLines_one": "↓ {{count}} newer line · {{key}}",
     "newerLines_other": "↓ {{count}} newer lines · {{key}}",
+    "newerLinesClick": "click to jump",
     "toolRunning": "↳ Running…",
     "toolAwaitingApproval": "↳ Waiting for your approval",
+    "toolQueued": "↳ Queued",
     "transcriptReturn": "Press Ctrl+O or Esc to return to the live chat",
     "hintSend": "Send",
     "hintNextTab": "Next tab",
@@ -2815,6 +2831,7 @@
     "selectAtLeast": "Please select at least one subagent to import"
   },
   "mcpViews": {
+    "cloudBadge": " [Cloud]",
     "addServer": {
       "title": "Add MCP Server",
       "serverName": "Server Name: ",
@@ -2859,6 +2876,9 @@
       "hint": "↑/↓ to navigate, Enter to select, ESC to go back",
       "orgBadge": " [Org]",
       "projectBadge": " [Project]",
+      "overridesUserCloudServer": "This local server replaces your user server (cloud) with the same name on this device.",
+      "userCloudManagedInAccount": "This server lives in your Factory account. Edit or remove it at {{url}}",
+      "connectInAccount": "Connect this server in your Factory account: {{url}}",
       "statusLabel": "Status: ",
       "disabled": "disabled",
       "disabledByAdmin": "disabled by admin",
@@ -2913,6 +2933,7 @@
       "disconnectedStatus": " (disconnected)",
       "orgBadge": " [Org]",
       "projectBadge": " [Project]",
+      "overridesUserCloudBadge": " [Replaces cloud]",
       "manageAllTools": "Manage All Tools",
       "addFromRegistry": "+ Add MCP server from registry",
       "addManually": "+ Add MCP server manually",
@@ -2935,7 +2956,8 @@
       "selectAll": "Select all (press A to toggle)",
       "enabledSuffix": "{{enabled}}/{{total}} enabled)",
       "readOnlyBadge": " [read-only]",
-      "hint": "↑↓ navigate · Space toggle · Enter details · A toggle all · S toggle server · ESC go back"
+      "hint": "↑↓ navigate · Space toggle · Enter details · A toggle all · S toggle server · ESC go back",
+      "hintNoToggleAll": "↑↓ navigate · Space toggle · Enter details · S toggle server · ESC go back"
     },
     "serverActions": {
       "clearAuth": "Clear Auth",
@@ -2987,6 +3009,8 @@
     "countFailed": "{{count}} failed",
     "errorSuffix": "(error)",
     "interruptedSuffix": "(interrupted)",
+    "stoppedByHookNotice": "Stopped by hook: {{reason}}",
+    "stoppedByHookSuffix": "(stopped by hook: {{reason}})",
     "failedSuffix": "failed",
     "showingFirst": "↳ showing first {{shown}}/{{total}} lines",
     "showingFirstBytes": "↳ showing first {{shown}}/{{total}}",
@@ -3017,6 +3041,7 @@
       "blocked": "blocked",
       "allowlisted": "allowlisted",
       "andMoreLines": "... and {{count}} more lines",
+      "showAllLines": "Show all {{count}} lines",
       "summarySuccess": "Success ({{count}} lines output)",
       "summaryFailed": "Command failed",
       "summaryFailedWithCode": "Command failed (exit code: {{code}})",
@@ -3052,6 +3077,7 @@
       "alreadyConnected": "{{connector}} is already connected",
       "failedConnector": "Could not connect {{connector}}",
       "failedListing": "Could not check connected apps",
+      "rateLimited": "Connectors are briefly rate limited, try again shortly",
       "unavailable": "Connecting apps is unavailable in this session"
     },
     "connectorTool": {
@@ -3247,6 +3273,9 @@
     "interrupted_other": "{{count}} interrupted",
     "rejected_one": "{{count}} rejected",
     "rejected_other": "{{count}} rejected",
+    "stoppedByHook_one": "{{count}} stopped by hook",
+    "stoppedByHook_other": "{{count}} stopped by hook",
+    "stoppedByHookTail": "stopped by hook: {{reason}}",
     "thinkingTag": "Thinking",
     "thoughtTag": "Thought",
     "thoughtFor": "for {{duration}}",
@@ -3293,6 +3322,8 @@
     "performingActionsIn_other": "Performing {{count}} actions in",
     "performedActionsIn_one": "Performed {{count}} action in",
     "performedActionsIn_other": "Performed {{count}} actions in",
+    "actionsIn_one": "{{count}} action in",
+    "actionsIn_other": "{{count}} actions in",
     "apps_one": "{{count}} app",
     "apps_other": "{{count}} apps",
     "times_one": "{{count}} time",
@@ -3358,6 +3389,8 @@
   },
   "taskDelegation": {
     "sessionLimit": "The daemon has no room for another Task; retry after a task or session finishes",
+    "orgPolicyUnconfirmed": "Your organization's settings could not be confirmed, so the Task did not start; retry it",
+    "credentialRejected": "Your credential was rejected, so the Task did not start; if you authenticate with an API key, replace it where you configure it (for example auth.apiKey in the SDK or FACTORY_API_KEY) and start the session again; if you sign in, sign in again, then retry",
     "unavailable": "Task delegation is unavailable",
     "droidModelUnavailable": "Droid \"{{droid}}\" cannot run: its model {{model}} is not available in this session. If it became available after the session started, start a new session. Otherwise fix it with Edit Model in /droids: the model line in the droid's file must be the exact id of a model this session can run, or that model must have a fallback configured.",
     "droidModelAndFallbackUnavailable": "Droid \"{{droid}}\" cannot run: neither its model {{model}} nor its fallback {{fallback}} is available in this session. If one became available after the session started, start a new session. Otherwise fix it with Edit Model in /droids: the model line in the droid's file, or the fallback configured for that model, must be the exact id of a model this session can run.",
@@ -3727,6 +3760,7 @@
     "factoryApiUnavailable": "FACTORY_API_KEY could not be validated because the Factory API is not accessible. Check network or proxy access and try again.",
     "factoryApiValidationFailed": "FACTORY_API_KEY validation failed. Try again or contact support if the problem continues.",
     "authRejectedLogin": "Authentication failed. Your login session may have expired. Please log in again using /login.",
+    "authAccessDenied": "Factory denied access for this credential. An organization policy, such as an IP allowlist or your role, may be the cause. Contact your organization's administrator.",
     "loginSavedToDisk": "The macOS Keychain was unavailable in this session, so your login was saved to disk instead. To keep logins in the Keychain, run `security unlock-keychain` before starting droid.",
     "noToken": "Not authenticated. Please log in using /login or set a valid FACTORY_API_KEY environment variable.",
     "daemonUnavailable": "Could not reach the daemon. It may still be starting; try again in a moment.",
@@ -3809,7 +3843,7 @@
       "readInFull": "Ctrl+O read in full",
       "optionKeys": "Space/{{numbers}}",
       "stop": "Esc stop Droid",
-      "back": "Esc back",
+      "later": "Esc later",
       "skip": "Ctrl+X skip"
     }
   },

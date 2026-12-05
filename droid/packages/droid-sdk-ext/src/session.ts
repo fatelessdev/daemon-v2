@@ -7,5 +7,3 @@ function unrecovered(name: string): never {
   throw new Error(`${name} (packages/droid-sdk-ext/src/session.ts) was not in the Droid release this tree was rebuilt from`);
 }
 export const DroidSession: any = new Proxy(function () {}, { apply: () => unrecovered('DroidSession'), construct: () => unrecovered('DroidSession'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('DroidSession') });
-export const cancelAskUserRequest: any = new Proxy(function () {}, { apply: () => unrecovered('cancelAskUserRequest'), construct: () => unrecovered('cancelAskUserRequest'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('cancelAskUserRequest') });
-export const cancelPermissionRequest: any = new Proxy(function () {}, { apply: () => unrecovered('cancelPermissionRequest'), construct: () => unrecovered('cancelPermissionRequest'), get: (_, key) => key === Symbol.toPrimitive ? undefined : unrecovered('cancelPermissionRequest') });

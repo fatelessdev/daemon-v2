@@ -446,6 +446,7 @@
         "org": "組織",
         "runtime": "ランタイム",
         "user": "ユーザー",
+        "user_cloud": "ユーザー（クラウド）",
         "project": "プロジェクト",
         "folder": "フォルダー",
         "dynamic": "動的",
@@ -477,6 +478,7 @@
     "remove": {
       "serverNotFound": "サーバー「{{name}}」が設定に見つかりません。",
       "cannotRemoveOrg": "組織のMCPサーバー「{{name}}」は削除できません。",
+      "cannotRemoveUserCloud": "MCPサーバー「{{name}}」はユーザーサーバー（クラウド）です。Factoryアカウントで削除してください。",
       "cannotRemoveManaged": "マネージドMCPサーバー「{{name}}」は削除できません。",
       "removed": "MCPサーバー {{name}} を削除しました",
       "removedHiddenByOrg": "個人用MCPサーバー「{{name}}」の登録を削除しました。組織のMCPサーバー「{{orgName}}」は引き続きこの名前を使用します。",

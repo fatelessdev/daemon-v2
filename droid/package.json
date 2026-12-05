@@ -1,6 +1,6 @@
 {
   "name": "droid",
-  "version": "1.27.0",
+  "version": "1.28.0",
   "private": true,
   "type": "module",
   "description": "Factory Droid CLI 1.0.0, rebuilt from its recovered source, with daemon's changes on top.",

@@ -446,6 +446,7 @@
         "org": "组织",
         "runtime": "运行时",
         "user": "用户",
+        "user_cloud": "用户（云端）",
         "project": "项目",
         "folder": "文件夹",
         "dynamic": "动态",
@@ -477,6 +478,7 @@
     "remove": {
       "serverNotFound": "在配置中未找到服务器「{{name}}」。",
       "cannotRemoveOrg": "无法删除组织 MCP 服务器「{{name}}」。",
+      "cannotRemoveUserCloud": "MCP 服务器「{{name}}」是用户服务器（云端）。请在您的 Factory 账户中删除它。",
       "cannotRemoveManaged": "无法删除托管 MCP 服务器「{{name}}」。",
       "removed": "已删除 MCP 服务器 {{name}}",
       "removedHiddenByOrg": "已删除您的 MCP 服务器条目 {{name}}。组织 MCP 服务器 {{orgName}} 仍使用此名称。",

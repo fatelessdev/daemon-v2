@@ -6,6 +6,22 @@ export enum AgentHostActivityCause {
   Turn = "turn",
 }
 
+export enum ExecErrorCode {
+  Aborted = "aborted",
+  AuthError = "auth_error",
+  ContextTooLarge = "context_too_large",
+  InvalidModel = "invalid_model",
+  InvalidRequest = "invalid_request",
+  ModelPolicyBlocked = "model_policy_blocked",
+  NetworkError = "network_error",
+  Overloaded = "overloaded",
+  PermissionDenied = "permission_denied",
+  RateLimit = "rate_limit",
+  ReasoningEffortPolicyBlocked = "reasoning_effort_policy_blocked",
+  Timeout = "timeout",
+  UsageLimit = "usage_limit",
+}
+
 export enum ExecSummarySubtype {
   Failure = "failure",
   Success = "success",

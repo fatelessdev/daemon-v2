@@ -7,7 +7,7 @@
  * sourcemaps): one `bun build --compile` of src/index.ts, minified, with
  * code splitting and the build-time defines src/environmentResolution.ts and
  * the feature-flag service read. FACTORY_RELEASE_DEFINES holds the values
- * Droid 1.27.0 shipped with, read from its bundle; HARNESS_DEFINES is where
+ * Droid 1.28.0 shipped with (the same as 1.27.0), read from its bundle; HARNESS_DEFINES is where
  * this build departs from them.
  */
 import { readFileSync } from 'node:fs';
@@ -21,7 +21,7 @@ import { nativesStaged } from './natives';
 const droidRoot = join(import.meta.dir, '..');
 const manifest = JSON.parse(readFileSync(join(droidRoot, 'package.json'), 'utf8'));
 
-/** The values compiled into Factory's Droid 1.27.0 release (its environment
+/** The values compiled into Factory's Droid 1.28.0 release (its environment
  * resolution chunk; the overrides flag Inferred, its gate folded away). */
 const FACTORY_RELEASE_DEFINES = {
   __FACTORY_ENV__: 'production',

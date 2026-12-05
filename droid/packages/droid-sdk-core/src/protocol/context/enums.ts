@@ -7,3 +7,9 @@ export enum ContextPathPortabilityProblem {
   ReservedName = "reserved_name",
   TrailingDotOrSpace = "trailing_dot_or_space",
 }
+
+export enum DocCommentsFolderEventRefusal {
+  IdsMismatch = "ids_mismatch",
+  InvalidEvent = "invalid_event",
+  NotEventPath = "not_event_path",
+}

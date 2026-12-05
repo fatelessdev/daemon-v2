@@ -18,6 +18,7 @@ mock.module('@factory/daemon-core/legacy-model-upgrades', () => ({
   hasLegacyModelCandidate: () => false,
   readLegacyModelSlotValues: () => ({}),
   reportLegacyModelUpgrades: () => undefined,
+  resolveLegacyModelUpgrade: () => undefined,
   resolveLegacyModelUpgradesForGeneral: (general: unknown) => general,
 }));
 const { getSettingsService } = await import('./SettingsService');

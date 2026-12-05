@@ -3,5 +3,5 @@
 export { DroidClientError, PeerProtocolTooOldError, ProtocolError, TimeoutError } from '../../droid-sdk-core/src/errors/errors';
 export { DroidClient, isDroidConnectionEnded, isDroidRefusingMessages } from './client';
 export { DroidClientEvent } from './enums';
-export { ConnectionError, DroidConnectionEndedError, InvalidSessionCwdError, PickOptionsUnavailableError, ProcessExitError, RequestCancelledError, SessionNotFoundError } from './errors';
+export { ConnectionError, DroidConnectionEndedError, DroidRefusalError, InvalidSessionCwdError, PickOptionsUnavailableError, ProcessExitError, RequestCancelledError, SessionNotFoundError } from './errors';
 export { ProcessTransport } from './process-transport';

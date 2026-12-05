@@ -316,13 +316,21 @@
     "copyInput": "入力をクリップボードにコピー",
     "toggleAutoCompact": "自動圧縮を切替",
     "transcriptHistoryPage": "トランスクリプトの前後のページを読み込む",
+    "transcriptScrollLine": "トランスクリプトを1行スクロール",
+    "transcriptScrollPage": "トランスクリプトを1ページスクロール",
     "transcriptScrollUserTurn": "トランスクリプトをユーザーのターン単位でスクロール",
+    "transcriptJumpEnds": "最も古い/最新のメッセージにジャンプ",
     "transcriptJumpOldestNewest": "最も古い/最新のメッセージにジャンプ（入力が空のとき）",
+    "transcriptJumpNewest": "最新のメッセージにジャンプ（入力が空のとき）",
     "jumpToLineStartEnd": "行頭/行末にジャンプ",
     "deleteWord": "単語を削除",
     "deleteLine": "行を削除",
     "expandedView": "展開ビュー（Tabで詳細表示）",
-    "fullscreenToolOutput": "ツール出力をさらに展開し、最後にすべて折りたたむ"
+    "fullscreenToolOutput": "ツール出力をさらに展開し、最後にすべて折りたたむ",
+    "workstreamTabWalk": "次または前のタブ、続いてサイドバーのタブ",
+    "workstreamSidebar": "チャットとサイドバーを切り替え",
+    "workstreamCloseTab": "エージェントのタブを閉じる（下書きなし）",
+    "workstreamDroidsView": "Droid一覧を開く（下書きなし）"
   },
   "helpSections": {
     "basics": "基本操作",
@@ -330,7 +338,8 @@
     "navigation": "ナビゲーション",
     "modes": "モード",
     "autonomyLevels": "自律レベル",
-    "jisKeyboardNotes": "JIS キーボード & IME について"
+    "jisKeyboardNotes": "JIS キーボード & IME について",
+    "workstreamControl": "Workstream Control"
   },
   "jisNotes": {
     "ctrlShortcutsBypassIme": "Ctrl ショートカット (Ctrl+C/L/N/O 等) は IME を経由せず直接動作します",
@@ -416,6 +425,9 @@
     "step5Title": "5. 推論レベルを調整 (Tab)",
     "step5Line1": "高い = 遅いがより賢い",
     "step5Line2": "低い = シンプルなタスクに高速",
+    "workstreamStep2Title": "2. 自律レベルを設定 (Ctrl+L)",
+    "workstreamStep3Title": "3. モデルを切り替え (Ctrl+N)",
+    "workstreamStep4Title": "4. 推論レベルを調整",
     "workflowTitle": "おすすめモデル",
     "workflowComplexLabel": "複雑なタスク",
     "workflowComplexValue": "GPT-5.5 または Opus 4.8",
@@ -428,7 +440,7 @@
     "tip1": "@ でプロンプト内のファイルを参照",
     "tip2": "/ でコマンドメニューを開く",
     "tip3": "! でBashモードに切り替え",
-    "tip4": "Ctrl+O でdiffの展開/折りたたみ",
+    "tip4": "Ctrl+O で詳細ビューを切替",
     "tip5": "/settings で設定をカスタマイズ",
     "docsLink": "ドキュメント → https://docs.factory.ai",
     "tip4TwoLevel": "Ctrl+Oで直近のターンを全文表示し、Tabで詳細度を切り替える",
@@ -871,6 +883,7 @@
     "agentReasoningDescription": "すべてのエージェントの推論レベルです。実行中のエージェントは次のターンから切り替わります。「継承」は新しいエージェントにのみ適用されます。",
     "inheritOption": "継承（{{name}}）",
     "inheritOptionUnknown": "継承",
+    "inheritOptionOrchestratorMachineOnly": "継承（{{name}}、他のマシンではデフォルトモデル）",
     "needsOpenMission": "ここからモデルを変更するには、一度ワークストリームを開いてください。",
     "saveFailed": "モデルを変更できませんでした。もう一度お試しください。",
     "saving": "保存中...",
@@ -1162,6 +1175,7 @@
     "workstreamsNoMatchSearch": "\"{{query}}\" に一致するワークストリームはありません",
     "workstreamsEmptyState": "ワークストリームが見つかりません。新規ワークストリームを選択してください。",
     "workstreamsEmptyStateNoStart": "ワークストリームが見つかりません。",
+    "workstreamsSearchingElsewhere": "他のマシンのワークストリームを探しています…",
     "workstreamRenameLabel": "ワークストリーム名を変更:"
   },
   "workstreamControl": {
@@ -1218,8 +1232,10 @@
     "transcript": "トランスクリプト",
     "newerLines_one": "↓ 続く{{count}}行 · {{key}}",
     "newerLines_other": "↓ 続く{{count}}行 · {{key}}",
+    "newerLinesClick": "クリックで移動",
     "toolRunning": "↳ 実行中…",
     "toolAwaitingApproval": "↳ 承認待ち",
+    "toolQueued": "↳ 待機中",
     "transcriptReturn": "Ctrl+OまたはEscでライブチャットに戻ります",
     "hintSend": "送信",
     "hintNextTab": "次のタブ",
@@ -2816,6 +2832,7 @@
     "selectAtLeast": "インポートするサブエージェントを1つ以上選択してください"
   },
   "mcpViews": {
+    "cloudBadge": " [クラウド]",
     "addServer": {
       "title": "MCPサーバーを追加",
       "serverName": "サーバー名: ",
@@ -2860,6 +2877,9 @@
       "hint": "↑/↓ 移動, Enter 選択, ESC 戻る",
       "orgBadge": " [組織]",
       "projectBadge": " [プロジェクト]",
+      "overridesUserCloudServer": "このローカルサーバーは、このデバイス上で同じ名前のユーザーサーバー（クラウド）を置き換えます。",
+      "userCloudManagedInAccount": "このサーバーはFactoryアカウントに保存されています。編集または削除は{{url}}で行ってください。",
+      "connectInAccount": "このサーバーはFactoryアカウントで接続してください：{{url}}",
       "statusLabel": "ステータス: ",
       "disabled": "無効",
       "disabledByAdmin": "管理者により無効",
@@ -2914,6 +2934,7 @@
       "disconnectedStatus": " （切断）",
       "orgBadge": " [組織]",
       "projectBadge": " [プロジェクト]",
+      "overridesUserCloudBadge": " [クラウドを置換]",
       "manageAllTools": "全ツールを管理",
       "addFromRegistry": "+ レジストリからMCPサーバーを追加",
       "addManually": "+ MCPサーバーを手動で追加",
@@ -2936,7 +2957,8 @@
       "selectAll": "全選択（Aキーで切替）",
       "enabledSuffix": "{{enabled}}/{{total}} 有効）",
       "readOnlyBadge": " [読み取り専用]",
-      "hint": "↑↓ 移動 · Space 切替 · Enter 詳細 · A 全切替 · S サーバー切替 · ESC 戻る"
+      "hint": "↑↓ 移動 · Space 切替 · Enter 詳細 · A 全切替 · S サーバーの全ツールを切り替え · ESC 戻る",
+      "hintNoToggleAll": "↑↓ 移動 · Space 切替 · Enter 詳細 · S サーバーの全ツールを切り替え · ESC 戻る"
     },
     "serverActions": {
       "clearAuth": "認証をクリア",
@@ -2988,6 +3010,8 @@
     "countFailed": "{{count}} failed",
     "errorSuffix": "(error)",
     "interruptedSuffix": "(中断)",
+    "stoppedByHookNotice": "フックにより停止: {{reason}}",
+    "stoppedByHookSuffix": "(フックにより停止: {{reason}})",
     "failedSuffix": "failed",
     "showingFirst": "↳ 最初の{{shown}}/{{total}}行を表示",
     "showingFirstBytes": "↳ 最初の{{shown}}/{{total}}を表示",
@@ -3018,6 +3042,7 @@
       "blocked": "ブロック済み",
       "allowlisted": "許可リスト",
       "andMoreLines": "... {{count}}行省略",
+      "showAllLines": "全{{count}}行を表示",
       "summarySuccess": "成功（{{count}}行出力）",
       "summaryFailed": "コマンド失敗",
       "summaryFailedWithCode": "コマンド失敗（終了コード: {{code}}）",
@@ -3053,6 +3078,7 @@
       "alreadyConnected": "{{connector}} は既に接続されています",
       "failedConnector": "{{connector}} を接続できませんでした",
       "failedListing": "接続済みアプリを確認できませんでした",
+      "rateLimited": "コネクタは一時的にレート制限中です。しばらくしてから再試行してください",
       "unavailable": "このセッションではアプリを接続できません"
     },
     "connectorTool": {
@@ -3248,6 +3274,9 @@
     "interrupted_other": "{{count}}件中断",
     "rejected_one": "{{count}}件拒否",
     "rejected_other": "{{count}}件拒否",
+    "stoppedByHook_one": "{{count}}件がフックにより停止",
+    "stoppedByHook_other": "{{count}}件がフックにより停止",
+    "stoppedByHookTail": "フックにより停止: {{reason}}",
     "thinkingTag": "思考中",
     "thoughtTag": "思考",
     "thoughtFor": "{{duration}}",
@@ -3294,6 +3323,8 @@
     "performingActionsIn_other": "{{count}}件のアクションを実行中:",
     "performedActionsIn_one": "{{count}}件のアクションを実行済み:",
     "performedActionsIn_other": "{{count}}件のアクションを実行済み:",
+    "actionsIn_one": "{{count}}件のアクション:",
+    "actionsIn_other": "{{count}}件のアクション:",
     "apps_one": "{{count}}個のアプリ",
     "apps_other": "{{count}}個のアプリ",
     "times_one": "{{count}}回",
@@ -3363,6 +3394,8 @@
   },
   "taskDelegation": {
     "sessionLimit": "デーモンに別のタスクを実行する空きがありません。タスクまたはセッションが完了してから再試行してください",
+    "orgPolicyUnconfirmed": "組織の設定を確認できなかったため、タスクは開始されませんでした。再試行してください",
+    "credentialRejected": "認証情報が拒否されたため、タスクは開始されませんでした。APIキーで認証している場合は、キーを設定している場所（例：SDKのauth.apiKeyやFACTORY_API_KEY）で置き換えてから、セッションを開始し直してください。サインインしている場合は、再度サインインしてから再試行してください",
     "unavailable": "タスク委任は利用できません",
     "droidModelUnavailable": "Droid「{{droid}}」を実行できません：モデル{{model}}はこのセッションでは利用できません。セッション開始後に利用可能になった場合は、新しいセッションを開始してください。そうでない場合は、/droidsの「モデルを編集」で修正してください。Droidのファイルのmodel行が、このセッションで実行できるモデルの正確なIDであるか、そのモデルにフォールバックが設定されている必要があります。",
     "droidModelAndFallbackUnavailable": "Droid「{{droid}}」を実行できません：モデル{{model}}もフォールバック{{fallback}}もこのセッションでは利用できません。セッション開始後にどちらかが利用可能になった場合は、新しいセッションを開始してください。そうでない場合は、/droidsの「モデルを編集」で修正してください。Droidのファイルのmodel行、またはそのモデルに設定されたフォールバックは、このセッションで実行できるモデルの正確なIDである必要があります。",
@@ -3732,6 +3765,7 @@
     "factoryApiUnavailable": "Factory APIにアクセスできないため、FACTORY_API_KEYを検証できませんでした。ネットワークまたはプロキシへのアクセスを確認して、もう一度お試しください。",
     "factoryApiValidationFailed": "FACTORY_API_KEYの検証に失敗しました。もう一度お試しいただくか、問題が解決しない場合はサポートにお問い合わせください。",
     "authRejectedLogin": "認証に失敗しました。ログインセッションの有効期限が切れている可能性があります。/login で再度ログインしてください。",
+    "authAccessDenied": "Factoryがこの認証情報でのアクセスを拒否しました。IP許可リストやご自身のロールなど、組織のポリシーが原因の可能性があります。組織の管理者にお問い合わせください。",
     "loginSavedToDisk": "このセッションではmacOSキーチェーンを利用できなかったため、ログイン情報はディスクに保存されました。ログイン情報をキーチェーンに保存するには、droidを起動する前に`security unlock-keychain`を実行してください。",
     "noToken": "認証されていません。/login でログインするか、有効な FACTORY_API_KEY 環境変数を設定してください。",
     "daemonUnavailable": "デーモンに接続できませんでした。まだ起動中の可能性があります。少し待ってから再試行してください。",
@@ -3814,7 +3848,7 @@
       "readInFull": "Ctrl+O 全文を読む",
       "optionKeys": "スペース/{{numbers}}",
       "stop": "Esc Droidを停止",
-      "back": "Esc 戻る",
+      "later": "Esc 後で",
       "skip": "Ctrl+X スキップ"
     }
   },

@@ -9,6 +9,5 @@ export enum GitFailureClass {
   MissingObject = "missing-object",
   NotARepository = "not-a-repository",
   Other = "other",
-  OutsideRepository = "outside-repository",
   UnmergedIndex = "unmerged-index",
 }

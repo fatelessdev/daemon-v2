@@ -8,7 +8,7 @@ export { classifyUpstreamTransportFailure, isClientDisconnectError, isDroidCoreL
 export { getLogToConsole } from './getLogToConsole';
 export { logError, logException, logInfo, logWarn, logWarnOnce, redactMetadata } from './log';
 export { getGithubSha, getSeededLogToConsole, isProductionDeployment, isSentryEnabledFromConfig, setLogToConsole, setLoggerConfig, shouldDisableConsoleLogsInTests, shouldLogTimestamps } from './loggerConfig';
-export { Metrics } from './metrics';
+export { Metrics, runWithDependencyMetrics } from './metrics';
 export { AggregatedMetricKind, AuthCallbackMetricKind, AuthCallbackNavigationType, AuthCallbackReferrerHostKind, McpInvocationReportDropReason, Metric, ScriptCountBucket } from './metrics/enums';
 export { ConsentGatedMetricExporter, withConsentCheckedHeaders } from './node/ConsentGatedMetricExporter';
 export { DelegatingMetricExporter, delegateSelectAggregation, delegateSelectAggregationTemporality, withRewrittenDatapointAttributes } from './node/DelegatingMetricExporter';

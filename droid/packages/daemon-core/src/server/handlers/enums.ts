@@ -52,6 +52,11 @@ export enum PendingDaemonRequestTransitionKind {
   Withdrawn = "withdrawn",
 }
 
+export enum PreloadToolIdsRefusal {
+  PendingCreateDiffers = "A create of this session is already in progress with other preloadToolIds",
+  SessionAlreadyOpen = "preloadToolIds apply only to creating a session; this session is already open",
+}
+
 export enum SessionInventoryFailure {
   DirectoryUnreadable = "directory_unreadable",
   TranscriptChanging = "transcript_changing",

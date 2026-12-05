@@ -35,6 +35,7 @@ mock.module('@factory/daemon-core/legacy-model-upgrades', () => ({
   hasLegacyModelCandidate: () => false,
   readLegacyModelSlotValues: () => ({}),
   reportLegacyModelUpgrades: () => undefined,
+  resolveLegacyModelUpgrade: () => undefined,
   resolveLegacyModelUpgradesForGeneral: (general: unknown) => general,
 }));
 const { getMissionV2RoleGuidance } = await import('@/services/mission/prompts');
@@ -105,7 +106,7 @@ const agent: MissionV2SessionTagMetadata = {
   kind: MissionV2SessionKind.Agent,
   missionId: 'lead-1',
 } as MissionV2SessionTagMetadata;
-const roleOptions = { missionTitle: 'Audit libfoo' };
+const roleOptions = {};
 
 describe('hackbot-hq profile', () => {
   test("only a Hackbot session on a custom model replaces Droid's identity block", () => {
@@ -221,16 +222,16 @@ describe('hackbot-hq profile', () => {
     const guidance = getHackbotRoleGuidance(agent, roleOptions, hq);
     for (const kept of [
       '# Workstream agent',
-      '## Workstream brief',
       '[From orchestrator]',
       'SendMessage({ sessionId: "lead-1", message })',
-      'Title: Audit libfoo',
       'Messages without a header come from the human.',
       'active skill and opening prompt',
     ]) {
       expect(guidance).toContain(kept);
     }
     for (const dropped of [
+      // (Since Droid 1.28.0 an agent's title comes as the title reminder.)
+      '## Workstream brief',
       'AskUser',
       'CreateAutomation',
       'ProposeWorkstream',

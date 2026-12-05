@@ -2,7 +2,7 @@
 
 export { KATEX_SAFETY_OPTIONS } from './constants';
 export { getDiff, mergeText } from './diff';
-export { computeWordDiffs, countUnifiedDiffLines, fileLines, formatDiffStats, formatTruncatedItemsMarker, generateUnifiedDiff, getDiffSummary, getTruncatedItemsCount, smartTruncateDiff } from './diff-lines';
+export { computeWordDiffs, countUnifiedDiffLines, fileLines, formatDiffStats, formatTruncatedItemsMarker, generateUnifiedDiff, getDiffSummary, getTruncatedItemsCount, isOmittedLinesMarker, smartTruncateDiff } from './diff-lines';
 export { placeThreads } from './doc-anchor';
 export { docCommentAuthorLabel, docCommentReplyLine, formatDocCommentThread, threadQuote, threadStatus } from './doc-comment-block';
 export { docCommentReplyEvent, isHiddenThread, localDocCommentDocumentId, localDocCommentEventFile, newDocCommentEventFile, reduceDocThreads, sameWriter } from './doc-comment-events';

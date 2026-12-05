@@ -316,13 +316,21 @@
     "copyInput": "Copia l'input negli appunti",
     "toggleAutoCompact": "Attiva/disattiva la compattazione automatica",
     "transcriptHistoryPage": "Carica una pagina precedente/successiva della trascrizione",
+    "transcriptScrollLine": "Scorra la trascrizione di una riga",
+    "transcriptScrollPage": "Scorra la trascrizione di una pagina",
     "transcriptScrollUserTurn": "Scorri la trascrizione di un turno dall'utente",
+    "transcriptJumpEnds": "Vada al messaggio più vecchio/più recente",
     "transcriptJumpOldestNewest": "Vada al messaggio più vecchio/più recente (input vuoto)",
+    "transcriptJumpNewest": "Vada al messaggio più recente (input vuoto)",
     "jumpToLineStartEnd": "Passa all'inizio/fine della riga",
     "deleteWord": "Elimina parola",
     "deleteLine": "Elimina riga",
     "expandedView": "Vista espansa (Tab per i dettagli)",
-    "fullscreenToolOutput": "Espande altro output degli strumenti, poi comprime tutto"
+    "fullscreenToolOutput": "Espande altro output degli strumenti, poi comprime tutto",
+    "workstreamTabWalk": "Scheda successiva o precedente, poi quelle della barra laterale",
+    "workstreamSidebar": "Passa tra chat e barra laterale",
+    "workstreamCloseTab": "Chiudere la scheda di un agente (nessuna bozza)",
+    "workstreamDroidsView": "Apri la vista Droid (nessuna bozza)"
   },
   "helpSections": {
     "basics": "Nozioni di base",
@@ -330,7 +338,8 @@
     "navigation": "Navigazione",
     "modes": "Modalità",
     "autonomyLevels": "Livelli di autonomia",
-    "jisKeyboardNotes": "Tastiera JIS e note IME"
+    "jisKeyboardNotes": "Tastiera JIS e note IME",
+    "workstreamControl": "Workstream Control"
   },
   "jisNotes": {
     "ctrlShortcutsBypassIme": "Le scorciatoie Ctrl (Ctrl+C/L/N/O ecc.) ignorano l'IME",
@@ -416,6 +425,9 @@
     "step5Title": "5. Adattare il ragionamento (Tab)",
     "step5Line1": "Più alto = più lento ma più intelligente",
     "step5Line2": "Inferiore = più veloce per compiti semplici",
+    "workstreamStep2Title": "2. Imposta autonomia (Ctrl+L)",
+    "workstreamStep3Title": "3. Modelli di ciclo (Ctrl+N)",
+    "workstreamStep4Title": "4. Adattare il ragionamento",
     "workflowTitle": "Modelli consigliati",
     "workflowComplexLabel": "Compiti complessi",
     "workflowComplexValue": "GPT-5.5 o Opus 4.8",
@@ -428,7 +440,7 @@
     "tip1": "Utilizzare @ per fare riferimento ai file nei prompt",
     "tip2": "Utilizzare / per aprire il menu dei comandi",
     "tip3": "Usa ! per passare alla modalità Bash",
-    "tip4": "Usa Ctrl+O per espandere/comprimere le differenze",
+    "tip4": "Usa Ctrl+O per attivare/disattivare la visualizzazione dettagliata",
     "tip5": "Usa /settings per personalizzare la tua esperienza",
     "docsLink": "Vedi documenti → https://docs.factory.ai",
     "tip4TwoLevel": "Usi Ctrl+O per vedere integralmente i turni recenti; prema Tab per cambiare il livello di dettaglio",
@@ -871,6 +883,7 @@
     "agentReasoningDescription": "Intensità del ragionamento per tutti gli agenti. Gli agenti in esecuzione cambiano dal loro prossimo turno; Eredita vale solo per i nuovi agenti.",
     "inheritOption": "Eredita ({{name}})",
     "inheritOptionUnknown": "Eredita",
+    "inheritOptionOrchestratorMachineOnly": "Eredita ({{name}}; modello predefinito sulle altre macchine)",
     "needsOpenMission": "Apra il workstream almeno una volta per cambiarne i modelli da qui.",
     "saveFailed": "Impossibile cambiare il modello. Riprovi.",
     "saving": "Salvataggio...",
@@ -1162,6 +1175,7 @@
     "workstreamsNoMatchSearch": "Nessun workstream corrisponde a \"{{query}}\"",
     "workstreamsEmptyState": "Nessun workstream trovato. Seleziona Nuovo workstream per iniziarne uno.",
     "workstreamsEmptyStateNoStart": "Nessun workstream trovato.",
+    "workstreamsSearchingElsewhere": "Ricerca dei workstream su altre macchine…",
     "workstreamRenameLabel": "Rinomina workstream:"
   },
   "workstreamControl": {
@@ -1218,8 +1232,10 @@
     "transcript": "Trascrizione",
     "newerLines_one": "↓ {{count}} riga più recente · {{key}}",
     "newerLines_other": "↓ {{count}} righe più recenti · {{key}}",
+    "newerLinesClick": "clic per saltare",
     "toolRunning": "↳ In esecuzione…",
     "toolAwaitingApproval": "↳ In attesa della sua approvazione",
+    "toolQueued": "↳ In coda",
     "transcriptReturn": "Prema Ctrl+O o Esc per tornare alla chat dal vivo",
     "hintSend": "Inviare",
     "hintNextTab": "Scheda successiva",
@@ -2832,6 +2848,7 @@
     "selectAtLeast": "Seleziona almeno un agente secondario da importare"
   },
   "mcpViews": {
+    "cloudBadge": " [Cloud]",
     "addServer": {
       "title": "Aggiungi server MCP",
       "serverName": "Nome del server: ",
@@ -2876,6 +2893,9 @@
       "hint": "↑/↓ per navigare, Invio per selezionare, ESC per tornare indietro",
       "orgBadge": "[Org]",
       "projectBadge": "[Progetto]",
+      "overridesUserCloudServer": "Questo server locale sostituisce il Suo server utente (cloud) con lo stesso nome su questo dispositivo.",
+      "userCloudManagedInAccount": "Questo server è salvato nel Suo account Factory. Lo modifichi o lo rimuova su {{url}}",
+      "connectInAccount": "Colleghi questo server nel Suo account Factory: {{url}}",
       "statusLabel": "Stato: ",
       "disabled": "disabilitato",
       "disabledByAdmin": "disabilitato dall'amministratore",
@@ -2930,6 +2950,7 @@
       "disconnectedStatus": "(disconnesso)",
       "orgBadge": "[Org]",
       "projectBadge": "[Progetto]",
+      "overridesUserCloudBadge": " [Sostituisce il server cloud]",
       "manageAllTools": "Gestisci tutti gli strumenti",
       "addFromRegistry": "+ Aggiungi server MCP dal registro",
       "addManually": "+ Aggiungi manualmente il server MCP",
@@ -2952,7 +2973,8 @@
       "selectAll": "Seleziona tutto (premi A per attivare/disattivare)",
       "enabledSuffix": "{{enabled}}/{{total}} abilitato)",
       "readOnlyBadge": "[sola lettura]",
-      "hint": "↑↓ naviga · Cambia spazio · Inserisci dettagli · A cambia tutto · Cambia server · ESC torna indietro"
+      "hint": "↑↓ per navigare · Spazio per attivare/disattivare · Invio per i dettagli · A per attivare/disattivare tutto · S per attivare/disattivare tutti gli strumenti del server · ESC per tornare indietro",
+      "hintNoToggleAll": "↑↓ per navigare · Spazio per attivare/disattivare · Invio per i dettagli · S per attivare/disattivare tutti gli strumenti del server · ESC per tornare indietro"
     },
     "serverActions": {
       "clearAuth": "Cancella autenticazione",
@@ -3004,6 +3026,8 @@
     "countFailed": "{{count}} non riuscito",
     "errorSuffix": "(errore)",
     "interruptedSuffix": "(interrotto)",
+    "stoppedByHookNotice": "Fermato da un hook: {{reason}}",
+    "stoppedByHookSuffix": "(fermato da un hook: {{reason}})",
     "failedSuffix": "non riuscito",
     "showingFirst": "↳ mostra le prime {{shown}}/{{total}} righe",
     "showingFirstBytes": "↳ mostra i primi {{shown}}/{{total}}",
@@ -3034,6 +3058,7 @@
       "blocked": "bloccato",
       "allowlisted": "inserito nella lista consentita",
       "andMoreLines": "... e {{count}} altre righe",
+      "showAllLines": "Mostra tutte le {{count}} righe",
       "summarySuccess": "Successo (uscita linee {{count}})",
       "summaryFailed": "Comando non riuscito",
       "summaryFailedWithCode": "Comando non riuscito (codice di uscita: {{code}})",
@@ -3069,6 +3094,7 @@
       "alreadyConnected": "{{connector}} è già connesso",
       "failedConnector": "Impossibile connettere {{connector}}",
       "failedListing": "Impossibile verificare le app connesse",
+      "rateLimited": "I connettori hanno temporaneamente raggiunto il limite di richieste. Riprovi tra poco.",
       "unavailable": "La connessione delle app non è disponibile in questa sessione"
     },
     "connectorTool": {
@@ -3264,6 +3290,9 @@
     "interrupted_other": "{{count}} interrotti",
     "rejected_one": "{{count}} rifiutato",
     "rejected_other": "{{count}} rifiutati",
+    "stoppedByHook_one": "{{count}} fermato da un hook",
+    "stoppedByHook_other": "{{count}} fermati da un hook",
+    "stoppedByHookTail": "fermato da un hook: {{reason}}",
     "thinkingTag": "Ragionamento",
     "thoughtTag": "Ragionato",
     "thoughtFor": "per {{duration}}",
@@ -3310,6 +3339,8 @@
     "performingActionsIn_other": "Sto eseguendo {{count}} azioni in",
     "performedActionsIn_one": "Ho eseguito {{count}} azione in",
     "performedActionsIn_other": "Ho eseguito {{count}} azioni in",
+    "actionsIn_one": "{{count}} azione in",
+    "actionsIn_other": "{{count}} azioni in",
     "apps_one": "{{count}} app",
     "apps_other": "{{count}} app",
     "times_one": "{{count}} volta",
@@ -3375,6 +3406,8 @@
   },
   "taskDelegation": {
     "sessionLimit": "Il demone non ha spazio per un'altra attività; riprovi al termine di un'attività o di una sessione",
+    "orgPolicyUnconfirmed": "Non è stato possibile confermare le impostazioni della Sua organizzazione, quindi l'attività non è stata avviata; riprovi",
+    "credentialRejected": "Le Sue credenziali sono state rifiutate, quindi l'attività non è stata avviata; se si autentica con una chiave API, la sostituisca dove la configura (ad esempio auth.apiKey nell'SDK o FACTORY_API_KEY) e avvii di nuovo la sessione; se effettua l'accesso, acceda di nuovo, poi riprovi",
     "unavailable": "La delega delle attività non è disponibile",
     "droidModelUnavailable": "Il Droid \"{{droid}}\" non può essere eseguito: il suo modello {{model}} non è disponibile in questa sessione. Se è diventato disponibile dopo l'avvio della sessione, ne avvii una nuova. Altrimenti lo corregga con Modifica modello in /droids: la riga model nel file del Droid deve essere l'ID esatto di un modello che questa sessione può eseguire, oppure per quel modello deve essere configurato un fallback.",
     "droidModelAndFallbackUnavailable": "Il Droid \"{{droid}}\" non può essere eseguito: né il suo modello {{model}} né il fallback {{fallback}} sono disponibili in questa sessione. Se uno dei due è diventato disponibile dopo l'avvio della sessione, ne avvii una nuova. Altrimenti lo corregga con Modifica modello in /droids: la riga model nel file del Droid, o il fallback configurato per quel modello, deve essere l'ID esatto di un modello che questa sessione può eseguire.",
@@ -3744,6 +3777,7 @@
     "factoryApiUnavailable": "Non è stato possibile convalidare FACTORY_API_KEY perché l'API di Factory non è accessibile. Controlli l'accesso alla rete o al proxy e riprovi.",
     "factoryApiValidationFailed": "La convalida di FACTORY_API_KEY non è riuscita. Riprovi o contatti l'assistenza se il problema persiste.",
     "authRejectedLogin": "Autenticazione non riuscita. La sessione di login potrebbe essere scaduta. Accedi di nuovo usando /login.",
+    "authAccessDenied": "Factory ha negato l'accesso con questa credenziale. La causa potrebbe essere un criterio dell'organizzazione, come un elenco di indirizzi IP consentiti o il Suo ruolo. Contatti l'amministratore della Sua organizzazione.",
     "loginSavedToDisk": "Il Portachiavi di macOS non era disponibile in questa sessione, quindi il login è stato salvato su disco. Per mantenere i login nel Portachiavi, occorre eseguire `security unlock-keychain` prima di avviare droid.",
     "noToken": "Non autenticato. Accedi usando /login o imposta una variabile d'ambiente FACTORY_API_KEY valida.",
     "daemonUnavailable": "Impossibile raggiungere il demone. Potrebbe essere ancora in avvio; riprova tra un momento.",
@@ -3826,7 +3860,7 @@
       "readInFull": "Ctrl+O per leggere tutto",
       "optionKeys": "Spazio/{{numbers}}",
       "stop": "Esc per fermare Droid",
-      "back": "Esc indietro",
+      "later": "Esc più tardi",
       "skip": "Ctrl+X per saltare"
     }
   },

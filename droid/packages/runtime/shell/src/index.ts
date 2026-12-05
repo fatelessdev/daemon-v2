@@ -5,7 +5,7 @@ export { readWorkloadCgroupLimits } from './cgroupLimits';
 export { CGROUP_MEMBERSHIP_LINE, FACTORYD_CGROUP_BOOTSTRAP_PATH, FACTORYD_CGROUP_LIMITS_ARGUMENT, FACTORYD_CGROUP_MEMORY_RESERVE_BYTES, FACTORYD_CGROUP_MEMORY_RESERVE_FLOOR_BYTES, FACTORYD_CGROUP_PROBE_ARGUMENT, FACTORYD_CGROUP_ROOT, FACTORYD_CGROUP_SUPPORT_TOKEN, FACTORYD_CGROUP_TOOLS_SWAP_BYTES, FACTORYD_CGROUP_WRITE_BYTES_PER_SECOND, FACTORYD_MEMORY_GUARD_ENV, FACTORYD_MEMORY_GUARD_FLOOR_BYTES, FACTORYD_MEMORY_GUARD_HORIZON_MS, FACTORYD_MEMORY_GUARD_INTERVAL_MS, MAX_SYMLINK_HOPS, MOUNTINFO_LINE, SHELL_ENV_FROM_PARENT_ENV_VAR, SHELL_ENV_MAX_OUTPUT_BYTES, SHELL_ENV_OUTPUT_DRAIN_MS, SHELL_ENV_TIMEOUT_MS, WORKLOAD_CGROUP_OVERRIDE_JOIN } from './constants';
 export { discoverDotFolderPathsSync } from './dot-folder-paths';
 export { CgroupVersion, ExecutableProbeStatus, FactorydCgroupReason, FactorydCgroupStatus, FactorydToolsIsolation } from './enums';
-export { findChildGitRepos, findGitRoot } from './git';
+export { findChildGitRepos, findChildGitReposAsync, findGitRoot } from './git';
 export { discoverGitRootAsync, discoverGitRootSync } from './git-discovery';
 export { arePathsEqual, isPathDescendant, isPathEqualOrDescendant } from './path-comparison';
 export { expandTilde, resolveExistingAncestors, resolveRealPath, resolveUserPath, resolveWriteTarget } from './path-expansion';

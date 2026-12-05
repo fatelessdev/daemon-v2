@@ -120,6 +120,12 @@
       "@factory/runtime/environment": [
         "./packages/runtime/environment/src"
       ],
+      "@factory/runtime/external-import": [
+        "./packages/runtime/external-import/src"
+      ],
+      "@factory/runtime/external-import/*": [
+        "./packages/runtime/external-import/src/*"
+      ],
       "@factory/runtime/file-lock": [
         "./packages/runtime/file-lock/src"
       ],

@@ -3,6 +3,12 @@
 export { MCP_OAUTH_CALLBACK_MAX_PORT_ATTEMPTS, MCP_OAUTH_CALLBACK_START_PORT, MCP_OAUTH_CLIENT_METADATA, MCP_OAUTH_CLIENT_METADATA_URL, MCP_OAUTH_CLIENT_NAME, MCP_OAUTH_CLIENT_REDIRECT_URIS, MCP_OAUTH_CLIENT_URI, MCP_OAUTH_DYNAMIC_CLIENT_REDIRECT_URIS, MCP_OAUTH_PUBLIC_CLIENT_TOKEN_ENDPOINT_AUTH_METHOD } from './constants';
 export { AuthorizationServerMetadataSchema, McpOAuthServerCredentialSchema } from './schema';
 
+export enum McpOAuthAuthorizationRequestAnswer {
+  Accepted = "accepted",
+  Inconclusive = "inconclusive",
+  Refused = "refused",
+}
+
 export enum McpOAuthAuthorizationResponseIssuerFailure {
   Mismatch = "authorization_response_issuer_mismatch",
   Missing = "authorization_response_issuer_missing",
@@ -11,6 +17,14 @@ export enum McpOAuthAuthorizationResponseIssuerFailure {
 export enum McpOAuthGrantRefreshPhase {
   Discovery = "oauth discovery",
   TokenRefresh = "oauth token refresh",
+}
+
+export enum McpOAuthPreflightTransportFailure {
+  Dns = "dns",
+  Network = "network",
+  Other = "other",
+  Timeout = "timeout",
+  Tls = "tls",
 }
 
 export enum McpOAuthRefreshFailureReason {

@@ -316,13 +316,21 @@
     "copyInput": "将输入复制到剪贴板",
     "toggleAutoCompact": "切换自动压缩",
     "transcriptHistoryPage": "加载上一页/下一页会话记录",
+    "transcriptScrollLine": "滚动会话记录一行",
+    "transcriptScrollPage": "滚动会话记录一页",
     "transcriptScrollUserTurn": "按一个用户回合滚动会话",
+    "transcriptJumpEnds": "跳转到最早/最新的消息",
     "transcriptJumpOldestNewest": "跳转到最早/最新的消息（输入为空时）",
+    "transcriptJumpNewest": "跳转到最新的消息（输入为空时）",
     "jumpToLineStartEnd": "跳转到行首/行尾",
     "deleteWord": "删除单词",
     "deleteLine": "删除行",
     "expandedView": "展开视图（按 Tab 查看详细）",
-    "fullscreenToolOutput": "展开更多工具输出，最后全部折叠"
+    "fullscreenToolOutput": "展开更多工具输出，最后全部折叠",
+    "workstreamTabWalk": "下一个或上一个标签页，然后是侧边栏的标签页",
+    "workstreamSidebar": "在聊天和侧边栏之间切换",
+    "workstreamCloseTab": "关闭智能体的标签页（无草稿时）",
+    "workstreamDroidsView": "打开 Droid 列表（无草稿时）"
   },
   "helpSections": {
     "basics": "基本操作",
@@ -330,7 +338,8 @@
     "navigation": "导航",
     "modes": "模式",
     "autonomyLevels": "自主等级",
-    "jisKeyboardNotes": "JIS 键盘 & IME 说明"
+    "jisKeyboardNotes": "JIS 键盘 & IME 说明",
+    "workstreamControl": "Workstream Control"
   },
   "jisNotes": {
     "ctrlShortcutsBypassIme": "Ctrl 快捷键 (Ctrl+C/L/N/O 等) 绕过 IME 直接执行",
@@ -416,6 +425,9 @@
     "step5Title": "5. 调整推理级别 (Tab)",
     "step5Line1": "较高 = 较慢但更智能",
     "step5Line2": "较低 = 简单任务更快",
+    "workstreamStep2Title": "2. 设置自主等级 (Ctrl+L)",
+    "workstreamStep3Title": "3. 切换模型 (Ctrl+N)",
+    "workstreamStep4Title": "4. 调整推理级别",
     "workflowTitle": "推荐模型",
     "workflowComplexLabel": "复杂任务",
     "workflowComplexValue": "GPT-5.5 或 Opus 4.8",
@@ -428,7 +440,7 @@
     "tip1": "使用 @ 在提示中引用文件",
     "tip2": "使用 / 打开命令菜单",
     "tip3": "使用 ! 切换到 Bash 模式",
-    "tip4": "使用 Ctrl+O 展开/折叠差异",
+    "tip4": "使用 Ctrl+O 切换详细视图",
     "tip5": "使用 /settings 自定义您的体验",
     "docsLink": "查看文档 → https://docs.factory.ai",
     "tip4TwoLevel": "使用 Ctrl+O 查看最近几轮的完整内容；按 Tab 切换详细程度",
@@ -871,6 +883,7 @@
     "agentReasoningDescription": "所有智能体的推理等级。运行中的智能体从下一轮起切换；“继承”仅适用于新智能体。",
     "inheritOption": "继承（{{name}}）",
     "inheritOptionUnknown": "继承",
+    "inheritOptionOrchestratorMachineOnly": "继承（{{name}}；其他机器上使用默认模型）",
     "needsOpenMission": "请先打开一次该 Workstream，才能在此更改其模型。",
     "saveFailed": "无法更改模型。请重试。",
     "saving": "保存中...",
@@ -1162,6 +1175,7 @@
     "workstreamsNoMatchSearch": "没有匹配 \"{{query}}\" 的 Workstream",
     "workstreamsEmptyState": "未找到 Workstream。选择新建 Workstream 来创建一个。",
     "workstreamsEmptyStateNoStart": "未找到 Workstream。",
+    "workstreamsSearchingElsewhere": "正在查找其他机器上的 Workstream…",
     "workstreamRenameLabel": "重命名 Workstream:"
   },
   "workstreamControl": {
@@ -1218,8 +1232,10 @@
     "transcript": "记录",
     "newerLines_one": "↓ 后续 {{count}} 行 · {{key}}",
     "newerLines_other": "↓ 后续 {{count}} 行 · {{key}}",
+    "newerLinesClick": "点击跳转",
     "toolRunning": "↳ 运行中…",
     "toolAwaitingApproval": "↳ 等待您的批准",
+    "toolQueued": "↳ 排队中",
     "transcriptReturn": "按 Ctrl+O 或 Esc 返回实时聊天",
     "hintSend": "发送",
     "hintNextTab": "下一个标签页",
@@ -2816,6 +2832,7 @@
     "selectAtLeast": "请至少选择一个子智能体进行导入"
   },
   "mcpViews": {
+    "cloudBadge": " [云端]",
     "addServer": {
       "title": "添加 MCP 服务器",
       "serverName": "服务器名称：",
@@ -2860,6 +2877,9 @@
       "hint": "↑/↓ 导航，Enter 选择，ESC 返回",
       "orgBadge": " [组织]",
       "projectBadge": " [项目]",
+      "overridesUserCloudServer": "此本地服务器在此设备上替换了同名的用户服务器（云端）。",
+      "userCloudManagedInAccount": "此服务器保存在您的 Factory 账户中。请在 {{url}} 编辑或删除它。",
+      "connectInAccount": "请在您的 Factory 账户中连接此服务器：{{url}}",
       "statusLabel": "状态：",
       "disabled": "已禁用",
       "disabledByAdmin": "已被管理员禁用",
@@ -2914,6 +2934,7 @@
       "disconnectedStatus": " （已断开）",
       "orgBadge": " [组织]",
       "projectBadge": " [项目]",
+      "overridesUserCloudBadge": " [替换云端]",
       "manageAllTools": "管理所有工具",
       "addFromRegistry": "+ 从注册表添加 MCP 服务器",
       "addManually": "+ 手动添加 MCP 服务器",
@@ -2936,7 +2957,8 @@
       "selectAll": "全选（按 A 切换）",
       "enabledSuffix": "{{enabled}}/{{total}} 已启用）",
       "readOnlyBadge": " [只读]",
-      "hint": "↑↓ 导航 · Space 切换 · Enter 详情 · A 全部切换 · S 切换服务器 · ESC 返回"
+      "hint": "↑↓ 导航 · Space 切换 · Enter 详情 · A 全部切换 · S 启用/禁用所选服务器的全部工具 · ESC 返回",
+      "hintNoToggleAll": "↑↓ 导航 · Space 切换 · Enter 详情 · S 启用/禁用所选服务器的全部工具 · ESC 返回"
     },
     "serverActions": {
       "clearAuth": "清除认证",
@@ -2988,6 +3010,8 @@
     "countFailed": "{{count}} 个失败",
     "errorSuffix": "（错误）",
     "interruptedSuffix": "（已中断）",
+    "stoppedByHookNotice": "钩子已中止此操作：{{reason}}",
+    "stoppedByHookSuffix": "（钩子已中止此操作：{{reason}}）",
     "failedSuffix": "失败",
     "showingFirst": "↳ 显示前 {{shown}}/{{total}} 行",
     "showingFirstBytes": "↳ 显示前 {{shown}}/{{total}}",
@@ -3018,6 +3042,7 @@
       "blocked": "已阻止",
       "allowlisted": "允许列表",
       "andMoreLines": "... 还有 {{count}} 行",
+      "showAllLines": "显示全部 {{count}} 行",
       "summarySuccess": "成功（{{count}} 行输出）",
       "summaryFailed": "命令失败",
       "summaryFailedWithCode": "命令失败（退出代码：{{code}}）",
@@ -3053,6 +3078,7 @@
       "alreadyConnected": "{{connector}} 已连接",
       "failedConnector": "无法连接 {{connector}}",
       "failedListing": "无法查看已连接的应用",
+      "rateLimited": "连接器暂时达到速率限制，请稍后重试",
       "unavailable": "此会话中无法连接应用"
     },
     "connectorTool": {
@@ -3248,6 +3274,9 @@
     "interrupted_other": "已中断 {{count}} 项",
     "rejected_one": "已拒绝 {{count}} 项",
     "rejected_other": "已拒绝 {{count}} 项",
+    "stoppedByHook_one": "钩子已中止 {{count}} 项操作",
+    "stoppedByHook_other": "钩子已中止 {{count}} 项操作",
+    "stoppedByHookTail": "钩子已中止此操作：{{reason}}",
     "thinkingTag": "思考中",
     "thoughtTag": "已思考",
     "thoughtFor": "{{duration}}",
@@ -3294,6 +3323,8 @@
     "performingActionsIn_other": "正在执行 {{count}} 个操作，涉及",
     "performedActionsIn_one": "已执行 {{count}} 个操作，涉及",
     "performedActionsIn_other": "已执行 {{count}} 个操作，涉及",
+    "actionsIn_one": "{{count}} 个操作，涉及",
+    "actionsIn_other": "{{count}} 个操作，涉及",
     "apps_one": "{{count}} 个应用",
     "apps_other": "{{count}} 个应用",
     "times_one": "{{count}} 次",
@@ -3363,6 +3394,8 @@
   },
   "taskDelegation": {
     "sessionLimit": "守护进程无法再容纳新的任务；请在某个任务或会话结束后重试",
+    "orgPolicyUnconfirmed": "无法确认您组织的设置，因此任务未启动；请重试",
+    "credentialRejected": "您的凭据被拒绝，因此任务未启动；如果您使用 API 密钥进行身份验证，请在配置该密钥的位置替换它（例如 SDK 中的 auth.apiKey 或 FACTORY_API_KEY），然后重新启动会话；如果您通过登录进行身份验证，请重新登录，然后重试",
     "unavailable": "任务委派不可用",
     "droidModelUnavailable": "无法运行 Droid“{{droid}}”：其模型 {{model}} 在此会话中不可用。如果它在会话开始后才变为可用，请开启新会话；否则请在 /droids 的“编辑模型”中修正：Droid 文件中的 model 行必须是此会话可运行模型的准确 ID，或者该模型已配置备用模型。",
     "droidModelAndFallbackUnavailable": "无法运行 Droid“{{droid}}”：其模型 {{model}} 和备用模型 {{fallback}} 在此会话中均不可用。如果其中之一在会话开始后才变为可用，请开启新会话；否则请在 /droids 的“编辑模型”中修正：Droid 文件中的 model 行，或为该模型配置的备用模型，必须是此会话可运行模型的准确 ID。",
@@ -3732,6 +3765,7 @@
     "factoryApiUnavailable": "由于无法访问 Factory API，无法验证 FACTORY_API_KEY。请检查网络或代理访问权限，然后重试。",
     "factoryApiValidationFailed": "FACTORY_API_KEY 验证失败。请重试；如果问题仍然存在，请联系支持团队。",
     "authRejectedLogin": "认证失败。您的登录会话可能已过期。请使用 /login 重新登录。",
+    "authAccessDenied": "Factory 拒绝了使用此凭据的访问。原因可能是组织策略，例如 IP 允许列表或您的角色。请联系您所在组织的管理员。",
     "loginSavedToDisk": "此会话中 macOS 钥匙串不可用，因此您的登录信息已保存到磁盘。要将登录信息保存在钥匙串中，请在启动 droid 之前运行 `security unlock-keychain`。",
     "noToken": "未认证。请使用 /login 登录，或设置有效的 FACTORY_API_KEY 环境变量。",
     "daemonUnavailable": "无法连接到守护进程。它可能仍在启动；请稍后再试。",
@@ -3814,7 +3848,7 @@
       "readInFull": "Ctrl+O 阅读全文",
       "optionKeys": "空格/{{numbers}}",
       "stop": "Esc 停止 Droid",
-      "back": "Esc 返回",
+      "later": "Esc 稍后",
       "skip": "Ctrl+X 跳过"
     }
   },

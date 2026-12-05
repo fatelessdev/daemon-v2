@@ -4,7 +4,7 @@ export { getFactoryApiConfig } from './config';
 export { CUSTOMER_DEPLOYMENT_REQUEST_POLICY } from './constants';
 export { AirgapBlockedError, ApiError } from './errors';
 export { fetch } from './fetch';
-export { isNonRetryableHttpStatus, isRedirectHttpStatus } from './httpStatus';
+export { isNonRetryableHttpStatus, isPremOutageHttpStatus, isRedirectHttpStatus } from './httpStatus';
 export { ApiResponse, isSamePrincipal, offerInitialLoad, redactedZodIssues } from './response';
 
 export enum CredentialAvailability {

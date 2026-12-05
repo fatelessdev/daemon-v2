@@ -5,7 +5,7 @@ export { TunnelConnection } from './TunnelConnection';
 export { connectWithRetry } from './connectWithRetry';
 export { IPC_DAEMON_URL, MANAGED_COMPUTER_MAX_RETRIES, SESSION_REQUEST_TIMEOUT } from './constants';
 export { createWebSocketDaemonClient } from './createWebSocketDaemonClient';
-export { splitTaggedBlocks, stripHiddenUserTextTags, visibleMessageContent } from './default-helpers';
+export { isBashResultMessage, splitTaggedBlocks, stripHiddenUserTextTags, visibleMessageContent } from './default-helpers';
 export { buildUserMessageContentBlocks, configureDaemonCoreDeps, filterMessagesForUI, getPermissionToolInputForDisplay, getSubagentCallingMetadata, getToolResultBlocks, getToolResultToolUseId, hasDecoupledInteractionSettings, hasSubagentSessionTag, inspectJsonRpcEnvelope, isPendingToolResultMarker, isPersistedHookMessage, logWarn, sumTokenUsage, summarizeSessionToolUsage, toError } from './deps';
 export { ComputerConnectAttemptTrigger, DaemonAuthenticationMode, RequestFailureKind } from './enums';
 export { ConnectionClosedError, MetaError as DaemonClientMetaError, DaemonMethodUnsupportedError, JsonRpcRequestError, OperationCanceledError, RelayConnectionError, RequestTimeoutError, WebSocketConnectionError, WorkstreamMachineSizesUnsupportedError } from './errors';
